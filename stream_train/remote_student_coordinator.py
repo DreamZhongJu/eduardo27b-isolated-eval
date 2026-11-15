@@ -176,7 +176,7 @@ def run(a):
         pilot.assert_no_other_workers(db)
         for port in (18761,18860,18861,18862):bg.port_free(port)
         tunnel=bg.start(ssh_command(),logfile('tunnel.log'))
-        end=time.monotonic()+30
+        end=time.monotonic()+600
         while True:
             if tunnel.poll() is not None:raise RemoteError('SSH tunnel exited')
             try:

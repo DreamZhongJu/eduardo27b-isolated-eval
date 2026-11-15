@@ -3,6 +3,7 @@ import argparse
 import http.server
 import itertools
 import json
+from pathlib import Path
 import threading
 import urllib.error
 import urllib.request
@@ -20,12 +21,15 @@ class Dispatcher(http.server.ThreadingHTTPServer):
     allow_reuse_address = False
     request_queue_size = 128
 
-    def __init__(self, address, upstreams, validator=None):
+    def __init__(self, address, upstreams, validator=None, upstream_token=None):
         if len(upstreams) != 2 or len(set([address[1]] + list(upstreams))) != 3:
             raise ValueError('listener and upstream ports must be distinct')
+        if upstream_token is not None and (not isinstance(upstream_token, str) or not upstream_token or any(c in upstream_token for c in '\r\n')):
+            raise ValueError('invalid upstream token')
         super().__init__(address, Handler)
         self.upstreams = tuple('http://127.0.0.1:%d' % p for p in upstreams)
         self.validator = validator
+        self._upstream_token = upstream_token
         self.order = itertools.cycle(range(len(self.upstreams)))
         self.mu = threading.Lock()
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -35,8 +39,11 @@ class Dispatcher(http.server.ThreadingHTTPServer):
             return self.upstreams[next(self.order)]
 
     def fetch(self, base, path, body=None, timeout=1800):
+        headers = {'Content-Type': 'application/json'} if body is not None else {}
+        if self._upstream_token is not None:
+            headers['Authorization'] = 'Bearer ' + self._upstream_token
         request = urllib.request.Request(base + path, data=body,
-            headers={'Content-Type': 'application/json'} if body is not None else {},
+            headers=headers,
             method='POST' if body is not None else 'GET')
         try:
             with self.opener.open(request, timeout=timeout) as response:
@@ -109,9 +116,11 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--port',type=int,default=18761)
     p.add_argument('--upstream-ports',nargs=2,type=int,default=[18861,18862])
+    p.add_argument('--upstream-token-file', help='file containing the upstream bearer token')
     args=p.parse_args()
     if any(not 1<=x<=65535 for x in [args.port]+args.upstream_ports) or len(set([args.port]+args.upstream_ports))!=3:p.error('invalid or duplicate ports')
-    server=Dispatcher(('127.0.0.1',args.port),args.upstream_ports)
+    token=Path(args.upstream_token_file).read_text().strip() if args.upstream_token_file else None
+    server=Dispatcher(('127.0.0.1',args.port),args.upstream_ports,upstream_token=token)
     try:server.serve_forever(poll_interval=.5)
     finally:server.server_close()
 

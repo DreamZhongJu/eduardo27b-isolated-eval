@@ -12,9 +12,11 @@ class Backend(http.server.BaseHTTPRequestHandler):
     def reply(self,data,content_type='application/json'):
         self.send_response(200);self.send_header('Content-Length',str(len(data)));self.send_header('Content-Type',content_type);self.end_headers();self.wfile.write(data)
     def do_GET(self):
+        self.server.auth.append(self.headers.get('Authorization'))
         if self.path=='/v1/models':self.reply(b'{"data":[{"id":"student-8b"}]}')
         else:self.reply(b'vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n','text/plain')
     def do_POST(self):
+        self.server.auth.append(self.headers.get('Authorization'))
         data=self.rfile.read(int(self.headers['Content-Length']))
         self.server.received.append(data)
         self.reply(json.dumps({'model':'student-8b','backend':self.server.server_port}).encode())
@@ -23,7 +25,7 @@ class RemoteProxyTests(unittest.TestCase):
     def setUp(self):
         self.servers=[];self.threads=[]
         for _ in range(2):
-            s=http.server.ThreadingHTTPServer(('127.0.0.1',0),Backend);s.received=[];self.servers.append(s)
+            s=http.server.ThreadingHTTPServer(('127.0.0.1',0),Backend);s.received=[];s.auth=[];self.servers.append(s)
             t=threading.Thread(target=s.serve_forever,daemon=True);t.start();self.threads.append(t)
         self.proxy=Dispatcher(('127.0.0.1',0),[s.server_port for s in self.servers]);self.t=threading.Thread(target=self.proxy.serve_forever,daemon=True);self.t.start()
         self.base='http://127.0.0.1:%d'%self.proxy.server_port
@@ -34,6 +36,17 @@ class RemoteProxyTests(unittest.TestCase):
     def test_models_both_and_metrics_both(self):
         with self.open(self.base+'/v1/models') as r:self.assertEqual(json.load(r)['data'][0]['id'],'student-8b')
         with self.open(self.base+'/metrics') as r:self.assertEqual(r.read().count(b'vllm:num_requests_running'),2)
+        self.assertTrue(all(a is None for s in self.servers for a in s.auth))
+    def test_token_sent_to_all_upstreams_for_get_and_post(self):
+        self.proxy._upstream_token='synthetic-token'
+        with self.open(self.base+'/v1/models') as r:self.assertEqual(r.status,200)
+        for _ in range(2):
+            req=urllib.request.Request(self.base+'/v1/chat/completions',data=b'{}',method='POST')
+            with self.open(req,timeout=5) as r:self.assertEqual(r.status,200)
+        self.assertTrue(all(s.auth == ['Bearer synthetic-token']*2 for s in self.servers))
+    def test_invalid_token_rejected(self):
+        with self.assertRaises(ValueError):
+            Dispatcher(('127.0.0.1',0),[s.server_port for s in self.servers],upstream_token='x\nheader: value')
     def test_round_robin_does_not_change_content(self):
         data=b'{"model":"student-8b","seed":123}'
         def call(_):
