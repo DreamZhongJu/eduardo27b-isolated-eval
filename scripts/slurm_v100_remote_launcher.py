@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import stat
@@ -29,6 +30,23 @@ MANIFEST = ROOT / 'model-required-sha256.txt'
 EXPECTED_MANIFEST = '4c2cb6d149e1b315caeb72004e928dc7bd71862132bb3aa402c33ea2e2032b2a'
 CHILD = ROOT / 'v100_remote_child.py'
 SERVICES = ((1, 18861), (6, 18862))
+RUN_NONCE = Path('/public/home/jhli/bzhang/cu04-v100-student-20261115-v2/run-nonce.txt')
+
+
+def slurm_run_identity(environ, nonce_path):
+    job_id = environ.get('SLURM_JOB_ID', '')
+    if not re.fullmatch(r'[0-9]+', job_id):
+        raise RuntimeError('missing Slurm job identity')
+    fd = os.open(nonce_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600):
+            raise RuntimeError('unsafe run nonce file')
+        nonce = stream.read(129).decode('ascii').strip()
+    if not re.fullmatch(r'[0-9a-f]{64}', nonce):
+        raise RuntimeError('invalid run nonce')
+    return job_id, nonce
 
 
 def proc_identity(pid):
@@ -204,6 +222,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--run', action='store_true', required=True)
     args = parser.parse_args()
+    slurm_job_id, run_nonce = slurm_run_identity(os.environ, RUN_NONCE)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = (ROOT / 'launcher.lock').open('a+')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -227,6 +246,7 @@ def main():
     for name in ('config.json', 'tokenizer.json', 'tokenizer_config.json'):
         hashes[name] = hashlib.sha256(Path(MODEL, name).read_bytes()).hexdigest()
     shared = {'schema': 'remote-student-health-v1', 'ready': False,
+              'slurm_job_id': slurm_job_id, 'run_nonce': run_nonce,
               'hostname': os.uname().nodename, 'services': [], 'vllm_version': version,
               'model_path': MODEL, 'model_config_sha256': hashes,
               'weights_sha256_manifest': manifest_hash,

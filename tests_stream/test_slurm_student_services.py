@@ -6,6 +6,8 @@ from unittest.mock import patch
 p=Path(__file__).resolve().parents[1]/'scripts'/'slurm_student_services.py'
 spec=importlib.util.spec_from_file_location('slurm_student_services',p)
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+launcher_spec=importlib.util.spec_from_file_location('slurm_v100_remote_launcher',p.parent/'slurm_v100_remote_launcher.py')
+launcher=importlib.util.module_from_spec(launcher_spec);launcher_spec.loader.exec_module(launcher)
 
 
 class SlurmAllocationTests(unittest.TestCase):
@@ -40,6 +42,17 @@ class SlurmAllocationTests(unittest.TestCase):
             token=Path(tmp)/'token';token.write_text('x'*40);os.chmod(token,0o644)
             with self.assertRaises(RuntimeError):m.read_control_token(token)
             os.chmod(token,0o600);self.assertEqual(m.read_control_token(token),'x'*40)
+
+    def test_run_nonce_and_job_identity_are_bound_and_private(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            nonce=Path(tmp)/'nonce'; nonce.write_text('a'*64+'\n'); os.chmod(nonce,0o600)
+            self.assertEqual(launcher.slurm_run_identity({'SLURM_JOB_ID':'254847'},nonce),('254847','a'*64))
+            with self.assertRaises(RuntimeError): launcher.slurm_run_identity({},nonce)
+            os.chmod(nonce,0o644)
+            with self.assertRaises(RuntimeError): launcher.slurm_run_identity({'SLURM_JOB_ID':'1'},nonce)
+            os.chmod(nonce,0o600);nonce.write_text('not-a-nonce')
+            with self.assertRaises(RuntimeError): launcher.slurm_run_identity({'SLURM_JOB_ID':'1'},nonce)
 
 
 if __name__=='__main__':unittest.main()
