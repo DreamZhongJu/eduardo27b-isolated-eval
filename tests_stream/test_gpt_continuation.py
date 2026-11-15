@@ -1,0 +1,255 @@
+import contextlib
+import hashlib
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from stream_train import __main__ as app
+from stream_train import gpt_continuation as c
+from stream_train import pipeline
+from stream_train.store import Store
+
+
+class PreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / 'source.sqlite'
+        self.cfgpath = self.root / 'config.json'
+        self.output = self.root / 'work'
+        self.cfgpath.write_text(json.dumps({'namespace':'frozen',
+            'api_base':'https://api.agnes-ai.cn/v1','api_model':'agnes-3.0-flash',
+            'student_base':'http://127.0.0.1:18761/v1','student_model':'student-8b'}))
+        self.cfg = app.config(self.cfgpath)
+        store = Store(self.source)
+        store.bind('protocol', self.cfg)
+        own = {'candidate': {'origin':'self_generated','candidate_id':'secret-candidate'},
+               'source': {'source_id':'secret-source'}, 'feedback':[], 'proposal':1}
+        author = {'candidate': {'origin':'paper_transfer','candidate_id':'author'},
+                  'source': {'source_id':'secret-source'}, 'feedback':[], 'proposal':0}
+        store.enqueue('review-author','review',author)
+        store.enqueue('review-own','review',own)
+        store.enqueue('review-unknown','review',own)
+        store.enqueue('grade-unknown','grade',{'sample_id':'s','secret':'do not print'})
+        store.enqueue('student-unknown','student',{'sample_id':'sid'})
+        store.enqueue('generate-started','generate',{'source':{},'proposal':1})
+        store.enqueue('grade-done','grade',{'sample_id':'done'})
+        store.enqueue(pipeline.job_id('grade','sid'),'grade',{'sample_id':'sid'})
+        with store.connect() as db:
+            db.execute("UPDATE jobs SET state='unknown',result='{}' WHERE id IN ('review-unknown','grade-unknown','student-unknown')")
+            db.execute("UPDATE jobs SET state='started' WHERE id='generate-started'")
+            db.execute("UPDATE jobs SET state='done',result='{}' WHERE id='grade-done'")
+
+    def test_original_immutable_ambiguous_new_attempts_and_lineage(self):
+        before = c.sha256(self.source)
+        with contextlib.redirect_stdout(io.StringIO()):
+            c.prepare(self.source, self.cfgpath, self.output)
+        self.assertEqual(c.sha256(self.source), before)
+        self.assertFalse(Path(str(self.source)+'-wal').exists())
+        with sqlite3.connect(str(self.source)) as db:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-unknown'").fetchone(),('unknown',))
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='gpt_continuation_lineage_v1'").fetchone())
+        with sqlite3.connect(str(self.output/'working.sqlite')) as db:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-unknown'").fetchone(),('unknown',))
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",(c.job_retry_id('review-unknown'),)).fetchone(),('pending',))
+            self.assertEqual(db.execute("SELECT disposition FROM gpt_continuation_lineage_v1 WHERE original_job_id='student-unknown'").fetchone(),('existing_grade_preserved',))
+            self.assertEqual(db.execute("SELECT count(*) FROM gpt_continuation_lineage_v1").fetchone(),(4,))
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='grade-done'").fetchone(),('done',))
+            plan=db.execute("EXPLAIN QUERY PLAN SELECT id,kind,payload FROM jobs WHERE kind='review' AND state=? "
+                            "AND json_extract(payload,'$.candidate.origin')='self_generated' "
+                            'ORDER BY created,id LIMIT 1',('pending',)).fetchall()
+            self.assertTrue(any('gpt_self_review_priority_v1' in str(row) for row in plan))
+        with self.assertRaises(c.ContinuationError):
+            c.prepare(self.source, self.cfgpath, self.output)
+
+    def test_existing_or_live_wal_is_rejected_without_writes(self):
+        Path(str(self.source)+'-wal').write_bytes(b'x')
+        with self.assertRaises(c.ContinuationError):
+            c.prepare(self.source, self.cfgpath, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_status_does_not_print_raw_payload(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            c.prepare(self.source, self.cfgpath, self.output)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            c.show_status(self.output/'working.sqlite')
+        self.assertIn('自生成题审核', out.getvalue())
+        self.assertNotIn('secret-source', out.getvalue())
+        self.assertNotIn('do not print', out.getvalue())
+
+    def test_complete_candidate_requires_16_responses_and_no_grade_conflict(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            c.prepare(self.source, self.cfgpath, self.output)
+        s=c.SelfReviewFirstStore(self.output/'working.sqlite')
+        for i in range(16):
+            candidate={'candidate_id':'private-candidate','origin':'self_generated','question':'synthetic question'}
+            p={'source':{'source_id':'private-source'},
+               'candidate':candidate, 'sample_index':i,
+               'sample_id':pipeline.sample_id('frozen',candidate,i),
+               'student':{'text':'private answer','finish_reason':'stop'}}
+            s.enqueue('complete-%d'%i,'grade',p)
+        with s.connect() as db:
+            db.execute("UPDATE jobs SET state='done',result=? WHERE id LIKE 'complete-%'",(json.dumps({'decision':'correct'}),))
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out): c.show_status(self.output/'working.sqlite',full=True)
+        self.assertIn('| 自生成 | 1 | 1 |',out.getvalue())
+        self.assertNotIn('private answer',out.getvalue())
+        p={'source':{'source_id':'private-source'},
+           'candidate':{'candidate_id':'private-candidate','origin':'self_generated','question':'synthetic question'},
+           'sample_index':0, 'sample_id':pipeline.sample_id('frozen',candidate,0),
+           'student':{'text':'different','finish_reason':'stop'}}
+        s.enqueue('conflict','grade',p)
+        with s.connect() as db:
+            db.execute("UPDATE jobs SET state='done',result=? WHERE id='conflict'",(json.dumps({'decision':'incorrect'}),))
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out): c.show_status(self.output/'working.sqlite',full=True)
+        self.assertNotIn('| 自生成 | 1 | 1 |',out.getvalue())
+        # Same candidate ID but different question is a distinct candidate,
+        # not a conflicting grade for the first one.
+        p['candidate']['question']='a different question'
+        with s.connect() as db:
+            db.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(p),'conflict'))
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out): c.show_status(self.output/'working.sqlite',full=True)
+        self.assertIn('| 自生成 | 1 | 1 |',out.getvalue())
+        # Sixteen arbitrary IDs or a wrong index are not the frozen samples.
+        with s.connect() as db:
+            payload=json.loads(db.execute("SELECT payload FROM jobs WHERE id='complete-0'").fetchone()[0])
+            payload['sample_index']=1
+            db.execute("UPDATE jobs SET payload=? WHERE id='complete-0'",(json.dumps(payload),))
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out): c.show_status(self.output/'working.sqlite',full=True)
+        self.assertNotIn('| 自生成 | 1 | 1 |',out.getvalue())
+
+
+class ReuseTests(unittest.TestCase):
+    def make_store(self, directory):
+        s=c.SelfReviewFirstStore(Path(directory)/'q.sqlite')
+        with s.connect() as db:
+            db.execute('CREATE TABLE gpt_continuation_lineage_v1 (original_job_id TEXT PRIMARY KEY, attempt_job_id TEXT UNIQUE, original_state TEXT, kind TEXT, disposition TEXT, model TEXT)')
+            db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',('protocol',json.dumps({'student_model':'student-8b','student_base':'http://127.0.0.1:18761/v1'})))
+        return s
+
+    def test_self_review_precedes_author_with_original_fair_cycle(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('author','review',{'candidate':{'origin':'paper_transfer'}})
+            s.enqueue('own','review',{'candidate':{'origin':'self_generated'}})
+            self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0], 'own')
+            self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0], 'author')
+
+    def test_new_technical_unknown_is_preserved_without_automatic_resubmission(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
+            self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0], 'task')
+            s.finish('task',{'error_type':'UnknownOutcome','reason':'http_429'},state='unknown')
+            with s.connect() as db:
+                self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='task'").fetchone(),('unknown',))
+                result=json.loads(db.execute("SELECT result FROM jobs WHERE id='task'").fetchone()[0])
+                self.assertEqual(result['_continuation_execution']['requested_model'],c.GPT_MODEL)
+                self.assertEqual(result['_continuation_execution']['provider'],'local_gpt_proxy')
+                self.assertEqual(result['_continuation_execution']['requested_reasoning_effort'],'medium')
+            self.assertIsNone(s.claim(['generate','review','equivalence','grade']))
+
+    def test_truncated_grade_is_recorded_as_local_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('truncated','grade',{'sample_id':'synthetic'})
+            s.claim(['generate','review','equivalence','grade'])
+            s.finish('truncated',{'decision':'incorrect','basis':'truncated_output'})
+            with s.connect() as db:
+                result=json.loads(db.execute("SELECT result FROM jobs WHERE id='truncated'").fetchone()[0])
+            self.assertEqual(result['_continuation_execution']['provider'],'local_truncation_rule')
+            self.assertIsNone(result['_continuation_execution']['requested_model'])
+
+    def test_semantic_uncertainty_is_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('attempt3','grade',{'sample_id':'synthetic'})
+            self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0], 'attempt3')
+            s.finish('attempt3',{'decision':'unknown'},state='unknown')
+            with s.connect() as db:
+                self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='attempt3'").fetchone(),('unknown',))
+                self.assertIsNone(db.execute('SELECT state FROM jobs WHERE id=?',(c.job_retry_id('attempt3'),)).fetchone())
+
+    def test_retried_review_flows_to_16_students_and_grades(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            source={'source_id':'synthetic','source_row_index':1,'source_split':'train',
+                    'problem':'source','answer':'5','direction_band':'mixed'}
+            candidate={'origin':'self_generated','candidate_id':'own-1','question':'synthetic',
+                       'answer':'5','solution':'5','construction_status':'proposed','notes':''}
+            payload={'source':source,'candidate':candidate,'proposal':1,'feedback':[]}
+            s.enqueue('old-review','review',payload)
+            with s.connect() as db:
+                db.execute("UPDATE jobs SET state='unknown' WHERE id='old-review'")
+            s.enqueue(c.job_retry_id('old-review'),'review',payload)
+            cfg={'namespace':'test','api_base':'https://example.invalid/v1','api_model':'gpt',
+                 'student_base':'http://127.0.0.1:8000/v1','student_model':'student-8b'}
+            def fake_api(base,key,model,prompt,**kwargs):
+                if prompt.startswith('Independently'):
+                    return ({'solvability':'solvable','independent_answer':'5',
+                             'independent_solution':'5','core_relation':'related',
+                             'direct_repeat':'no','explanation':''},{})
+                return ({'final_answer_complete':'yes','decision':'correct',
+                         'student_final_answer':'5','reason':''},{})
+            def fake_student(url,body,key,**kwargs):
+                return ({'model':'student-8b','choices':[{'finish_reason':'stop',
+                         'message':{'content':'\\boxed{5}'}}]},[200])
+            kinds=['generate','review','equivalence','grade']
+            with patch.object(pipeline,'api_message',side_effect=fake_api), \
+                 patch.object(pipeline,'request_json',side_effect=fake_student):
+                for _ in range(60):
+                    app.run_one(s,cfg,'key',kinds)
+                    app.run_one(s,cfg,None,['student'])
+                    counts={(x['kind'],x['state']):x['count'] for x in s.counts()}
+                    if counts.get(('grade','done')) == 16:
+                        break
+            self.assertEqual(counts.get(('student','done')),16)
+            self.assertEqual(counts.get(('grade','done')),16)
+            self.assertEqual(counts.get(('review','unknown')),1)
+            self.assertEqual(counts.get(('review','done')),1)
+
+    def test_api_adapter_routes_gpt_and_preserves_actual_model(self):
+        with patch.object(pipeline, 'request_json'), patch.object(pipeline, 'api_message', return_value=({'ok':True},{'model':c.GPT_MODEL})) as original:
+            c.install_gpt_adapter()
+            _, meta = pipeline.api_message('https://api.agnes-ai.cn/v1','key','old-model','synthetic',thinking=True)
+            self.assertEqual(original.call_args.args[:3],(c.GPT_BASE,'key',c.GPT_MODEL))
+            self.assertEqual(meta['model'], c.GPT_MODEL)
+            self.assertEqual(meta['continuation_provider'], c.CONTINUATION)
+
+    def test_adapter_requests_explicit_reasoning_without_changing_student_calls(self):
+        raw = {'model':c.GPT_MODEL,'choices':[{'finish_reason':'stop',
+               'message':{'content':'{"ok":true}'}}]}
+        original_message = pipeline.api_message
+        with patch.object(pipeline, 'api_message', original_message), \
+             patch.object(pipeline, 'request_json', return_value=(raw,[200])) as request:
+            c.install_gpt_adapter()
+            pipeline.api_message('old','key','old','synthetic',thinking=True)
+            self.assertEqual(request.call_args.args[1]['reasoning_effort'],'medium')
+            self.assertNotIn('chat_template_kwargs',request.call_args.args[1])
+            pipeline.api_message('old','key','old','synthetic',thinking=False)
+            self.assertEqual(request.call_args.args[1]['reasoning_effort'],'low')
+
+    def test_router_changes_only_expected_child_modules(self):
+        class Fake:
+            def __init__(self): self.commands=[]
+            def Popen(self, args, *a, **kw): self.commands.append(args); return 1
+        f=Fake(); router=c.ModuleRouter(f)
+        router.Popen(['python','-m','stream_train.api_adaptive_external','--db','x'])
+        router.Popen(['python','-m','stream_train.agnes_protocol_probe','--config','x'])
+        router.Popen(['python','-m','another','x'])
+        self.assertEqual(f.commands[0][2:4],['stream_train.gpt_continuation','_api_worker'])
+        self.assertEqual(f.commands[1][2:4],['stream_train.gpt_continuation','_probe'])
+        self.assertEqual(f.commands[2][2], 'another')
+
+
+if __name__ == '__main__':
+    unittest.main()
