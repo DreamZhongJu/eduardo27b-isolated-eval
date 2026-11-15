@@ -66,6 +66,24 @@ class ScopedPilotTests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-selected'").fetchone(),('pending',))
 
+    def test_probe_format_failure_is_bounded_retry_not_a_real_claim(self):
+        key=Path(self.tmp.name)/'key';key.write_text('synthetic-key')
+        for reason in ('review_schema','missing_content','incomplete_response'):
+            def failed_probe(*args,**kwargs):
+                print(json.dumps({'stage':'review','status':'failed','category':'protocol','reason':reason}))
+                return False
+            with self.subTest(reason=reason), \
+                 patch.object(pilot.c,'validate_working'),patch.object(pilot.app,'config',return_value=self.cfg), \
+                 patch.object(pilot,'verify_manifest'),patch.object(pilot,'check_student_service'), \
+                 patch.object(pilot,'assert_no_other_workers'),patch.object(pilot.c,'install_gpt_adapter'), \
+                 patch.object(pilot.retry,'acquire_lock',return_value=99),patch.object(pilot.os,'close'), \
+                 patch.object(pilot.probe,'probe',side_effect=failed_probe),contextlib.redirect_stdout(io.StringIO()):
+                status=pilot.pilot(self.db,Path(self.tmp.name)/'config',key,
+                                   Path(self.tmp.name)/'manifest',Path(self.tmp.name),123,1)
+            self.assertEqual(status,3)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-selected'").fetchone(),('pending',))
+
     def test_old_transient_resolved_does_not_mask_semantic_unknown(self):
         from stream_train import gpt_continuation as c
         with self.store.connect() as db:
@@ -81,6 +99,40 @@ class ScopedPilotTests(unittest.TestCase):
         self.store.claim(['equivalence'])
         self.store.finish(eq,{'decision':'unknown'},state='unknown')
         self.assertFalse(pilot.scoped_transient(self.store))
+
+    def test_format_retry_takes_precedence_over_other_pending_network_retry(self):
+        from stream_train import gpt_continuation as c
+        with self.store.connect() as db:
+            db.execute('CREATE TABLE gpt_continuation_lineage_v1 (original_job_id TEXT PRIMARY KEY, attempt_job_id TEXT UNIQUE, original_state TEXT, kind TEXT, disposition TEXT, model TEXT)')
+        same=pipeline.job_id('review',self.candidate['candidate_id'])
+        self.store.enqueue(same,'review',self.payload)
+        with patch.object(c.time,'time',return_value=1000):
+            one=self.store.claim(['review'])[0]
+            self.store.finish(one,{'reason':'http_503'},state='unknown')
+            two=self.store.claim(['review'])[0]
+            self.store.finish(two,{'reason':'review_schema'},state='unknown')
+        self.assertEqual(pilot.scoped_retry_kind(self.store),'format')
+
+    def test_real_candidate_format_failure_returns_bounded_status(self):
+        from stream_train import gpt_continuation as c
+        key=Path(self.tmp.name)/'key';key.write_text('synthetic-key')
+        with self.store.connect() as db:
+            db.execute('CREATE TABLE gpt_continuation_lineage_v1 (original_job_id TEXT PRIMARY KEY, attempt_job_id TEXT UNIQUE, original_state TEXT, kind TEXT, disposition TEXT, model TEXT)')
+        def fake_candidate(store,cfg,key,job,candidate):
+            self.assertEqual(store.claim(['review'])[0],job)
+            store.finish(job,{'reason':'review_schema','receipt':{'raw_response':'synthetic'}},state='unknown')
+            return {'review':'unknown','complete':False}
+        with patch.object(pilot.c,'validate_working'),patch.object(pilot.app,'config',return_value=self.cfg), \
+             patch.object(pilot,'verify_manifest'),patch.object(pilot,'check_student_service'), \
+             patch.object(pilot,'assert_no_other_workers'),patch.object(pilot.c,'install_gpt_adapter'), \
+             patch.object(pilot.retry,'acquire_lock',return_value=99),patch.object(pilot.os,'close'), \
+             patch.object(pilot.probe,'probe',return_value=True),patch.object(pilot,'run_candidate',side_effect=fake_candidate), \
+             contextlib.redirect_stdout(io.StringIO()):
+            status=pilot.pilot(self.db,Path(self.tmp.name)/'config',key,
+                               Path(self.tmp.name)/'manifest',Path(self.tmp.name),123,1)
+        self.assertEqual(status,3)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE state='pending' AND id LIKE 'gpt-transient-v1:%'").fetchone()[0],1)
 
     def test_probe_permanent_bad_request_does_not_loop(self):
         key=Path(self.tmp.name)/'key';key.write_text('synthetic-key')

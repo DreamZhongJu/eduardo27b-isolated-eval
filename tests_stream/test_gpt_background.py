@@ -7,6 +7,16 @@ from stream_train import gpt_background as b
 
 
 class BackgroundTests(unittest.TestCase):
+    def test_format_probe_gets_three_extra_attempts_then_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            args=SimpleNamespace(work=d)
+            failures=[b.FormatPilotFailure() for _ in range(4)]
+            with patch.object(b,'_run',side_effect=failures) as attempt, \
+                 patch.object(b.time,'sleep') as sleep:
+                with self.assertRaises(RuntimeError):b.run(args)
+            self.assertEqual(attempt.call_count,4)
+            self.assertEqual([x.args[0] for x in sleep.call_args_list],[60,120,240])
+
     def test_transient_pilot_releases_then_retries_with_backoff(self):
         with tempfile.TemporaryDirectory() as d:
             args=SimpleNamespace(work=d)

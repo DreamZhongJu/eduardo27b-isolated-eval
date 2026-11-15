@@ -31,6 +31,11 @@ class TransientPilotFailure(Exception):
     pass
 
 
+class FormatPilotFailure(Exception):
+    """A synthetic probe or scoped candidate received an unusable response."""
+    pass
+
+
 def gpu_snapshot():
     def query(*args):
         return subprocess.run(['nvidia-smi',*args,'--format=csv,noheader,nounits'],
@@ -224,6 +229,7 @@ def _run(args):
             '--student-model-dir',model,'--student-service-pid',str(service.pid)]
         pilot_status=run_pilot(command,log('pilot.log'))
         if pilot_status==2:raise TransientPilotFailure()
+        if pilot_status==3:raise FormatPilotFailure()
         if pilot_status:raise RuntimeError('单题试点未通过')
         ensure_owned_gpu(service,uuid)
         print('单题试点通过，启动正式任务和自动停卡。',flush=True)
@@ -279,11 +285,19 @@ def run(args):
     fd=retry.acquire_lock(work/'.gpt-background.lock')
     try:
         delay=60
+        format_failures=0
         while True:
             try:
                 return _run(args)
             except TransientPilotFailure:
                 print('临时 API 故障，已释放学生卡；%d 秒后重试试点。'%delay,flush=True)
+                time.sleep(delay)
+                delay=min(3600,delay*2)
+            except FormatPilotFailure:
+                format_failures+=1
+                if format_failures>continuation.FORMAT_RETRY_LIMIT:
+                    raise RuntimeError('试点响应格式重试耗尽')
+                print('试点响应格式异常，已释放学生卡；%d 秒后重试。'%delay,flush=True)
                 time.sleep(delay)
                 delay=min(3600,delay*2)
     finally:

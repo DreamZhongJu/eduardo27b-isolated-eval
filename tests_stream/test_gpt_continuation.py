@@ -194,6 +194,66 @@ class ReuseTests(unittest.TestCase):
                 with patch.object(c.time,'time',return_value=due):
                     self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0],current)
 
+    def test_format_failures_get_three_extra_attempts_and_keep_all_receipts(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
+            current=s.claim(['generate','review','equivalence','grade'])[0]
+            # A network failure between format failures does not consume the
+            # format budget.  Four format failures means three extra attempts.
+            reasons=['invalid_json_response','http_503','review_schema',
+                     'incomplete_response','unparseable_content']
+            for i,reason in enumerate(reasons):
+                with patch.object(c.time,'time',return_value=(i+1)*10000):
+                    s.finish(current,{'error_type':'UnknownOutcome','reason':reason,
+                                      'receipt':{'attempt':i}},state='unknown')
+                with s.connect() as db:
+                    saved=json.loads(db.execute('SELECT result FROM jobs WHERE id=?',(current,)).fetchone()[0])
+                    self.assertEqual(saved['receipt']['attempt'],i)
+                    pending=db.execute("SELECT id FROM jobs WHERE state='pending'").fetchall()
+                if i < len(reasons)-1:
+                    self.assertEqual(len(pending),1)
+                    counts=c.retry.read_counts(Path(d)/'q.sqlite')
+                    self.assertFalse(c.retry.is_drained(counts))
+                    with patch.object(c.time,'time',return_value=(i+1)*10000+3600):
+                        current=s.claim(['generate','review','equivalence','grade'])[0]
+                else:
+                    self.assertEqual(pending,[])
+            with s.connect() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE state='unknown'").fetchone()[0],5)
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM gpt_transient_retries_v1').fetchone()[0],4)
+
+    def test_semantic_unknown_and_provider_mismatch_are_not_format_retried(self):
+        for value in ({'decision':'unknown'}, {'reason':'unexpected_provider_model'},
+                      {'reason':'http_400'}, {'reason':'student_incomplete_response'}):
+            self.assertFalse(c.format_error(value))
+        for reason in ('missing_content','grade_schema','review_enum','incomplete_response'):
+            self.assertTrue(c.format_error({'reason':reason}))
+
+    def test_original_unknown_does_not_consume_new_gpt_format_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            payload={'candidate':{'origin':'self_generated'}}
+            s.enqueue('original','review',payload)
+            with s.connect() as db:
+                db.execute("UPDATE jobs SET state='unknown',result=? WHERE id='original'",
+                           (json.dumps({'reason':'review_schema'}),))
+                db.execute('INSERT INTO gpt_continuation_lineage_v1 VALUES (?,?,?,?,?,?)',
+                           ('original',c.job_retry_id('original'),'unknown','review','new_attempt',c.GPT_MODEL))
+            s.enqueue(c.job_retry_id('original'),'review',payload)
+            current=s.claim(['generate','review','equivalence','grade'])[0]
+            for i in range(4):
+                with patch.object(c.time,'time',return_value=(i+1)*10000):
+                    s.finish(current,{'reason':'review_schema'},state='unknown')
+                with s.connect() as db:
+                    pending=db.execute("SELECT id FROM jobs WHERE state='pending'").fetchall()
+                if i<3:
+                    self.assertEqual(len(pending),1)
+                    with patch.object(c.time,'time',return_value=(i+1)*10000+3600):
+                        current=s.claim(['generate','review','equivalence','grade'])[0]
+                else:
+                    self.assertEqual(pending,[])
+
     def test_success_or_existing_done_never_requeued(self):
         with tempfile.TemporaryDirectory() as d:
             s=self.make_store(d)
@@ -224,19 +284,20 @@ class ReuseTests(unittest.TestCase):
 
     def test_backoff_pending_prevents_auto_stop(self):
         from stream_train import auto_stop_student as guard
-        with tempfile.TemporaryDirectory() as d:
-            s=self.make_store(d)
-            with s.connect() as db:
-                db.execute('UPDATE metadata SET value=? WHERE key=?',
-                           (json.dumps({'namespace':'n','student_model':'student-8b',
-                                        'student_base':'http://127.0.0.1:18761/v1'}),'protocol'))
-            s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
-            s.claim(['generate','review','equivalence','grade'])
-            s.finish('task',{'error_type':'UnknownOutcome','reason':'http_429'},state='unknown')
-            dbpath=Path(d)/'q.sqlite';st=dbpath.stat()
-            counts,_=guard.snapshot(dbpath,(st.st_dev,st.st_ino),'n','student-8b',18761)
-            self.assertEqual(counts['pending'],1)
-            self.assertFalse(c.retry.is_drained(counts))
+        for reason in ('http_429','review_schema'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as d:
+                s=self.make_store(d)
+                with s.connect() as db:
+                    db.execute('UPDATE metadata SET value=? WHERE key=?',
+                               (json.dumps({'namespace':'n','student_model':'student-8b',
+                                            'student_base':'http://127.0.0.1:18761/v1'}),'protocol'))
+                s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
+                s.claim(['generate','review','equivalence','grade'])
+                s.finish('task',{'error_type':'UnknownOutcome','reason':reason},state='unknown')
+                dbpath=Path(d)/'q.sqlite';st=dbpath.stat()
+                counts,_=guard.snapshot(dbpath,(st.st_dev,st.st_ino),'n','student-8b',18761)
+                self.assertEqual(counts['pending'],1)
+                self.assertFalse(c.retry.is_drained(counts))
 
     def test_api_account_error_then_recovery_with_original_receipt(self):
         with tempfile.TemporaryDirectory() as d:
@@ -330,6 +391,82 @@ class ReuseTests(unittest.TestCase):
             self.assertEqual(original.call_args.args[:3],(c.GPT_BASE,'key',c.GPT_MODEL))
             self.assertEqual(meta['model'], c.GPT_MODEL)
             self.assertEqual(meta['continuation_provider'], c.CONTINUATION)
+
+    def test_schema_receipt_is_cleared_between_adjacent_tasks(self):
+        from contextlib import ExitStack
+        good={'solvability':'uncertain','independent_answer':'5','independent_solution':'5',
+              'core_relation':'related','direct_repeat':'no','explanation':''}
+        calls=[(good,{'model':c.GPT_MODEL,'raw_response':{'marker':'previous'}}),
+               pipeline.UnknownOutcome('http_503'),
+               ({},{'model':c.GPT_MODEL,'raw_response':{'marker':'current'}}),
+               pipeline.UnknownOutcome('http_429',{'http_statuses':[429]})]
+        def fake(*args,**kwargs):
+            item=calls.pop(0)
+            if isinstance(item,Exception):raise item
+            return item
+        class Sink:
+            def finish(self,*args,**kwargs):pass
+        payload={'source':{'problem':'s'},'candidate':{'question':'q'},'feedback':[],'proposal':1}
+        cfg={'api_base':'synthetic','api_model':'synthetic'}
+        with ExitStack() as stack:
+            for name in ('generate','review','equivalence','grade'):
+                stack.enter_context(patch.object(pipeline,name,getattr(pipeline,name)))
+            stack.enter_context(patch.object(pipeline,'request_json'))
+            stack.enter_context(patch.object(pipeline,'api_message',side_effect=fake))
+            c.install_gpt_adapter()
+            pipeline.review(Sink(),'one',payload,cfg,'synthetic-key')
+            with self.assertRaises(pipeline.UnknownOutcome) as second:
+                pipeline.review(Sink(),'two',payload,cfg,'synthetic-key')
+            self.assertIsNone(second.exception.receipt)
+            with self.assertRaises(pipeline.UnknownOutcome) as third:
+                pipeline.review(Sink(),'three',payload,cfg,'synthetic-key')
+            self.assertEqual(third.exception.receipt['raw_response']['marker'],'current')
+            with self.assertRaises(pipeline.UnknownOutcome) as fourth:
+                pipeline.review(Sink(),'four',payload,cfg,'synthetic-key')
+            self.assertEqual(fourth.exception.receipt,{'http_statuses':[429]})
+            self.assertFalse(hasattr(c._receipt_context,'receipt'))
+            self.assertFalse(hasattr(c._receipt_context,'active'))
+
+    def test_schema_receipts_are_thread_isolated(self):
+        import threading
+        from contextlib import ExitStack
+        barrier=threading.Barrier(2)
+        def fake(base,key,model,prompt,**kwargs):
+            marker='alpha' if 'alpha' in prompt else 'beta'
+            barrier.wait(timeout=10)
+            return {},{'model':c.GPT_MODEL,'raw_response':{'marker':marker}}
+        def worker(marker):
+            payload={'source':{'problem':'s'},'candidate':{'question':marker},'feedback':[],'proposal':1}
+            try:pipeline.review(None,'job',payload,{'api_base':'synthetic','api_model':'synthetic'},'synthetic-key')
+            except pipeline.UnknownOutcome as exc:
+                return exc.receipt['raw_response']['marker'],hasattr(c._receipt_context,'receipt')
+            self.fail('schema error expected')
+        with ExitStack() as stack:
+            for name in ('generate','review','equivalence','grade'):
+                stack.enter_context(patch.object(pipeline,name,getattr(pipeline,name)))
+            stack.enter_context(patch.object(pipeline,'request_json'))
+            stack.enter_context(patch.object(pipeline,'api_message',side_effect=fake))
+            c.install_gpt_adapter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(worker,['alpha','beta']))
+        self.assertEqual(results,[('alpha',False),('beta',False)])
+
+    def test_schema_receipt_redacts_api_key(self):
+        from contextlib import ExitStack
+        secret='synthetic-secret-key'
+        raw={'model':c.GPT_MODEL,'choices':[{'finish_reason':'stop',
+             'message':{'content':json.dumps({'bad':secret})}}]}
+        payload={'source':{'problem':'s'},'candidate':{'question':'q'},'feedback':[],'proposal':1}
+        with ExitStack() as stack:
+            for name in ('generate','review','equivalence','grade'):
+                stack.enter_context(patch.object(pipeline,name,getattr(pipeline,name)))
+            stack.enter_context(patch.object(pipeline,'api_message',pipeline.api_message))
+            stack.enter_context(patch.object(pipeline,'request_json',return_value=(raw,[200])))
+            c.install_gpt_adapter()
+            with self.assertRaises(pipeline.UnknownOutcome) as failure:
+                pipeline.review(None,'job',payload,{'api_base':'synthetic','api_model':'synthetic'},secret)
+            self.assertIsNotNone(failure.exception.receipt)
+            self.assertNotIn(secret,json.dumps(failure.exception.receipt))
 
     def test_adapter_requests_explicit_reasoning_without_changing_student_calls(self):
         raw = {'model':c.GPT_MODEL,'choices':[{'finish_reason':'stop',

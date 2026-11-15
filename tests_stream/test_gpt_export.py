@@ -91,6 +91,23 @@ class MergeTests(unittest.TestCase):
         self.assertTrue(any(a['id']==second and a['lineage'][0]['parent_job_id']==first
                             for a in sample['attempts']))
 
+    def test_format_retry_preserves_receipt_and_reason_in_export(self):
+        p=self.payload(0);student={'text':'5','finish_reason':'stop'}
+        self.insert('student:'+p['sample_id'],'student','done',p,student)
+        g=dict(p,student=student);root=pipeline.job_id('grade',p['sample_id'])
+        self.insert(root,'grade','unknown',g,{'reason':'grade_schema','receipt':{'raw_response':'synthetic'}})
+        attempt=continuation.transient_retry_id(root,1)
+        self.insert(attempt,'grade','done',g,{'decision':'correct'})
+        with self.store.connect() as db:
+            continuation.ensure_retry_schema(db)
+            db.execute('INSERT INTO gpt_transient_retries_v1 VALUES (?,?,?,?,?)',(attempt,root,root,1,1060))
+        _,rows=self.run_export();sample=rows[0]['samples'][0]
+        self.assertEqual((sample['status'],sample['decision']),('resolved','correct'))
+        old=next(a for a in sample['attempts'] if a['id']==root)
+        new=next(a for a in sample['attempts'] if a['id']==attempt)
+        self.assertEqual(old['result']['receipt']['raw_response'],'synthetic')
+        self.assertEqual(new['lineage'][0]['retry_reason'],'grade_schema')
+
     def test_unknown_old_student_new_done_and_bound_grade(self):
         p=self.payload(0);orig='student:'+p['sample_id'];response={'text':'5','finish_reason':'stop'}
         self.insert(orig,'student','unknown',p,{'reason':'timeout'})

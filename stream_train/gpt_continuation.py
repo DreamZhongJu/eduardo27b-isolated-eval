@@ -16,7 +16,8 @@ import sys
 import tempfile
 import time
 import socket
-from functools import lru_cache
+import threading
+from functools import lru_cache, wraps
 from urllib.parse import quote
 
 from stream_train import __main__ as app
@@ -36,6 +37,14 @@ TRANSIENT_ERRORS = frozenset(('URLError', 'TimeoutError', 'ConnectionError',
     'ConnectionResetError', 'ConnectionAbortedError', 'ConnectionRefusedError',
     'RemoteDisconnected', 'OSError', 'SSLError', 'BrokenPipeError',
     'InterruptedError', 'IncompleteRead', 'ProtocolError'))
+# Valid HTTP responses can still be structurally unusable.  These are kept
+# distinct from semantic uncertainty and the unbounded account/network retry.
+FORMAT_ERRORS = frozenset(('invalid_json_response', 'response_schema',
+    'incomplete_response', 'missing_content', 'unparseable_content',
+    'nonobject_response', 'generation_schema', 'empty_candidate',
+    'review_schema', 'review_enum', 'equivalence_schema', 'grade_schema'))
+FORMAT_RETRY_LIMIT = 3
+_receipt_context = threading.local()
 
 
 class ContinuationError(Exception):
@@ -77,6 +86,11 @@ def transient_error(result):
         # Credentials, access and quota can change while a job is waiting.
         return status in (401, 402, 403, 408, 429) or 500 <= status < 600
     return reason is None and result.get('error_type') in TRANSIENT_ERRORS
+
+
+def format_error(result):
+    """A GPT response was unusable, not a semantic 'uncertain' judgment."""
+    return isinstance(result, dict) and result.get('reason') in FORMAT_ERRORS
 
 
 def transient_retry_id(root, number):
@@ -316,7 +330,8 @@ class SelfReviewFirstStore(Store):
             now = time.time()
             db.execute('UPDATE jobs SET state=?,result=?,updated=? WHERE id=?',
                        (state,encode(result),now,job_id))
-            if state == 'unknown' and kind in _API_KINDS and transient_error(result):
+            if (state == 'unknown' and kind in _API_KINDS
+                    and (transient_error(result) or format_error(result))):
                 previous = db.execute('SELECT root_job_id,attempt_no FROM gpt_transient_retries_v1 '
                                       'WHERE retry_job_id=?',(job_id,)).fetchone()
                 if previous:
@@ -331,8 +346,28 @@ class SelfReviewFirstStore(Store):
                     '(SELECT attempt_job_id FROM gpt_continuation_lineage_v1 WHERE original_job_id=?) '
                     'OR id IN (SELECT retry_job_id FROM gpt_transient_retries_v1 WHERE root_job_id=?)',
                     (root,root,root)).fetchall()
-                if not any(jid != job_id and status in ('done','rejected','pending','started')
-                           for jid,status in related):
+                # Count only this continuation's GPT format failures, not an
+                # unknown inherited from the original Agnes snapshot.  The
+                # current failed attempt is already persisted in this same
+                # transaction; three retries means at most four failures.
+                format_failures = 0
+                if format_error(result):
+                    for related_id, related_state in related:
+                        if related_state != 'unknown':
+                            continue
+                        raw = db.execute('SELECT result FROM jobs WHERE id=?', (related_id,)).fetchone()
+                        if not raw or not raw[0]:
+                            continue
+                        try:
+                            prior = json.loads(raw[0])
+                        except (TypeError, ValueError):
+                            continue
+                        provider = prior.get('_continuation_execution') if isinstance(prior,dict) else None
+                        if isinstance(provider,dict) and provider.get('provider') == 'local_gpt_proxy' and format_error(prior):
+                            format_failures += 1
+                if (format_failures <= FORMAT_RETRY_LIMIT
+                        and not any(jid != job_id and status in ('done','rejected','pending','started')
+                                    for jid,status in related)):
                     new_id = transient_retry_id(root,attempt)
                     not_before = now + min(60 * (2 ** min(attempt - 1, 6)), 3600)
                     db.execute('INSERT INTO gpt_transient_retries_v1 VALUES (?,?,?,?,?)',
@@ -356,9 +391,36 @@ def install_gpt_adapter():
         value, meta = original(GPT_BASE, key, GPT_MODEL, prompt, **kwargs)
         meta['continuation_provider'] = CONTINUATION
         meta['requested_reasoning_effort'] = 'medium' if kwargs.get('thinking') else 'low'
+        if getattr(_receipt_context, 'active', False):
+            # api_message already redacts the supplied key.  Store the receipt
+            # only in this worker thread until this one pipeline stage ends.
+            _receipt_context.receipt = meta
         return value, meta
     pipeline.request_json = local_request
     pipeline.api_message = local_gpt
+    for name in ('generate', 'review', 'equivalence', 'grade'):
+        stage = getattr(pipeline, name)
+        if getattr(stage, '_gpt_receipt_wrapper', False):
+            continue
+        def wrap_stage(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                _receipt_context.active = True
+                _receipt_context.receipt = None
+                try:
+                    return fn(*args, **kwargs)
+                except pipeline.UnknownOutcome as exc:
+                    receipt = getattr(_receipt_context, 'receipt', None)
+                    if exc.receipt is None and receipt is not None:
+                        exc.receipt = receipt
+                    raise
+                finally:
+                    # Never let the next job inherit this job's response.
+                    del _receipt_context.receipt
+                    del _receipt_context.active
+            wrapped._gpt_receipt_wrapper = True
+            return wrapped
+        setattr(pipeline, name, wrap_stage(stage))
 
 
 class ModuleRouter:

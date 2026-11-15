@@ -280,15 +280,37 @@ def run_candidate(store,cfg,key,review_job,candidate):
     return outcome(store,expected)
 
 
-def scoped_transient(store):
-    """Only an actual pending transient retry triggers pilot backoff."""
+def scoped_retry_kind(store):
+    """Classify pending retries by their parent receipt, not old errors."""
+    has_transient=False
     with store.connect() as db:
         for kind in ('review','equivalence','grade'):
             for job,state,_,_ in store.scoped_rows_db(db,kind):
-                if state=='pending' and db.execute('SELECT 1 FROM gpt_transient_retries_v1 '
-                                                  'WHERE retry_job_id=?',(job,)).fetchone():
-                    return True
-    return False
+                if state!='pending':
+                    continue
+                row=db.execute('SELECT p.result FROM gpt_transient_retries_v1 t '
+                               'LEFT JOIN jobs p ON p.id=t.parent_job_id '
+                               'WHERE t.retry_job_id=?',(job,)).fetchone()
+                if row is None:
+                    continue
+                if not row[0]:
+                    raise PilotError('重试任务缺少父回执')
+                try:
+                    result=json.loads(row[0])
+                except (TypeError,ValueError):
+                    raise PilotError('重试任务父回执无效') from None
+                if c.format_error(result):
+                    return 'format'
+                if c.transient_error(result):
+                    has_transient=True
+                else:
+                    raise PilotError('重试任务父回执无法分类')
+    return 'transient' if has_transient else None
+
+
+def scoped_transient(store):
+    """Keep the existing predicate for callers inspecting pending retries."""
+    return scoped_retry_kind(store) is not None
 
 
 def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_candidates):
@@ -319,6 +341,9 @@ def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_c
                     row.get('reason') in ('http_401','http_402','http_403')) for row in rows):
                 print('虚构题探测遭遇临时服务或账户异常，将退避重试。',flush=True)
                 return 2
+            if any(row.get('status')=='failed' and c.format_error(row) for row in rows):
+                print('虚构题探测响应格式异常，将有限重试。',flush=True)
+                return 3
             raise PilotError('虚构题协议探测未通过；未领取正式任务')
         seen=set()
         for _ in range(max_candidates):
@@ -342,7 +367,11 @@ def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_c
                       (stats['students'],stats['grades'],stats['correct'],stats['gpt_grades'],stats['local_truncated']))
                 print('结果已保存在正式续跑库，后续不会重算；学生权重文件尚未做逐文件哈希。')
                 return 0
-            if scoped_transient(store):
+            retry_kind=scoped_retry_kind(store)
+            if retry_kind=='format':
+                print('试点遭遇响应格式异常，已保留回执并安排有限重试。',flush=True)
+                return 3
+            if retry_kind=='transient':
                 print('试点遭遇临时 API 故障，已保留回执并安排退避重试。',flush=True)
                 return 2
             if stats.get('review') in ('unknown','rejected','equivalence_unresolved'):
