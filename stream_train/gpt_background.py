@@ -26,6 +26,11 @@ MODEL='/data/m20265227048/models/Meta-Llama-3.1-8B-Instruct'
 LOCK_DIR=Path('/data/m20265227048/artifacts/three-change-gpu-locks')
 
 
+class TransientPilotFailure(Exception):
+    """The pilot hit a temporary API error; release the GPU before waiting."""
+    pass
+
+
 def gpu_snapshot():
     def query(*args):
         return subprocess.run(['nvidia-smi',*args,'--format=csv,noheader,nounits'],
@@ -217,7 +222,9 @@ def _run(args):
         command=[py,'-m','stream_train.gpt_scoped_pilot','--db',str(db),'--config',str(cfgpath),
             '--key-file',args.key_file,'--station-manifest',args.station_manifest,
             '--student-model-dir',model,'--student-service-pid',str(service.pid)]
-        if run_pilot(command,log('pilot.log')):raise RuntimeError('单题试点未通过')
+        pilot_status=run_pilot(command,log('pilot.log'))
+        if pilot_status==2:raise TransientPilotFailure()
+        if pilot_status:raise RuntimeError('单题试点未通过')
         ensure_owned_gpu(service,uuid)
         print('单题试点通过，启动正式任务和自动停卡。',flush=True)
         student=start([py,'-m','stream_train.gpt_continuation','_student_worker','--db',str(db),
@@ -271,7 +278,14 @@ def run(args):
     # delete the lock file: unlinking it breaks inode-based mutual exclusion.
     fd=retry.acquire_lock(work/'.gpt-background.lock')
     try:
-        return _run(args)
+        delay=60
+        while True:
+            try:
+                return _run(args)
+            except TransientPilotFailure:
+                print('临时 API 故障，已释放学生卡；%d 秒后重试试点。'%delay,flush=True)
+                time.sleep(delay)
+                delay=min(3600,delay*2)
     finally:
         os.close(fd)
 

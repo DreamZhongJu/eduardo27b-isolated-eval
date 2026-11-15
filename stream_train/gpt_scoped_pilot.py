@@ -6,6 +6,8 @@ claimed. Results stay in the same working database used by the full run.
 import argparse
 import fcntl
 import hashlib
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -63,6 +65,13 @@ class ScopedStore(c.SelfReviewFirstStore):
             marks=','.join('?' for _ in ids)
             ids += [r[0] for r in db.execute('SELECT attempt_job_id FROM gpt_continuation_lineage_v1 '
                 'WHERE original_job_id IN ('+marks+') AND attempt_job_id IS NOT NULL',ids)]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpt_transient_retries_v1'").fetchone():
+            marks=','.join('?' for _ in ids)
+            roots=[r[0] for r in db.execute('SELECT root_job_id FROM gpt_transient_retries_v1 '
+                'WHERE retry_job_id IN ('+marks+')',ids)]
+            keys=sorted(set(ids+roots));marks=','.join('?' for _ in keys)
+            ids += [r[0] for r in db.execute('SELECT retry_job_id FROM gpt_transient_retries_v1 '
+                'WHERE root_job_id IN ('+marks+')',keys)]
         return sorted(set(ids))
 
     def scoped_rows_db(self,db,kind):
@@ -80,7 +89,10 @@ class ScopedStore(c.SelfReviewFirstStore):
             db.execute('BEGIN IMMEDIATE')
             rows=[]
             for kind in kinds:
-                rows.extend((job,kind,payload) for job,state,payload,result in self.scoped_rows_db(db,kind) if state=='pending')
+                for job,state,payload,result in self.scoped_rows_db(db,kind):
+                    delayed=db.execute('SELECT not_before FROM gpt_transient_retries_v1 WHERE retry_job_id=?',(job,)).fetchone()
+                    if state=='pending' and (not delayed or delayed[0]<=time.time()):
+                        rows.append((job,kind,payload))
             row=rows[0] if rows else None
             if row:
                 db.execute("UPDATE jobs SET state='started',updated=? WHERE id=?",(time.time(),row[0]))
@@ -99,7 +111,9 @@ def pick_review(db_path,seen):
     try:
         rows=db.execute("SELECT id,payload FROM jobs WHERE kind='review' AND state='pending' "
                         "AND json_extract(payload,'$.candidate.origin')='self_generated' "
-                        'ORDER BY created,id')
+                        "AND NOT EXISTS (SELECT 1 FROM gpt_transient_retries_v1 t "
+                        "WHERE t.retry_job_id=jobs.id AND t.not_before>?) "
+                        'ORDER BY created,id',(time.time(),))
         for job,payload in rows:
             if job not in seen:
                 return job,json.loads(payload)
@@ -184,26 +198,36 @@ def verify_student_jobs(store,cfg,candidate):
 
 def outcome(store,expected):
     students=scoped_rows(store,'student'); grades=scoped_rows(store,'grade')
-    seen_student=set(); decisions={}; gpt_count=0; local_count=0
+    seen_student={}; decisions={}; gpt_ids=set(); local_ids=set()
     for job,state,payload,result in students:
         value=json.loads(payload); sid=value.get('sample_id')
-        if sid not in expected or sid in seen_student:
+        if sid not in expected:
             raise PilotError('学生作答身份重复或不匹配')
         if state == 'done' and result:
             result=json.loads(result)
             if isinstance(result.get('text'),str) and result.get('finish_reason') in ('stop','length'):
-                seen_student.add(sid)
+                answer=(result['text'],result['finish_reason'])
+                if sid in seen_student and seen_student[sid]!=answer:
+                    raise PilotError('同一样本存在冲突的学生作答')
+                seen_student[sid]=answer
     for job,state,payload,result in grades:
         value=json.loads(payload); sid=value.get('sample_id')
-        if sid not in expected or sid in decisions:
+        if sid not in expected:
             raise PilotError('判分样本身份重复或不匹配')
         if state == 'done' and result:
+            student=value.get('student') or {}
+            answer=(student.get('text'),student.get('finish_reason'))
+            if sid not in seen_student or seen_student[sid]!=answer:
+                raise PilotError('判分绑定的学生作答不一致')
             value=json.loads(result); decision=value.get('decision')
             if decision in ('correct','incorrect'):
+                if sid in decisions and decisions[sid]!=decision:
+                    raise PilotError('同一样本存在冲突的判分')
                 decisions[sid]=decision
                 record=value.get('_continuation_execution') or {}
-                gpt_count += record.get('provider') == 'local_gpt_proxy'
-                local_count += record.get('provider') == 'local_truncation_rule'
+                if record.get('provider') == 'local_gpt_proxy':gpt_ids.add(sid)
+                if record.get('provider') == 'local_truncation_rule':local_ids.add(sid)
+    gpt_count=len(gpt_ids);local_count=len(local_ids-gpt_ids)
     complete=(len(seen_student)==16 and len(decisions)==16 and gpt_count>0)
     return {'students':len(seen_student),'grades':len(decisions),
             'correct':sum(x=='correct' for x in decisions.values()),
@@ -256,6 +280,17 @@ def run_candidate(store,cfg,key,review_job,candidate):
     return outcome(store,expected)
 
 
+def scoped_transient(store):
+    """Only an actual pending transient retry triggers pilot backoff."""
+    with store.connect() as db:
+        for kind in ('review','equivalence','grade'):
+            for job,state,_,_ in store.scoped_rows_db(db,kind):
+                if state=='pending' and db.execute('SELECT 1 FROM gpt_transient_retries_v1 '
+                                                  'WHERE retry_job_id=?',(job,)).fetchone():
+                    return True
+    return False
+
+
 def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_candidates):
     db_path,config_path,key_path=Path(db_path),Path(config_path),Path(key_path)
     c.validate_working(['--db',str(db_path),'--config',str(config_path)])
@@ -274,7 +309,16 @@ def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_c
     try:
         assert_no_other_workers(db_path)
         c.install_gpt_adapter()
-        if not probe.probe(cfg,key,('review','equivalence','grade'),timeout=120):
+        probe_output=io.StringIO()
+        with contextlib.redirect_stdout(probe_output):
+            ok=probe.probe(cfg,key,('review','equivalence','grade'),timeout=120)
+        if not ok:
+            rows=[json.loads(line) for line in probe_output.getvalue().splitlines() if line.strip()]
+            if any(row.get('status')=='failed' and
+                   (row.get('category')=='congestion' or
+                    row.get('reason') in ('http_401','http_402','http_403')) for row in rows):
+                print('虚构题探测遭遇临时服务或账户异常，将退避重试。',flush=True)
+                return 2
             raise PilotError('虚构题协议探测未通过；未领取正式任务')
         seen=set()
         for _ in range(max_candidates):
@@ -298,6 +342,9 @@ def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_c
                       (stats['students'],stats['grades'],stats['correct'],stats['gpt_grades'],stats['local_truncated']))
                 print('结果已保存在正式续跑库，后续不会重算；学生权重文件尚未做逐文件哈希。')
                 return 0
+            if scoped_transient(store):
+                print('试点遭遇临时 API 故障，已保留回执并安排退避重试。',flush=True)
+                return 2
             if stats.get('review') in ('unknown','rejected','equivalence_unresolved'):
                 print('候选审核未通过或未决，记录已保留，继续下一候选。',flush=True)
                 continue

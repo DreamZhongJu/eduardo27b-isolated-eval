@@ -34,6 +34,84 @@ class ScopedPilotTests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-other'").fetchone(),('pending',))
 
+    def test_scoped_claim_respects_transient_backoff(self):
+        from stream_train import gpt_continuation as c
+        with self.store.connect() as db:
+            db.execute('CREATE TABLE gpt_continuation_lineage_v1 (original_job_id TEXT PRIMARY KEY, attempt_job_id TEXT UNIQUE, original_state TEXT, kind TEXT, disposition TEXT, model TEXT)')
+        self.assertEqual(self.store.claim(['review'])[0],'review-selected')
+        with patch.object(c.time,'time',return_value=1000):
+            self.store.finish('review-selected',{'reason':'http_429'},state='unknown')
+        with patch.object(pilot.time,'time',return_value=1059):
+            self.assertIsNone(self.store.claim(['review']))
+            job,_=pilot.pick_review(self.db,set())
+            self.assertEqual(job,'review-other')
+        self.assertTrue(pilot.scoped_transient(self.store))
+
+    def test_probe_congestion_returns_temporary_failure(self):
+        key=Path(self.tmp.name)/'key';key.write_text('synthetic-key')
+        for category,reason in [('congestion','http_429'),('auth','http_401'),
+                                ('protocol','http_402'),('auth','http_403')]:
+            def failed_probe(*args,**kwargs):
+                print(json.dumps({'stage':'review','status':'failed','category':category,'reason':reason}))
+                return False
+            with self.subTest(reason=reason), \
+                 patch.object(pilot.c,'validate_working'),patch.object(pilot.app,'config',return_value=self.cfg), \
+                 patch.object(pilot,'verify_manifest'),patch.object(pilot,'check_student_service'), \
+                 patch.object(pilot,'assert_no_other_workers'),patch.object(pilot.c,'install_gpt_adapter'), \
+                 patch.object(pilot.retry,'acquire_lock',return_value=99),patch.object(pilot.os,'close'), \
+                 patch.object(pilot.probe,'probe',side_effect=failed_probe),contextlib.redirect_stdout(io.StringIO()):
+                status=pilot.pilot(self.db,Path(self.tmp.name)/'config',key,
+                                   Path(self.tmp.name)/'manifest',Path(self.tmp.name),123,1)
+            self.assertEqual(status,2)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-selected'").fetchone(),('pending',))
+
+    def test_old_transient_resolved_does_not_mask_semantic_unknown(self):
+        from stream_train import gpt_continuation as c
+        with self.store.connect() as db:
+            db.execute('CREATE TABLE gpt_continuation_lineage_v1 (original_job_id TEXT PRIMARY KEY, attempt_job_id TEXT UNIQUE, original_state TEXT, kind TEXT, disposition TEXT, model TEXT)')
+        self.store.claim(['review'])
+        with patch.object(c.time,'time',return_value=1000):
+            self.store.finish('review-selected',{'reason':'http_500'},state='unknown')
+        with patch.object(c.time,'time',return_value=1060):
+            job=self.store.claim(['review'])[0]
+            self.store.finish(job,{'solvable':True},state='done')
+        eq=pipeline.job_id('equivalence',self.candidate['candidate_id'])
+        self.store.enqueue(eq,'equivalence',self.payload)
+        self.store.claim(['equivalence'])
+        self.store.finish(eq,{'decision':'unknown'},state='unknown')
+        self.assertFalse(pilot.scoped_transient(self.store))
+
+    def test_probe_permanent_bad_request_does_not_loop(self):
+        key=Path(self.tmp.name)/'key';key.write_text('synthetic-key')
+        def failed_probe(*args,**kwargs):
+            print(json.dumps({'stage':'review','status':'failed','category':'protocol','reason':'http_400'}))
+            return False
+        with patch.object(pilot.c,'validate_working'),patch.object(pilot.app,'config',return_value=self.cfg), \
+             patch.object(pilot,'verify_manifest'),patch.object(pilot,'check_student_service'), \
+             patch.object(pilot,'assert_no_other_workers'),patch.object(pilot.c,'install_gpt_adapter'), \
+             patch.object(pilot.retry,'acquire_lock',return_value=99),patch.object(pilot.os,'close'), \
+             patch.object(pilot.probe,'probe',side_effect=failed_probe),contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(pilot.PilotError):
+                pilot.pilot(self.db,Path(self.tmp.name)/'config',key,
+                            Path(self.tmp.name)/'manifest',Path(self.tmp.name),123,1)
+
+    def test_retry_done_before_old_unknown_and_conflicts_fail_closed(self):
+        sid='synthetic-sample';answer={'text':'5','finish_reason':'stop'}
+        student=[('student','done',json.dumps({'sample_id':sid}),json.dumps(answer))]
+        payload=json.dumps({'sample_id':sid,'student':answer})
+        value={'decision':'correct','_continuation_execution':{'provider':'local_gpt_proxy'}}
+        retry_row=('gpt-transient','done',payload,json.dumps(value))
+        old_unknown=('grade:old','unknown',payload,json.dumps({'reason':'http_503'}))
+        def rows(store,kind):return student if kind=='student' else [retry_row,old_unknown]
+        with patch.object(pilot,'scoped_rows',side_effect=rows):
+            out=pilot.outcome(self.store,{sid:0})
+        self.assertEqual((out['students'],out['grades'],out['correct'],out['gpt_grades']),(1,1,1,1))
+        conflict=('grade:old','done',payload,json.dumps({'decision':'incorrect'}))
+        def conflicting(store,kind):return student if kind=='student' else [retry_row,conflict]
+        with patch.object(pilot,'scoped_rows',side_effect=conflicting):
+            with self.assertRaises(pilot.PilotError):pilot.outcome(self.store,{sid:0})
+
     def test_full_candidate_reuses_real_queue_and_all_16_sample_seeds(self):
         def api(base,key,model,prompt,**kwargs):
             if prompt.startswith('Independently'):

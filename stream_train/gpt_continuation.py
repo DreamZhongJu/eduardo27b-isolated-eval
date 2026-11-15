@@ -32,6 +32,10 @@ GPT_MODEL = 'gpt-6.1-sol'
 CONTINUATION = 'local-gpt-continuation-v1'
 VALID_KINDS = frozenset(('generate', 'review', 'equivalence', 'student', 'grade'))
 VALID_STATES = frozenset(('pending', 'started', 'done', 'rejected', 'unknown'))
+TRANSIENT_ERRORS = frozenset(('URLError', 'TimeoutError', 'ConnectionError',
+    'ConnectionResetError', 'ConnectionAbortedError', 'ConnectionRefusedError',
+    'RemoteDisconnected', 'OSError', 'SSLError', 'BrokenPipeError',
+    'InterruptedError', 'IncompleteRead', 'ProtocolError'))
 
 
 class ContinuationError(Exception):
@@ -59,6 +63,34 @@ def ro(path, immutable=False):
 
 def job_retry_id(original):
     return 'gpt-continuation-v1:' + hashlib.sha256(original.encode('utf-8')).hexdigest()
+
+
+def transient_error(result):
+    """Retry recoverable service/account failures, never semantic uncertainty."""
+    if not isinstance(result, dict):
+        return False
+    reason = result.get('reason')
+    if reason in TRANSIENT_ERRORS:
+        return True
+    if isinstance(reason, str) and reason.startswith('http_') and reason[5:].isdigit():
+        status = int(reason[5:])
+        # Credentials, access and quota can change while a job is waiting.
+        return status in (401, 402, 403, 408, 429) or 500 <= status < 600
+    return reason is None and result.get('error_type') in TRANSIENT_ERRORS
+
+
+def transient_retry_id(root, number):
+    key = json.dumps([root, number], ensure_ascii=False, separators=(',', ':'))
+    return 'gpt-transient-v1:' + hashlib.sha256(key.encode('utf-8')).hexdigest()
+
+
+def ensure_retry_schema(db):
+    db.execute('CREATE TABLE IF NOT EXISTS gpt_transient_retries_v1 ('
+               'retry_job_id TEXT PRIMARY KEY, root_job_id TEXT NOT NULL, '
+               'parent_job_id TEXT NOT NULL UNIQUE, attempt_no INTEGER NOT NULL, '
+               'not_before REAL NOT NULL, UNIQUE(root_job_id,attempt_no))')
+    db.execute('CREATE INDEX IF NOT EXISTS gpt_transient_retry_root_v1 '
+               'ON gpt_transient_retries_v1(root_job_id)')
 
 
 def prepare(source, config_path, output):
@@ -116,6 +148,7 @@ def prepare(source, config_path, output):
                        'original_job_id TEXT PRIMARY KEY, attempt_job_id TEXT UNIQUE, '
                        'original_state TEXT NOT NULL, kind TEXT NOT NULL, '
                        'disposition TEXT NOT NULL, model TEXT NOT NULL)')
+            ensure_retry_schema(db)
             stats = Counter()
             cursor = db.execute("SELECT id,kind,state,payload,created FROM jobs "
                                 "WHERE state IN ('unknown','started') ORDER BY id")
@@ -198,6 +231,11 @@ def prepare(source, config_path, output):
 
 class SelfReviewFirstStore(Store):
     """Reuse original fairness while prioritizing self-generated reviews."""
+    def __init__(self, path):
+        super().__init__(path)
+        with self.connect() as db:
+            ensure_retry_schema(db)
+
     def claim(self, kinds):
         if frozenset(kinds) != _API_KINDS:
             return super().claim(kinds)
@@ -221,10 +259,14 @@ class SelfReviewFirstStore(Store):
                 if kind == 'review':
                     row = db.execute("SELECT id,kind,payload FROM jobs WHERE kind='review' AND state=? "
                         "AND json_extract(payload,'$.candidate.origin')='self_generated' "
-                        "ORDER BY created,id LIMIT 1", ('pending',)).fetchone()
+                        "AND NOT EXISTS (SELECT 1 FROM gpt_transient_retries_v1 t "
+                        "WHERE t.retry_job_id=jobs.id AND t.not_before>?) "
+                        "ORDER BY created,id LIMIT 1", ('pending',now)).fetchone()
                 if row is None:
                     row = db.execute('SELECT id,kind,payload FROM jobs WHERE kind=? AND state=? '
-                                     'ORDER BY created,id LIMIT 1', (kind,'pending')).fetchone()
+                                     'AND NOT EXISTS (SELECT 1 FROM gpt_transient_retries_v1 t '
+                                     'WHERE t.retry_job_id=jobs.id AND t.not_before>?) '
+                                     'ORDER BY created,id LIMIT 1', (kind,'pending',now)).fetchone()
                 if row is not None:
                     db.execute('UPDATE metadata SET value=? WHERE key=?',
                                (str((index + 1) % len(_API_CYCLE)), '__api_fair_cursor_v1__'))
@@ -271,8 +313,33 @@ class SelfReviewFirstStore(Store):
             result['_continuation_execution'] = record
             for child in children:
                 self.enqueue_in(db,*child)
+            now = time.time()
             db.execute('UPDATE jobs SET state=?,result=?,updated=? WHERE id=?',
-                       (state,encode(result),time.time(),job_id))
+                       (state,encode(result),now,job_id))
+            if state == 'unknown' and kind in _API_KINDS and transient_error(result):
+                previous = db.execute('SELECT root_job_id,attempt_no FROM gpt_transient_retries_v1 '
+                                      'WHERE retry_job_id=?',(job_id,)).fetchone()
+                if previous:
+                    root, attempt = previous[0], previous[1] + 1
+                else:
+                    old = db.execute('SELECT original_job_id FROM gpt_continuation_lineage_v1 '
+                                     'WHERE attempt_job_id=?',(job_id,)).fetchone()
+                    root, attempt = (old[0] if old else job_id), 1
+                # Do not launch another attempt if the same logical task has
+                # already resolved or another attempt is active.
+                related = db.execute('SELECT id,state FROM jobs WHERE id=? OR id IN '
+                    '(SELECT attempt_job_id FROM gpt_continuation_lineage_v1 WHERE original_job_id=?) '
+                    'OR id IN (SELECT retry_job_id FROM gpt_transient_retries_v1 WHERE root_job_id=?)',
+                    (root,root,root)).fetchall()
+                if not any(jid != job_id and status in ('done','rejected','pending','started')
+                           for jid,status in related):
+                    new_id = transient_retry_id(root,attempt)
+                    not_before = now + min(60 * (2 ** min(attempt - 1, 6)), 3600)
+                    db.execute('INSERT INTO gpt_transient_retries_v1 VALUES (?,?,?,?,?)',
+                               (new_id,root,job_id,attempt,not_before))
+                    db.execute('INSERT INTO jobs(id,kind,payload,state,result,created,updated) '
+                               'VALUES(?,?,?,?,?,?,?)',
+                               (new_id,kind,row[2],'pending',None,now,now))
             db.commit()
 
 def install_gpt_adapter():
@@ -342,6 +409,11 @@ def show_status(db_path, full=False):
         values = dict(rows)
         print('原未决/在途的独立新尝试：待处理=%d，进行中=%d，已完成=%d，拒绝=%d，未决=%d' %
               tuple(values.get(s,0) for s in ('pending','started','done','rejected','unknown')))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpt_transient_retries_v1'").fetchone():
+            delayed = db.execute("SELECT COUNT(*) FROM gpt_transient_retries_v1 t JOIN jobs j "
+                                 "ON j.id=t.retry_job_id WHERE j.state='pending' AND t.not_before>?",
+                                 (time.time(),)).fetchone()[0]
+            print('临时故障退避中：%d（已计入待处理）。' % delayed)
         retained = db.execute("SELECT COUNT(*) FROM gpt_continuation_lineage_v1 "
                               "WHERE disposition='existing_grade_preserved'").fetchone()[0]
         if retained:

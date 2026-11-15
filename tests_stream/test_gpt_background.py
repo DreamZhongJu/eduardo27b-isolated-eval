@@ -7,6 +7,25 @@ from stream_train import gpt_background as b
 
 
 class BackgroundTests(unittest.TestCase):
+    def test_transient_pilot_releases_then_retries_with_backoff(self):
+        with tempfile.TemporaryDirectory() as d:
+            args=SimpleNamespace(work=d)
+            with patch.object(b,'_run',side_effect=[b.TransientPilotFailure(),
+                    b.TransientPilotFailure(),None]) as attempt, \
+                 patch.object(b.time,'sleep') as sleep:
+                b.run(args)
+            self.assertEqual(attempt.call_count,3)
+            self.assertEqual([x.args[0] for x in sleep.call_args_list],[60,120])
+
+    def test_permanent_pilot_error_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as d:
+            args=SimpleNamespace(work=d)
+            with patch.object(b,'_run',side_effect=RuntimeError('pilot')) as attempt, \
+                 patch.object(b.time,'sleep') as sleep:
+                with self.assertRaises(RuntimeError):b.run(args)
+            self.assertEqual(attempt.call_count,1)
+            sleep.assert_not_called()
+
     def test_interrupt_waits_for_scoped_pilot_receipt(self):
         from unittest.mock import MagicMock
         proc=MagicMock()

@@ -50,6 +50,15 @@ def _lineages(db):
         index.setdefault(row[0], []).append(item)
         if row[1]:
             index.setdefault(row[1], []).append(item)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpt_transient_retries_v1'").fetchone():
+        for root, parent, attempt, number, due, kind in db.execute(
+                'SELECT t.root_job_id,t.parent_job_id,t.retry_job_id,t.attempt_no,t.not_before,j.kind '
+                'FROM gpt_transient_retries_v1 t JOIN jobs j ON j.id=t.retry_job_id'):
+            item = {'original_job_id':root,'attempt_job_id':attempt,'parent_job_id':parent,
+                    'attempt_no':number,'not_before':due,'kind':kind,
+                    'disposition':'transient_retry','model':'gpt-6.1-sol'}
+            index.setdefault(root,[]).append(item)
+            index.setdefault(attempt,[]).append(item)
     return index
 
 

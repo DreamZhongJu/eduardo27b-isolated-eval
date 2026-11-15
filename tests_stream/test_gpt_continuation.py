@@ -1,4 +1,5 @@
 import contextlib
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -144,19 +145,124 @@ class ReuseTests(unittest.TestCase):
             self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0], 'own')
             self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0], 'author')
 
-    def test_new_technical_unknown_is_preserved_without_automatic_resubmission(self):
+    def test_technical_unknown_preserves_receipt_and_retries_after_backoff(self):
         with tempfile.TemporaryDirectory() as d:
             s=self.make_store(d)
             s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
             self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0], 'task')
-            s.finish('task',{'error_type':'UnknownOutcome','reason':'http_429'},state='unknown')
+            with patch.object(c.time,'time',return_value=1000):
+                s.finish('task',{'error_type':'UnknownOutcome','reason':'http_429',
+                                 'receipt':{'http_statuses':[429]}},state='unknown')
             with s.connect() as db:
                 self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='task'").fetchone(),('unknown',))
                 result=json.loads(db.execute("SELECT result FROM jobs WHERE id='task'").fetchone()[0])
+                self.assertEqual(result['receipt']['http_statuses'],[429])
                 self.assertEqual(result['_continuation_execution']['requested_model'],c.GPT_MODEL)
                 self.assertEqual(result['_continuation_execution']['provider'],'local_gpt_proxy')
                 self.assertEqual(result['_continuation_execution']['requested_reasoning_effort'],'medium')
+                retry_id,root,parent,n,due=db.execute('SELECT * FROM gpt_transient_retries_v1').fetchone()
+                self.assertEqual((root,parent,n,due),('task','task',1,1060))
+            counts=c.retry.read_counts(Path(d)/'q.sqlite')
+            self.assertFalse(c.retry.is_drained(counts))
+            with patch.object(c.time,'time',return_value=1059):
+                self.assertIsNone(s.claim(['generate','review','equivalence','grade']))
+            with patch.object(c.time,'time',return_value=1060):
+                self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0],retry_id)
+                s.finish(retry_id,{'error_type':'UnknownOutcome','reason':'http_503'},state='unknown')
+            with s.connect() as db:
+                row=db.execute('SELECT root_job_id,parent_job_id,attempt_no,not_before FROM '
+                               'gpt_transient_retries_v1 WHERE attempt_no=2').fetchone()
+                self.assertEqual(row,('task',retry_id,2,1180))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','started')").fetchone()[0],1)
+
+    def test_only_transient_errors_are_retried_and_delay_is_capped(self):
+        for reason in ('http_401','http_402','http_403','http_408','http_429','http_500','http_503','URLError','TimeoutError'):
+            self.assertTrue(c.transient_error({'reason':reason}))
+        for reason in ('http_400','http_404','http_422','invalid_json_response','review_schema',None):
+            self.assertFalse(c.transient_error({'reason':reason}))
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
+            current=s.claim(['generate','review','equivalence','grade'])[0]
+            for n in range(1,10):
+                with patch.object(c.time,'time',return_value=n*10000):
+                    s.finish(current,{'error_type':'UnknownOutcome','reason':'http_500'},state='unknown')
+                    with s.connect() as db:
+                        current,due=db.execute('SELECT retry_job_id,not_before FROM gpt_transient_retries_v1 '
+                                               'WHERE attempt_no=?',(n,)).fetchone()
+                        self.assertEqual(due-n*10000,min(60*(2**(n-1)),3600))
+                with patch.object(c.time,'time',return_value=due):
+                    self.assertEqual(s.claim(['generate','review','equivalence','grade'])[0],current)
+
+    def test_success_or_existing_done_never_requeued(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('root','review',{'candidate':{'origin':'self_generated'}})
+            s.claim(['generate','review','equivalence','grade'])
+            s.finish('root',{'accepted':True},state='done')
             self.assertIsNone(s.claim(['generate','review','equivalence','grade']))
+            with s.connect() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM gpt_transient_retries_v1').fetchone()[0],0)
+
+    def test_transient_retry_has_only_one_concurrent_claim_and_done_is_final(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
+            s.claim(['generate','review','equivalence','grade'])
+            with patch.object(c.time,'time',return_value=1000):
+                s.finish('task',{'error_type':'UnknownOutcome','reason':'http_503'},state='unknown')
+            def claim():return s.claim(['generate','review','equivalence','grade'])
+            with patch.object(c.time,'time',return_value=1060):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    results=list(pool.map(lambda _:claim(),range(2)))
+                claimed=[r for r in results if r]
+                self.assertEqual(len(claimed),1)
+                s.finish(claimed[0][0],{'accepted':True},state='done')
+                self.assertIsNone(claim())
+            with s.connect() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM gpt_transient_retries_v1').fetchone()[0],1)
+
+    def test_backoff_pending_prevents_auto_stop(self):
+        from stream_train import auto_stop_student as guard
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            with s.connect() as db:
+                db.execute('UPDATE metadata SET value=? WHERE key=?',
+                           (json.dumps({'namespace':'n','student_model':'student-8b',
+                                        'student_base':'http://127.0.0.1:18761/v1'}),'protocol'))
+            s.enqueue('task','review',{'candidate':{'origin':'self_generated'}})
+            s.claim(['generate','review','equivalence','grade'])
+            s.finish('task',{'error_type':'UnknownOutcome','reason':'http_429'},state='unknown')
+            dbpath=Path(d)/'q.sqlite';st=dbpath.stat()
+            counts,_=guard.snapshot(dbpath,(st.st_dev,st.st_ino),'n','student-8b',18761)
+            self.assertEqual(counts['pending'],1)
+            self.assertFalse(c.retry.is_drained(counts))
+
+    def test_api_account_error_then_recovery_with_original_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            s=self.make_store(d)
+            payload={'candidate':{'question':'synthetic','answer':'5'},
+                     'student':{'text':'5','finish_reason':'stop'}}
+            s.enqueue('grade-task','grade',payload)
+            cfg={'api_base':'http://127.0.0.1:1','api_model':'synthetic'}
+            good={'final_answer_complete':'yes','decision':'correct',
+                  'student_final_answer':'5','reason':''}
+            outcomes=[]
+            with patch.object(pipeline,'api_message',side_effect=[
+                    pipeline.UnknownOutcome('http_401',{'http_statuses':[401]}),(good,{})]) as api:
+                with patch.object(c.time,'time',return_value=1000):
+                    self.assertTrue(app.run_one(s,cfg,'synthetic',list(c._API_KINDS),outcomes.append))
+                with patch.object(c.time,'time',return_value=1059):
+                    self.assertFalse(app.run_one(s,cfg,'synthetic',list(c._API_KINDS),outcomes.append))
+                with patch.object(c.time,'time',return_value=1060):
+                    self.assertTrue(app.run_one(s,cfg,'synthetic',list(c._API_KINDS),outcomes.append))
+                    self.assertFalse(app.run_one(s,cfg,'synthetic',list(c._API_KINDS),outcomes.append))
+            self.assertEqual(api.call_count,2)
+            self.assertEqual(outcomes,['auth','success'])
+            with s.connect() as db:
+                old=json.loads(db.execute('SELECT result FROM jobs WHERE id=?',('grade-task',)).fetchone()[0])
+                self.assertEqual(old['receipt']['http_statuses'],[401])
+                self.assertEqual(db.execute("SELECT state FROM jobs WHERE id LIKE 'gpt-transient-v1:%'").fetchone(),('done',))
 
     def test_truncated_grade_is_recorded_as_local_rule(self):
         with tempfile.TemporaryDirectory() as d:
