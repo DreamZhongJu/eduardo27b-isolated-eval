@@ -34,6 +34,79 @@ class ScopedPilotTests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-other'").fetchone(),('pending',))
 
+    def test_remote_scoped_claim_checks_pinned_manifest_before_every_claim(self):
+        binding={'sha256':'synthetic','manifest':{'host':'synthetic','model':'student-8b'}}
+        self.store.remote_student=binding
+        checks=[]
+        self.store.claim_guard=lambda:checks.append('checked')
+        with self.store.connect() as db:
+            db.execute("INSERT INTO metadata(key,value) VALUES('gpt_remote_student_v1',?)",(json.dumps(binding),))
+        with patch.object(pilot.c,'remote_student_manifest',return_value=binding):
+            self.assertEqual(self.store.claim(['review'])[0],'review-selected')
+            self.assertIsNone(self.store.claim(['review']))
+        self.assertEqual(checks,['checked','checked'])
+
+    def test_changed_or_missing_remote_manifest_never_claims(self):
+        self.store.remote_student={'sha256':'original'}
+        self.store.claim_guard=lambda:None
+        for changed in (None, {'sha256':'different'}):
+            with self.subTest(changed=changed),patch.object(pilot.c,'remote_student_manifest',return_value=changed):
+                with self.assertRaises(pilot.PilotError):self.store.claim(['review'])
+        self.store.remote_student=None
+        with self.assertRaises(pilot.PilotError):self.store.claim(['review'])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-selected'").fetchone(),('pending',))
+
+    def test_changed_database_remote_binding_never_claims(self):
+        binding={'sha256':'original','manifest':{'model':'student-8b'}}
+        self.store.remote_student=binding
+        self.store.claim_guard=lambda:None
+        with self.store.connect() as db:
+            db.execute("INSERT INTO metadata(key,value) VALUES('gpt_remote_student_v1',?)",(json.dumps({'sha256':'other'}),))
+        with patch.object(pilot.c,'remote_student_manifest',return_value=binding):
+            with self.assertRaises(pilot.PilotError):self.store.claim(['review'])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='review-selected'").fetchone(),('pending',))
+
+    def test_remote_pilot_uses_explicit_verifier_not_local_pid(self):
+        key=Path(self.tmp.name)/'key';key.write_text('synthetic-key')
+        def failed_probe(*args,**kwargs):
+            print(json.dumps({'stage':'review','status':'failed','category':'congestion','reason':'http_429'}))
+            return False
+        with patch.object(pilot.c,'validate_working'),patch.object(pilot.app,'config',return_value=self.cfg), \
+             patch.object(pilot,'verify_manifest'),patch.object(pilot,'check_student_service') as local, \
+             patch.object(pilot,'assert_no_other_workers'),patch.object(pilot.c,'install_gpt_adapter'), \
+             patch.object(pilot.retry,'acquire_lock',return_value=99),patch.object(pilot.os,'close'), \
+             patch.object(pilot.probe,'probe',side_effect=failed_probe),contextlib.redirect_stdout(io.StringIO()):
+            checks=[]
+            status=pilot.pilot(self.db,Path(self.tmp.name)/'config',key,
+                               Path(self.tmp.name)/'manifest',Path(self.tmp.name),None,1,
+                               remote_verifier=lambda:checks.append(True) or True)
+            self.assertEqual(status,2)
+            self.assertEqual(checks,[True])
+            local.assert_not_called()
+            with self.assertRaises(pilot.PilotError):
+                pilot.pilot(self.db,Path(self.tmp.name)/'config',key,
+                            Path(self.tmp.name)/'manifest',Path(self.tmp.name),123,1,
+                            remote_verifier=lambda:True)
+            with self.assertRaises(pilot.PilotError):
+                pilot.pilot(self.db,Path(self.tmp.name)/'config',key,
+                            Path(self.tmp.name)/'manifest',Path(self.tmp.name),None,1,
+                            remote_verifier=lambda:{'ready':True})
+
+    def test_student_transient_retry_is_visible_to_pilot(self):
+        sid=pipeline.sample_id(self.cfg['namespace'],self.candidate,0)
+        original='student:'+sid
+        data=dict(self.payload,sample_id=sid,sample_index=0,seed=int(sid[:8],16))
+        self.store.enqueue(original,'student',data)
+        with self.store.connect() as db:
+            db.execute("UPDATE jobs SET state='unknown',result=? WHERE id=?",(json.dumps({'reason':'http_503'}),original))
+            db.execute("INSERT INTO jobs(id,kind,payload,state,result,created,updated) VALUES(?,?,?,?,?,?,?)",
+                       ('student-retry','student',json.dumps(data),'pending',None,1000,1000))
+            db.execute('INSERT INTO gpt_transient_retries_v1 VALUES (?,?,?,?,?)',
+                       ('student-retry',original,original,1,1060))
+        self.assertEqual(pilot.scoped_retry_kind(self.store),'transient')
+
     def test_scoped_claim_respects_transient_backoff(self):
         from stream_train import gpt_continuation as c
         with self.store.connect() as db:

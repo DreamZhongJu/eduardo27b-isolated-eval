@@ -115,6 +115,23 @@ class MergeTests(unittest.TestCase):
         g=dict(p,student=response);self.insert(pipeline.job_id('grade',p['sample_id']),'grade','done',g,{'decision':'incorrect'})
         _,rows=self.run_export();self.assertEqual(rows[0]['samples'][0]['decision'],'incorrect')
 
+    def test_transient_student_retry_uses_student_model_and_preserves_receipt(self):
+        p=self.payload(0);root='student:'+p['sample_id'];answer={'text':'5','finish_reason':'stop'}
+        self.insert(root,'student','unknown',p,{'reason':'URLError','receipt':{'stage':'synthetic'}})
+        attempt=continuation.transient_retry_id(root,1)
+        self.insert(attempt,'student','done',p,answer)
+        self.insert(pipeline.job_id('grade',p['sample_id']),'grade','done',dict(p,student=answer),{'decision':'correct'})
+        with self.store.connect() as db:
+            db.execute("UPDATE metadata SET value=? WHERE key='protocol'",(json.dumps({'namespace':'synthetic','student_model':'student-8b'}),))
+            continuation.ensure_retry_schema(db)
+            db.execute('INSERT INTO gpt_transient_retries_v1 VALUES (?,?,?,?,?)',(attempt,root,root,1,1060))
+        _,rows=self.run_export();sample=rows[0]['samples'][0]
+        self.assertEqual((sample['status'],sample['decision']),('resolved','correct'))
+        new=next(a for a in sample['attempts'] if a['id']==attempt)
+        self.assertEqual(new['lineage'][0]['model'],'student-8b')
+        old=next(a for a in sample['attempts'] if a['id']==root)
+        self.assertEqual(old['result']['receipt'],{'stage':'synthetic'})
+
     def test_conflicting_grades_remain_conflict_and_same_grades_agree(self):
         p,response,g=self.add_sample(0)
         old=pipeline.job_id('grade',p['sample_id']);new=self.attempt(old,'grade',g,'done',{'decision':'incorrect'})

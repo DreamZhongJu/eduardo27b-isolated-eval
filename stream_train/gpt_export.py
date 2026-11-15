@@ -51,6 +51,9 @@ def _lineages(db):
         if row[1]:
             index.setdefault(row[1], []).append(item)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpt_transient_retries_v1'").fetchone():
+        protocol_row = db.execute("SELECT value FROM metadata WHERE key='protocol'").fetchone()
+        protocol = _json(protocol_row[0]) if protocol_row else {}
+        student_model = protocol.get('student_model') if isinstance(protocol,dict) else None
         for root, parent, attempt, number, due, kind, parent_result in db.execute(
                 'SELECT t.root_job_id,t.parent_job_id,t.retry_job_id,t.attempt_no,t.not_before,j.kind,p.result '
                 'FROM gpt_transient_retries_v1 t JOIN jobs j ON j.id=t.retry_job_id '
@@ -59,7 +62,7 @@ def _lineages(db):
             item = {'original_job_id':root,'attempt_job_id':attempt,'parent_job_id':parent,
                     'attempt_no':number,'not_before':due,'kind':kind,
                     'disposition':'technical_retry','retry_reason':parsed.get('reason') if isinstance(parsed,dict) else None,
-                    'model':'gpt-6.1-sol'}
+                    'model':student_model if kind == 'student' else 'gpt-6.1-sol'}
             index.setdefault(root,[]).append(item)
             index.setdefault(attempt,[]).append(item)
     return index

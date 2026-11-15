@@ -42,10 +42,11 @@ def scope_parts(payload):
 
 
 class ScopedStore(c.SelfReviewFirstStore):
-    def __init__(self,path,scope,review_job=None):
+    def __init__(self,path,scope,review_job=None,*,claim_guard=None):
         super().__init__(path)
         self.scope=scope
         self.review_job=review_job
+        self.claim_guard=claim_guard
 
     def candidate_ids(self,db,kind):
         protocol=db.execute("SELECT value FROM metadata WHERE key='protocol'").fetchone()
@@ -85,8 +86,21 @@ class ScopedStore(c.SelfReviewFirstStore):
         return rows
 
     def claim(self,kinds):
+        # A remote backend may change or disappear between samples.  Its
+        # coordinator supplies a thread-safe, fail-closed binding verifier;
+        # never claim the next task when that check fails.
+        if self.claim_guard is not None:
+            if self.remote_student is None or c.remote_student_manifest() != self.remote_student:
+                raise PilotError('远端学生清单与固定绑定不一致')
+            self.claim_guard()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if self.claim_guard is not None:
+                bound=db.execute("SELECT value FROM metadata WHERE key='gpt_remote_student_v1'").fetchone()
+                protocol=db.execute("SELECT value FROM metadata WHERE key='protocol'").fetchone()
+                if (not bound or json.loads(bound[0]) != self.remote_student or not protocol
+                        or json.loads(protocol[0]).get('student_model') != self.remote_student['manifest']['model']):
+                    raise PilotError('远端学生清单或模型别名与队列绑定不一致')
             rows=[]
             for kind in kinds:
                 for job,state,payload,result in self.scoped_rows_db(db,kind):
@@ -284,7 +298,7 @@ def scoped_retry_kind(store):
     """Classify pending retries by their parent receipt, not old errors."""
     has_transient=False
     with store.connect() as db:
-        for kind in ('review','equivalence','grade'):
+        for kind in ('review','equivalence','student','grade'):
             for job,state,_,_ in store.scoped_rows_db(db,kind):
                 if state!='pending':
                     continue
@@ -313,7 +327,7 @@ def scoped_transient(store):
     return scoped_retry_kind(store) is not None
 
 
-def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_candidates):
+def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_candidates,*,remote_verifier=None):
     db_path,config_path,key_path=Path(db_path),Path(config_path),Path(key_path)
     c.validate_working(['--db',str(db_path),'--config',str(config_path)])
     db_path=db_path.resolve()
@@ -321,7 +335,19 @@ def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_c
         raise PilotError('密钥路径或试点数量无效')
     cfg=app.config(config_path)
     verify_manifest(manifest_path,model_dir)
-    check_student_service(cfg,model_dir,service_pid)
+    claim_guard=None
+    if remote_verifier is None:
+        check_student_service(cfg,model_dir,service_pid)
+    else:
+        if not callable(remote_verifier) or service_pid is not None:
+            raise PilotError('远端验证器无效或混用了本机进程身份')
+        def claim_guard():
+            # This callback must authenticate and compare the pinned remote
+            # manifest, process identities and local forwarded model endpoint.
+            # Only a literal True is accepted, not a truthy stale object.
+            if remote_verifier() is not True:
+                raise PilotError('远端学生服务或固定配置核验失败')
+        claim_guard()
     assert_no_other_workers(db_path)
     key=key_path.read_text().strip()
     if not key:
@@ -352,7 +378,7 @@ def pilot(db_path,config_path,key_path,manifest_path,model_dir,service_pid,max_c
                 raise PilotError('没有可试点的自生成审核任务')
             seen.add(job)
             scope=scope_parts(payload)
-            store=ScopedStore(db_path,scope,job)
+            store=ScopedStore(db_path,scope,job,claim_guard=claim_guard)
             if scoped_rows(store,'student') or scoped_rows(store,'grade'):
                 continue
             # Idempotence: a selected pending review must be the unique pending

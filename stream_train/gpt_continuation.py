@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
@@ -105,6 +106,41 @@ def ensure_retry_schema(db):
                'not_before REAL NOT NULL, UNIQUE(root_job_id,attempt_no))')
     db.execute('CREATE INDEX IF NOT EXISTS gpt_transient_retry_root_v1 '
                'ON gpt_transient_retries_v1(root_job_id)')
+
+
+def remote_student_manifest():
+    """Load the explicitly selected remote backend; do not record secrets."""
+    value = os.environ.get('GPT_REMOTE_STUDENT_MANIFEST')
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+        raise ContinuationError('远端学生清单路径无效')
+    raw = path.read_bytes()
+    if len(raw) > 65536:
+        raise ContinuationError('远端学生清单过大')
+    try:
+        item = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise ContinuationError('远端学生清单格式无效') from None
+    names = ('schema', 'hostname', 'address', 'model', 'backend', 'vllm_version',
+             'precision', 'model_path', 'config_sha256', 'tokenizer_sha256', 'tokenizer_config_sha256',
+             'weights_sha256_manifest', 'gpu_indices')
+    if not isinstance(item, dict) or set(item) != set(names):
+        raise ContinuationError('远端学生清单字段不匹配')
+    for name in names[:-1]:
+        if not isinstance(item[name], str) or not item[name] or len(item[name]) > 512 or '\n' in item[name]:
+            raise ContinuationError('远端学生清单字段无效')
+    if (item['schema'] != 'remote-student-v1' or item['backend'] != 'vllm'
+            or item['precision'] != 'float16' or item['model'] != 'student-8b'
+            or not Path(item['model_path']).is_absolute()
+            or not all(re.fullmatch(r'[0-9a-f]{64}', item[key]) for key in
+                       ('config_sha256', 'tokenizer_sha256', 'tokenizer_config_sha256', 'weights_sha256_manifest'))
+            or not isinstance(item['gpu_indices'], list) or len(item['gpu_indices']) != 2
+            or any(type(index) is not int or index < 0 for index in item['gpu_indices'])
+            or len(set(item['gpu_indices'])) != 2):
+        raise ContinuationError('远端学生清单身份或配置无效')
+    return {'sha256':hashlib.sha256(raw).hexdigest(), 'manifest':item}
 
 
 def prepare(source, config_path, output):
@@ -247,10 +283,39 @@ class SelfReviewFirstStore(Store):
     """Reuse original fairness while prioritizing self-generated reviews."""
     def __init__(self, path):
         super().__init__(path)
+        self.remote_student = remote_student_manifest()
         with self.connect() as db:
             ensure_retry_schema(db)
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT value FROM metadata WHERE key='gpt_remote_student_v1'").fetchone()
+            if self.remote_student is not None:
+                encoded = encode(self.remote_student)
+                if row is not None and row[0] != encoded:
+                    raise ContinuationError('远端学生清单绑定已变化')
+                if row is None:
+                    db.execute("INSERT INTO metadata(key,value) VALUES('gpt_remote_student_v1',?)", (encoded,))
+            elif row is not None:
+                raise ContinuationError('此工作库已绑定远端学生清单')
+            db.commit()
 
     def claim(self, kinds):
+        if self.remote_student is not None and remote_student_manifest() != self.remote_student:
+            raise ContinuationError('远端学生清单在运行中发生变化')
+        if frozenset(kinds) == frozenset(('student',)):
+            with self.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if self.remote_student is not None:
+                    protocol = db.execute("SELECT value FROM metadata WHERE key='protocol'").fetchone()
+                    if not protocol or json.loads(protocol[0]).get('student_model') != self.remote_student['manifest']['model']:
+                        raise ContinuationError('远端模型别名与队列协议不符')
+                now = time.time()
+                row = db.execute("SELECT id,kind,payload FROM jobs WHERE kind='student' AND state='pending' "
+                    "AND NOT EXISTS (SELECT 1 FROM gpt_transient_retries_v1 t WHERE t.retry_job_id=jobs.id "
+                    "AND t.not_before>?) ORDER BY created,id LIMIT 1", (now,)).fetchone()
+                if row:
+                    db.execute("UPDATE jobs SET state='started',updated=? WHERE id=?", (now, row[0]))
+                db.commit()
+            return (row[0],row[1],json.loads(row[2])) if row else None
         if frozenset(kinds) != _API_KINDS:
             return super().claim(kinds)
         with self.connect() as db:
@@ -296,12 +361,24 @@ class SelfReviewFirstStore(Store):
             raise ValueError('invalid terminal state')
         if not isinstance(result,dict):
             raise ValueError('result must be an object')
+        changed = False
+        if self.remote_student is not None:
+            try:
+                changed = remote_student_manifest() != self.remote_student
+            except (ContinuationError, OSError):
+                changed = True
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT kind,state,payload FROM jobs WHERE id=?',(job_id,)).fetchone()
             if not row or row[1] != 'started':
                 raise ValueError('job is not started')
             kind = row[0]
+            if changed and kind == 'student':
+                # A service identity change during an in-flight request must
+                # not discard its response or create a grade for ambiguous work.
+                result = {'error_type':'BackendManifestChanged', 'reason':'backend_manifest_changed',
+                          'uncommitted_result':result}
+                state, children = 'unknown', ()
             result = dict(result)
             record = {'stage':kind, 'worker_python':sys.version.split()[0],
                       'worker_hostname':socket.gethostname(),
@@ -313,6 +390,17 @@ class SelfReviewFirstStore(Store):
                                'endpoint':frozen['student_base'],
                                'requested_sampling':pipeline.PARAMS,
                                'service_revision':'not_independently_verified'})
+                if self.remote_student is not None:
+                    remote = self.remote_student['manifest']
+                    if frozen['student_model'] != remote['model']:
+                        raise ContinuationError('远端模型别名与队列协议不符')
+                    record.update({'provider':'remote_vllm', 'student_hostname':remote['hostname'],
+                                   'student_address':remote['address'], 'backend_manifest_sha256':self.remote_student['sha256'],
+                                   'vllm_version':remote['vllm_version'], 'precision':remote['precision'],
+                                   'gpu_indices':remote['gpu_indices'], 'model_path':remote['model_path'],
+                                   'config_sha256':remote['config_sha256'], 'tokenizer_sha256':remote['tokenizer_sha256'],
+                                   'tokenizer_config_sha256':remote['tokenizer_config_sha256'],
+                                   'weights_sha256_manifest':remote['weights_sha256_manifest']})
             elif kind == 'grade' and result.get('basis') == 'truncated_output':
                 record.update({'provider':'local_truncation_rule', 'requested_model':None,
                                'requested_reasoning_effort':None})
@@ -330,8 +418,9 @@ class SelfReviewFirstStore(Store):
             now = time.time()
             db.execute('UPDATE jobs SET state=?,result=?,updated=? WHERE id=?',
                        (state,encode(result),now,job_id))
-            if (state == 'unknown' and kind in _API_KINDS
-                    and (transient_error(result) or format_error(result))):
+            is_student_transient = kind == 'student' and transient_error(result)
+            if (state == 'unknown' and ((kind in _API_KINDS
+                    and (transient_error(result) or format_error(result))) or is_student_transient)):
                 previous = db.execute('SELECT root_job_id,attempt_no FROM gpt_transient_retries_v1 '
                                       'WHERE retry_job_id=?',(job_id,)).fetchone()
                 if previous:
@@ -365,7 +454,16 @@ class SelfReviewFirstStore(Store):
                         provider = prior.get('_continuation_execution') if isinstance(prior,dict) else None
                         if isinstance(provider,dict) and provider.get('provider') == 'local_gpt_proxy' and format_error(prior):
                             format_failures += 1
-                if (format_failures <= FORMAT_RETRY_LIMIT
+                # Never create another answer when any grade already exists
+                # for this frozen sample identity, even if that grade is unknown.
+                student_grade_exists = False
+                if kind == 'student':
+                    payload = json.loads(row[2]); sid = payload.get('sample_id')
+                    if not isinstance(sid, str) or not sid:
+                        raise ValueError('student sample identity missing')
+                    student_grade_exists = bool(db.execute('SELECT 1 FROM jobs WHERE id=?',
+                        (pipeline.job_id('grade', sid),)).fetchone())
+                if (not student_grade_exists and format_failures <= FORMAT_RETRY_LIMIT
                         and not any(jid != job_id and status in ('done','rejected','pending','started')
                                     for jid,status in related)):
                     new_id = transient_retry_id(root,attempt)

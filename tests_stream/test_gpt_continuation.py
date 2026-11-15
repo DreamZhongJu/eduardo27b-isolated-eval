@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -492,6 +493,96 @@ class ReuseTests(unittest.TestCase):
         self.assertEqual(f.commands[0][2:4],['stream_train.gpt_continuation','_api_worker'])
         self.assertEqual(f.commands[1][2:4],['stream_train.gpt_continuation','_probe'])
         self.assertEqual(f.commands[2][2], 'another')
+
+
+class RemoteStudentTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.manifest=self.root/'backend.json'
+        self.spec={'schema':'remote-student-v1','hostname':'synthetic-host',
+            'address':'192.0.2.1','model':'student-8b','backend':'vllm',
+            'vllm_version':'synthetic','precision':'float16',
+            'gpu_indices':[1,6],'model_path':'/synthetic/model',
+            'config_sha256':'a'*64,'tokenizer_sha256':'b'*64,'tokenizer_config_sha256':'d'*64,
+            'weights_sha256_manifest':'c'*64}
+        self.manifest.write_text(json.dumps(self.spec))
+        env=patch.dict(os.environ,{'GPT_REMOTE_STUDENT_MANIFEST':str(self.manifest)})
+        env.start();self.addCleanup(env.stop)
+        self.db=self.root/'q.sqlite';self.s=c.SelfReviewFirstStore(self.db)
+        self.s.bind('protocol',{'student_model':'student-8b','student_base':'http://127.0.0.1:18761/v1'})
+        with self.s.connect() as db:
+            db.execute('CREATE TABLE gpt_continuation_lineage_v1 (original_job_id TEXT PRIMARY KEY, attempt_job_id TEXT UNIQUE, original_state TEXT, kind TEXT, disposition TEXT, model TEXT)')
+
+    def test_transient_student_retry_retains_seed_and_receipt(self):
+        payload={'sample_id':'11223344','sample_index':0,'seed':int('11223344',16),'candidate':{'question':'synthetic'}}
+        self.s.enqueue('student:11223344','student',payload)
+        self.assertEqual(self.s.claim(['student'])[0],'student:11223344')
+        with patch.object(c.time,'time',return_value=1000):
+            self.s.finish('student:11223344',{'reason':'URLError','receipt':{'synthetic':True}},state='unknown')
+        with self.s.connect() as db:
+            old=json.loads(db.execute("SELECT result FROM jobs WHERE id='student:11223344'").fetchone()[0])
+            jid,due=db.execute('SELECT retry_job_id,not_before FROM gpt_transient_retries_v1').fetchone()
+        self.assertEqual((old['receipt'],old['_continuation_execution']['provider']),({'synthetic':True},'remote_vllm'))
+        self.assertEqual(old['_continuation_execution']['student_hostname'],'synthetic-host')
+        self.assertEqual(old['_continuation_execution']['tokenizer_config_sha256'],'d'*64)
+        with patch.object(c.time,'time',return_value=due-1):self.assertIsNone(self.s.claim(['student']))
+        with patch.object(c.time,'time',return_value=due):
+            job=self.s.claim(['student']);self.assertEqual((job[0],job[2]),(jid,payload))
+            self.s.finish(jid,{'text':'5','finish_reason':'stop'},state='done')
+        self.assertIsNone(self.s.claim(['student']))
+
+    def test_existing_grade_prevents_resampling(self):
+        sid='11223344';self.s.enqueue('student:'+sid,'student',{'sample_id':sid,'seed':int(sid,16)})
+        self.s.enqueue(pipeline.job_id('grade',sid),'grade',{'sample_id':sid})
+        self.s.claim(['student']);self.s.finish('student:'+sid,{'reason':'TimeoutError'},state='unknown')
+        with self.s.connect() as db:self.assertEqual(db.execute('SELECT COUNT(*) FROM gpt_transient_retries_v1').fetchone()[0],0)
+
+    def test_sixteen_retries_keep_samples_and_claim_once(self):
+        payloads={}
+        for i in range(16):
+            sid=('%08x'%i);p={'sample_id':sid,'sample_index':i,'seed':int(sid,16)}
+            payloads[sid]=p;self.s.enqueue('student:'+sid,'student',p)
+        with patch.object(c.time,'time',return_value=1000):
+            for i in range(16):
+                job=self.s.claim(['student']);self.s.finish(job[0],{'reason':'http_503'},state='unknown')
+        with patch.object(c.time,'time',return_value=1060):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                jobs=list(pool.map(lambda _: self.s.claim(['student']),range(16)))
+        self.assertEqual(len({j[0] for j in jobs}),16)
+        self.assertEqual({j[2]['sample_id']:j[2] for j in jobs},payloads)
+        self.assertIsNone(self.s.claim(['student']))
+
+    def test_remote_binding_and_changed_manifest_preserve_response(self):
+        self.s.enqueue('student:11223344','student',{'sample_id':'11223344','seed':int('11223344',16)})
+        self.s.claim(['student']);self.spec['hostname']='changed';self.manifest.write_text(json.dumps(self.spec))
+        self.s.finish('student:11223344',{'text':'synthetic','finish_reason':'stop'},
+                      [('grade:synthetic','grade',{})])
+        with self.s.connect() as db:
+            state,result=db.execute("SELECT state,result FROM jobs WHERE id='student:11223344'").fetchone()
+            self.assertEqual(state,'unknown');self.assertEqual(json.loads(result)['uncommitted_result']['text'],'synthetic')
+            self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='grade:synthetic'").fetchone())
+        with self.assertRaises(c.ContinuationError):self.s.claim(['student'])
+        with self.assertRaises(c.ContinuationError):c.SelfReviewFirstStore(self.db)
+        with patch.dict(os.environ,{},clear=True):
+            with self.assertRaises(c.ContinuationError):c.SelfReviewFirstStore(self.db)
+
+    def test_unverified_weight_manifest_rejected(self):
+        self.spec['weights_sha256_manifest']='not-verified';self.manifest.write_text(json.dumps(self.spec))
+        with self.assertRaises(c.ContinuationError):c.remote_student_manifest()
+
+    def test_tokenizer_config_hash_is_required_and_valid(self):
+        del self.spec['tokenizer_config_sha256'];self.manifest.write_text(json.dumps(self.spec))
+        with self.assertRaises(c.ContinuationError):c.remote_student_manifest()
+        self.spec['tokenizer_config_sha256']='invalid';self.manifest.write_text(json.dumps(self.spec))
+        with self.assertRaises(c.ContinuationError):c.remote_student_manifest()
+
+    def test_wrong_model_alias_fails_before_claim(self):
+        self.s.enqueue('student:11223344','student',{'sample_id':'11223344','seed':int('11223344',16)})
+        with self.s.connect() as db:
+            db.execute("UPDATE metadata SET value=? WHERE key='protocol'",(json.dumps({'student_model':'other-model'}),))
+        with self.assertRaises(c.ContinuationError):self.s.claim(['student'])
+        with self.s.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id='student:11223344'").fetchone(),('pending',))
 
 
 if __name__ == '__main__':
