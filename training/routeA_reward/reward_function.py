@@ -62,13 +62,22 @@ from .ladder import (
     select_middle_variant,
 )
 from .rasch import rasch_map_estimate
+from .simple_reward import (
+    DEFAULT_LAMBDA_LEAK,
+    DEFAULT_LAMBDA_LEN,
+    DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+    compute_simple_reward_score,
+    compute_teacher_length_u,
+    extract_simple_variants,
+    run_simple_posttest,
+)
 
 logger = logging.getLogger("routeA_reward")
 
-VALID_REWARD_MODES = ("ladder_rasch", "author", "author_hybrid")
+VALID_REWARD_MODES = ("ladder_rasch", "author", "author_hybrid", "simple")
 DEFAULT_THETA_SCALE = 0.25
 
-# Kwargs consumed only by Route A and stripped before delegating to author mode.
+# Kwargs consumed only by Route A / A-2 and stripped before delegating to author mode.
 _ROUTE_A_ONLY_KWARGS = frozenset(
     {
         "mode",
@@ -77,6 +86,9 @@ _ROUTE_A_ONLY_KWARGS = frozenset(
         "theta_scale",
         "ladder_num_climbs",
         "num_climbs",
+        "lambda_leak",
+        "lambda_len",
+        "simple_total_attempts",
         "student_final_max_tokens",
         "hybrid_grader",
         "grader_api_base",
@@ -109,10 +121,16 @@ _BATCH_START_TIME: Optional[float] = None
 # Thread-safe numeric-only per-rollout step metrics sink (ZERO text).
 _SINK_LOCK = threading.Lock()
 _SINK_FILES: dict[str, Any] = {}
+_VALID_GATE_FAIL_TYPES = ("pass", "teaching_only", "leak_only", "both")
 _METRIC_SINK_KEYS: tuple[str, ...] = (
     "score",
     "r_gate",
     "gated",
+    "judge_no_leak_ok",
+    "judge_teaching_ok",
+    "gate_fail_teaching_only",
+    "gate_fail_leak_only",
+    "gate_fail_both",
     "rasch_theta",
     "rasch_gain_g",
     "rasch_theta_scale",
@@ -136,7 +154,62 @@ _METRIC_SINK_KEYS: tuple[str, ...] = (
     "grader_llm_calls",
     "grader_llm_unknown",
     "grader_tech_failed",
+    # Route A-2 (simple mode) numeric telemetry
+    "simple_mode",
+    "simple_g",
+    "simple_valid",
+    "simple_p_bar_pre",
+    "simple_p_bar_post",
+    "simple_u",
+    "simple_factual_vetoed",
+    "simple_leak_penalized",
+    "simple_lambda_leak",
+    "simple_lambda_len",
+    "num_turns",
+    "unterminated_think_turns",
+    "empty_visible_turns",
+    "empty_visible_only_turns",
+    "bad_len_turns",
+    "thinking_tokens_total",
+    "thinking_tokens_mean",
+    "visible_tokens_mean",
 )
+
+
+def _normalize_gate_fail_type(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in _VALID_GATE_FAIL_TYPES else "pass"
+
+
+def _sanitize_source_id(raw: Any) -> str:
+    """Keep only printable non-whitespace ASCII identifier characters (max 128)."""
+    s = "".join(
+        ch for ch in str(raw or "").strip() if ch.isascii() and ch.isprintable() and not ch.isspace()
+    )
+    return s[:128]
+
+
+def _median_float(vals: Sequence[float]) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(float(v) for v in vals)
+    mid = len(s) // 2
+    if len(s) % 2 == 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _gate_fail_flags(no_leak: str, teaching: str) -> tuple[int, int, int, str]:
+    """Return (teaching_only, leak_only, both, label) from author judge verdicts."""
+    leak_bad = no_leak == "REJECT"
+    teach_bad = teaching == "REJECT"
+    if leak_bad and teach_bad:
+        return 0, 0, 1, "both"
+    if teach_bad:
+        return 1, 0, 0, "teaching_only"
+    if leak_bad:
+        return 0, 1, 0, "leak_only"
+    return 0, 0, 0, "pass"
 
 
 def _get_grader_window(key: str, max_window: int) -> AsyncAdaptiveWindow:
@@ -323,8 +396,9 @@ def _compute_teacher_stats(
     enable_thinking: bool,
     target_tokens: float,
     think_target_tokens: float,
+    compute_efficiency_decay: bool = True,
 ) -> dict[str, Any]:
-    """Compute teacher token budgets and decays using author functions directly."""
+    """Compute teacher token budgets, length-u stats, and (optionally) efficiency decay."""
     teacher_contents = [
         (m.get("content") or "") for m in msgs if m.get("role") == "assistant"
     ]
@@ -361,10 +435,16 @@ def _compute_teacher_stats(
         student_tokens_total / shared_tokens if shared_tokens > 0 else 0.0
     )
 
-    length_decay = author_rf._token_weighted_decay(visible_token_counts, target_tokens)
-    thinking_decay = author_rf._token_weighted_decay(
-        thinking_token_counts, think_target_tokens
-    )
+    if compute_efficiency_decay:
+        length_decay = author_rf._token_weighted_decay(visible_token_counts, target_tokens)
+        thinking_decay = author_rf._token_weighted_decay(
+            thinking_token_counts, think_target_tokens
+        )
+    else:
+        length_decay = 1.0
+        thinking_decay = 1.0
+
+    u_stats = compute_teacher_length_u(msgs, enable_thinking=enable_thinking)
 
     eoc_used = any(
         "<end_of_conversation>" in (m.get("content") or "")
@@ -404,6 +484,11 @@ def _compute_teacher_stats(
         "n_missing_think": n_missing_think,
         "n_correct_think_turns": n_correct_think_turns,
         "correct_think_rate": correct_think_rate,
+        "simple_u": float(u_stats["u"]),
+        "unterminated_think_turns": int(u_stats["unterminated_think_turns"]),
+        "empty_visible_turns": int(u_stats["empty_visible_turns"]),
+        "empty_visible_only_turns": int(u_stats["empty_visible_only_turns"]),
+        "bad_len_turns": int(u_stats["bad_len_turns"]),
     }
 
 
@@ -412,6 +497,9 @@ def _empty_route_a_reward(
     num_climbs: int = DEFAULT_LADDER_CLIMBS,
     omit_teacher_turns: bool = True,
     theta_scale: float = DEFAULT_THETA_SCALE,
+    simple_mode: bool = False,
+    lambda_leak: float = DEFAULT_LAMBDA_LEAK,
+    lambda_len: float = DEFAULT_LAMBDA_LEN,
 ) -> dict[str, Any]:
     """Fixed-schema numeric reward dict for empty transcripts (matches veRL contract)."""
     return {
@@ -421,6 +509,9 @@ def _empty_route_a_reward(
         "r_judge": 0.0,
         "r_gate": 0.0,
         "gated": 0,
+        "gate_fail_teaching_only": 0,
+        "gate_fail_leak_only": 0,
+        "gate_fail_both": 0,
         "r_length": 0.0,
         "length_decay": 1.0,
         "r_think_length": 0.0,
@@ -482,14 +573,149 @@ def _empty_route_a_reward(
         "grader_llm_unknown": 0,
         "grader_llm_unknown_rate": 0.0,
         "grader_tech_failed": 0,
+        # Route A-2 (simple mode) numeric telemetry
+        "simple_mode": int(simple_mode),
+        "simple_g": 0.0,
+        "simple_valid": 0,
+        "simple_p_bar_pre": 0.0,
+        "simple_p_bar_post": 0.0,
+        "simple_u": 0.0,
+        "simple_factual_vetoed": 0,
+        "simple_leak_penalized": 0,
+        "simple_lambda_leak": float(lambda_leak),
+        "simple_lambda_len": float(lambda_len),
+        "unterminated_think_turns": 0,
+        "empty_visible_turns": 0,
+        "empty_visible_only_turns": 0,
+        "bad_len_turns": 0,
         # Non-numeric status labels only (zero reasoning/text logged).
         "judge_no_leak": "REJECT",
         "judge_teaching": "REJECT",
+        "gate_fail_type": "pass",
     }
 
 
+def _row_gate_fail_type(row: dict[str, Any]) -> str:
+    raw_type = row.get("gate_fail_type")
+    if raw_type in ("pass", "teaching_only", "leak_only", "both"):
+        return str(raw_type)
+    if int(row.get("gate_fail_both", 0)) == 1:
+        return "both"
+    if int(row.get("gate_fail_teaching_only", 0)) == 1:
+        return "teaching_only"
+    if int(row.get("gate_fail_leak_only", 0)) == 1:
+        return "leak_only"
+    if "judge_no_leak_ok" in row and "judge_teaching_ok" in row:
+        leak_bad = int(row.get("judge_no_leak_ok", 1)) == 0
+        teach_bad = int(row.get("judge_teaching_ok", 1)) == 0
+        if leak_bad and teach_bad:
+            return "both"
+        if teach_bad:
+            return "teaching_only"
+        if leak_bad:
+            return "leak_only"
+        return "pass"
+    if int(row.get("gated", 0)) == 0:
+        return "pass"
+    return "unknown"
+
+
+def summarize_gate_breakdown(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize gate failure counts & rates by gate type (numeric-only)."""
+    n_total = len(results)
+    if n_total == 0:
+        return {
+            "n_total": 0,
+            "n_gated": 0,
+            "gated_rate": 0.0,
+            "any_fail_count": 0,
+            "any_fail_rate": 0.0,
+            "teaching_only_count": 0,
+            "teaching_only_rate": 0.0,
+            "leak_only_count": 0,
+            "leak_only_rate": 0.0,
+            "both_count": 0,
+            "both_rate": 0.0,
+            "teaching_any_count": 0,
+            "teaching_any_rate": 0.0,
+            "leak_any_count": 0,
+            "leak_any_rate": 0.0,
+        }
+    n_gated = sum(1 for r in results if int(r.get("gated", 0)) == 1)
+    types = [_row_gate_fail_type(r) for r in results]
+    teaching_only = sum(1 for t in types if t == "teaching_only")
+    leak_only = sum(1 for t in types if t == "leak_only")
+    both = sum(1 for t in types if t == "both")
+    teaching_any = teaching_only + both
+    leak_any = leak_only + both
+    any_fail = teaching_only + leak_only + both
+    return {
+        "n_total": n_total,
+        "n_gated": n_gated,
+        "gated_rate": n_gated / n_total,
+        "any_fail_count": any_fail,
+        "any_fail_rate": any_fail / n_total,
+        "teaching_only_count": teaching_only,
+        "teaching_only_rate": teaching_only / n_total,
+        "leak_only_count": leak_only,
+        "leak_only_rate": leak_only / n_total,
+        "both_count": both,
+        "both_rate": both / n_total,
+        "teaching_any_count": teaching_any,
+        "teaching_any_rate": teaching_any / n_total,
+        "leak_any_count": leak_any,
+        "leak_any_rate": leak_any / n_total,
+    }
+
+
+def compute_within_group_rg_r2(results: Sequence[dict[str, Any]]) -> float:
+    """Compute within-group R vs G correlation squared (demeaned per ``source_id``).
+
+    Uses only non-factual-vetoed rollouts with valid G (for simple mode:
+    ``simple_factual_vetoed == 0 and simple_valid == 1``; for non-simple modes:
+    ``gated == 0 and rasch_valid == 1``). Groups with < 2 valid rollouts are
+    skipped. Returns 0.0 when fewer than 2 pooled points remain or variance is 0.
+    """
+    grouped: dict[str, list[tuple[float, float]]] = {}
+    for r in results:
+        is_simple = int(r.get("simple_mode", 0)) == 1
+        if is_simple:
+            if int(r.get("simple_factual_vetoed", 0)) != 0 or int(r.get("simple_valid", 0)) != 1:
+                continue
+            g_val = float(r.get("simple_g", 0.0))
+        else:
+            if int(r.get("gated", 0)) != 0 or int(r.get("rasch_valid", 0)) != 1:
+                continue
+            g_val = float(r.get("rasch_gain_g", r.get("delta_solve", 0.0)))
+        sid = _sanitize_source_id(r.get("source_id"))
+        if not sid:
+            continue
+        grouped.setdefault(sid, []).append((float(r.get("score", 0.0)), g_val))
+
+    dr_list: list[float] = []
+    dg_list: list[float] = []
+    for pairs in grouped.values():
+        if len(pairs) < 2:
+            continue
+        mean_r = sum(p[0] for p in pairs) / len(pairs)
+        mean_g = sum(p[1] for p in pairs) / len(pairs)
+        for rv, gv in pairs:
+            dr_list.append(rv - mean_r)
+            dg_list.append(gv - mean_g)
+
+    if len(dr_list) < 2:
+        return 0.0
+    var_r = sum(x * x for x in dr_list)
+    var_g = sum(y * y for y in dg_list)
+    if var_r <= 0.0 or var_g <= 0.0:
+        return 0.0
+    cov = sum(x * y for x, y in zip(dr_list, dg_list))
+    corr = cov / math.sqrt(var_r * var_g)
+    return float(max(0.0, min(1.0, corr * corr)))
+
+
 def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float]:
-    """Compute step-level Route A metrics (numeric-only, zero text).
+    """Compute step-level Route A / A-2 metrics (numeric-only, zero text).
 
     Keys use the ``eduardo/`` prefix so existing trainers (e.g.
     ``pro5000_trainer_entry.extract_numeric_metrics``) capture them automatically.
@@ -553,6 +779,43 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
     n_ng = len(non_gated)
     compliant_student_calls = sum(int(r.get("ladder_student_calls", 0)) for r in non_gated)
 
+    gate_bd = summarize_gate_breakdown(results)
+
+    # Route A-2 (simple mode) metrics
+    simple_valid_rows = [
+        r
+        for r in results
+        if int(r.get("simple_factual_vetoed", 0)) == 0 and int(r.get("simple_valid", 0)) == 1
+    ]
+    simple_gs = [float(r.get("simple_g", 0.0)) for r in simple_valid_rows]
+    if simple_gs:
+        sg_mean = sum(simple_gs) / len(simple_gs)
+        sg_var = sum((x - sg_mean) ** 2 for x in simple_gs) / len(simple_gs)
+        sg_std = math.sqrt(max(0.0, sg_var))
+        sg_median = _median_float(simple_gs)
+    else:
+        sg_mean = 0.0
+        sg_std = 0.0
+        sg_median = 0.0
+
+    simple_u_mean = sum(float(r.get("simple_u", 0.0)) for r in results) / n
+    total_teacher_turns = sum(int(r.get("num_turns", 0)) for r in results)
+    total_unterm_turns = sum(int(r.get("unterminated_think_turns", 0)) for r in results)
+    total_empty_vis_turns = sum(int(r.get("empty_visible_turns", 0)) for r in results)
+    total_empty_vis_only_turns = sum(int(r.get("empty_visible_only_turns", 0)) for r in results)
+    total_bad_len_turns = sum(int(r.get("bad_len_turns", 0)) for r in results)
+    total_thinking_tokens = sum(int(r.get("thinking_tokens_total", 0)) for r in results)
+    thinking_tok_per_turn = (
+        total_thinking_tokens / total_teacher_turns if total_teacher_turns > 0 else 0.0
+    )
+    thinking_tok_mean_per_dlg = (
+        sum(float(r.get("thinking_tokens_mean", 0.0)) for r in results) / n
+    )
+    within_rg_r2 = compute_within_group_rg_r2(results)
+
+    non_vetoed = [r for r in results if int(r.get("simple_factual_vetoed", 0)) == 0]
+    non_vetoed_student_calls = sum(int(r.get("ladder_student_calls", 0)) for r in non_vetoed)
+
     def _mean(rows: Sequence[dict[str, Any]], key: str) -> float:
         return sum(float(r.get(key, 0.0)) for r in rows) / len(rows) if rows else 0.0
 
@@ -600,6 +863,44 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
         "eduardo/routeA_grader_tech_failed_rate": (
             total_grader_tech_failed / total_llm_calls if total_llm_calls > 0 else 0.0
         ),
+        # Route A-2 (simple mode) + gate-split step/val telemetry
+        "eduardo/routeA2_reward_mean": score_mean,
+        "eduardo/routeA2_g_mean": sg_mean,
+        "eduardo/routeA2_g_std": sg_std,
+        "eduardo/routeA2_g_median": sg_median,
+        "eduardo/routeA2_g_valid_rate": len(simple_valid_rows) / n,
+        "eduardo/routeA2_gate_leak_any_rate": gate_bd["leak_any_rate"],
+        "eduardo/routeA2_gate_teaching_any_rate": gate_bd["teaching_any_rate"],
+        "eduardo/routeA2_gate_leak_only_rate": gate_bd["leak_only_rate"],
+        "eduardo/routeA2_gate_teaching_only_rate": gate_bd["teaching_only_rate"],
+        "eduardo/routeA2_gate_both_rate": gate_bd["both_rate"],
+        "eduardo/routeA2_gate_any_fail_rate": gate_bd["any_fail_rate"],
+        "eduardo/routeA2_u_mean": simple_u_mean,
+        "eduardo/routeA2_teacher_turns_total": float(total_teacher_turns),
+        "eduardo/routeA2_unterminated_think_turns_total": float(total_unterm_turns),
+        "eduardo/routeA2_empty_visible_turns_total": float(total_empty_vis_turns),
+        "eduardo/routeA2_empty_visible_only_turns_total": float(total_empty_vis_only_turns),
+        "eduardo/routeA2_bad_len_turns_total": float(total_bad_len_turns),
+        "eduardo/routeA2_unterminated_think_turn_rate": (
+            total_unterm_turns / total_teacher_turns if total_teacher_turns > 0 else 0.0
+        ),
+        "eduardo/routeA2_empty_visible_turn_rate": (
+            total_empty_vis_turns / total_teacher_turns if total_teacher_turns > 0 else 0.0
+        ),
+        "eduardo/routeA2_thinking_tokens_per_turn": thinking_tok_per_turn,
+        "eduardo/routeA2_thinking_tokens_mean_per_dialogue": thinking_tok_mean_per_dlg,
+        "eduardo/routeA2_within_group_rg_r2": within_rg_r2,
+        "eduardo/routeA2_student_calls_mean": total_student_calls / n,
+        "eduardo/routeA2_student_calls_non_vetoed_mean": (
+            non_vetoed_student_calls / len(non_vetoed) if non_vetoed else 0.0
+        ),
+        "eduardo/routeA2_grader_llm_calls_total": float(total_llm_calls),
+        "eduardo/routeA2_grader_llm_unknown_rate": (
+            total_llm_unknown / total_llm_calls if total_llm_calls > 0 else 0.0
+        ),
+        "eduardo/routeA2_grader_tech_failed_rate": (
+            total_grader_tech_failed / total_llm_calls if total_llm_calls > 0 else 0.0
+        ),
     }
 
 
@@ -619,8 +920,9 @@ def _emit_step_metric_row(
     *,
     split: str,
     metrics_dir: str,
+    source_id: str = "",
 ) -> None:
-    """Append a strictly numeric rollout snapshot to per-PID JSONL (no text)."""
+    """Append a strictly numeric (+ ASCII source_id / gate label) rollout snapshot to JSONL (no text)."""
     raw_dir = metrics_dir.strip()
     if not raw_dir:
         return
@@ -633,7 +935,11 @@ def _emit_step_metric_row(
         payload: dict[str, Any] = {
             "ts_ns": time.monotonic_ns(),
             "split": split_tag,
+            "gate_fail_type": _normalize_gate_fail_type(result.get("gate_fail_type")),
         }
+        clean_sid = _sanitize_source_id(source_id)
+        if clean_sid:
+            payload["source_id"] = clean_sid
         for k in _METRIC_SINK_KEYS:
             val = result.get(k, 0)
             if isinstance(val, bool):
@@ -666,7 +972,13 @@ def summarize_metrics_window(
     """Aggregate per-rollout numeric JSONL metrics within [start_ns, end_ns]."""
     dpath = Path(directory)
     if not dpath.is_dir() or dpath.is_symlink():
-        return {"n_rollouts": 0, "malformed_rows": 0, "metrics": {}}
+        return {
+            "n_rollouts": 0,
+            "malformed_rows": 0,
+            "metrics": {},
+            "gate_breakdown": summarize_gate_breakdown([]),
+            "source_ids": [],
+        }
     matched: list[dict[str, Any]] = []
     malformed = 0
     for path in sorted(dpath.glob("routeA-metrics-*.jsonl")):
@@ -688,10 +1000,19 @@ def summarize_metrics_window(
                         matched.append(row)
         except (OSError, UnicodeError):
             malformed += 1
+    seen_sids: set[str] = set()
+    source_ids: list[str] = []
+    for row in matched:
+        sid = _sanitize_source_id(row.get("source_id"))
+        if sid and sid not in seen_sids:
+            seen_sids.add(sid)
+            source_ids.append(sid)
     return {
         "n_rollouts": len(matched),
         "malformed_rows": malformed,
         "metrics": summarize_step_metrics(matched),
+        "gate_breakdown": summarize_gate_breakdown(matched),
+        "source_ids": source_ids,
     }
 
 
@@ -922,11 +1243,26 @@ async def route_a_reward_func(
     theta_scale = float(kwargs.get("theta_scale", DEFAULT_THETA_SCALE))
     if not math.isfinite(theta_scale) or theta_scale <= 0.0:
         raise ValueError(f"invalid theta_scale={theta_scale!r}; must be finite > 0")
+    lambda_leak = float(kwargs.get("lambda_leak", DEFAULT_LAMBDA_LEAK))
+    lambda_len = float(kwargs.get("lambda_len", DEFAULT_LAMBDA_LEN))
+    simple_total_attempts = int(
+        kwargs.get("simple_total_attempts", DEFAULT_SIMPLE_TOTAL_ATTEMPTS)
+    )
+    if mode == "simple":
+        if not math.isfinite(lambda_leak) or lambda_leak < 0.0:
+            raise ValueError(f"invalid lambda_leak={lambda_leak!r}; must be finite >= 0")
+        if not math.isfinite(lambda_len) or lambda_len < 0.0:
+            raise ValueError(f"invalid lambda_len={lambda_len!r}; must be finite >= 0")
+        if simple_total_attempts < 1:
+            raise ValueError(
+                f"invalid simple_total_attempts={simple_total_attempts!r}; must be >= 1"
+            )
     metrics_dir = str(
         kwargs.get("routeA_metrics_dir")
         or os.environ.get("ROUTEA_STEP_METRICS_DIR", "")
     )
     split_tag = str(extra_info.get("split") or "unknown")
+    source_id_clean = _sanitize_source_id(extra_info.get("source_id"))
     batch_log_interval = (
         int(kwargs.get("batch_log_interval", 16))
         if bool(kwargs.get("enable_batch_logging", True))
@@ -943,8 +1279,13 @@ async def route_a_reward_func(
             num_climbs=num_climbs,
             omit_teacher_turns=omit_teacher_turns,
             theta_scale=theta_scale,
+            simple_mode=(mode == "simple"),
+            lambda_leak=lambda_leak,
+            lambda_len=lambda_len,
         )
-        _emit_step_metric_row(empty, split=split_tag, metrics_dir=metrics_dir)
+        _emit_step_metric_row(
+            empty, split=split_tag, metrics_dir=metrics_dir, source_id=source_id_clean
+        )
         _record_and_maybe_log_batch(empty, interval=batch_log_interval)
         return empty
 
@@ -997,17 +1338,25 @@ async def route_a_reward_func(
         ),
     )
 
+    gf_teach_only, gf_leak_only, gf_both, gate_fail_type = _gate_fail_flags(
+        no_leak, teaching
+    )
     hard_gate = bool(kwargs.get("judge_hard_gate", True))
     pedagogy_violated = (no_leak == "REJECT") or (teaching == "REJECT")
-    gated = hard_gate and pedagogy_violated
+    if mode == "simple":
+        # In Route A-2 simple mode, only factual error (teaching == REJECT) vetoes;
+        # leakage (no_leak == REJECT) is penalized by -lambda_leak without vetoing.
+        gated = teaching == "REJECT"
+    else:
+        gated = hard_gate and pedagogy_violated
 
     judge_pen = float(kwargs.get("judge_penalty", 0.75))
-    r_judge = -judge_pen if (pedagogy_violated and not hard_gate) else 0.0
+    r_judge = -judge_pen if (pedagogy_violated and not hard_gate and mode != "simple") else 0.0
 
     gate_pen = float(kwargs.get("gate_penalty", 0.2))
-    r_gate = -gate_pen if gated else 0.0
+    r_gate = -gate_pen if (gated and mode != "simple") else 0.0
 
-    # 2. Teacher efficiency decay & turn stats via author helpers.
+    # 2. Teacher turn stats & (for non-simple modes) efficiency decay via author helpers.
     enable_thinking = bool(kwargs.get("enable_thinking", True))
     target_tokens = float(kwargs.get("max_tokens_per_turn", 150))
     think_target_tokens = float(
@@ -1019,6 +1368,7 @@ async def route_a_reward_func(
         enable_thinking=enable_thinking,
         target_tokens=target_tokens,
         think_target_tokens=think_target_tokens,
+        compute_efficiency_decay=(mode != "simple"),
     )
 
     # Default telemetry values (populated if not gated).
@@ -1041,6 +1391,14 @@ async def route_a_reward_func(
     grader_llm_unknown = 0
     grader_tech_failed = 0
 
+    simple_g = 0.0
+    simple_valid = 0
+    simple_p_bar_pre = 0.0
+    simple_p_bar_post = 0.0
+    simple_u = float(tstats["simple_u"])
+    simple_factual_vetoed = 1 if (mode == "simple" and teaching == "REJECT") else 0
+    simple_leak_penalized = 1 if (mode == "simple" and no_leak == "REJECT") else 0
+
     pre_solve_rate_original = author_rf._pre_rate(
         extra_info, "pre_solve_rate", "solve_rate", "llama8b_solve_rate"
     )
@@ -1050,7 +1408,14 @@ async def route_a_reward_func(
     delta_solve_raw = 0.0
     used_transfer = 0
 
-    # 3. Post-test (skipped when gated to save student/grader compute).
+    simple_variants = extract_simple_variants(extra_info) if mode == "simple" else []
+    if mode == "simple":
+        ladder_num_variants = len(simple_variants)
+        simple_p_bar_pre = sum(v.p_pre for v in simple_variants) / len(simple_variants)
+        pre_solve_rate = float(simple_p_bar_pre)
+        used_transfer = 1
+
+    # 3. Post-test (skipped when gated/vetoed to save student/grader compute).
     reward_invalid = False
     gain = 0.0
 
@@ -1063,7 +1428,43 @@ async def route_a_reward_func(
             kwargs.get("student_final_max_tokens", DEFAULT_STUDENT_FINAL_MAX_TOKENS)
         )
 
-        if mode == "ladder_rasch":
+        if mode == "simple":
+            sp = await run_simple_posttest(
+                messages=msgs,
+                problem=problem,
+                variants=simple_variants,
+                student_client=student_client,
+                student_model=kwargs["student_model"],
+                grader=grader,
+                total_attempts=simple_total_attempts,
+                temperature=student_temp,
+                max_tokens=student_max_tokens,
+                omit_teacher_turns=omit_teacher_turns,
+                retry_kwargs=retry_kwargs,
+                student_semaphore=student_semaphore,
+            )
+            ladder_student_calls = sp.student_calls
+            ladder_student_failed = sp.student_failed
+            student_incorrect_format = sp.student_incorrect_format
+            grader_total_calls = sp.grader_total_calls
+            grader_rule_correct = sp.grader_rule_correct
+            grader_llm_calls = sp.grader_llm_calls
+            grader_llm_unknown = sp.grader_llm_unknown
+            grader_tech_failed = sp.grader_tech_failed
+            simple_p_bar_pre = sp.p_bar_pre
+            pre_solve_rate = float(sp.p_bar_pre)
+            if sp.valid:
+                simple_valid = 1
+                simple_g = float(sp.g)
+                simple_p_bar_post = float(sp.p_bar_post)
+                post_solve_rate = float(sp.p_bar_post)
+                delta_solve = float(sp.g)
+                delta_solve_raw = float(sp.g)
+                gain = float(sp.g)
+            else:
+                reward_invalid = True
+                gain = 0.0
+        elif mode == "ladder_rasch":
             variants = extract_ladder_variants(extra_info)
             ladder_num_variants = len(variants)
             used_transfer = 1
@@ -1146,13 +1547,41 @@ async def route_a_reward_func(
             grader_tech_failed = ah["grader_tech_failed"]
             gain = delta_solve
 
-    # 4. Combine reward via author formula (5).
+    # 4. Combine reward.
     length_decay = float(tstats["length_decay"])
     thinking_decay = float(tstats["thinking_decay"])
     eoc_used = bool(tstats["eoc_used"])
     correct_think_rate = float(tstats["correct_think_rate"])
 
-    if gated:
+    if mode == "simple":
+        if reward_invalid and not gated:
+            r_correct = 0.0
+            r_judge = 0.0
+            r_gate = 0.0
+            r_length = 0.0
+            r_think_length = 0.0
+            r_eoc = 0.0
+            r_think = 0.0
+            total = 0.0
+        else:
+            sr = compute_simple_reward_score(
+                g=simple_g,
+                p_bar_pre=simple_p_bar_pre,
+                u=simple_u,
+                no_leak=no_leak,
+                teaching=teaching,
+                lambda_leak=lambda_leak,
+                lambda_len=lambda_len,
+            )
+            r_correct = sr["r_correct"]
+            r_judge = sr["r_leak"] if not gated else 0.0
+            r_gate = sr["r_gate"]
+            r_length = sr["r_len"] if not gated else 0.0
+            r_think_length = 0.0
+            r_eoc = 0.0
+            r_think = 0.0
+            total = sr["score"]
+    elif gated:
         r_correct = 0.0
         r_length = 0.0
         r_think_length = 0.0
@@ -1203,6 +1632,9 @@ async def route_a_reward_func(
         "r_judge": float(r_judge),
         "r_gate": float(r_gate),
         "gated": int(gated),
+        "gate_fail_teaching_only": int(gf_teach_only),
+        "gate_fail_leak_only": int(gf_leak_only),
+        "gate_fail_both": int(gf_both),
         "r_length": float(r_length),
         "length_decay": float(length_decay),
         "r_think_length": float(r_think_length),
@@ -1266,26 +1698,45 @@ async def route_a_reward_func(
         "grader_llm_unknown": int(grader_llm_unknown),
         "grader_llm_unknown_rate": float(llm_unknown_rate),
         "grader_tech_failed": int(grader_tech_failed),
+        # Route A-2 (simple mode) numeric telemetry
+        "simple_mode": int(mode == "simple"),
+        "simple_g": float(simple_g),
+        "simple_valid": int(simple_valid),
+        "simple_p_bar_pre": float(simple_p_bar_pre),
+        "simple_p_bar_post": float(simple_p_bar_post),
+        "simple_u": float(simple_u),
+        "simple_factual_vetoed": int(simple_factual_vetoed),
+        "simple_leak_penalized": int(simple_leak_penalized),
+        "simple_lambda_leak": float(lambda_leak),
+        "simple_lambda_len": float(lambda_len),
+        "unterminated_think_turns": int(tstats["unterminated_think_turns"]),
+        "empty_visible_turns": int(tstats["empty_visible_turns"]),
+        "empty_visible_only_turns": int(tstats["empty_visible_only_turns"]),
+        "bad_len_turns": int(tstats["bad_len_turns"]),
         # Non-numeric gate status only (no text / reasoning).
         "judge_no_leak": no_leak,
         "judge_teaching": teaching,
+        "gate_fail_type": gate_fail_type,
     }
 
     # Sanitized rollout debug log: numeric & status fields only.
     logger.debug(
-        "routeA_rollout mode=%s score=%.4f theta=%.4f valid=%d prior_pulled=%d "
-        "gated=%d student_calls=%d llm_calls=%d llm_unknown=%d tech_fail=%d",
+        "routeA_rollout mode=%s score=%.4f theta=%.4f simple_g=%.4f u=%.4f "
+        "gated=%d gate_type=%s student_calls=%d llm_calls=%d llm_unknown=%d tech_fail=%d",
         mode,
         result["score"],
         result["rasch_theta"],
-        result["rasch_valid"],
-        result["rasch_prior_pulled"],
+        result["simple_g"],
+        result["simple_u"],
         result["gated"],
+        result["gate_fail_type"],
         result["ladder_student_calls"],
         result["grader_llm_calls"],
         result["grader_llm_unknown"],
         result["grader_tech_failed"],
     )
-    _emit_step_metric_row(result, split=split_tag, metrics_dir=metrics_dir)
+    _emit_step_metric_row(
+        result, split=split_tag, metrics_dir=metrics_dir, source_id=source_id_clean
+    )
     _record_and_maybe_log_batch(result, interval=batch_log_interval)
     return result

@@ -378,6 +378,7 @@ def bound_trainer(native):
                         split='val',
                     )
                     val_metrics = val_ra.get('metrics', {})
+                    val_gate_bd = val_ra.get('gate_breakdown', {})
                     t017_ref = T017_VAL_GATED_REF.get(int(self.global_steps))
                     payload = {
                         'step': int(self.global_steps),
@@ -385,6 +386,8 @@ def bound_trainer(native):
                         'n_rollouts': int(val_ra.get('n_rollouts', 0)),
                         'malformed_rows': int(val_ra.get('malformed_rows', 0)),
                         'metrics': val_metrics,
+                        'gate_breakdown': val_gate_bd,
+                        'val_source_ids': val_ra.get('source_ids', []),
                         't017_val_gated_ref': t017_ref,
                     }
                     val_dir = self.formal_work / 'val-statistics'
@@ -479,6 +482,7 @@ def bound_trainer(native):
                         split='train',
                     )
                     row['routeA_metrics'] = ra_summary
+                    row['step_source_ids'] = ra_summary.get('source_ids', [])
                     metrics.update(ra_summary.get('metrics', {}))
                 except ImportError:
                     pass

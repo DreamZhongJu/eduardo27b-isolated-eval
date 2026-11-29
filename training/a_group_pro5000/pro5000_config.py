@@ -36,6 +36,9 @@ def build_overrides(
     theta_scale: float = 0.25,
     ladder_num_climbs: int = 8,
     grader_max_concurrency: int = 32,
+    lambda_leak: float = 0.05,
+    lambda_len: float = 0.1,
+    simple_total_attempts: int = 16,
     code_root: Path | None = None,
 ) -> list[str]:
     resolved_data_dir = data_dir if data_dir is not None else (base / 'data' / 'author_prepared')
@@ -103,6 +106,12 @@ def build_overrides(
             f'+custom_reward_function.reward_kwargs.routeA_metrics_dir={work}/routeA-metrics',
             f'+ray_kwargs.ray_init.runtime_env.env_vars.ROUTEA_STEP_METRICS_DIR={work}/routeA-metrics',
         ])
+        if reward_mode == 'simple':
+            overrides.extend([
+                f'+custom_reward_function.reward_kwargs.lambda_leak={lambda_leak}',
+                f'+custom_reward_function.reward_kwargs.lambda_len={lambda_len}',
+                f'+custom_reward_function.reward_kwargs.simple_total_attempts={simple_total_attempts}',
+            ])
     if code_root is not None:
         overrides.append(
             f'+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH={code_root}:{code_root}/training/a_group_pro5000:{base}/source/EduardoRL'
@@ -151,6 +160,9 @@ def pin_composed(
     theta_scale: float = 0.25,
     ladder_num_climbs: int = 8,
     grader_max_concurrency: int = 32,
+    lambda_leak: float = 0.05,
+    lambda_len: float = 0.1,
+    simple_total_attempts: int = 16,
 ):
     trainer = config['trainer']
     ar = config['actor_rollout_ref']
@@ -248,6 +260,12 @@ def pin_composed(
             'ladder_num_climbs': ladder_num_climbs,
             'grader_max_concurrency': grader_max_concurrency,
         })
+        if reward_mode == 'simple':
+            _expect(reward, {
+                'lambda_leak': lambda_leak,
+                'lambda_len': lambda_len,
+                'simple_total_attempts': simple_total_attempts,
+            })
     ray_env = config['ray_kwargs']['ray_init']['runtime_env']
     _expect(ray_env, {'worker_process_setup_hook': 'queue_metrics.install'})
     _expect(ray_env['env_vars'], {'EDU_QUEUE_METRICS_DIR': str(work / 'queue-metrics')})

@@ -41,9 +41,25 @@ from .rasch import (
 )
 from .reward_function import (
     VALID_REWARD_MODES,
+    compute_within_group_rg_r2,
     resolve_reward_mode,
     route_a_reward_func,
+    summarize_gate_breakdown,
     summarize_step_metrics,
+)
+from .simple_reward import (
+    DEFAULT_LAMBDA_LEAK,
+    DEFAULT_LAMBDA_LEN,
+    DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+    SimplePosttestResult,
+    SimpleVariant,
+    allocate_simple_attempts,
+    compute_simple_reward_score,
+    compute_teacher_length_u,
+    extract_simple_variants,
+    is_empty_visible_reply,
+    is_unterminated_thinking,
+    run_simple_posttest,
 )
 
 __all__ = [
