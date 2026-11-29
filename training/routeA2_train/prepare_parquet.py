@@ -49,7 +49,7 @@ DEFAULT_T026_VAL_PARQUET = Path(
 )
 
 PRETEST_N_TOTAL = 16
-B_TOLERANCE = 1e-9
+B_TOLERANCE = 1e-7  # T-023 stores b rounded to 8 decimal places (max rounding err 5e-9)
 
 
 def expected_b_from_n_correct(n_correct_hybrid: int) -> float:

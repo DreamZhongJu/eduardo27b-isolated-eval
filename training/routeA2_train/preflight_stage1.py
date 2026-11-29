@@ -502,7 +502,10 @@ def main() -> int:
     print("calls: 0")
     print("failures: 0")
     print(f"math_verify: {pkg_versions.get('math-verify')}")
-    print(f"latex2sympy2_extended: {pkg_versions.get('latex2sympy2_extended')}")
+    print(
+        f"latex2sympy2_extended: "
+        f"{pkg_versions.get('latex2sympy2-extended') or pkg_versions.get('latex2sympy2_extended')}"
+    )
     print(f"hybrid_grader_sha256: {hg_reward}")
     print(f"t023_sha256: {prep['t023_sha256']}")
     print(f"t026_train_sha256: {prep['t026_train_sha256']}")
