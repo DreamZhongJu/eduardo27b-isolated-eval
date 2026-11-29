@@ -1244,6 +1244,87 @@ class TestRouteET032(unittest.TestCase):
             self.assertNotIn("ara_r50", e0_txt)
             self.assertIn("E001", e0_txt)
 
+    def test_inbox6_server_port_check_and_trap_kills_child_tree(self) -> None:
+        import socket
+        import time
+
+        s2_txt = (HERE / "run_stage2_pro5000.sh").read_text(encoding="utf-8")
+        s3_txt = (HERE / "run_stage3_pro5000.sh").read_text(encoding="utf-8")
+        self.assertNotIn("$(ensure_judge_server)", s2_txt)
+        for txt in (s2_txt, s3_txt):
+            self.assertIn("trap cleanup EXIT INT TERM HUP", txt)
+            self.assertIn("assert_port_free", txt)
+            self.assertIn("kill_process_tree", txt)
+
+        # 1. Occupied port MUST fail fast
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        busy_port = sock.getsockname()[1]
+        try:
+            proc_busy = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'PYTHON_BIN="{sys.executable}"; '
+                    + 'assert_port_free() { "$PYTHON_BIN" -B - "$1" <<\'PY\'\n'
+                    + 'import socket, sys\n'
+                    + 's = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+                    + 'try:\n'
+                    + '    s.bind(("127.0.0.1", int(sys.argv[1])))\n'
+                    + 'except OSError as exc:\n'
+                    + '    raise SystemExit(f"ERROR: port 127.0.0.1:{sys.argv[1]} is already in use ({exc})")\n'
+                    + 'finally:\n'
+                    + '    s.close()\n'
+                    + 'PY\n'
+                    + '}; '
+                    + f"assert_port_free {busy_port}",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_busy.returncode, 0)
+            self.assertIn("already in use", proc_busy.stderr)
+        finally:
+            sock.close()
+
+        # 2. Trap kills BOTH setsid server process and its child process on error exit
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "pids.txt"
+            script = f"""
+set -euo pipefail
+JUDGE_PID=""
+kill_process_tree() {{
+  local root_pid="$1"
+  [ -n "${{root_pid}}" ] || return 0
+  pkill -TERM -P "${{root_pid}}" 2>/dev/null || true
+  kill -TERM -- "-${{root_pid}}" 2>/dev/null || kill -TERM "${{root_pid}}" 2>/dev/null || true
+  sleep 0.2
+  pkill -KILL -P "${{root_pid}}" 2>/dev/null || true
+  kill -KILL -- "-${{root_pid}}" 2>/dev/null || kill -KILL "${{root_pid}}" 2>/dev/null || true
+}}
+cleanup() {{
+  if [ -n "${{JUDGE_PID}}" ]; then
+    kill_process_tree "${{JUDGE_PID}}"
+    JUDGE_PID=""
+  fi
+}}
+trap cleanup EXIT INT TERM HUP
+setsid bash -c 'sleep 30 & echo $! > "{pid_file}.child"; wait' >/dev/null 2>&1 < /dev/null &
+JUDGE_PID=$!
+echo "$JUDGE_PID" > "{pid_file}.root"
+sleep 0.3
+exit 1
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)
+            time.sleep(0.3)
+            root_pid = int(Path(f"{pid_file}.root").read_text().strip())
+            child_pid = int(Path(f"{pid_file}.child").read_text().strip())
+            for pid in (root_pid, child_pid):
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

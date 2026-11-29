@@ -63,15 +63,48 @@ mkdir -p "${TMPDIR}" "${HF_HOME}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_D
 
 STUDENT_PID=""
 JUDGE_PID=""
+
+kill_process_tree() {
+  local root_pid="$1"
+  [ -n "${root_pid}" ] || return 0
+  pkill -TERM -P "${root_pid}" 2>/dev/null || true
+  kill -TERM -- "-${root_pid}" 2>/dev/null || kill -TERM "${root_pid}" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do
+    if ! kill -0 "${root_pid}" 2>/dev/null && ! pgrep -P "${root_pid}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  pkill -KILL -P "${root_pid}" 2>/dev/null || true
+  kill -KILL -- "-${root_pid}" 2>/dev/null || kill -KILL "${root_pid}" 2>/dev/null || true
+  wait "${root_pid}" 2>/dev/null || true
+}
+
 cleanup() {
   for p in "${STUDENT_PID}" "${JUDGE_PID}"; do
-    if [ -n "${p}" ] && kill -0 "${p}" 2>/dev/null; then
-      kill -TERM "${p}" 2>/dev/null || true
-      wait "${p}" 2>/dev/null || true
+    if [ -n "${p}" ]; then
+      kill_process_tree "${p}"
     fi
   done
+  STUDENT_PID=""
+  JUDGE_PID=""
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM HUP
+
+assert_port_free() {
+  local port="$1"
+  "${PYTHON_BIN}" -B - "${port}" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("127.0.0.1", port))
+except OSError as exc:
+    raise SystemExit(f"ERROR: port 127.0.0.1:{port} is already in use ({exc}); refusing to start a second server")
+finally:
+    s.close()
+PY
+}
 
 wait_health() {
   local pid="$1" port="$2" name="$3"
@@ -137,11 +170,12 @@ GPU_27B="${REST#*|}"
 
 STU_URL="${SHARED_STUDENT_URL}"
 if [ -z "${STU_URL}" ] && [ -n "${GPU_STU}" ]; then
-  CUDA_VISIBLE_DEVICES="${GPU_STU}" "${VLLM_BIN}" serve "${STUDENT_MODEL_DIR}" \
+  assert_port_free "${STUDENT_PORT}"
+  setsid env CUDA_VISIBLE_DEVICES="${GPU_STU}" "${VLLM_BIN}" serve "${STUDENT_MODEL_DIR}" \
     --host 127.0.0.1 --port "${STUDENT_PORT}" --served-model-name "Llama-3.1-8B-Instruct" \
     --dtype bfloat16 --max-model-len 32768 --max-num-seqs 256 --gpu-memory-utilization 0.90 \
     --enable-chunked-prefill --enable-prefix-caching \
-    > "${RUN_DIR}/student_8b_server.log" 2>&1 &
+    > "${RUN_DIR}/student_8b_server.log" 2>&1 < /dev/null &
   STUDENT_PID=$!
   wait_health "${STUDENT_PID}" "${STUDENT_PORT}" "student_8b"
   STU_URL="http://127.0.0.1:${STUDENT_PORT}/v1"
@@ -149,11 +183,12 @@ fi
 
 J_URL="${SHARED_JUDGE_URL}"
 if [ -z "${J_URL}" ] && [ -n "${GPU_27B}" ]; then
-  CUDA_VISIBLE_DEVICES="${GPU_27B}" "${VLLM_BIN}" serve "${JUDGE_MODEL_DIR}" \
+  assert_port_free "${JUDGE_PORT}"
+  setsid env CUDA_VISIBLE_DEVICES="${GPU_27B}" "${VLLM_BIN}" serve "${JUDGE_MODEL_DIR}" \
     --host 127.0.0.1 --port "${JUDGE_PORT}" --served-model-name "Qwen3.6-27B" \
     --dtype bfloat16 --tensor-parallel-size 2 --max-model-len 32768 --max-num-seqs 256 \
     --gpu-memory-utilization 0.90 --enable-chunked-prefill --enable-prefix-caching \
-    > "${RUN_DIR}/judge_27b_server.log" 2>&1 &
+    > "${RUN_DIR}/judge_27b_server.log" 2>&1 < /dev/null &
   JUDGE_PID=$!
   wait_health "${JUDGE_PID}" "${JUDGE_PORT}" "judge_27b"
   J_URL="http://127.0.0.1:${JUDGE_PORT}/v1"
