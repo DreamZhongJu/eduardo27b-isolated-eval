@@ -198,32 +198,23 @@ def render_initial_prompt(
 def render_user_turn_delta(tokenizer: Any, student_reply: str) -> str:
     """Render only the incremental user turn + next assistant generation prefix.
 
-    Matches veRL ``ToolAgentLoop.apply_chat_template([{"role": "user", ...}],
-    remove_system_prompt=True)`` without ever re-rendering prior assistant turns.
+    Qwen3.5's chat template raises on a system-only message list ("No user query
+    found"), and with no system message it starts directly at ``<|im_start|>user``,
+    so rendering ``[user]`` alone yields exactly the incremental delta (like veRL
+    ``ToolAgentLoop.apply_chat_template(..., remove_system_prompt=True)``). Prior
+    assistant turns are never re-rendered.
     """
-    empty_sys = str(
+    out = str(
         tokenizer.apply_chat_template(
-            [{"role": "system", "content": ""}],
-            tokenize=False,
-            add_generation_prompt=False,
-        )
-    )
-    with_user = str(
-        tokenizer.apply_chat_template(
-            [
-                {"role": "system", "content": ""},
-                {"role": "user", "content": student_reply},
-            ],
+            [{"role": "user", "content": student_reply}],
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=True,
         )
     )
-    if not with_user.startswith(empty_sys):
-        raise RuntimeError(
-            "Chat template output for [empty_sys, user] does not start with [empty_sys]"
-        )
-    return with_user[len(empty_sys) :]
+    if not out.startswith("<|im_start|>user"):
+        raise RuntimeError("unexpected chat template prefix for a user-only message list")
+    return out
 
 
 async def rollout_one_dialogue_agent_loop(
@@ -258,6 +249,8 @@ async def rollout_one_dialogue_agent_loop(
     student_failed = False
 
     async def _call_tutor_raw(p_str: str, max_tokens: int) -> Optional[str]:
+        # Returns raw text; a naturally finished turn (finish_reason == "stop") ends with
+        # <|im_end|> (the EOS token veRL keeps in response_ids); length-truncated turns do not.
         try:
             resp = await tutor_client.completions.create(
                 model=tutor_model,
@@ -276,7 +269,10 @@ async def rollout_one_dialogue_agent_loop(
             ):
                 return None
             raise
-        return resp.choices[0].text or ""
+        text = resp.choices[0].text or ""
+        if getattr(resp.choices[0], "finish_reason", None) == "stop" and not text.endswith("<|im_end|>"):
+            text += "<|im_end|>"
+        return text
 
     async def _call_student(msgs: list[dict[str, str]]) -> str:
         resp = await student_client.chat.completions.create(
