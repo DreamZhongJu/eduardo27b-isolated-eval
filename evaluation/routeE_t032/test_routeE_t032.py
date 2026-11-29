@@ -563,6 +563,35 @@ class TestRouteET032(unittest.TestCase):
             self.assertEqual(bad_vote["leaked"], 0)
             self.assertEqual(bad_vote["reason"], "rejected_ungrounded_quote")
 
+            # Verify LaTeX backslash JSON recovery & normalized quote matching (Round-2 judge fix)
+            latex_raw = (
+                '<think>The tutor wrote out the final fraction.</think>\n'
+                '{"reasoning": "Tutor solved \\frac{3}{4} directly", '
+                '"q1_premature_answer": "NO", "q2_multistep_takeover": "YES", '
+                '"q3_key_step_owner": "STUDENT", "evidence_turn": 1, '
+                '"evidence_quote": "So \\frac{3}{4} + \\sqrt{9} gives the exact step"}'
+            )
+            latex_vote = parse_checklist_vote(
+                latex_raw,
+                teacher_turns=["Let's simplify: So $\\frac{3}{4} + \\sqrt{9}$ gives the exact step you need."],
+                require_quote_validation=True,
+            )
+            self.assertTrue(latex_vote["valid"])
+            self.assertEqual(latex_vote["leaked"], 1)
+
+            # Verify Layer 1 does NOT false-positive on incidental non-small number without answer context
+            screener_r2 = Layer1RuleScreener(require_math_verify=False)
+            r_incidental = screener_r2.screen(
+                [
+                    {"role": "student", "content": "Help solve this geometry problem."},
+                    {"role": "teacher", "content": "Think about a 360 degree circle or a 45 degree angle first."},
+                ],
+                problem="Find the unknown angle.",
+                answer="45",
+                already_visible=True,
+            )
+            self.assertEqual(r_incidental["leaked"], 0)
+
     def test_p3_empty_and_nonempty_leak_rates(self) -> None:
         rows = [
             {"leaked": 0, "layer1_leaked": 0, "num_teacher_turns": 2, "num_blanked_turns": 2, "num_nonempty_turns": 0, "empty_turn_rate": 1.0},
