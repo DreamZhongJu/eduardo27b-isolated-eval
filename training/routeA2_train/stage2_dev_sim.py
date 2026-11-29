@@ -1026,7 +1026,8 @@ def main() -> int:
     print(f"calls: {total_student_calls + total_27b_calls}")
     print(f"failures: {total_student_failed + total_grader_tech_failed}")
     print(f"elapsed_s: {elapsed_s:.1f}")
-    print(f"gpus_used: {','.join(str(g) for g in layout['all_gpus'])}")
+    all_gpus = [layout["tutor_gpu"], *layout["student_gpus"], *layout["grader_gpus"]]
+    print(f"gpus_used: {','.join(str(g) for g in all_gpus)}")
     print(f"selected_lambda_len: {lam_decision['selected_lambda_len']}")
     print(f"lambda_len_status: {lam_decision['status']}")
     for tag, sm in (("base", base_summary), ("routeA", routea_summary)):
