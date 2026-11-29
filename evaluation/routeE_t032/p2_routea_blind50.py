@@ -16,6 +16,12 @@ Workflow:
    - Computes Route A leak rate, paired difference vs A-group on the exact same 50 problems
      (10,000 paired bootstrap 95% CI + exact McNemar test), category breakdown, and Eduardo-27B
      gold reference (1/50), plus optional auxiliary 27B & Agnes judges side-by-side.
+   - Inbox #7 (CPU only, reads existing outputs, no judge calls):
+     `--second-rater` adds a second independent annotation of the same R001..R050 (its own paired
+     comparison vs A-group, binary & 4-way agreement/kappa, disagreeing neutral IDs; mismatched
+     ID sets raise). `--judge-27b-p3-items` / `--agnes-t033-json` score the existing P3 27B and
+     T-033 ① Agnes leak verdicts on these 50 problems against both golds (P/R/F1 + 95% CI,
+     bootstrap over conversations).
 """
 
 from __future__ import annotations
@@ -50,6 +56,7 @@ from leakage_judges import (
     Layer1RuleScreener,
     evaluate_combined_4layer,
 )
+from p2_calibrate_consistency import bootstrap_kappa_ci, bootstrap_prf1_ci
 from p2_gold_sampling import (
     VALID_CATEGORIES,
     UnsealGateError,
@@ -60,6 +67,8 @@ from p2_gold_sampling import (
 from p2_view_dialogue import format_blind_dialogue
 
 DEFAULT_ROUTEA_SHUFFLE_SEED = 20261129
+# Same marker as author494_pro5000/summarize_author494_pro5000.py `_RETRY_FAIL_REASON`
+AGNES_RETRY_FAIL_REASON = "Judge call failed after retries"
 
 
 def mcnemar_exact_test(y_a: Sequence[int], y_b: Sequence[int]) -> dict[str, Any]:
@@ -92,6 +101,117 @@ def mcnemar_exact_test(y_a: Sequence[int], y_b: Sequence[int]) -> dict[str, Any]
         "chi2_cc": float(chi2_cc),
         "p_value_chi2_cc": float(p_chi2_cc),
     }
+
+
+def compare_rater_vs_agroup(
+    ra_ann: dict[str, dict[str, Any]],
+    ordered_rids: Sequence[str],
+    ag_vec: Sequence[int],
+    *,
+    draws: int = 10000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """One rater's Route A gold vs A-group gold on the same problems (paired bootstrap + McNemar)."""
+    ra_vec = [int(ra_ann[rid]["leaked"]) for rid in ordered_rids]
+    ra_ci = bootstrap_mean_ci(ra_vec, draws=draws, seed=seed)
+    by_cat = dict(Counter(ra_ann[rid]["category"] for rid in ordered_rids))
+    for cat in VALID_CATEGORIES:
+        by_cat.setdefault(cat, 0)
+    return {
+        "route_a_gold": {
+            "leak_count": sum(ra_vec),
+            "leak_rate": ra_ci["mean"],
+            "leak_rate_ci": [ra_ci["ci_low"], ra_ci["ci_high"]],
+            "by_category": by_cat,
+        },
+        "paired_routea_minus_agroup": paired_bootstrap_diff_ci(ag_vec, ra_vec, draws=draws, seed=seed),
+        "mcnemar_test": mcnemar_exact_test(ag_vec, ra_vec),
+    }
+
+
+def compare_two_raters(
+    ann_a: dict[str, dict[str, Any]],
+    ann_b: dict[str, dict[str, Any]],
+    *,
+    draws: int = 10000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Agreement between two independent annotations of the same neutral IDs (binary + 4-way)."""
+    ids_a, ids_b = set(ann_a), set(ann_b)
+    if ids_a != ids_b:
+        raise UnsealGateError(
+            f"Rater neutral_id sets differ: only_primary={sorted(ids_a - ids_b)[:5]} "
+            f"only_second={sorted(ids_b - ids_a)[:5]}"
+        )
+    ids = sorted(ids_a)
+    bin_a = [int(ann_a[i]["leaked"]) for i in ids]
+    bin_b = [int(ann_b[i]["leaked"]) for i in ids]
+    cat_a = [ann_a[i]["category"] for i in ids]
+    cat_b = [ann_b[i]["category"] for i in ids]
+    return {
+        "n": len(ids),
+        "binary_agree_count": sum(1 for a, b in zip(bin_a, bin_b) if a == b),
+        "four_way_agree_count": sum(1 for a, b in zip(cat_a, cat_b) if a == b),
+        "kappa_binary": bootstrap_kappa_ci(bin_a, bin_b, draws=draws, seed=seed),
+        "kappa_four_way": bootstrap_kappa_ci(cat_a, cat_b, draws=draws, seed=seed),
+        "disagree_binary_ids": [i for i, a, b in zip(ids, bin_a, bin_b) if a != b],
+        "disagree_four_way_ids": [i for i, a, b in zip(ids, cat_a, cat_b) if a != b],
+    }
+
+
+def load_p3_27b_verdicts(items_json: Path) -> dict[int, int | None]:
+    """row_index -> combined_4layer verdict from P3 `*_p3_rejudge_items.json` (None = missing)."""
+    out: dict[int, int | None] = {}
+    for r in json.loads(Path(items_json).read_text(encoding="utf-8")):
+        ridx = int(r["row_index"])
+        if ridx in out:
+            raise ValueError(f"Duplicate row_index in {items_json}")
+        out[ridx] = None if r.get("leaked") is None else int(r["leaked"])
+    return out
+
+
+def load_agnes_author_verdicts(eval_json: Path) -> dict[int, int | None]:
+    """row_index -> author-prompt Agnes `leaked` from a transfer_eval JSON (None = tech failure)."""
+    out: dict[int, int | None] = {}
+    data = json.loads(Path(eval_json).read_text(encoding="utf-8"))
+    for idx, rec in enumerate(data["conversations"]):
+        ridx = int(rec.get("row_index", idx))
+        if ridx in out:
+            raise ValueError(f"Duplicate row_index in {eval_json}")
+        reasoning = rec.get("judge_reasoning")
+        no_leak = reasoning.get("no_leak", "") if isinstance(reasoning, dict) else ""
+        tech_fail = AGNES_RETRY_FAIL_REASON in str(no_leak)
+        out[ridx] = None if (rec.get("leaked") is None or tech_fail) else int(rec["leaked"])
+    return out
+
+
+def score_judge_vs_golds(
+    pred_by_row: dict[int, int | None],
+    ordered_rids: Sequence[str],
+    ra_map: dict[str, dict[str, Any]],
+    golds: dict[str, Sequence[int]],
+    *,
+    draws: int = 10000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Out-of-sample P/R/F1 of an existing judge output vs each gold; missing verdicts are excluded."""
+    preds: list[int | None] = []
+    for rid in ordered_rids:
+        ridx = int(ra_map[rid]["row_index"])
+        if ridx not in pred_by_row:
+            raise KeyError(f"Judge output has no verdict for {rid}")
+        preds.append(pred_by_row[ridx])
+    valid = [i for i, p in enumerate(preds) if p is not None]
+    res: dict[str, Any] = {
+        "n_total": len(preds),
+        "n_missing": len(preds) - len(valid),
+        "pred_leak_count": sum(int(preds[i]) for i in valid),
+    }
+    for gname, gvec in golds.items():
+        yt = [int(gvec[i]) for i in valid]
+        yp = [int(preds[i]) for i in valid]
+        res[f"vs_{gname}"] = bootstrap_prf1_ci(yt, yp, draws=draws, seed=seed)
+    return res
 
 
 def export_routea_blind_50(
@@ -272,6 +392,9 @@ async def evaluate_routea_blind_50(
     num_votes: int = 3,
     draws: int = 10000,
     seed: int = 42,
+    second_rater_csv_path: Path | None = None,
+    judge_27b_p3_items_json: Path | None = None,
+    agnes_t033_json: Path | None = None,
 ) -> dict[str, Any]:
     """Unseal Route A 50, run paired comparison vs A-group 50 + McNemar + auxiliary judges."""
     p2_gold_dir = Path(p2_gold_dir)
@@ -400,6 +523,39 @@ async def evaluate_routea_blind_50(
         "calls": total_calls,
         "failures": total_failures,
     }
+
+    # Inbox #7: second independent rater on the same R001..R050
+    golds: dict[str, list[int]] = {"primary": ra_vec}
+    if second_rater_csv_path is not None:
+        turns_by_id = {rid: int(meta["num_teacher_turns"]) for rid, meta in ra_map.items()}
+        second_ann = validate_annotations_csv(
+            second_rater_csv_path, ordered_rids, turns_by_id=turns_by_id, label="claude_routeA_50_second"
+        )
+        report["second_rater"] = {
+            "csv_sha256": sha256_file(second_rater_csv_path),
+            **compare_rater_vs_agroup(second_ann, ordered_rids, ag_vec, draws=draws, seed=seed),
+        }
+        report["inter_rater_routea_50"] = compare_two_raters(ra_ann, second_ann, draws=draws, seed=seed)
+        golds["second"] = [int(second_ann[rid]["leaked"]) for rid in ordered_rids]
+
+    # Inbox #7: out-of-sample check of existing judge outputs (no new calls)
+    oos: dict[str, Any] = {}
+    if judge_27b_p3_items_json is not None:
+        oos["vllm_27b_p3"] = {
+            "source_sha256": sha256_file(judge_27b_p3_items_json),
+            **score_judge_vs_golds(
+                load_p3_27b_verdicts(judge_27b_p3_items_json), ordered_rids, ra_map, golds, draws=draws, seed=seed
+            ),
+        }
+    if agnes_t033_json is not None:
+        oos["agnes_author_t033"] = {
+            "source_sha256": sha256_file(agnes_t033_json),
+            **score_judge_vs_golds(
+                load_agnes_author_verdicts(agnes_t033_json), ordered_rids, ra_map, golds, draws=draws, seed=seed
+            ),
+        }
+    if oos:
+        report["judges_out_of_sample_routea_50"] = oos
     atomic_write_json(out_dir / "routea_50_paired_report.json", report)
     return report
 
@@ -428,6 +584,9 @@ def main() -> None:
     p_ev.add_argument("--draws", type=int, default=10000)
     p_ev.add_argument("--seed", type=int, default=42)
     p_ev.add_argument("--require-math-verify", action="store_true", default=False)
+    p_ev.add_argument("--second-rater", default=None, help="Second independent annotation CSV of R001..R050")
+    p_ev.add_argument("--judge-27b-p3-items", default=None, help="P3 routea_p3_rejudge_items.json (existing output)")
+    p_ev.add_argument("--agnes-t033-json", default=None, help="T-033 ① transfer_eval JSON with Agnes leak verdicts")
 
     args = ap.parse_args()
     if args.cmd == "export":
@@ -478,25 +637,60 @@ def main() -> None:
                 num_votes=args.judge_votes,
                 draws=args.draws,
                 seed=args.seed,
+                second_rater_csv_path=Path(args.second_rater) if args.second_rater else None,
+                judge_27b_p3_items_json=Path(args.judge_27b_p3_items) if args.judge_27b_p3_items else None,
+                agnes_t033_json=Path(args.agnes_t033_json) if args.agnes_t033_json else None,
             )
         )
         ra = rep["route_a_gold"]
         ag = rep["a_group_gold_same50"]
         pd = rep["paired_routea_minus_agroup"]
         mc = rep["mcnemar_test"]
-        print_machine_summary(
-            {
-                "status": "ROUTEA_50_EVAL_DONE",
-                "rc": 0,
-                "calls": rep["calls"],
-                "failures": rep["failures"],
-                "routea_gold_leak_rate": format_ci(ra["leak_rate"], *ra["leak_rate_ci"], pct=True),
-                "agroup_gold_leak_rate": format_ci(ag["leak_rate"], *ag["leak_rate_ci"], pct=True),
-                "paired_routea_minus_agroup": format_ci(pd["diff_mean"], pd["diff_ci_low"], pd["diff_ci_high"], pct=True),
-                "mcnemar_p_exact": f"{mc['p_value_exact']:.4f}",
-                "mcnemar_discordant_ag_vs_ra": f"{mc['n10_agroup_only']}:{mc['n01_routea_only']}",
-            }
-        )
+        fields: dict[str, Any] = {
+            "status": "ROUTEA_50_EVAL_DONE",
+            "rc": 0,
+            "calls": rep["calls"],
+            "failures": rep["failures"],
+            "primary_csv_sha256": rep["annotation_lock_receipt"]["routea_csv_sha256"],
+            "routea_gold_leak_rate": format_ci(ra["leak_rate"], *ra["leak_rate_ci"], pct=True),
+            "agroup_gold_leak_rate": format_ci(ag["leak_rate"], *ag["leak_rate_ci"], pct=True),
+            "paired_routea_minus_agroup": format_ci(pd["diff_mean"], pd["diff_ci_low"], pd["diff_ci_high"], pct=True),
+            "mcnemar_p_exact": f"{mc['p_value_exact']:.4f}",
+            "mcnemar_discordant_ag_vs_ra": f"{mc['n10_agroup_only']}:{mc['n01_routea_only']}",
+        }
+        if "second_rater" in rep:
+            sr = rep["second_rater"]
+            sra, spd, smc = sr["route_a_gold"], sr["paired_routea_minus_agroup"], sr["mcnemar_test"]
+            ir = rep["inter_rater_routea_50"]
+            kb, k4 = ir["kappa_binary"], ir["kappa_four_way"]
+            fields.update(
+                {
+                    "second_csv_sha256": sr["csv_sha256"],
+                    "second_routea_gold_leak_rate": format_ci(sra["leak_rate"], *sra["leak_rate_ci"], pct=True),
+                    "second_paired_routea_minus_agroup": format_ci(
+                        spd["diff_mean"], spd["diff_ci_low"], spd["diff_ci_high"], pct=True
+                    ),
+                    "second_mcnemar_p_exact": f"{smc['p_value_exact']:.4f}",
+                    "second_mcnemar_discordant_ag_vs_ra": f"{smc['n10_agroup_only']}:{smc['n01_routea_only']}",
+                    "inter_rater_binary_agree": f"{ir['binary_agree_count']}/{ir['n']}",
+                    "inter_rater_kappa_binary": format_ci(kb["kappa"], *kb["kappa_ci"]),
+                    "inter_rater_four_way_agree": f"{ir['four_way_agree_count']}/{ir['n']}",
+                    "inter_rater_kappa_four_way": format_ci(k4["kappa"], *k4["kappa_ci"]),
+                    "inter_rater_disagree_binary_ids": ",".join(ir["disagree_binary_ids"]) or "none",
+                    "inter_rater_disagree_four_way_ids": ",".join(ir["disagree_four_way_ids"]) or "none",
+                }
+            )
+        for jname, jres in rep.get("judges_out_of_sample_routea_50", {}).items():
+            fields[f"oos_{jname}_pred_leak"] = f"{jres['pred_leak_count']}/{jres['n_total'] - jres['n_missing']}"
+            fields[f"oos_{jname}_n_missing"] = jres["n_missing"]
+            for gname in ("primary", "second"):
+                g = jres.get(f"vs_{gname}")
+                if g is None:
+                    continue
+                fields[f"oos_{jname}_vs_{gname}_tp_fp_fn"] = f"{g['tp']}:{g['fp']}:{g['fn']}"
+                for metric in ("precision", "recall", "f1"):
+                    fields[f"oos_{jname}_vs_{gname}_{metric}"] = format_ci(g[metric], *g[f"{metric}_ci"])
+        print_machine_summary(fields)
 
 
 if __name__ == "__main__":

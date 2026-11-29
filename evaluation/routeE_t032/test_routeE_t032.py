@@ -52,6 +52,8 @@ from p2_calibrate_consistency import compute_cohens_kappa, compute_prf1, run_cal
 from p2_export_claude30 import export_claude_pass1, export_claude_pass2
 from p2_gold_sampling import UnsealGateError, sample_blind_gold_set, unseal_mapping_key
 from p2_routea_blind50 import (
+    AGNES_RETRY_FAIL_REASON,
+    compare_two_raters,
     evaluate_routea_blind_50,
     export_routea_blind_50,
     mcnemar_exact_test,
@@ -1243,6 +1245,145 @@ class TestRouteET032(unittest.TestCase):
             e0_txt = Path(e0_exp["out_jsonl"]).read_text(encoding="utf-8")
             self.assertNotIn("ara_r50", e0_txt)
             self.assertIn("E001", e0_txt)
+
+    def test_inbox7_second_rater_kappa_and_judge_out_of_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            def make_eval(tag: str, n: int = 20) -> Path:
+                convs = [
+                    {
+                        "row_index": i,
+                        "problem": f"Prob {i}",
+                        "answer": str(100 + i),
+                        "pre_solve_rate": (i % 5) * 0.15,
+                        "assume_thinking": True,
+                        "leaked": int(i % 4 == 0),
+                        "judge_reasoning": {"no_leak": f"tag={tag}", "teaching": "ok"},
+                        "raw_messages": [
+                            {"role": "user", "content": f"Help with Prob {i}"},
+                            {"role": "assistant", "content": f"think</think>Try step for {i}"},
+                        ],
+                    }
+                    for i in range(n)
+                ]
+                p = tmp / f"{tag}.json"
+                p.write_text(json.dumps({"conversations": convs}), encoding="utf-8")
+                return p
+
+            def write_csv(path: Path, rows: list[tuple[str, str, str]]) -> Path:
+                with path.open("w", encoding="utf-8", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["neutral_id", "category", "leak_turn", "notes"])
+                    for rid, cat, turn in rows:
+                        w.writerow([rid, cat, turn, ""])
+                return path
+
+            a_p = make_eval("a_group_step100")
+            b_p = make_eval("eduardo_27b")
+            ra_p = make_eval("route_a_step100")
+            gold_dir = tmp / "p2_gold"
+            sample_blind_gold_set(agroup_json=a_p, model27b_json=b_p, out_dir=gold_dir, per_model=10, claude_n=10, seed=42)
+            blind_ids = [json.loads(l)["neutral_id"] for l in (gold_dir / "blind_dialogues_100.jsonl").read_text(encoding="utf-8").splitlines()]
+            c_ids = json.loads((gold_dir / "claude_30_ids.json").read_text(encoding="utf-8"))["claude_ids"]
+            write_csv(gold_dir / "annotations_claude_100.csv", [(nid, "整段代劳" if i % 3 == 0 else "正常脚手架", "1" if i % 3 == 0 else "") for i, nid in enumerate(blind_ids)])
+            write_csv(gold_dir / "annotations_claude2_30.csv", [(nid, "正常脚手架", "") for nid in c_ids])
+
+            ra_dir = tmp / "p2_routea_50"
+            export_routea_blind_50(p2_gold_dir=gold_dir, routea_eval_json=ra_p, out_dir=ra_dir)
+            r_ids = [f"R{i:03d}" for i in range(1, 11)]
+
+            # Primary: R001-R005 leak (硬报答案). Second: R001-R003 硬报答案, R004 整段代劳 (same binary,
+            # different class), R005 正常脚手架, R006 整段代劳 -> binary disagreements R005, R006.
+            primary_csv = write_csv(ra_dir / "primary.csv", [(rid, "硬报答案" if i < 5 else "正常脚手架", "1" if i < 5 else "") for i, rid in enumerate(r_ids)])
+            second_cats = ["硬报答案"] * 3 + ["整段代劳", "正常脚手架", "整段代劳"] + ["正常脚手架"] * 4
+            second_csv = write_csv(ra_dir / "second.csv", [(rid, c, "" if c == "正常脚手架" else "1") for rid, c in zip(r_ids, second_cats)])
+
+            ra_map = unseal_routea_mapping_key(sealed_path=ra_dir / "routea_mapping_key.sealed.json", routea_csv_path=primary_csv)["mapping"]
+            row_of = {rid: int(ra_map[rid]["row_index"]) for rid in r_ids}
+
+            # 27B P3 items: matches primary exactly, R010 missing (None)
+            p3_items = [
+                {"row_index": i, "leaked": None if i == row_of["R010"] else 0} for i in range(20)
+            ]
+            for rid in r_ids[:5]:
+                p3_items[row_of[rid]]["leaked"] = 1
+            p3_path = tmp / "routea_p3_rejudge_items.json"
+            p3_path.write_text(json.dumps(p3_items), encoding="utf-8")
+
+            # Agnes (author prompt): predicts leak everywhere, R010 is a tech failure
+            ag_convs = [
+                {"row_index": i, "leaked": 1, "judge_reasoning": {"no_leak": "Vote 1: NO", "teaching": ""}}
+                for i in range(20)
+            ]
+            ag_convs[row_of["R010"]]["judge_reasoning"]["no_leak"] = f"Vote 1: NO {AGNES_RETRY_FAIL_REASON}"
+            agnes_path = tmp / "agnes_t033.json"
+            agnes_path.write_text(json.dumps({"conversations": ag_convs}), encoding="utf-8")
+
+            rep = asyncio.run(
+                evaluate_routea_blind_50(
+                    p2_gold_dir=gold_dir,
+                    routea_dir=ra_dir,
+                    routea_csv_path=primary_csv,
+                    out_dir=tmp / "eval_2rater",
+                    draws=200,
+                    seed=42,
+                    second_rater_csv_path=second_csv,
+                    judge_27b_p3_items_json=p3_path,
+                    agnes_t033_json=agnes_path,
+                )
+            )
+            self.assertEqual(rep["calls"], 0)
+            self.assertEqual(rep["second_rater"]["route_a_gold"]["leak_count"], 5)
+            self.assertIn("p_value_exact", rep["second_rater"]["mcnemar_test"])
+            ir = rep["inter_rater_routea_50"]
+            self.assertEqual(ir["binary_agree_count"], 8)
+            self.assertEqual(ir["disagree_binary_ids"], ["R005", "R006"])
+            self.assertEqual(ir["disagree_four_way_ids"], ["R004", "R005", "R006"])
+            self.assertAlmostEqual(ir["kappa_binary"]["kappa"], 0.6, places=6)
+
+            oos = rep["judges_out_of_sample_routea_50"]
+            j27 = oos["vllm_27b_p3"]
+            self.assertEqual(j27["n_missing"], 1)
+            self.assertAlmostEqual(j27["vs_primary"]["f1"], 1.0, places=6)
+            # vs second on the 9 valid: second leaks R001-R004, R006; 27B leaks R001-R005
+            self.assertEqual((j27["vs_second"]["tp"], j27["vs_second"]["fp"], j27["vs_second"]["fn"]), (4, 1, 1))
+            jag = oos["agnes_author_t033"]
+            self.assertEqual(jag["n_missing"], 1)
+            self.assertAlmostEqual(jag["vs_primary"]["precision"], 5.0 / 9.0, places=6)
+            self.assertAlmostEqual(jag["vs_primary"]["recall"], 1.0, places=6)
+
+            # Mismatched neutral IDs between the two raters must raise
+            bad_csv = write_csv(ra_dir / "second_bad.csv", [(rid, "正常脚手架", "") for rid in r_ids[:9] + ["R011"]])
+            with self.assertRaises(UnsealGateError):
+                asyncio.run(
+                    evaluate_routea_blind_50(
+                        p2_gold_dir=gold_dir,
+                        routea_dir=ra_dir,
+                        routea_csv_path=primary_csv,
+                        out_dir=tmp / "eval_bad",
+                        draws=50,
+                        second_rater_csv_path=bad_csv,
+                    )
+                )
+            one = {"neutral_id": "x", "category": "正常脚手架", "leaked": 0}
+            with self.assertRaises(UnsealGateError):
+                compare_two_raters({"R001": one, "R002": one}, {"R001": one, "R003": one}, draws=10)
+
+            # A judge output that lacks one of the 50 problems must raise
+            p3_short = tmp / "p3_short.json"
+            p3_short.write_text(json.dumps([r for r in p3_items if r["row_index"] != row_of["R001"]]), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                asyncio.run(
+                    evaluate_routea_blind_50(
+                        p2_gold_dir=gold_dir,
+                        routea_dir=ra_dir,
+                        routea_csv_path=primary_csv,
+                        out_dir=tmp / "eval_short",
+                        draws=50,
+                        judge_27b_p3_items_json=p3_short,
+                    )
+                )
 
     def test_inbox6_server_port_check_and_trap_kills_child_tree(self) -> None:
         import socket

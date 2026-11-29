@@ -7,6 +7,8 @@
 #   --step p2_calibrate          (reuses shared 27B [concurrency<=8] or starts TP=2 on 2 idle GPUs)
 #   --step p3                    (reuses shared 27B [concurrency<=8] or starts TP=2 on 2 idle GPUs)
 #   --step p3_routea             (supplement P3 with Route A 494 dialogues once T-033 Stage 2 completes)
+#   --step p2_routea_2rater_oos  (0 GPUs, 0 Agnes: Route A 50 two-rater comparison + out-of-sample check
+#                                 of existing P3 27B / T-033 ① Agnes verdicts; reads existing outputs only)
 #   --step status                (print latest run status & aggregate summary)
 set -euo pipefail
 
@@ -34,6 +36,8 @@ CLAUDE_PASS1_CSV=""
 CLAUDE_PASS2_CSV=""
 ROUTEA_CSV=""
 RUN_AGNES_AUX="0"
+SECOND_RATER_CSV=""
+P3_27B_ITEMS="${P3_27B_ITEMS:-${BASE}/runs/t032_stage2_r2/p3/routea_p3_rejudge_items.json}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -48,6 +52,8 @@ while [ "$#" -gt 0 ]; do
     --claude-pass2-csv) CLAUDE_PASS2_CSV="$2"; shift 2 ;;
     --routea-csv) ROUTEA_CSV="$2"; shift 2 ;;
     --run-agnes-aux) RUN_AGNES_AUX="1"; shift 1 ;;
+    --second-rater-csv) SECOND_RATER_CSV="$2"; shift 2 ;;
+    --p3-27b-items) P3_27B_ITEMS="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -270,6 +276,29 @@ PY
       "${EXTRA_EVAL_ARGS[@]}" \
       --require-math-verify
     ;;
+  p2_routea_2rater_oos)
+    RA_CSV="${ROUTEA_CSV:-${RUN_DIR}/p2_routea_50/annotations_claude_routeA_50.csv}"
+    OOS_OUT="${RUN_DIR}/p2_routea_50_eval_2rater"
+    for f in "${RA_CSV}" "${SECOND_RATER_CSV}" "${P3_27B_ITEMS}" "${ROUTEA_494_JSON}"; do
+      if [ -z "${f}" ] || [ ! -f "${f}" ]; then
+        echo "ERROR: --step p2_routea_2rater_oos missing input '${f}' (need --routea-csv, --second-rater-csv, --p3-27b-items, --routea-494-json)" >&2
+        exit 2
+      fi
+    done
+    if [ -e "${OOS_OUT}/routea_50_paired_report.json" ]; then
+      echo "ERROR: ${OOS_OUT}/routea_50_paired_report.json already exists; refusing to overwrite" >&2
+      exit 2
+    fi
+    # No --vllm-judge-api-base / --run-agnes-aux here: no judge calls, AGNES_API_KEY is unset above.
+    "${PYTHON_BIN}" -B "${HERE}/p2_routea_blind50.py" evaluate \
+      --p2-gold-dir "${RUN_DIR}/p2_gold" \
+      --routea-dir "${RUN_DIR}/p2_routea_50" \
+      --routea-csv "${RA_CSV}" \
+      --second-rater "${SECOND_RATER_CSV}" \
+      --judge-27b-p3-items "${P3_27B_ITEMS}" \
+      --agnes-t033-json "${ROUTEA_494_JSON}" \
+      --out-dir "${OOS_OUT}"
+    ;;
   p3)
     ensure_judge_server
     EXTRA_P3_ARGS=()
@@ -308,7 +337,7 @@ PY
     done
     ;;
   *)
-    echo "Usage: $0 --step {p1|p2_sample|p2_export_claude_pass1|p2_export_claude_pass2|p2_calibrate|p3|p3_routea|status} [options]" >&2
+    echo "Usage: $0 --step {p1|p2_sample|p2_export_claude_pass1|p2_export_claude_pass2|p2_calibrate|p3|p3_routea|p2_routea_2rater_oos|status} [options]" >&2
     exit 2
     ;;
 esac
