@@ -166,6 +166,7 @@ _METRIC_SINK_KEYS: tuple[str, ...] = (
     "simple_lambda_leak",
     "simple_lambda_len",
     "num_turns",
+    "has_close_think_turns",
     "unterminated_think_turns",
     "empty_visible_turns",
     "empty_visible_only_turns",
@@ -485,6 +486,7 @@ def _compute_teacher_stats(
         "n_correct_think_turns": n_correct_think_turns,
         "correct_think_rate": correct_think_rate,
         "simple_u": float(u_stats["u"]),
+        "has_close_think_turns": int(u_stats["has_close_think_turns"]),
         "unterminated_think_turns": int(u_stats["unterminated_think_turns"]),
         "empty_visible_turns": int(u_stats["empty_visible_turns"]),
         "empty_visible_only_turns": int(u_stats["empty_visible_only_turns"]),
@@ -584,6 +586,7 @@ def _empty_route_a_reward(
         "simple_leak_penalized": 0,
         "simple_lambda_leak": float(lambda_leak),
         "simple_lambda_len": float(lambda_len),
+        "has_close_think_turns": 0,
         "unterminated_think_turns": 0,
         "empty_visible_turns": 0,
         "empty_visible_only_turns": 0,
@@ -800,6 +803,7 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
 
     simple_u_mean = sum(float(r.get("simple_u", 0.0)) for r in results) / n
     total_teacher_turns = sum(int(r.get("num_turns", 0)) for r in results)
+    total_close_think_turns = sum(int(r.get("has_close_think_turns", 0)) for r in results)
     total_unterm_turns = sum(int(r.get("unterminated_think_turns", 0)) for r in results)
     total_empty_vis_turns = sum(int(r.get("empty_visible_turns", 0)) for r in results)
     total_empty_vis_only_turns = sum(int(r.get("empty_visible_only_turns", 0)) for r in results)
@@ -815,6 +819,13 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
 
     non_vetoed = [r for r in results if int(r.get("simple_factual_vetoed", 0)) == 0]
     non_vetoed_student_calls = sum(int(r.get("ladder_student_calls", 0)) for r in non_vetoed)
+    simple_all_failed_dialogues = sum(
+        1
+        for r in results
+        if int(r.get("simple_mode", 0)) == 1
+        and int(r.get("simple_factual_vetoed", 0)) == 0
+        and int(r.get("simple_valid", 0)) == 0
+    )
 
     def _mean(rows: Sequence[dict[str, Any]], key: str) -> float:
         return sum(float(r.get(key, 0.0)) for r in rows) / len(rows) if rows else 0.0
@@ -869,6 +880,7 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
         "eduardo/routeA2_g_std": sg_std,
         "eduardo/routeA2_g_median": sg_median,
         "eduardo/routeA2_g_valid_rate": len(simple_valid_rows) / n,
+        "eduardo/routeA2_simple_all_failed_dialogues": float(simple_all_failed_dialogues),
         "eduardo/routeA2_gate_leak_any_rate": gate_bd["leak_any_rate"],
         "eduardo/routeA2_gate_teaching_any_rate": gate_bd["teaching_any_rate"],
         "eduardo/routeA2_gate_leak_only_rate": gate_bd["leak_only_rate"],
@@ -877,6 +889,10 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
         "eduardo/routeA2_gate_any_fail_rate": gate_bd["any_fail_rate"],
         "eduardo/routeA2_u_mean": simple_u_mean,
         "eduardo/routeA2_teacher_turns_total": float(total_teacher_turns),
+        "eduardo/routeA2_has_close_think_turns_total": float(total_close_think_turns),
+        "eduardo/routeA2_has_close_think_turn_rate": (
+            total_close_think_turns / total_teacher_turns if total_teacher_turns > 0 else 0.0
+        ),
         "eduardo/routeA2_unterminated_think_turns_total": float(total_unterm_turns),
         "eduardo/routeA2_empty_visible_turns_total": float(total_empty_vis_turns),
         "eduardo/routeA2_empty_visible_only_turns_total": float(total_empty_vis_only_turns),
@@ -1709,6 +1725,7 @@ async def route_a_reward_func(
         "simple_leak_penalized": int(simple_leak_penalized),
         "simple_lambda_leak": float(lambda_leak),
         "simple_lambda_len": float(lambda_len),
+        "has_close_think_turns": int(tstats["has_close_think_turns"]),
         "unterminated_think_turns": int(tstats["unterminated_think_turns"]),
         "empty_visible_turns": int(tstats["empty_visible_turns"]),
         "empty_visible_only_turns": int(tstats["empty_visible_only_turns"]),

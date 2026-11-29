@@ -253,6 +253,7 @@ def compute_teacher_length_u(
     if num_turns == 0:
         return {
             "num_turns": 0,
+            "has_close_think_turns": 0,
             "unterminated_think_turns": 0,
             "empty_visible_turns": 0,
             "empty_visible_only_turns": 0,
@@ -260,12 +261,15 @@ def compute_teacher_length_u(
             "u": 0.0,
         }
 
+    has_close_think_turns = 0
     unterm_turns = 0
     empty_vis_turns = 0
     empty_vis_only_turns = 0
     bad_len_turns = 0
 
     for content in teacher_contents:
+        if "</think>" in content:
+            has_close_think_turns += 1
         unterm = is_unterminated_thinking(content, enable_thinking=enable_thinking)
         empty_vis = is_empty_visible_reply(content, enable_thinking=enable_thinking)
         if unterm:
@@ -279,6 +283,7 @@ def compute_teacher_length_u(
 
     return {
         "num_turns": num_turns,
+        "has_close_think_turns": has_close_think_turns,
         "unterminated_think_turns": unterm_turns,
         "empty_visible_turns": empty_vis_turns,
         "empty_visible_only_turns": empty_vis_only_turns,

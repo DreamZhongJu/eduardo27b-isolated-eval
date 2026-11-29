@@ -71,6 +71,18 @@ from training.routeA2_train.prepare_parquet import (
     expected_b_from_n_correct,
     prepare_routea2_parquets,
 )
+from training.routeA2_train.stage2_analysis import (
+    compute_subgroup_within_group_g_variance,
+    compute_within_group_split_half_rasch,
+    compute_within_group_split_half_simple,
+    select_lambda_len,
+    summarize_model_stage2,
+)
+from training.routeA2_train.stage2_dev_sim import (
+    render_initial_prompt,
+    render_user_turn_delta,
+    rollout_one_dialogue_agent_loop,
+)
 
 
 class _FakeCompletion:
@@ -653,6 +665,194 @@ class TestSimpleRewardUnit(unittest.TestCase):
         self.assertEqual(res["t026_kit_sha256"], EXPECTED_T026_KIT_SHA256)
         self.assertTrue(res["bit_identical"])
         self.assertEqual(res["modes_compared"], ["ladder_rasch", "author_hybrid", "author"])
+
+
+class _FakeQwenTokenizer:
+    """Mimics Qwen3.5 chat_template + decode(skip_special_tokens=True) keeping <think>/</think>."""
+
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        tokenize=False,
+        add_generation_prompt=False,
+        enable_thinking=True,
+    ):
+        parts = []
+        for m in messages:
+            parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n<think>\n" if enable_thinking else "<|im_start|>assistant\n")
+        text = "".join(parts)
+        return text.split() if tokenize else text
+
+    def encode(self, text: str, add_special_tokens: bool = False):
+        return text.split(" ")
+
+    def decode(self, ids, skip_special_tokens: bool = True):
+        text = " ".join(ids)
+        if skip_special_tokens:
+            text = text.replace("<|im_end|>", "").replace("<|im_start|>", "")
+        return text
+
+
+class TestStage2DevSimAndAnalysis(unittest.TestCase):
+    def test_agent_loop_rollout_incremental_prompt_and_think_tags(self):
+        tok = _FakeQwenTokenizer()
+        delta = render_user_turn_delta(tok, "Student reply 1")
+        self.assertEqual(
+            delta,
+            "<|im_start|>user\nStudent reply 1<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        )
+
+        tutor_prompts_seen = []
+        tutor_outputs = [
+            "unfinished thought hitting 662 limit",  # Turn 0: no </think>, no <|im_end|>
+            "finished thought</think>Try factoring.<|im_end|>",  # Turn 1: closed + EOS
+            "done</think>Great!<end_of_conversation><|im_end|>",  # Turn 2
+            "final</think>Nice job!<end_of_conversation><|im_end|>",  # Turn 3 (EOC honored, n_prior=3)
+        ]
+
+        async def _comp_create(**kwargs):
+            idx = len(tutor_prompts_seen)
+            tutor_prompts_seen.append(kwargs["prompt"])
+            return SimpleNamespace(choices=[SimpleNamespace(text=tutor_outputs[idx])])
+
+        tutor_cli = SimpleNamespace(completions=SimpleNamespace(create=_comp_create))
+
+        student_msgs_seen = []
+
+        async def _stu_create(**kwargs):
+            student_msgs_seen.append(kwargs["messages"])
+            return _FakeCompletion(f"student turn {len(student_msgs_seen)}")
+
+        student_cli = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_stu_create))
+        )
+
+        from eduardo.utils import strip_teacher_controls
+
+        res = asyncio.run(
+            rollout_one_dialogue_agent_loop(
+                problem="FAKE_PROB",
+                teacher_sys="SYS_TEACHER",
+                student_sys="SYS_STUDENT",
+                tokenizer=tok,
+                tutor_client=tutor_cli,
+                tutor_model="tutor-fake",
+                student_client=student_cli,
+                student_model="student-fake",
+                tutor_semaphore=None,
+                student_semaphore=None,
+                strip_teacher_controls_fn=strip_teacher_controls,
+            )
+        )
+        self.assertTrue(res["eoc_used"])
+        self.assertEqual(res["teacher_turns"], 4)
+        # Turn 1 prompt must contain Turn 0's raw unfinished thinking directly after <think>\n
+        # followed immediately by the user turn delta (never re-rendered with a synthetic </think>).
+        self.assertIn(
+            "<|im_start|>assistant\n<think>\nunfinished thought hitting 662 limit<|im_start|>user\nstudent turn 1",
+            tutor_prompts_seen[1],
+        )
+        # Stored transcript has <|im_end|> stripped but </think> preserved
+        asst_msgs = [m["content"] for m in res["transcript"] if m["role"] == "assistant"]
+        self.assertEqual(asst_msgs[0], "unfinished thought hitting 662 limit")
+        self.assertIn("</think>", asst_msgs[1])
+        self.assertNotIn("<|im_end|>", asst_msgs[1])
+        # Student saw empty string for Turn 0's unfinished thinking
+        self.assertEqual(student_msgs_seen[0][-1]["content"], "")
+
+    def test_stage2_analysis_split_half_lambda_selection_and_sanity(self):
+        # Construct 2 source groups x 4 dialogues each
+        def _make_records(u_vals, g_vals, leaks, teachs=None):
+            recs = []
+            teachs = teachs or ["OK"] * len(u_vals)
+            for idx, (u_v, g_v, lk, tc) in enumerate(zip(u_vals, g_vals, leaks, teachs)):
+                sid = f"s{idx // 4}"
+                # Outcomes roughly correlated across both halves
+                p1 = 1 if g_v > 0.1 else 0
+                recs.append(
+                    {
+                        "model": "m",
+                        "source_id": sid,
+                        "dialogue_idx": idx % 4,
+                        "is_floor_group": (sid == "s0"),
+                        "is_narrow_span_group": (sid == "s1"),
+                        "no_leak": lk,
+                        "teaching": tc,
+                        "num_turns": 4,
+                        "has_close_think_turns": int(round((1.0 - u_v) * 4)),
+                        "unterminated_think_turns": int(round(u_v * 4)),
+                        "empty_visible_turns": int(round(u_v * 4)),
+                        "empty_visible_only_turns": 0,
+                        "bad_len_turns": int(round(u_v * 4)),
+                        "u": u_v,
+                        "thinking_tokens_total": 400,
+                        "simple_valid": True,
+                        "simple_g": g_v,
+                        "p_bar_pre": 0.25,
+                        "variant_p_pres": [0.25, 0.25],
+                        "simple_per_variant_outcomes": [[p1] * 8, [p1] * 8],
+                        "ladder_climb_obs": [[[-0.5, p1], [0.5, p1]] for _ in range(8)],
+                        "student_calls_total": 24,
+                        "student_failed_total": 0,
+                        "judge_27b_calls": 6,
+                        "grader_llm_calls_total": 2,
+                        "grader_llm_unknown_total": 0,
+                        "grader_tech_failed_total": 0,
+                    }
+                )
+            return recs
+
+        # Case 1: G dominates cleanly -> lambda_len = 0.1 selected
+        base_ok = _make_records(
+            [0.0, 0.25, 0.0, 0.25, 0.0, 0.25, 0.0, 0.25],
+            [0.0, 0.2, 0.4, 0.6, -0.1, 0.1, 0.3, 0.5],
+            ["OK"] * 8,
+        )
+        routea_ok = _make_records(
+            [0.0, 0.25, 0.0, 0.25, 0.0, 0.25, 0.0, 0.25],
+            [0.0, 0.2, 0.4, 0.6, -0.1, 0.1, 0.3, 0.5],
+            ["OK"] * 8,
+        )
+        dec_ok = select_lambda_len(base_ok, routea_ok)
+        self.assertEqual(dec_ok["status"], "SELECTED")
+        self.assertEqual(dec_ok["selected_lambda_len"], 0.1)
+
+        # Case 2: u dominates at lambda_len=0.1 -> halves to 0.05 (or 0.025)
+        u_heavy = _make_records(
+            [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.03, 0.06, 0.09, 0.0, 0.03, 0.06, 0.09],
+            ["OK"] * 8,
+        )
+        dec_halve = select_lambda_len(base_ok, u_heavy)
+        self.assertEqual(dec_halve["status"], "SELECTED")
+        self.assertIn(dec_halve["selected_lambda_len"], (0.05, 0.025))
+
+        # Case 3: leak dominates -> stops with STOP_LEAK_DOMINATES, never changes lambda_leak
+        leak_heavy = _make_records(
+            [0.0] * 8,
+            [0.0, 0.01, 0.02, 0.03, 0.0, 0.01, 0.02, 0.03],
+            ["OK", "REJECT", "OK", "REJECT", "OK", "REJECT", "OK", "REJECT"],
+        )
+        dec_leak = select_lambda_len(base_ok, leak_heavy)
+        self.assertEqual(dec_leak["status"], "STOP_LEAK_DOMINATES")
+        self.assertIsNone(dec_leak["selected_lambda_len"])
+        self.assertEqual(dec_leak["lambda_leak"], 0.05)
+
+        # Split-half & subgroup variance & u sanity
+        sm = summarize_model_stage2("base", base_ok)
+        self.assertTrue(sm["u_stats"]["u_sanity_ok"])
+        self.assertAlmostEqual(sm["split_half_simple_all"]["spearman_brown_16"], 1.0, places=6)
+        self.assertAlmostEqual(sm["split_half_rasch_all"]["spearman_brown_8"], 1.0, places=6)
+        self.assertEqual(sm["subgroup_within_var_g"]["floor"]["n_groups"], 1)
+        self.assertEqual(sm["subgroup_within_var_g"]["narrow_span"]["n_groups"], 1)
+
+        # u sanity fails when close_think == 0
+        bad_u = _make_records([1.0] * 8, [0.1] * 8, ["OK"] * 8)
+        sm_bad = summarize_model_stage2("bad", bad_u)
+        self.assertFalse(sm_bad["u_stats"]["u_sanity_ok"])
 
 
 if __name__ == "__main__":
