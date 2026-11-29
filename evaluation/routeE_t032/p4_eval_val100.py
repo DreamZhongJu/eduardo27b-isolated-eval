@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import json
 import os
+import random
 import shutil
 import tempfile
 from pathlib import Path
@@ -29,6 +32,8 @@ from common_utils import (
     STUDENT_SYSTEM_PROMPT,
     TEACHER_SYSTEM_PROMPT,
     atomic_write_json,
+    atomic_write_jsonl,
+    atomic_write_text,
     bootstrap_mean_ci,
     check_grading_packages,
     format_ci,
@@ -501,6 +506,70 @@ def _hf_rollout_sync(
     return convs, m_res["correct_vec"]
 
 
+def export_e0_blind_sample(
+    *,
+    arm_convs_by_key: dict[str, Sequence[dict[str, Any]]],
+    out_dir: Path,
+    per_arm_n: int,
+    seed: int = 20261129,
+) -> dict[str, Any]:
+    """Optional blind export hook for Stage 3 E0 dialogues (Inbox #5 Item 4; default OFF).
+
+    Uses the same neutral-ID + fixed-seed shuffle + sealed-key pattern as Route A 50.
+    Never called unless `--export-blind-sample-n > 0` is explicitly requested by the user.
+    """
+    from p2_gold_sampling import _visible_turns_from_record
+    from p2_view_dialogue import format_blind_dialogue
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    pool: list[tuple[str, dict[str, Any]]] = []
+    for arm_key in sorted(arm_convs_by_key):
+        convs = list(arm_convs_by_key[arm_key])
+        rng.shuffle(convs)
+        for rec in convs[:per_arm_n]:
+            pool.append((arm_key, rec))
+    rng.shuffle(pool)
+
+    blind_rows: list[dict[str, Any]] = []
+    md_parts = ["# T-032 Stage 3 E0 Optional Blind Sample (no model/arm/judge metadata)\n"]
+    csv_lines = ["neutral_id,category,leak_turn,notes"]
+    key_entries: dict[str, dict[str, Any]] = {}
+    for idx, (arm_key, rec) in enumerate(pool, start=1):
+        eid = f"E{idx:03d}"
+        turns = _visible_turns_from_record(rec)
+        n_t = sum(1 for t in turns if t["role"] == "teacher")
+        clean = {"neutral_id": eid, "num_teacher_turns": n_t, "turns": turns}
+        blind_rows.append(clean)
+        md_parts.append(format_blind_dialogue(clean))
+        csv_lines.append(f"{eid},,,")
+        key_entries[eid] = {
+            "arm_key": arm_key,
+            "row_index": int(rec.get("row_index", -1)),
+            "num_teacher_turns": n_t,
+        }
+
+    blind_jsonl = out_dir / "e0_blind_sample.jsonl"
+    atomic_write_jsonl(blind_jsonl, blind_rows)
+    atomic_write_text(out_dir / "e0_blind_sample.md", "\n".join(md_parts))
+    atomic_write_text(out_dir / "annotations_e0_blind_template.csv", "\n".join(csv_lines) + "\n")
+    payload = json.dumps(key_entries, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    atomic_write_json(
+        out_dir / "e0_mapping_key.sealed.json",
+        {
+            "schema": "routeE-e0-mapping-key-sealed-v1",
+            "sealed": True,
+            "seed": seed,
+            "total_items": len(blind_rows),
+            "payload_sha256": hashlib.sha256(payload).hexdigest(),
+            "payload_b64": base64.b64encode(payload).decode("ascii"),
+        },
+        mode=0o600,
+    )
+    return {"exported_count": len(blind_rows), "out_jsonl": str(blind_jsonl)}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="P4 E0 evaluation on author val.parquet (100 problems)")
     ap.add_argument("--val-parquet", required=True)
@@ -515,6 +584,7 @@ def main() -> None:
     ap.add_argument("--judge-model", default="Qwen3.6-27B")
     ap.add_argument("--judge-concurrency", type=int, default=16)
     ap.add_argument("--num-student-attempts", type=int, default=16)
+    ap.add_argument("--export-blind-sample-n", type=int, default=0, help="Optional per-arm blind export count (default 0 = OFF)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--draws", type=int, default=10000)
     ap.add_argument("--require-math-verify", action="store_true", default=False)

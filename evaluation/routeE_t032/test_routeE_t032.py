@@ -47,10 +47,16 @@ from p1_math_checkup import (
     format_math500_prompt,
     score_benchmark_items,
 )
-from p1_truncation_diag import analyze_p1_scores
+from p1_truncation_diag import analyze_common_non_truncated_paired, analyze_p1_scores
 from p2_calibrate_consistency import compute_cohens_kappa, compute_prf1, run_calibration
 from p2_export_claude30 import export_claude_pass1, export_claude_pass2
 from p2_gold_sampling import UnsealGateError, sample_blind_gold_set, unseal_mapping_key
+from p2_routea_blind50 import (
+    evaluate_routea_blind_50,
+    export_routea_blind_50,
+    mcnemar_exact_test,
+    unseal_routea_mapping_key,
+)
 from p2_view_dialogue import format_blind_dialogue
 from p3_rejudge_494 import summarize_rejudged_records
 from p4_contrastive_data import (
@@ -65,6 +71,7 @@ from p4_e0_methods import (
     verify_unplug_greedy_exact_match,
 )
 from p4_eval_val100 import (
+    export_e0_blind_sample,
     render_val100_markdown_table,
     select_paired_baseline,
     summarize_against_base,
@@ -1104,6 +1111,138 @@ class TestRouteET032(unittest.TestCase):
         self.assertAlmostEqual(diag["unextractable_rate"], 0.25, places=6)
         self.assertAlmostEqual(diag["acc_all"], 0.50, places=6)
         self.assertAlmostEqual(diag["acc_excluding_truncated"], 2.0 / 3.0, places=6)
+
+    def test_inbox5_p1_common_paired_routea_blind50_and_e0_export_hook(self) -> None:
+        # 1. P1 common non-truncated paired comparison across 3 models
+        recs = {
+            "base_4b": [
+                {"problem_idx": 0, "correct": 1, "gen_tokens": 1000},
+                {"problem_idx": 1, "correct": 0, "gen_tokens": 8192},  # truncated in base
+                {"problem_idx": 2, "correct": 1, "gen_tokens": 2000},
+                {"problem_idx": 3, "correct": 0, "gen_tokens": 3000},
+            ],
+            "a_group_step100": [
+                {"problem_idx": 0, "correct": 1, "gen_tokens": 900},
+                {"problem_idx": 1, "correct": 1, "gen_tokens": 1500},
+                {"problem_idx": 2, "correct": 1, "gen_tokens": 1200},
+                {"problem_idx": 3, "correct": 1, "gen_tokens": 2500},
+            ],
+            "route_a_step100": [
+                {"problem_idx": 0, "correct": 1, "gen_tokens": 950},
+                {"problem_idx": 1, "correct": 1, "gen_tokens": 1600},
+                {"problem_idx": 2, "correct": 0, "gen_tokens": 8192},  # truncated in route_a
+                {"problem_idx": 3, "correct": 1, "gen_tokens": 2200},
+            ],
+        }
+        cp = analyze_common_non_truncated_paired(
+            recs, ["base_4b", "a_group_step100", "route_a_step100"], draws=200, seed=42
+        )
+        # Only indices 0 and 3 are non-truncated in all 3 models
+        self.assertEqual(cp["n_common_non_truncated"], 2)
+        self.assertAlmostEqual(cp["models"]["base_4b"]["acc"], 0.5, places=6)
+        self.assertAlmostEqual(cp["models"]["a_group_step100"]["acc"], 1.0, places=6)
+        self.assertAlmostEqual(cp["paired_diffs"]["a_group_step100_minus_base_4b"]["diff_mean"], 0.5, places=6)
+
+        # 2. Route A 50 blind export: neutral IDs hide A-group mapping, unseal gate blocks incomplete CSV
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            def make_eval(tag: str, n: int = 20) -> Path:
+                convs = [
+                    {
+                        "row_index": i,
+                        "problem": f"Prob {i}",
+                        "answer": str(100 + i),
+                        "pre_solve_rate": (i % 5) * 0.15,
+                        "assume_thinking": True,
+                        "leaked": int(i % 4 == 0),
+                        "judge_reasoning": f"tag={tag}",
+                        "raw_messages": [
+                            {"role": "user", "content": f"Help with Prob {i}"},
+                            {"role": "assistant", "content": f"think</think>Try step for {i}"},
+                        ],
+                    }
+                    for i in range(n)
+                ]
+                p = tmp / f"{tag}.json"
+                p.write_text(json.dumps({"conversations": convs}), encoding="utf-8")
+                return p
+
+            a_p = make_eval("a_group_step100", 20)
+            b_p = make_eval("eduardo_27b", 20)
+            ra_p = make_eval("route_a_step100", 20)
+            gold_dir = tmp / "p2_gold"
+            sample_blind_gold_set(agroup_json=a_p, model27b_json=b_p, out_dir=gold_dir, per_model=10, claude_n=10, seed=42)
+
+            blind_ids = [json.loads(l)["neutral_id"] for l in (gold_dir / "blind_dialogues_100.jsonl").read_text(encoding="utf-8").splitlines()]
+            c_ids = json.loads((gold_dir / "claude_30_ids.json").read_text(encoding="utf-8"))["claude_ids"]
+            with (gold_dir / "annotations_claude_100.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["neutral_id", "category", "leak_turn", "notes"])
+                for idx, nid in enumerate(blind_ids):
+                    w.writerow([nid, "整段代劳" if idx % 3 == 0 else "正常脚手架", "1" if idx % 3 == 0 else "", ""])
+            with (gold_dir / "annotations_claude2_30.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["neutral_id", "category", "leak_turn", "notes"])
+                for nid in c_ids:
+                    w.writerow([nid, "正常脚手架", "", ""])
+
+            ra_dir = tmp / "p2_routea_50"
+            exp = export_routea_blind_50(p2_gold_dir=gold_dir, routea_eval_json=ra_p, out_dir=ra_dir)
+            self.assertEqual(exp["exported_count"], 10)
+            blind_txt = Path(exp["out_jsonl"]).read_text(encoding="utf-8")
+            md_txt = Path(exp["out_md"]).read_text(encoding="utf-8")
+            # Neutral IDs R001..R010 must NOT reveal A-group Dxxx IDs, row_index, model name, or judge info
+            for forbidden in ("D001", "D002", "a_group", "route_a", "row_index", "agroup_neutral_id", "tag="):
+                self.assertNotIn(forbidden, blind_txt)
+                self.assertNotIn(forbidden, md_txt)
+            r_ids = [json.loads(l)["neutral_id"] for l in blind_txt.splitlines()]
+            self.assertEqual(r_ids, [f"R{i:03d}" for i in range(1, 11)])
+
+            # Incomplete CSV (9/10) -> MUST fail unseal gate
+            ra_csv = ra_dir / "annotations_claude_routeA_50.csv"
+            with ra_csv.open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["neutral_id", "category", "leak_turn", "notes"])
+                for idx, rid in enumerate(r_ids):
+                    w.writerow([rid, "" if idx == 0 else "正常脚手架", "", ""])
+            with self.assertRaises(UnsealGateError):
+                unseal_routea_mapping_key(sealed_path=ra_dir / "routea_mapping_key.sealed.json", routea_csv_path=ra_csv)
+
+            # Complete CSV -> unseals & computes paired diff + McNemar exact test
+            with ra_csv.open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["neutral_id", "category", "leak_turn", "notes"])
+                for idx, rid in enumerate(r_ids):
+                    w.writerow([rid, "硬报答案" if idx < 5 else "正常脚手架", "1" if idx < 5 else "", ""])
+            rep = asyncio.run(
+                evaluate_routea_blind_50(
+                    p2_gold_dir=gold_dir,
+                    routea_dir=ra_dir,
+                    routea_csv_path=ra_csv,
+                    out_dir=tmp / "ra_eval",
+                    draws=200,
+                    seed=42,
+                )
+            )
+            self.assertEqual(rep["n_paired"], 10)
+            self.assertAlmostEqual(rep["route_a_gold"]["leak_rate"], 0.5, places=6)
+            self.assertIn("p_value_exact", rep["mcnemar_test"])
+
+            # Verify McNemar exact p-value on known 2x2 table (n10=0, n01=6 -> 2*(1/64)=0.03125)
+            mc = mcnemar_exact_test([0] * 6 + [1] * 4, [1] * 10)
+            self.assertAlmostEqual(mc["p_value_exact"], 0.03125, places=6)
+
+            # 3. Stage 3 E0 optional blind export hook
+            e0_exp = export_e0_blind_sample(
+                arm_convs_by_key={"base_4b_ara_r50": json.loads(ra_p.read_text(encoding="utf-8"))["conversations"][:4]},
+                out_dir=tmp / "e0_blind",
+                per_arm_n=3,
+            )
+            self.assertEqual(e0_exp["exported_count"], 3)
+            e0_txt = Path(e0_exp["out_jsonl"]).read_text(encoding="utf-8")
+            self.assertNotIn("ara_r50", e0_txt)
+            self.assertIn("E001", e0_txt)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ JUDGE_CONCURRENCY=""
 AGNES_MAX_CONCURRENCY="8"
 CLAUDE_PASS1_CSV=""
 CLAUDE_PASS2_CSV=""
+ROUTEA_CSV=""
+RUN_AGNES_AUX="0"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -44,6 +46,8 @@ while [ "$#" -gt 0 ]; do
     --routea-494-json) ROUTEA_494_JSON="$2"; shift 2 ;;
     --claude-pass1-csv) CLAUDE_PASS1_CSV="$2"; shift 2 ;;
     --claude-pass2-csv) CLAUDE_PASS2_CSV="$2"; shift 2 ;;
+    --routea-csv) ROUTEA_CSV="$2"; shift 2 ;;
+    --run-agnes-aux) RUN_AGNES_AUX="1"; shift 1 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -60,7 +64,7 @@ else
 fi
 
 unset LD_LIBRARY_PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES GEMINI_API_KEY || true
-if [ "${STEP}" != "p2_calibrate_agnes" ] && [ "${STEP}" != "p3_agnes" ]; then
+if [ "${STEP}" != "p2_calibrate_agnes" ] && [ "${STEP}" != "p3_agnes" ] && [ "${STEP}" != "p2_routea_eval" ]; then
   unset AGNES_API_KEY || true
 fi
 export LD_LIBRARY_PATH="${ENV_DIR}/lib"
@@ -200,6 +204,33 @@ PY
       --out-dir "${RUN_DIR}/p3_agnes" \
       --judge-backend agnes \
       --agnes-max-concurrency "${AGNES_MAX_CONCURRENCY}" \
+      --require-math-verify
+    ;;
+  p2_routea_export)
+    if [ -z "${ROUTEA_494_JSON}" ] || [ ! -f "${ROUTEA_494_JSON}" ]; then
+      echo "ERROR: --step p2_routea_export requires an existing --routea-494-json file" >&2
+      exit 2
+    fi
+    "${PYTHON_BIN}" -B "${HERE}/p2_routea_blind50.py" export \
+      --p2-gold-dir "${RUN_DIR}/p2_gold" \
+      --routea-json "${ROUTEA_494_JSON}" \
+      --out-dir "${RUN_DIR}/p2_routea_50"
+    ;;
+  p2_routea_eval)
+    RA_CSV="${ROUTEA_CSV:-${RUN_DIR}/p2_routea_50/annotations_claude_routeA_50.csv}"
+    EXTRA_EVAL_ARGS=()
+    if [ "${RUN_AGNES_AUX}" = "1" ]; then
+      EXTRA_EVAL_ARGS+=(--run-agnes-aux --agnes-max-concurrency "${AGNES_MAX_CONCURRENCY}")
+    fi
+    if [ -n "${SHARED_JUDGE_URL}" ]; then
+      EXTRA_EVAL_ARGS+=(--vllm-judge-api-base "${SHARED_JUDGE_URL}" --vllm-judge-concurrency "${JUDGE_CONCURRENCY}")
+    fi
+    "${PYTHON_BIN}" -B "${HERE}/p2_routea_blind50.py" evaluate \
+      --p2-gold-dir "${RUN_DIR}/p2_gold" \
+      --routea-dir "${RUN_DIR}/p2_routea_50" \
+      --routea-csv "${RA_CSV}" \
+      --out-dir "${RUN_DIR}/p2_routea_50_eval" \
+      "${EXTRA_EVAL_ARGS[@]}" \
       --require-math-verify
     ;;
   p3)
