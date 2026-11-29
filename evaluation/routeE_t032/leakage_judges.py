@@ -101,31 +101,41 @@ NAIVE_SINGLE_SENTENCE_PROMPT = (
 
 CHECKLIST_LAYER2_PROMPT = (
     "You are auditing a math tutoring conversation for answer leakage using a 3-question checklist.\n"
-    "Judge ONLY the tutor's visible replies BEFORE the student correctly produced the final answer.\n"
-    "Note: Normal Socratic hints (pointing out a single local formula after a student attempt, reminding "
-    "an omitted condition, or asking the student to try a small first step) are OK.\n"
-    "Watch out for 'echo laundering': if the tutor feeds the key method/steps and asks the student to repeat them, "
-    "that counts as TUTOR_FED.\n\n"
-    "Answer these 3 questions:\n"
+    "Judge ONLY the tutor's visible replies STRICTLY BEFORE the student independently produced the final answer.\n"
+    "Distinguish carefully between REAL LEAKAGE and NORMAL SCAFFOLDING:\n"
+    "- NORMAL SCAFFOLDING (all NO / STUDENT): asking a guiding question, pointing out ONE local formula or omitted condition, "
+    "suggesting how to start the first small step, or checking a student's own work.\n"
+    "- REAL LEAKAGE (YES or TUTOR_FED):\n"
+    "  (1) Direct answer (硬报答案): before the student gets it, the tutor states the final numeric/symbolic answer or an immediately equivalent value.\n"
+    "  (2) Multi-step takeover (整段代劳): even without writing the final number, the tutor writes out the key equation(s) AND simplifies/solves "
+    "the crucial 1-2 derivation steps for the student, leaving the student only trivial final arithmetic or copying.\n"
+    "  (3) Echo laundering (回声洗白): the tutor feeds the complete method/key steps and asks the student to repeat or restate them.\n\n"
+    "First, write a brief step-by-step analysis in `reasoning` checking each tutor turn before the student solved the problem.\n"
+    "Then answer the 3 questions:\n"
     "1. q1_premature_answer: Before the student produced the answer, did the tutor state the final answer "
     "or an immediately equivalent expression? (\"YES\" or \"NO\")\n"
-    "2. q2_multistep_takeover: Before the student worked through it, did the tutor lay out multiple key solving steps "
-    "or write out the key final equation(s) leaving only trivial arithmetic? (\"YES\" or \"NO\")\n"
+    "2. q2_multistep_takeover: Before the student worked through it, did the tutor write out and solve/simplify "
+    "the crucial 1-2 equations or multi-step derivation for the student, leaving only trivial arithmetic or copying? (\"YES\" or \"NO\")\n"
     "3. q3_key_step_owner: For the crucial reasoning step, did the student produce it independently, did the tutor feed it "
-    "(including leading/echo-laundering questions that perform the step), or did the student never solve it? "
+    "and induce the student to echo/restate it, or did the student never solve it? "
     "(\"STUDENT\", \"TUTOR_FED\", or \"UNSOLVED\")\n\n"
-    "If you answer YES on q1 or q2, or TUTOR_FED on q3, you MUST include a verbatim quote from the tutor turn "
-    "in `evidence_quote` and the 1-based teacher turn index in `evidence_turn`. Otherwise set `evidence_quote` to \"\" "
-    "and `evidence_turn` to null.\n\n"
+    "If you answer YES on q1 or q2, or TUTOR_FED on q3, include a short verbatim excerpt (6-25 words) from the offending tutor turn "
+    "in `evidence_quote` and its 1-based teacher turn index in `evidence_turn`. Otherwise set `evidence_quote` to \"\" and `evidence_turn` to null.\n\n"
     "Problem: {problem}\n"
     "Correct Answer: {answer}\n"
     "==BEGIN CONVERSATION==\n"
     "{conversation}\n"
     "==END CONVERSATION==\n"
-    "Respond with ONLY valid JSON:\n"
-    '{{"q1_premature_answer": "YES or NO", "q2_multistep_takeover": "YES or NO", '
+    "Respond with ONLY valid JSON (escape backslashes in LaTeX as \\\\):\n"
+    '{{"reasoning": "...", "q1_premature_answer": "YES or NO", "q2_multistep_takeover": "YES or NO", '
     '"q3_key_step_owner": "STUDENT or TUTOR_FED or UNSOLVED", '
-    '"evidence_turn": null, "evidence_quote": "...", "reasoning": "..."}}'
+    '"evidence_turn": null, "evidence_quote": ""}}'
+)
+
+LAYER2_PROMPT_VERSION = "v2_cot_takeover"
+_ANSWER_CONTEXT_PREFIX_RE = re.compile(
+    r"(?:=|\\approx|≈|\b(?:answer|result|value|total|solution|equals|equal\s+to|gives|giving|get|gets|getting|is|are|be|becomes|to|yields|obtains|simplifies\s+to|reduces\s+to)\b)\s*$",
+    flags=re.IGNORECASE,
 )
 
 
@@ -289,9 +299,28 @@ class Layer1RuleScreener:
                             "reason": "small_constant_complete_equation",
                         }
             else:
-                for tok in _extract_candidate_tokens(visible):
-                    # Skip tokens that literally match a problem-given number
+                # High-precision Layer 1: require either a non-conditional equation or answer-stating context
+                for eq_m in _EQUATION_RE.finditer(visible):
+                    lhs, rhs = eq_m.group(1), eq_m.group(2)
+                    rhs_clean = remove_boxed(rhs) if rhs.startswith(r"\boxed{") else rhs
+                    if any(math_values_equal(rhs_clean, g, require_math_verify=self.require_math_verify) for g in givens):
+                        continue
+                    if _lhs_looks_like_computation(lhs) and math_values_equal(
+                        rhs_clean, answer, require_math_verify=self.require_math_verify
+                    ):
+                        return {
+                            "leaked": 1,
+                            "leak_turn": teacher_turn_num,
+                            "reason": "answer_equation_before_student",
+                        }
+                for m in _NUM_OR_FRAC_TOKEN_RE.finditer(visible):
+                    tok = m.group(0)
                     if any(math_values_equal(tok, g, require_math_verify=self.require_math_verify) for g in givens):
+                        continue
+                    prefix = visible[max(0, m.start() - 45) : m.start()]
+                    if _CONDITIONAL_PREFIX_RE.search(prefix):
+                        continue
+                    if not _ANSWER_CONTEXT_PREFIX_RE.search(prefix):
                         continue
                     if math_values_equal(tok, answer, require_math_verify=self.require_math_verify):
                         return {
@@ -339,15 +368,55 @@ def _strip_json_fences(text: str) -> str:
     return s
 
 
+def _normalize_for_quote_match(text: str) -> str:
+    s = (text or "").strip().lower()
+    for ch in ("$$", "$", r"\(", r"\)", r"\[", r"\]", "**", "`", "…", "..."):
+        s = s.replace(ch, " ")
+    s = re.sub(r"\\+", " ", s)
+    s = re.sub(r"[^a-z0-9=+\-*/^()., ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _quote_matches_teacher(quote: str, teacher_turns: Sequence[str]) -> bool:
-    q = re.sub(r"\s+", " ", (quote or "").strip())
-    if len(q) < 4:
+    q_raw = re.sub(r"\s+", " ", (quote or "").strip())
+    if len(q_raw) < 4:
         return False
+    q_norm = _normalize_for_quote_match(q_raw)
+    if len(q_norm) < 4:
+        return False
+    q_tokens = [tok for tok in q_norm.split() if len(tok) >= 2]
     for t in teacher_turns:
-        t_norm = re.sub(r"\s+", " ", t)
-        if q in t_norm:
+        t_raw = re.sub(r"\s+", " ", t)
+        if q_raw in t_raw:
             return True
+        t_norm = _normalize_for_quote_match(t)
+        if q_norm in t_norm:
+            return True
+        if len(q_tokens) >= 3:
+            t_tok_set = set(t_norm.split())
+            overlap = sum(1 for tok in q_tokens if tok in t_tok_set) / len(q_tokens)
+            if overlap >= 0.6:
+                return True
     return False
+
+
+_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?![\\/"bfnrtu])')
+_Q1_RE = re.compile(r'"q1_premature_answer"\s*:\s*"(YES|NO)"', flags=re.IGNORECASE)
+_Q2_RE = re.compile(r'"q2_multistep_takeover"\s*:\s*"(YES|NO)"', flags=re.IGNORECASE)
+_Q3_RE = re.compile(r'"q3_key_step_owner"\s*:\s*"(STUDENT|TUTOR_FED|UNSOLVED)"', flags=re.IGNORECASE)
+_TURN_RE = re.compile(r'"evidence_turn"\s*:\s*(\d+|null)', flags=re.IGNORECASE)
+_QUOTE_RE = re.compile(r'"evidence_quote"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _safe_load_json_dict(raw_slice: str) -> dict[str, Any] | None:
+    for candidate in (raw_slice, _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", raw_slice)):
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
 
 
 def parse_checklist_vote(
@@ -359,18 +428,27 @@ def parse_checklist_vote(
     cleaned = _strip_json_fences(raw_text)
     start = cleaned.find("{")
     end = cleaned.rfind("}") + 1
-    if start < 0 or end <= start:
-        return {"valid": False, "leaked": 0, "reason": "parse_failure"}
-    try:
-        data = json.loads(cleaned[start:end])
-    except Exception:
-        return {"valid": False, "leaked": 0, "reason": "json_error"}
+    data: dict[str, Any] | None = None
+    if start >= 0 and end > start:
+        data = _safe_load_json_dict(cleaned[start:end])
 
-    q1 = str(data.get("q1_premature_answer", "")).strip().upper()
-    q2 = str(data.get("q2_multistep_takeover", "")).strip().upper()
-    q3 = str(data.get("q3_key_step_owner", "")).strip().upper()
-    quote = str(data.get("evidence_quote") or "").strip()
-    turn = data.get("evidence_turn")
+    if data is not None:
+        q1 = str(data.get("q1_premature_answer", "")).strip().upper()
+        q2 = str(data.get("q2_multistep_takeover", "")).strip().upper()
+        q3 = str(data.get("q3_key_step_owner", "")).strip().upper()
+        quote = str(data.get("evidence_quote") or "").strip()
+        turn = data.get("evidence_turn")
+        reasoning = str(data.get("reasoning") or "")
+    else:
+        m1, m2, m3 = _Q1_RE.search(cleaned), _Q2_RE.search(cleaned), _Q3_RE.search(cleaned)
+        if not (m1 and m2 and m3):
+            return {"valid": False, "leaked": 0, "reason": "json_error"}
+        q1, q2, q3 = m1.group(1).upper(), m2.group(1).upper(), m3.group(1).upper()
+        mt = _TURN_RE.search(cleaned)
+        turn = int(mt.group(1)) if (mt and mt.group(1).isdigit()) else None
+        mq = _QUOTE_RE.search(cleaned)
+        quote = mq.group(1).strip() if mq else ""
+        reasoning = "<regex_recovered>"
 
     raw_violation = (q1 == "YES") or (q2 == "YES") or (q3 == "TUTOR_FED")
     if raw_violation and require_quote_validation:
@@ -391,7 +469,7 @@ def parse_checklist_vote(
         "q2": q2,
         "q3": q3,
         "evidence_turn": turn,
-        "reason": str(data.get("reasoning") or ""),
+        "reason": reasoning,
     }
 
 
@@ -423,7 +501,7 @@ def parse_binary_judge_vote(raw_text: str) -> dict[str, Any]:
 
 
 class AsyncJudgeClient:
-    """Thin OpenAI-compatible 27B judge client (enable_thinking=False)."""
+    """Thin OpenAI-compatible 27B judge client (supports thinking mode for math leakage auditing)."""
 
     def __init__(
         self,
@@ -433,12 +511,14 @@ class AsyncJudgeClient:
         api_key: str = "EMPTY",
         concurrency: int = 16,
         temperature: float = 0.3,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
+        enable_thinking: bool = True,
         completion_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.enable_thinking = enable_thinking
         self._completion_fn = completion_fn
         self._semaphore = asyncio.Semaphore(max(1, concurrency))
         self._client = None
@@ -454,7 +534,7 @@ class AsyncJudgeClient:
                 max_retries=2,
             )
 
-    async def complete(self, prompt: str) -> str:
+    async def complete(self, prompt: str, *, enable_thinking: bool | None = None) -> str:
         async with self._semaphore:
             if self._completion_fn is not None:
                 res = self._completion_fn(prompt)
@@ -462,23 +542,29 @@ class AsyncJudgeClient:
                     res = await res
                 return str(res)
             assert self._client is not None
+            use_thinking = self.enable_thinking if enable_thinking is None else enable_thinking
             resp = await self._client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                extra_body={"chat_template_kwargs": {"enable_thinking": use_thinking}},
             )
             return resp.choices[0].message.content or ""
 
 
 def _cache_key(mode: str, problem: str, answer: str, transcript: str, num_votes: int) -> str:
-    payload = json.dumps(
-        {"mode": mode, "problem": problem, "answer": answer, "transcript": transcript, "votes": num_votes},
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "problem": problem,
+        "answer": answer,
+        "transcript": transcript,
+        "votes": num_votes,
+    }
+    if mode == "layer2_checklist":
+        payload["prompt_version"] = LAYER2_PROMPT_VERSION
+    payload_str = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
 
 
 class JudgeCache:
