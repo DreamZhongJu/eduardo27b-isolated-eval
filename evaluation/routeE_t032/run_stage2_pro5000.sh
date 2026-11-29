@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Stage 2 runner for T-032 on Pro 5000:
-#   --step p1                 (1 idle GPU, bf16, MATH500 + GSM8K x base_4b, a_group_step100, route_a_step100)
-#   --step p2_sample          (0 GPUs, stratified 50+50 blind sampling)
-#   --step p2_export_claude30 (0 GPUs, export 30 blind dialogues for Claude)
-#   --step p2_calibrate       (reuses shared 27B [concurrency<=8] or starts TP=2 on 2 idle GPUs)
-#   --step p3                 (reuses shared 27B [concurrency<=8] or starts TP=2 on 2 idle GPUs)
-#   --step p3_routea          (supplement P3 with Route A 494 dialogues once T-033 Stage 2 completes)
-#   --step status             (print latest run status & aggregate summary)
+#   --step p1                    (1 idle GPU, bf16, MATH500 + GSM8K x base_4b, a_group_step100, route_a_step100)
+#   --step p2_sample             (0 GPUs, stratified 50+50 blind sampling)
+#   --step p2_export_claude_pass1 (0 GPUs, export all 100 blind dialogues for Claude Pass 1)
+#   --step p2_export_claude_pass2 (0 GPUs, export shuffled 30 blind dialogues for Claude Pass 2)
+#   --step p2_calibrate          (reuses shared 27B [concurrency<=8] or starts TP=2 on 2 idle GPUs)
+#   --step p3                    (reuses shared 27B [concurrency<=8] or starts TP=2 on 2 idle GPUs)
+#   --step p3_routea             (supplement P3 with Route A 494 dialogues once T-033 Stage 2 completes)
+#   --step status                (print latest run status & aggregate summary)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,8 +29,8 @@ RUN_DIR="${BASE}/runs/t032_stage2"
 SHARED_JUDGE_URL=""
 JUDGE_PORT="18991"
 JUDGE_CONCURRENCY=""
-USER_CSV=""
-CLAUDE_CSV=""
+CLAUDE_PASS1_CSV=""
+CLAUDE_PASS2_CSV=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -39,8 +40,8 @@ while [ "$#" -gt 0 ]; do
     --judge-port) JUDGE_PORT="$2"; shift 2 ;;
     --judge-concurrency) JUDGE_CONCURRENCY="$2"; shift 2 ;;
     --routea-494-json) ROUTEA_494_JSON="$2"; shift 2 ;;
-    --user-csv) USER_CSV="$2"; shift 2 ;;
-    --claude-csv) CLAUDE_CSV="$2"; shift 2 ;;
+    --claude-pass1-csv) CLAUDE_PASS1_CSV="$2"; shift 2 ;;
+    --claude-pass2-csv) CLAUDE_PASS2_CSV="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -143,20 +144,27 @@ PY
       --out-dir "${RUN_DIR}/p2_gold" \
       --per-model 50 --claude-n 30 --seed 42
     ;;
-  p2_export_claude30)
+  p2_export_claude_pass1)
     "${PYTHON_BIN}" -B "${HERE}/p2_export_claude30.py" \
+      --pass 1 \
+      --blind-jsonl "${RUN_DIR}/p2_gold/blind_dialogues_100.jsonl" \
+      --out-dir "${RUN_DIR}/p2_claude_pass1_export"
+    ;;
+  p2_export_claude_pass2)
+    "${PYTHON_BIN}" -B "${HERE}/p2_export_claude30.py" \
+      --pass 2 \
       --blind-jsonl "${RUN_DIR}/p2_gold/blind_dialogues_100.jsonl" \
       --claude-ids-json "${RUN_DIR}/p2_gold/claude_30_ids.json" \
-      --out-dir "${RUN_DIR}/p2_claude30_export"
+      --out-dir "${RUN_DIR}/p2_claude_pass2_export"
     ;;
   p2_calibrate)
     J_URL="$(ensure_judge_server)"
-    U_CSV="${USER_CSV:-${RUN_DIR}/p2_gold/annotations_user_100.csv}"
-    C_CSV="${CLAUDE_CSV:-${RUN_DIR}/p2_gold/annotations_claude_30.csv}"
+    P1_CSV="${CLAUDE_PASS1_CSV:-${RUN_DIR}/p2_gold/annotations_claude_100.csv}"
+    P2_CSV="${CLAUDE_PASS2_CSV:-${RUN_DIR}/p2_gold/annotations_claude2_30.csv}"
     "${PYTHON_BIN}" -B "${HERE}/p2_calibrate_consistency.py" \
       --gold-dir "${RUN_DIR}/p2_gold" \
-      --user-csv "${U_CSV}" \
-      --claude-csv "${C_CSV}" \
+      --claude-pass1-csv "${P1_CSV}" \
+      --claude-pass2-csv "${P2_CSV}" \
       --out-dir "${RUN_DIR}/p2_calibrated" \
       --judge-api-base "${J_URL}" \
       --judge-concurrency "${JUDGE_CONCURRENCY}" \
@@ -200,7 +208,7 @@ PY
     done
     ;;
   *)
-    echo "Usage: $0 --step {p1|p2_sample|p2_export_claude30|p2_calibrate|p3|p3_routea|status} [options]" >&2
+    echo "Usage: $0 --step {p1|p2_sample|p2_export_claude_pass1|p2_export_claude_pass2|p2_calibrate|p3|p3_routea|status} [options]" >&2
     exit 2
     ;;
 esac
