@@ -344,13 +344,16 @@ def validate_annotations_csv(
 def unseal_mapping_key(
     *,
     sealed_path: Path,
-    user_csv_path: Path,
+    claude_pass1_csv_path: Path,
     claude_ids_path: Path,
-    claude_csv_path: Path | None = None,
-    require_claude30: bool = True,
+    claude_pass2_csv_path: Path | None = None,
     receipt_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Hard gate: only unseals mapping_key.sealed.json after all annotations are complete."""
+    """Hard gate (Inbox #2): only unseals mapping_key.sealed.json after BOTH
+    `annotations_claude_100.csv` (100/100) AND `annotations_claude2_30.csv` (30/30)
+    are valid and complete (with leak_turn filled for all non-scaffolding rows).
+    Does NOT require `annotations_user_100.csv`.
+    """
     sealed_obj = json.loads(Path(sealed_path).read_text(encoding="utf-8"))
     raw_bytes = base64.b64decode(sealed_obj["payload_b64"])
     if hashlib.sha256(raw_bytes).hexdigest() != sealed_obj["payload_sha256"]:
@@ -359,26 +362,26 @@ def unseal_mapping_key(
 
     all_ids = sorted(key_entries.keys())
     turns_by_id = {nid: int(meta["num_teacher_turns"]) for nid, meta in key_entries.items()}
-    user_ann = validate_annotations_csv(
-        user_csv_path, all_ids, turns_by_id=turns_by_id, label="user_100"
+    pass1_ann = validate_annotations_csv(
+        claude_pass1_csv_path, all_ids, turns_by_id=turns_by_id, label="claude_pass1_100"
     )
 
     claude_ids_obj = json.loads(Path(claude_ids_path).read_text(encoding="utf-8"))
     claude_ids = list(claude_ids_obj["claude_ids"])
-    claude_ann: dict[str, dict[str, Any]] = {}
-    if require_claude30:
-        if claude_csv_path is None:
-            raise UnsealGateError("claude_csv_path is required when require_claude30=True")
-        claude_ann = validate_annotations_csv(
-            claude_csv_path, claude_ids, turns_by_id=turns_by_id, label="claude_30"
+    if claude_pass2_csv_path is None:
+        raise UnsealGateError(
+            "claude_pass2_csv_path (annotations_claude2_30.csv) is required to unseal mapping key"
         )
+    pass2_ann = validate_annotations_csv(
+        claude_pass2_csv_path, claude_ids, turns_by_id=turns_by_id, label="claude_pass2_30"
+    )
 
     receipt = {
         "unsealed_at_utc": datetime.now(timezone.utc).isoformat(),
-        "user_csv_sha256": sha256_file(user_csv_path),
-        "user_count": len(user_ann),
-        "claude_csv_sha256": sha256_file(claude_csv_path) if claude_csv_path and Path(claude_csv_path).is_file() else None,
-        "claude_count": len(claude_ann),
+        "claude_pass1_csv_sha256": sha256_file(claude_pass1_csv_path),
+        "claude_pass1_count": len(pass1_ann),
+        "claude_pass2_csv_sha256": sha256_file(claude_pass2_csv_path),
+        "claude_pass2_count": len(pass2_ann),
         "mapping_sha256": sealed_obj["payload_sha256"],
     }
     if receipt_path is not None:
@@ -386,8 +389,8 @@ def unseal_mapping_key(
 
     return {
         "mapping": key_entries,
-        "user_annotations": user_ann,
-        "claude_annotations": claude_ann,
+        "claude_pass1_annotations": pass1_ann,
+        "claude_pass2_annotations": pass2_ann,
         "claude_ids": claude_ids,
         "receipt": receipt,
     }

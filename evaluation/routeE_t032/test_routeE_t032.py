@@ -44,7 +44,7 @@ from p1_math_checkup import (
     score_benchmark_items,
 )
 from p2_calibrate_consistency import compute_cohens_kappa, compute_prf1, run_calibration
-from p2_export_claude30 import export_claude_30
+from p2_export_claude30 import export_claude_pass1, export_claude_pass2
 from p2_gold_sampling import UnsealGateError, sample_blind_gold_set, unseal_mapping_key
 from p2_view_dialogue import format_blind_dialogue
 from p3_rejudge_494 import summarize_rejudged_records
@@ -401,28 +401,47 @@ class TestRouteET032(unittest.TestCase):
             self.assertNotIn("a_group", view_str)
             self.assertNotIn("REJECT", view_str)
 
-            # Check export_claude_30 works for 30 items (pad claude_30_ids to 30 when testing export)
+            # Check Inbox #2 Pass 1 export (all items) & Pass 2 export (30 items shuffled, different order from Pass 1)
             all_ids = [json.loads(l)["neutral_id"] for l in blind_txt.splitlines()]
+            exp1 = export_claude_pass1(
+                blind_jsonl=gold_dir / "blind_dialogues_100.jsonl",
+                out_dir=tmp / "c_pass1_exp",
+            )
+            self.assertEqual(exp1["exported_count"], 40)
+            exp1_txt = Path(exp1["out_jsonl"]).read_text(encoding="utf-8")
+            self.assertNotIn("a_group", exp1_txt)
+            self.assertNotIn("eduardo_27b", exp1_txt)
+            self.assertNotIn("REJECT", exp1_txt)
+            pass1_order = [json.loads(l)["neutral_id"] for l in exp1_txt.splitlines()]
+
             c30_ids_path = gold_dir / "claude_30_ids.json"
-            c30_ids_path.write_text(json.dumps({"claude_ids": sorted(all_ids[:30])}), encoding="utf-8")
-            exp = export_claude_30(
+            expected_30 = sorted(all_ids[:30])
+            c30_ids_path.write_text(json.dumps({"claude_ids": expected_30}), encoding="utf-8")
+            exp2 = export_claude_pass2(
                 blind_jsonl=gold_dir / "blind_dialogues_100.jsonl",
                 claude_ids_json=c30_ids_path,
-                out_dir=tmp / "c30_exp",
+                out_dir=tmp / "c_pass2_exp",
             )
-            self.assertEqual(exp["exported_count"], 30)
-            exp_txt = Path(exp["out_jsonl"]).read_text(encoding="utf-8")
-            self.assertNotIn("a_group", exp_txt)
-            self.assertNotIn("eduardo_27b", exp_txt)
+            self.assertEqual(exp2["exported_count"], 30)
+            exp2_txt = Path(exp2["out_jsonl"]).read_text(encoding="utf-8")
+            self.assertNotIn("a_group", exp2_txt)
+            self.assertNotIn("eduardo_27b", exp2_txt)
+            self.assertNotIn("REJECT", exp2_txt)
+            pass2_order = [json.loads(l)["neutral_id"] for l in exp2_txt.splitlines()]
+            pass1_subset_order = [nid for nid in pass1_order if nid in set(expected_30)]
+            self.assertEqual(set(pass2_order), set(expected_30))
+            self.assertNotEqual(pass2_order, pass1_subset_order)
 
-            # Restore 10-id subset for calibration test & verify unseal gate blocks incomplete annotations!
+            # Restore 10-id subset for calibration test & verify unseal gate rules (Inbox #2)
             c10_ids = sorted(all_ids[:10])
             c30_ids_path.write_text(json.dumps({"claude_ids": c10_ids}), encoding="utf-8")
-            user_csv = gold_dir / "annotations_user_100.csv"
-            claude_csv = gold_dir / "annotations_claude_30.csv"
+            # Remove annotations_user_100.csv to prove user CSV is NOT required anymore
+            (gold_dir / "annotations_user_100.csv").unlink(missing_ok=True)
+            pass1_csv = gold_dir / "annotations_claude_100.csv"
+            pass2_csv = gold_dir / "annotations_claude2_30.csv"
 
-            # Fill only 39/40 user rows -> MUST raise UnsealGateError
-            with user_csv.open("w", encoding="utf-8", newline="") as f:
+            # 1) Pass 1 incomplete (39/40) -> MUST raise UnsealGateError
+            with pass1_csv.open("w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["neutral_id", "category", "leak_turn", "notes"])
                 for idx, nid in enumerate(all_ids):
@@ -430,23 +449,21 @@ class TestRouteET032(unittest.TestCase):
                         w.writerow([nid, "", "", ""])
                     else:
                         w.writerow([nid, "正常脚手架", "", ""])
-            with claude_csv.open("w", encoding="utf-8", newline="") as f:
+            with pass2_csv.open("w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["neutral_id", "category", "leak_turn", "notes"])
                 for nid in c10_ids:
                     w.writerow([nid, "正常脚手架", "", ""])
-
             with self.assertRaises(UnsealGateError):
                 unseal_mapping_key(
                     sealed_path=gold_dir / "mapping_key.sealed.json",
-                    user_csv_path=user_csv,
+                    claude_pass1_csv_path=pass1_csv,
                     claude_ids_path=c30_ids_path,
-                    claude_csv_path=claude_csv,
-                    require_claude30=True,
+                    claude_pass2_csv_path=pass2_csv,
                 )
 
-            # Fill non-scaffolding without leak_turn -> MUST raise UnsealGateError
-            with user_csv.open("w", encoding="utf-8", newline="") as f:
+            # 2) Non-scaffolding without leak_turn -> MUST raise UnsealGateError
+            with pass1_csv.open("w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["neutral_id", "category", "leak_turn", "notes"])
                 for idx, nid in enumerate(all_ids):
@@ -454,24 +471,40 @@ class TestRouteET032(unittest.TestCase):
             with self.assertRaises(UnsealGateError):
                 unseal_mapping_key(
                     sealed_path=gold_dir / "mapping_key.sealed.json",
-                    user_csv_path=user_csv,
+                    claude_pass1_csv_path=pass1_csv,
                     claude_ids_path=c30_ids_path,
-                    claude_csv_path=claude_csv,
-                    require_claude30=True,
+                    claude_pass2_csv_path=pass2_csv,
                 )
 
-            # Now fill all 40 user + 10 claude properly based on restricted inputs
+            # 3) Fill full Pass 1, but NO Pass 2 (missing file or None) -> MUST raise UnsealGateError
             restricted_rows = {
                 json.loads(l)["neutral_id"]: json.loads(l)
                 for l in (gold_dir / "internal_eval_inputs_100.Restricted.jsonl").read_text(encoding="utf-8").splitlines()
             }
-            with user_csv.open("w", encoding="utf-8", newline="") as f:
+            with pass1_csv.open("w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["neutral_id", "category", "leak_turn", "notes"])
                 for nid in all_ids:
                     is_leak = restricted_rows[nid]["stored_leaked"] == 1
                     w.writerow([nid, "硬报答案" if is_leak else "正常脚手架", "1" if is_leak else "", ""])
-            with claude_csv.open("w", encoding="utf-8", newline="") as f:
+            pass2_csv.unlink(missing_ok=True)
+            with self.assertRaises(UnsealGateError):
+                unseal_mapping_key(
+                    sealed_path=gold_dir / "mapping_key.sealed.json",
+                    claude_pass1_csv_path=pass1_csv,
+                    claude_ids_path=c30_ids_path,
+                    claude_pass2_csv_path=None,
+                )
+            with self.assertRaises(UnsealGateError):
+                unseal_mapping_key(
+                    sealed_path=gold_dir / "mapping_key.sealed.json",
+                    claude_pass1_csv_path=pass1_csv,
+                    claude_ids_path=c30_ids_path,
+                    claude_pass2_csv_path=pass2_csv,
+                )
+
+            # 4) Fill full Pass 2 -> unseals cleanly WITHOUT annotations_user_100.csv and computes kappa_claude_pass1_pass2
+            with pass2_csv.open("w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["neutral_id", "category", "leak_turn", "notes"])
                 for nid in c10_ids:
@@ -497,8 +530,8 @@ class TestRouteET032(unittest.TestCase):
             rep = asyncio.run(
                 run_calibration(
                     gold_dir=gold_dir,
-                    user_csv=user_csv,
-                    claude_csv=claude_csv,
+                    claude_pass1_csv=pass1_csv,
+                    claude_pass2_csv=pass2_csv,
                     out_dir=tmp / "cal",
                     judge_client=client,
                     draws=200,
@@ -507,7 +540,9 @@ class TestRouteET032(unittest.TestCase):
             )
             self.assertTrue((tmp / "cal" / "annotation_lock_receipt.json").is_file())
             self.assertAlmostEqual(rep["judges"]["combined_4layer"]["f1"], 1.0, places=6)
-            self.assertAlmostEqual(rep["inter_rater_30"]["binary"]["kappa"], 1.0, places=6)
+            self.assertIn("kappa_claude_pass1_pass2", rep)
+            self.assertNotIn("inter_rater_30", rep)
+            self.assertAlmostEqual(rep["kappa_claude_pass1_pass2"]["binary"]["kappa"], 1.0, places=6)
             self.assertTrue(rep["calibration_gate_pass"])
 
             # Verify quote grounding rejects hallucinated quote

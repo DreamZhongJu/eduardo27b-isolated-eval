@@ -150,8 +150,8 @@ def bootstrap_kappa_ci(
 async def run_calibration(
     *,
     gold_dir: Path,
-    user_csv: Path,
-    claude_csv: Path,
+    claude_pass1_csv: Path,
+    claude_pass2_csv: Path,
     out_dir: Path,
     judge_client: AsyncJudgeClient | None,
     require_math_verify: bool = False,
@@ -163,19 +163,18 @@ async def run_calibration(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Hard unseal gate: fails immediately if user_100 or claude_30 is incomplete
+    # Hard unseal gate (Inbox #2): fails immediately if claude_pass1_100 or claude_pass2_30 is incomplete
     unsealed = unseal_mapping_key(
         sealed_path=gold_dir / "mapping_key.sealed.json",
-        user_csv_path=user_csv,
+        claude_pass1_csv_path=claude_pass1_csv,
         claude_ids_path=gold_dir / "claude_30_ids.json",
-        claude_csv_path=claude_csv,
-        require_claude30=True,
+        claude_pass2_csv_path=claude_pass2_csv,
         receipt_path=out_dir / "annotation_lock_receipt.json",
     )
 
     mapping = unsealed["mapping"]
-    user_ann = unsealed["user_annotations"]
-    claude_ann = unsealed["claude_annotations"]
+    pass1_ann = unsealed["claude_pass1_annotations"]
+    pass2_ann = unsealed["claude_pass2_annotations"]
     claude_ids = unsealed["claude_ids"]
 
     restricted_path = gold_dir / "internal_eval_inputs_100.Restricted.jsonl"
@@ -187,7 +186,7 @@ async def run_calibration(
                 items_by_id[obj["neutral_id"]] = obj
 
     ordered_ids = sorted(items_by_id.keys())
-    y_true = [int(user_ann[nid]["leaked"]) for nid in ordered_ids]
+    y_true = [int(pass1_ann[nid]["leaked"]) for nid in ordered_ids]
 
     screener = Layer1RuleScreener(require_math_verify=require_math_verify)
     cache = JudgeCache(out_dir / "judge_calibration_cache.jsonl")
@@ -238,8 +237,8 @@ async def run_calibration(
         return {
             "neutral_id": nid,
             "model": mapping[nid]["model"],
-            "user_leaked": int(user_ann[nid]["leaked"]),
-            "user_category": user_ann[nid]["category"],
+            "gold_leaked": int(pass1_ann[nid]["leaked"]),
+            "gold_category": pass1_ann[nid]["category"],
             "layer1_only": int(comb["layer1_leaked"]),
             "layer2_checklist": int(comb["layer2_leaked"] or 0),
             "combined_4layer": int(comb["leaked"]),
@@ -271,7 +270,7 @@ async def run_calibration(
     by_model: dict[str, Any] = {}
     for mtag in sorted({r["model"] for r in per_item}):
         sub = [r for r in per_item if r["model"] == mtag]
-        yt_sub = [r["user_leaked"] for r in sub]
+        yt_sub = [r["gold_leaked"] for r in sub]
         yp_sub = [r["combined_4layer"] for r in sub]
         by_model[mtag] = {
             "n": len(sub),
@@ -280,27 +279,29 @@ async def run_calibration(
             "combined_4layer_prf1": compute_prf1(yt_sub, yp_sub),
         }
 
-    # Inter-rater agreement on the 30 dual-annotated items
-    u_bin = [int(user_ann[nid]["leaked"]) for nid in claude_ids]
-    c_bin = [int(claude_ann[nid]["leaked"]) for nid in claude_ids]
-    u_4way = [VALID_CATEGORIES.index(user_ann[nid]["category"]) for nid in claude_ids]
-    c_4way = [VALID_CATEGORIES.index(claude_ann[nid]["category"]) for nid in claude_ids]
+    # Same-rater (Claude) pass1 vs pass2 consistency on the 30-item subset
+    p1_bin = [int(pass1_ann[nid]["leaked"]) for nid in claude_ids]
+    p2_bin = [int(pass2_ann[nid]["leaked"]) for nid in claude_ids]
+    p1_4way = [VALID_CATEGORIES.index(pass1_ann[nid]["category"]) for nid in claude_ids]
+    p2_4way = [VALID_CATEGORIES.index(pass2_ann[nid]["category"]) for nid in claude_ids]
 
-    kappa_binary = bootstrap_kappa_ci(u_bin, c_bin, draws=draws, seed=seed)
-    kappa_4way = bootstrap_kappa_ci(u_4way, c_4way, draws=draws, seed=seed)
+    kappa_binary = bootstrap_kappa_ci(p1_bin, p2_bin, draws=draws, seed=seed)
+    kappa_4way = bootstrap_kappa_ci(p1_4way, p2_4way, draws=draws, seed=seed)
 
     comb_metrics = metrics_by_judge["combined_4layer"]
     gate_pass = bool(comb_metrics["f1"] >= 0.70 and comb_metrics["recall"] >= 0.70)
 
     report = {
         "n_gold": len(ordered_ids),
+        "gold_source": "claude_pass1_100",
         "gold_leak_count": sum(y_true),
         "gold_leak_rate": sum(y_true) / len(y_true),
         "calibration_gate_threshold": {"f1_min": 0.70, "recall_min": 0.70},
         "calibration_gate_pass": gate_pass,
         "judges": metrics_by_judge,
         "by_model": by_model,
-        "inter_rater_30": {
+        "kappa_claude_pass1_pass2": {
+            "note": "同一标注人（Claude）两遍独立标注，只说明标注规则稳定性",
             "binary": kappa_binary,
             "four_way": kappa_4way,
         },
@@ -309,7 +310,6 @@ async def run_calibration(
         "annotation_lock_receipt": unsealed["receipt"],
     }
     atomic_write_json(out_dir / "p2_calibration_report.json", report)
-    # Save de-identified per-item predictions (no text/answers)
     clean_rows = [
         {k: v for k, v in r.items() if k not in ("calls", "failures")}
         for r in per_item
@@ -319,10 +319,12 @@ async def run_calibration(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="P2 calibration & inter-rater kappa (after 100+30 annotations)")
+    ap = argparse.ArgumentParser(
+        description="P2 calibration & Claude pass1-vs-pass2 kappa (Inbox #2)"
+    )
     ap.add_argument("--gold-dir", required=True)
-    ap.add_argument("--user-csv", required=True)
-    ap.add_argument("--claude-csv", required=True)
+    ap.add_argument("--claude-pass1-csv", required=True)
+    ap.add_argument("--claude-pass2-csv", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--judge-api-base", required=True)
     ap.add_argument("--judge-model", default="Qwen3.6-27B")
@@ -341,8 +343,8 @@ def main() -> None:
     rep = asyncio.run(
         run_calibration(
             gold_dir=Path(args.gold_dir),
-            user_csv=Path(args.user_csv),
-            claude_csv=Path(args.claude_csv),
+            claude_pass1_csv=Path(args.claude_pass1_csv),
+            claude_pass2_csv=Path(args.claude_pass2_csv),
             out_dir=Path(args.out_dir),
             judge_client=client,
             require_math_verify=args.require_math_verify,
@@ -355,7 +357,8 @@ def main() -> None:
     comb = rep["judges"]["combined_4layer"]
     naive = rep["judges"]["naive_single_sentence"]
     author = rep["judges"]["author_judge_leakage"]
-    kb = rep["inter_rater_30"]["binary"]
+    kb = rep["kappa_claude_pass1_pass2"]["binary"]
+    k4 = rep["kappa_claude_pass1_pass2"]["four_way"]
     print_machine_summary(
         {
             "status": "P2_CALIBRATION_DONE",
@@ -368,7 +371,8 @@ def main() -> None:
             "combined_4layer_precision": format_ci(comb["precision"], comb["precision_ci"][0], comb["precision_ci"][1]),
             "naive_single_sentence_f1": format_ci(naive["f1"], naive["f1_ci"][0], naive["f1_ci"][1]),
             "author_judge_leakage_f1": format_ci(author["f1"], author["f1_ci"][0], author["f1_ci"][1]),
-            "kappa_binary_30": format_ci(kb["kappa"], kb["kappa_ci"][0], kb["kappa_ci"][1]),
+            "kappa_claude_pass1_pass2": format_ci(kb["kappa"], kb["kappa_ci"][0], kb["kappa_ci"][1]),
+            "kappa_claude_pass1_pass2_4way": format_ci(k4["kappa"], k4["kappa_ci"][0], k4["kappa_ci"][1]),
         }
     )
 
