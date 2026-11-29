@@ -156,6 +156,14 @@ def _normalize_gate_fail_type(raw: Any) -> str:
     return val if val in _VALID_GATE_FAIL_TYPES else "pass"
 
 
+def _sanitize_source_id(raw: Any) -> str:
+    """Keep only printable non-whitespace ASCII identifier characters (max 128)."""
+    s = "".join(
+        ch for ch in str(raw or "").strip() if ch.isascii() and ch.isprintable() and not ch.isspace()
+    )
+    return s[:128]
+
+
 def _median_float(vals: Sequence[float]) -> float:
     if not vals:
         return 0.0
@@ -788,8 +796,9 @@ def _emit_step_metric_row(
     metrics_dir: str,
     route_branch: str = "unknown",
     gate_fail_type: str = "pass",
+    source_id: str = "",
 ) -> None:
-    """Append a strictly numeric/enum rollout snapshot to per-PID JSONL (no text)."""
+    """Append a strictly numeric/enum/id rollout snapshot to per-PID JSONL (no text)."""
     raw_dir = metrics_dir.strip()
     if not raw_dir:
         return
@@ -802,6 +811,7 @@ def _emit_step_metric_row(
         payload: dict[str, Any] = {
             "ts_ns": time.monotonic_ns(),
             "split": split_tag,
+            "source_id": _sanitize_source_id(source_id),
             "route_branch": _normalize_route_branch(route_branch),
             "gate_fail_type": _normalize_gate_fail_type(gate_fail_type),
         }
@@ -843,6 +853,8 @@ def summarize_metrics_window(
             "metrics": {},
             "by_branch": {},
             "gate_breakdown": summarize_gate_breakdown([]),
+            "source_ids": [],
+            "n_unique_source_ids": 0,
         }
     matched: list[dict[str, Any]] = []
     malformed = 0
@@ -865,12 +877,21 @@ def summarize_metrics_window(
                         matched.append(row)
         except (OSError, UnicodeError):
             malformed += 1
+    seen_sids: list[str] = []
+    seen_sid_set: set[str] = set()
+    for row in matched:
+        sid = _sanitize_source_id(row.get("source_id"))
+        if sid and sid not in seen_sid_set:
+            seen_sid_set.add(sid)
+            seen_sids.append(sid)
     return {
         "n_rollouts": len(matched),
         "malformed_rows": malformed,
         "metrics": summarize_step_metrics(matched),
         "by_branch": summarize_by_branch(matched),
         "gate_breakdown": summarize_gate_breakdown(matched),
+        "source_ids": seen_sids,
+        "n_unique_source_ids": len(seen_sids),
     }
 
 
@@ -1107,6 +1128,7 @@ async def route_a_reward_func(
     )
     split_tag = str(extra_info.get("split") or "unknown")
     route_branch = _normalize_route_branch(extra_info.get("route_branch"))
+    source_id_tag = _sanitize_source_id(extra_info.get("source_id"))
     batch_log_interval = (
         int(kwargs.get("batch_log_interval", 16))
         if bool(kwargs.get("enable_batch_logging", True))
@@ -1131,6 +1153,7 @@ async def route_a_reward_func(
             metrics_dir=metrics_dir,
             route_branch=route_branch,
             gate_fail_type="pass",
+            source_id=source_id_tag,
         )
         _record_and_maybe_log_batch(empty, interval=batch_log_interval)
         return empty
@@ -1497,6 +1520,7 @@ async def route_a_reward_func(
         metrics_dir=metrics_dir,
         route_branch=route_branch,
         gate_fail_type=gate_fail_type,
+        source_id=source_id_tag,
     )
     _record_and_maybe_log_batch(result, interval=batch_log_interval)
     return result

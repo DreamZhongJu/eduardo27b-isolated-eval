@@ -389,6 +389,7 @@ def bound_trainer(native):
                         'metrics': val_metrics,
                         'by_branch': val_by_branch,
                         'gate_breakdown': val_gate_bd,
+                        'val_source_ids': val_ra.get('source_ids', []),
                         't017_val_gated_ref': t017_ref,
                     }
                     val_dir = self.formal_work / 'val-statistics'
@@ -491,6 +492,7 @@ def bound_trainer(native):
                         split='train',
                     )
                     row['routeA_metrics'] = ra_summary
+                    row['step_source_ids'] = ra_summary.get('source_ids', [])
                     metrics.update(ra_summary.get('metrics', {}))
                 except ImportError:
                     pass

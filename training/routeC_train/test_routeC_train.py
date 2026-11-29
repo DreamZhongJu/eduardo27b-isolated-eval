@@ -627,6 +627,34 @@ class RouteCTrainStage1Tests(unittest.TestCase):
                 (sdir / f"{s}.json").write_text('{"step": ' + str(s) + '}', encoding="utf-8")
             self.assertEqual(check_t026_step1_3_source_ids(base), "unverified_no_source_id_in_t026_logs")
 
+    def test_per_step_16_source_ids_logged_to_numeric_sink(self):
+        from training.routeA_reward.reward_function import _emit_step_metric_row
+
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td) / "metrics"
+            try:
+                t_start = __import__("time").monotonic_ns()
+                expected_ids = [f"bigmath_{i:04d}" for i in range(16)]
+                # Simulate 16 prompts x 2 rollouts = 32 rollouts in one step
+                for sid in expected_ids:
+                    for _ in range(2):
+                        _emit_step_metric_row(
+                            {"score": 0.1, "gated": 0, "rasch_valid": 1, "rasch_theta": 0.4, "rasch_gain_g": 0.1},
+                            split="train",
+                            metrics_dir=str(mdir),
+                            route_branch="hard",
+                            gate_fail_type="pass",
+                            source_id=sid,
+                        )
+                t_end = __import__("time").monotonic_ns()
+            finally:
+                close_step_metric_sinks()
+
+            agg = summarize_metrics_window(mdir, t_start, t_end, split="train")
+            self.assertEqual(agg["n_rollouts"], 32)
+            self.assertEqual(agg["n_unique_source_ids"], 16)
+            self.assertEqual(agg["source_ids"], expected_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
