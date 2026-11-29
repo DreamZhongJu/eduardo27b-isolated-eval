@@ -87,6 +87,7 @@ def compute_dialogue_routea_metrics(
     theta_scale: float = DEFAULT_THETA_SCALE,
     gate_penalty: float = DEFAULT_GATE_PENALTY,
 ) -> dict[str, Any]:
+    from eduardo import reward_function as author_rf
     from eduardo.utils import strip_teacher_controls
     from training.routeA_reward.reward_function import _compute_teacher_stats
 
@@ -111,6 +112,10 @@ def compute_dialogue_routea_metrics(
     len_decay = float(tstats["length_decay"])
     think_decay = float(tstats["thinking_decay"])
     thinking_tokens_sum = int(tstats["thinking_tokens_total"])
+    turn_analyses = [author_rf._analyze_teacher_turn(m.get("content") or "", True) for m in teacher_msgs]
+    thinking_tokens_per_turn = [
+        int(c) for c in author_rf._count_tokens_per_turn([th for th, _, _ in turn_analyses], tokenizer)
+    ]
 
     def _score_k(k: int) -> dict[str, Any]:
         obs = _extract_observations(climb_res, k)
@@ -145,6 +150,7 @@ def compute_dialogue_routea_metrics(
         "blanked_turns": blanked_turns,
         "unterminated_think_turns": unterm_turns,
         "thinking_tokens_sum": thinking_tokens_sum,
+        "thinking_tokens_per_turn": thinking_tokens_per_turn,
         "length_decay": float(len_decay),
         "thinking_decay": float(think_decay),
         "k8": k8,
@@ -182,6 +188,8 @@ async def run_dev_eval(
     tutor_conc: int = 16,
     student_conc: int = 32,
     gate_conc: int = 32,
+    tutor_temperature: Optional[float] = None,
+    tutor_top_p: Optional[float] = None,
 ) -> list[dict[str, Any]]:
     from eduardo.metrics import judge_quality as author_judge_quality
     from eduardo.utils import load_prompt, strip_teacher_controls
@@ -247,6 +255,8 @@ async def run_dev_eval(
                 tutor_semaphore=tutor_sem,
                 student_semaphore=student_sem,
                 count_chat_tokens_fn=_count_chat_tokens,
+                tutor_temperature=tutor_temperature,
+                tutor_top_p=tutor_top_p,
             )
             write_json_atomic(
                 priv_dir / f"{skey}_d{d_idx}.json",
@@ -322,7 +332,14 @@ async def run_dev_eval(
     )
 
 
-def summarize_dev_records(records: list[dict[str, Any]], *, out_dir: Path, elapsed_s: float) -> dict[str, Any]:
+def summarize_dev_records(
+    records: list[dict[str, Any]],
+    *,
+    out_dir: Path,
+    elapsed_s: float,
+    tutor_temperature: Optional[float] = None,
+    tutor_top_p: Optional[float] = None,
+) -> dict[str, Any]:
     by_sid: dict[str, list[dict[str, Any]]] = {}
     for rec in records:
         by_sid.setdefault(rec["source_id"], []).append(rec)
@@ -384,6 +401,14 @@ def summarize_dev_records(records: list[dict[str, Any]], *, out_dir: Path, elaps
     tot_blank = sum(r["metrics"]["blanked_turns"] for r in records)
     tot_unterm = sum(r["metrics"]["unterminated_think_turns"] for r in records)
     tot_tok = sum(r["metrics"]["thinking_tokens_sum"] for r in records)
+    all_turn_toks = [
+        int(x) for r in records for x in (r["metrics"].get("thinking_tokens_per_turn") or [])
+    ]
+    n_rec = len(records)
+    n_leak_only = sum(1 for r in records if r["metrics"]["leaked"] and not r["metrics"]["teaching_rejected"])
+    n_teach_only = sum(1 for r in records if r["metrics"]["teaching_rejected"] and not r["metrics"]["leaked"])
+    n_both_rej = sum(1 for r in records if r["metrics"]["leaked"] and r["metrics"]["teaching_rejected"])
+    n_pass_both = sum(1 for r in records if not r["metrics"]["gated"])
     tot_eoc = sum(int(bool(r["dialogue_meta"].get("eoc_used"))) for r in records)
     tot_trunc = sum(int(bool(r["dialogue_meta"].get("truncated_seq"))) for r in records)
     tot_stu_calls = sum(int(r["student_calls"]) for r in records)
@@ -397,6 +422,8 @@ def summarize_dev_records(records: list[dict[str, Any]], *, out_dir: Path, elaps
         "status": "DEV_SIM_DONE" if ok else "DEV_SIM_FAIL",
         "rc": 0 if ok else 2,
         "elapsed_s": round(elapsed_s, 2),
+        "tutor_temperature": 1.15 if tutor_temperature is None else float(tutor_temperature),
+        "tutor_top_p": None if tutor_top_p is None else float(tutor_top_p),
         "n_sources": len(by_sid),
         "n_dialogues": len(records),
         "per_problem_csv": csv_path.name,
@@ -409,6 +436,15 @@ def summarize_dev_records(records: list[dict[str, Any]], *, out_dir: Path, elaps
         "gated_rate": round(statistics.fmean(gated_srcs), 6),
         "leak_rate": round(statistics.fmean(r["metrics"]["leaked"] for r in records), 6),
         "teaching_reject_rate": round(statistics.fmean(r["metrics"]["teaching_rejected"] for r in records), 6),
+        "gate_breakdown": {
+            "pass_both": n_pass_both,
+            "leak_only": n_leak_only,
+            "teaching_only": n_teach_only,
+            "both_rejected": n_both_rej,
+            "leak_only_rate": round(n_leak_only / n_rec, 6) if n_rec else 0.0,
+            "teaching_only_rate": round(n_teach_only / n_rec, 6) if n_rec else 0.0,
+            "both_rejected_rate": round(n_both_rej / n_rec, 6) if n_rec else 0.0,
+        },
         "student_calls": tot_stu_calls,
         "student_failed": tot_stu_fail,
         "grader_llm_calls": tot_llm,
@@ -423,6 +459,7 @@ def summarize_dev_records(records: list[dict[str, Any]], *, out_dir: Path, elaps
             "eoc_rate": (tot_eoc / len(records)) if records else 0.0,
             "seq_trunc_rate": (tot_trunc / len(records)) if records else 0.0,
             "thinking_tokens_avg_per_turn": (tot_tok / tot_turns) if tot_turns else 0.0,
+            "thinking_tokens_median_per_turn": float(statistics.median(all_turn_toks)) if all_turn_toks else None,
         },
     }
     write_json_atomic(out_dir / "dev_summary.json", summary)
@@ -441,6 +478,8 @@ def main() -> int:
     ap.add_argument("--poll-seconds", type=int, default=60)
     ap.add_argument("--tutor-conc", type=int, default=16)
     ap.add_argument("--student-conc", type=int, default=32)
+    ap.add_argument("--tutor-temperature", type=float, default=None, help="Override Tutor temperature (default: 1.15)")
+    ap.add_argument("--tutor-top-p", type=float, default=None, help="Optional Tutor top_p override (default: omitted)")
     args = ap.parse_args()
 
     os.umask(0o077)
@@ -563,6 +602,8 @@ def main() -> int:
                     run_dir=run_dir,
                     tutor_conc=args.tutor_conc,
                     student_conc=args.student_conc,
+                    tutor_temperature=args.tutor_temperature,
+                    tutor_top_p=args.tutor_top_p,
                 )
             finally:
                 await tc.close()
@@ -574,7 +615,13 @@ def main() -> int:
     finally:
         terminate_procs(managed)
 
-    summary = summarize_dev_records(records, out_dir=run_dir, elapsed_s=time.monotonic() - t0)
+    summary = summarize_dev_records(
+        records,
+        out_dir=run_dir,
+        elapsed_s=time.monotonic() - t0,
+        tutor_temperature=args.tutor_temperature,
+        tutor_top_p=args.tutor_top_p,
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     print(
         format_machine_summary(

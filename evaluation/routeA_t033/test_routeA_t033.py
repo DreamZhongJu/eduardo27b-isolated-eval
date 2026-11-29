@@ -327,6 +327,75 @@ class TestT033Package(unittest.TestCase):
                 msg=f"standalone import failed for {name}:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}",
             )
 
+    def test_dev_sim_temperature_top_p_override_and_byte_exact_default(self) -> None:
+        import asyncio
+        from training.routeA_reward import stage2_dev_sim as s2
+
+        def _run_once(temp: float | None, top_p: float | None) -> list[dict]:
+            captured: list[dict] = []
+
+            class _FakeCompletions:
+                def __init__(self, is_tutor: bool) -> None:
+                    self._is_tutor = is_tutor
+
+                async def create(self, **kwargs):
+                    if self._is_tutor:
+                        captured.append(kwargs)
+                        text = "<think>ok</think>reply <end_of_conversation>"
+                    else:
+                        text = "student reply"
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+                        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    )
+
+            def _make_client(is_tutor: bool):
+                return SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions(is_tutor)))
+
+            async def _go():
+                return await s2.rollout_one_dialogue(
+                    problem="Solve 1+1",
+                    tutor_client=_make_client(True),
+                    tutor_model="tutor-test",
+                    student_client=_make_client(False),
+                    student_model="student-test",
+                    teacher_system_prompt="Teacher: {problem}",
+                    student_system_prompt="Student: {problem}",
+                    strip_teacher_controls_fn=lambda x, assume_thinking=True: x,
+                    tutor_semaphore=asyncio.Semaphore(2),
+                    student_semaphore=asyncio.Semaphore(2),
+                    max_user_turns=0,
+                    min_teacher_turns_before_eoc=0,
+                    tutor_temperature=temp,
+                    tutor_top_p=top_p,
+                )
+
+            asyncio.run(_go())
+            return captured
+
+        default_calls = _run_once(None, None)
+        self.assertEqual(len(default_calls), 1)
+        expected_default = {
+            "model": "tutor-test",
+            "messages": [
+                {"role": "system", "content": "Teacher: Solve 1+1"},
+                {"role": "user", "content": "This is the problem I am trying to understand: Solve 1+1"},
+            ],
+            "temperature": s2.TUTOR_TEMPERATURE,
+            "max_tokens": s2.TUTOR_MAX_TOKENS_PER_TURN,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
+        }
+        self.assertEqual(
+            json.dumps(default_calls[0], sort_keys=True).encode("utf-8"),
+            json.dumps(expected_default, sort_keys=True).encode("utf-8"),
+        )
+        self.assertNotIn("top_p", default_calls[0])
+
+        diag_calls = _run_once(0.6, 0.95)
+        self.assertEqual(len(diag_calls), 1)
+        self.assertEqual(diag_calls[0]["temperature"], 0.6)
+        self.assertEqual(diag_calls[0]["top_p"], 0.95)
+
     def test_shell_scripts_bash_syntax(self) -> None:
         for sh in sorted(HERE.glob("*.sh")):
             proc = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)

@@ -590,6 +590,8 @@ async def rollout_one_dialogue(
     max_user_turns: int = MAX_USER_TURNS,
     min_teacher_turns_before_eoc: int = MIN_TEACHER_TURNS_BEFORE_EOC,
     count_chat_tokens_fn: Optional[Callable[[list[dict[str, str]]], int]] = None,
+    tutor_temperature: Optional[float] = None,
+    tutor_top_p: Optional[float] = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Run one multi-turn dialogue matching training rollout config."""
     from eduardo.utils import _is_context_overflow, call_openai_with_retries
@@ -615,14 +617,17 @@ async def rollout_one_dialogue(
     async def _call_tutor(
         msgs: list[dict[str, str]], max_tokens: int
     ) -> tuple[Optional[str], int, int]:
+        req_kwargs: dict[str, Any] = {
+            "model": tutor_model,
+            "messages": msgs,
+            "temperature": TUTOR_TEMPERATURE if tutor_temperature is None else float(tutor_temperature),
+            "max_tokens": max_tokens,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
+        }
+        if tutor_top_p is not None:
+            req_kwargs["top_p"] = float(tutor_top_p)
         try:
-            resp = await tutor_client.chat.completions.create(
-                model=tutor_model,
-                messages=msgs,
-                temperature=TUTOR_TEMPERATURE,
-                max_tokens=max_tokens,
-                extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-            )
+            resp = await tutor_client.chat.completions.create(**req_kwargs)
         except Exception as exc:
             if getattr(exc, "status_code", None) == 400 and _is_context_overflow(exc):
                 return None, 0, 0
