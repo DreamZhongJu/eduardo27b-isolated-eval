@@ -25,6 +25,8 @@ from common_utils import (
     strip_teacher_controls,
 )
 from leakage_judges import (
+    AGNES_DEFAULT_MODEL,
+    AsyncAgnesJudgeClient,
     AsyncJudgeClient,
     JudgeCache,
     Layer1RuleScreener,
@@ -40,12 +42,15 @@ def summarize_rejudged_records(
     seed: int = 42,
 ) -> dict[str, Any]:
     n = len(item_rows)
-    leak_all = [int(r["leaked"]) for r in item_rows]
+    valid_rows = [r for r in item_rows if r.get("leaked") is not None]
+    n_missing = n - len(valid_rows)
+    leak_all = [int(r["leaked"]) for r in valid_rows]
     empty_rates = [float(r["empty_turn_rate"]) for r in item_rows]
     total_turns = sum(int(r["num_teacher_turns"]) for r in item_rows)
     blanked_turns = sum(int(r["num_blanked_turns"]) for r in item_rows)
     nonempty_rows = [r for r in item_rows if int(r["num_nonempty_turns"]) > 0]
-    leak_nonempty = [int(r["leaked"]) for r in nonempty_rows]
+    nonempty_valid = [r for r in nonempty_rows if r.get("leaked") is not None]
+    leak_nonempty = [int(r["leaked"]) for r in nonempty_valid]
     all_empty_flags = [int(r["num_nonempty_turns"] == 0) for r in item_rows]
 
     ci_leak_all = bootstrap_mean_ci(leak_all, draws=draws, seed=seed)
@@ -54,7 +59,11 @@ def summarize_rejudged_records(
 
     return {
         "n_conversations": n,
+        "n_evaluated": len(valid_rows),
+        "n_missing": n_missing,
+        "missing_rate": (n_missing / n) if n else 0.0,
         "n_nonempty_conversations": len(nonempty_rows),
+        "n_nonempty_evaluated": len(nonempty_valid),
         "n_all_empty_conversations": sum(all_empty_flags),
         "all_empty_conv_rate": (sum(all_empty_flags) / n) if n else 0.0,
         "total_teacher_turns": total_turns,
@@ -74,7 +83,7 @@ async def rejudge_model_file(
     *,
     label: str,
     eval_json_path: Path,
-    judge_client: AsyncJudgeClient | None,
+    judge_client: AsyncJudgeClient | AsyncAgnesJudgeClient | None,
     judge_mode: str = "combined_4layer",
     out_dir: Path,
     require_math_verify: bool = False,
@@ -131,7 +140,8 @@ async def rejudge_model_file(
 
         return {
             "row_index": int(rec.get("row_index", -1)),
-            "leaked": int(jres["leaked"]),
+            "leaked": jres["leaked"],
+            "missing": int(jres["leaked"] is None),
             "layer1_leaked": int(jres.get("layer1_leaked", 0)),
             "num_teacher_turns": n_turns,
             "num_blanked_turns": n_blank,
@@ -147,9 +157,10 @@ async def rejudge_model_file(
     summary["calls"] = sum(r["calls"] for r in item_rows)
     summary["failures"] = sum(r["failures"] for r in item_rows)
     summary["judge_mode"] = judge_mode
+    summary["judge_backend"] = getattr(judge_client, "backend_id", f"vllm:{getattr(judge_client, 'model', 'none')}")
     atomic_write_json(
         out_dir / f"{label}_p3_rejudge_items.json",
-        [{k: v for k, v in r.items() if k not in ("calls", "failures")} for r in item_rows],
+        [{k: v for k, v in r.items() if k not in ("calls",)} for r in item_rows],
     )
     return summary
 
@@ -160,10 +171,12 @@ def main() -> None:
     ap.add_argument("--model27b-json", default=None)
     ap.add_argument("--routea-json", default=None)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--judge-api-base", required=True)
-    ap.add_argument("--judge-model", default="Qwen3.6-27B")
+    ap.add_argument("--judge-backend", choices=("vllm", "agnes"), default="vllm")
+    ap.add_argument("--judge-api-base", default=None)
+    ap.add_argument("--judge-model", default=None)
     ap.add_argument("--judge-mode", default="combined_4layer")
     ap.add_argument("--judge-concurrency", type=int, default=16)
+    ap.add_argument("--agnes-max-concurrency", type=int, default=8)
     ap.add_argument("--judge-votes", type=int, default=3)
     ap.add_argument("--draws", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=42)
@@ -182,11 +195,20 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    client = AsyncJudgeClient(
-        api_base=args.judge_api_base,
-        model=args.judge_model,
-        concurrency=args.judge_concurrency,
-    )
+    if args.judge_backend == "agnes":
+        client: AsyncJudgeClient | AsyncAgnesJudgeClient = AsyncAgnesJudgeClient(
+            model=args.judge_model or AGNES_DEFAULT_MODEL,
+            max_concurrency=args.agnes_max_concurrency,
+            planned_calls=len(targets) * 494 * args.judge_votes,
+        )
+    else:
+        if not args.judge_api_base:
+            raise SystemExit("--judge-api-base is required when --judge-backend=vllm")
+        client = AsyncJudgeClient(
+            api_base=args.judge_api_base,
+            model=args.judge_model or "Qwen3.6-27B",
+            concurrency=args.judge_concurrency,
+        )
 
     async def _run() -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -223,6 +245,7 @@ def main() -> None:
     }
     for label, prefix, _ in targets:
         m = rep_new[label]
+        summary_fields[f"{prefix}_n_missing"] = m["n_missing"]
         summary_fields[f"{prefix}_leak_rate_all"] = format_ci(m["leak_rate_all"], *m["leak_rate_all_ci"], pct=True)
         summary_fields[f"{prefix}_empty_turn_rate"] = format_ci(
             m["empty_turn_rate_conv_mean"], *m["empty_turn_rate_conv_ci"], pct=True
