@@ -614,6 +614,9 @@ def run(check_only: bool):
         theta_scale = float(os.environ.get('PRO5000_THETA_SCALE', '0.25'))
         ladder_climbs = int(os.environ.get('PRO5000_LADDER_CLIMBS', '8'))
         grader_conc = int(os.environ.get('PRO5000_GRADER_CONC', '32'))
+        lambda_leak = float(os.environ.get('PRO5000_LAMBDA_LEAK', '0.05'))
+        lambda_len = float(os.environ.get('PRO5000_LAMBDA_LEN', '0.1'))
+        simple_attempts = int(os.environ.get('PRO5000_SIMPLE_ATTEMPTS', '16'))
 
         pcfg.pin_composed(
             OmegaConf.to_container(cfg, resolve=True),
@@ -636,6 +639,9 @@ def run(check_only: bool):
             theta_scale=theta_scale,
             ladder_num_climbs=ladder_climbs,
             grader_max_concurrency=grader_conc,
+            lambda_leak=lambda_leak,
+            lambda_len=lambda_len,
+            simple_total_attempts=simple_attempts,
         )
         auto_set_device(cfg)
         cfg = migrate_legacy_reward_impl(cfg)

@@ -44,6 +44,7 @@ from stage2_pilot import (
     make_ray_tmp,
     write_interaction_yaml,
 )
+from stage3_formal import STAGE3_CKPT_HINT_BYTES
 from training.routeA_reward.hybrid_grader import verify_hybrid_grader_sha256
 from training.routeA_train.preflight_stage1 import (
     EXPECTED_HYBRID_GRADER_SHA256,
@@ -315,33 +316,53 @@ def run_hydra_check_only(
             code_root=CODE_ROOT,
         )
         env = build_trainer_env(
-            base_subprocess_env(base),
+            base=base,
+            work=work,
+            ckpt_dir=work / "checkpoints",
+            raytmp=raytmp,
+            tutor_gpus=[0, 1, 2, 3],
+            all_gpus=[0, 1, 2, 3, 4, 5, 6, 7],
+            student_gpus=[4, 6],
+            layout={"student_concurrency": 32, "judge_concurrency": judge_concurrency},
+            repo=repo,
+            tutor_model=tutor_model,
+            student_api_base="http://127.0.0.1:18861/v1",
+            judge_api_base="http://127.0.0.1:18862/v1",
+            start_step=0,
+            total_steps=100,
+            save_freq=5,
+            test_freq=25,
+            max_ckpt_keep=1,
+            experiment="routeA2-t035-preflight",
+            ckpt_hint=STAGE3_CKPT_HINT_BYTES,
+        )
+        env.update(
+            {
+                "PRO5000_REWARD_MODE": "simple",
+                "PRO5000_DATA_DIR": str(data_dir),
+                "PRO5000_THETA_SCALE": "0.25",
+                "PRO5000_LADDER_CLIMBS": "8",
+                "PRO5000_GRADER_CONC": str(grader_max_concurrency),
+                "PRO5000_LAMBDA_LEAK": "0.05",
+                "PRO5000_LAMBDA_LEN": "0.1",
+                "PRO5000_SIMPLE_ATTEMPTS": "16",
+                "ROUTEA_STEP_METRICS_DIR": str(work / "routeA-metrics"),
+                "PYTHONPATH": f"{CODE_ROOT}:{PRO5000_DIR}:{repo}",
+                "CUDA_VISIBLE_DEVICES": "",
+            }
+        )
+        pcfg.run_preflight(
+            python_exe=py_exe,
+            trainer_entry=PRO5000_DIR / "pro5000_trainer_entry.py",
             repo=repo,
             work=work,
             tutor_model=tutor_model,
             student_api_base="http://127.0.0.1:18861/v1",
             judge_api_base="http://127.0.0.1:18862/v1",
-            experiment="routeA2-t035-preflight",
+            overrides=overrides,
+            check_env=env,
+            code_root=CODE_ROOT,
         )
-        env["PYTHONPATH"] = f"{CODE_ROOT}:{PRO5000_DIR}:{repo}"
-        env["CUDA_VISIBLE_DEVICES"] = ""
-        cmd = [
-            str(py_exe),
-            "-B",
-            str(PRO5000_DIR / "pro5000_trainer_entry.py"),
-            "--config-path",
-            str(repo / "eduardo" / "configs"),
-            "--config-name",
-            "eduardo_base",
-            "--check-only",
-            *overrides,
-        ]
-        proc = subprocess.run(cmd, cwd=CODE_ROOT, env=env, capture_output=True, text=True, timeout=180)
-        if proc.returncode != 0 or "PRO5000_PRECHECK_OK" not in proc.stdout:
-            raise RuntimeError(
-                f"Hydra --check-only failed rc={proc.returncode}:\n"
-                f"STDOUT:\n{proc.stdout[-1200:]}\nSTDERR:\n{proc.stderr[-1200:]}"
-            )
         return "PRO5000_PRECHECK_OK"
     finally:
         shutil.rmtree(raytmp, ignore_errors=True)
