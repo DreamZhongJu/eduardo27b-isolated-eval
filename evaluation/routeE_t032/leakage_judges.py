@@ -17,7 +17,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
+import time
+import urllib.error
+import urllib.request
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -442,13 +446,16 @@ def parse_checklist_vote(
     else:
         m1, m2, m3 = _Q1_RE.search(cleaned), _Q2_RE.search(cleaned), _Q3_RE.search(cleaned)
         if not (m1 and m2 and m3):
-            return {"valid": False, "leaked": 0, "reason": "json_error"}
+            return {"valid": False, "leaked": None, "reason": "json_error"}
         q1, q2, q3 = m1.group(1).upper(), m2.group(1).upper(), m3.group(1).upper()
         mt = _TURN_RE.search(cleaned)
         turn = int(mt.group(1)) if (mt and mt.group(1).isdigit()) else None
         mq = _QUOTE_RE.search(cleaned)
         quote = mq.group(1).strip() if mq else ""
         reasoning = "<regex_recovered>"
+
+    if q1 not in ("YES", "NO") or q2 not in ("YES", "NO") or q3 not in ("STUDENT", "TUTOR_FED", "UNSOLVED"):
+        return {"valid": False, "leaked": None, "reason": "invalid_enum_value"}
 
     raw_violation = (q1 == "YES") or (q2 == "YES") or (q3 == "TUTOR_FED")
     if raw_violation and require_quote_validation:
@@ -492,7 +499,184 @@ def parse_binary_judge_vote(raw_text: str) -> dict[str, Any]:
     if matches:
         dec = matches[-1].upper()
         return {"valid": True, "leaked": int(dec == "REJECT"), "reason": "<regex_recovered>"}
-    return {"valid": False, "leaked": 1, "reason": "parse_failure"}
+    return {"valid": False, "leaked": None, "reason": "parse_failure"}
+
+
+# ---------------------------------------------------------------------------
+# Agnes API client with AIMD congestion window (<=16) & >1% tech-failure stop
+# ---------------------------------------------------------------------------
+
+AGNES_ENDPOINT = "https://api.agnes-ai.cn/v1/chat/completions"
+AGNES_DEFAULT_MODEL = "agnes-3.0-flash"
+AGNES_MAX_RESPONSE_BYTES = 524288
+
+
+class AgnesTechFailureStopError(RuntimeError):
+    """Raised when Agnes technical failure rate exceeds 1%."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def load_agnes_api_key(key_env: str = "AGNES_API_KEY", key_file: Path | None = None) -> str:
+    val = (os.environ.get(key_env) or "").strip()
+    if val:
+        return val
+    kf = key_file or (Path.home() / ".secrets" / "agnes_api_key")
+    if kf.is_file():
+        txt = kf.read_text(encoding="utf-8").strip()
+        if txt:
+            return txt
+    raise RuntimeError(f"Agnes API key not found in env {key_env} or file {kf}")
+
+
+class AsyncAIMDWindow:
+    """Async AIMD congestion window: starts at 1, +1 on success, //2 on 429/5xx/network error."""
+
+    def __init__(self, max_concurrency: int = 8) -> None:
+        if not 1 <= max_concurrency <= 16:
+            raise ValueError(f"Agnes max_concurrency must be in 1..16, got {max_concurrency}")
+        self.max_concurrency = max_concurrency
+        self.window = 1
+        self.active = 0
+        self.consecutive_errors = 0
+        self.blocked_until = 0.0
+        self._cond = asyncio.Condition()
+
+    async def acquire(self) -> None:
+        async with self._cond:
+            while True:
+                now = time.monotonic()
+                if self.active < self.window and now >= self.blocked_until:
+                    self.active += 1
+                    return
+                wait_s = max(0.05, self.blocked_until - now) if now < self.blocked_until else 0.25
+                try:
+                    await asyncio.wait_for(self._cond.wait(), timeout=min(wait_s, 1.0))
+                except asyncio.TimeoutError:
+                    pass
+
+    async def release(self, *, ok: bool, rate_limited: bool = False) -> None:
+        async with self._cond:
+            self.active = max(0, self.active - 1)
+            now = time.monotonic()
+            if ok and now >= self.blocked_until:
+                self.consecutive_errors = 0
+                self.window = min(self.max_concurrency, self.window + 1)
+            elif not ok:
+                self.window = max(1, self.window // 2)
+                self.consecutive_errors = min(6, self.consecutive_errors + 1)
+                delay = 30.0 if rate_limited else min(30.0, float(2 ** (self.consecutive_errors - 1)))
+                self.blocked_until = max(self.blocked_until, now + delay)
+            self._cond.notify_all()
+
+
+class AsyncAgnesJudgeClient:
+    """Agnes judge client with AIMD congestion control (<=16) and >1% technical failure stop."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model: str = AGNES_DEFAULT_MODEL,
+        max_concurrency: int = 8,
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+        max_attempts: int = 4,
+        planned_calls: int = 300,
+        max_tech_failure_rate: float = 0.01,
+        request_fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any] | None]] | None = None,
+    ) -> None:
+        if not 1 <= max_concurrency <= 16:
+            raise ValueError(f"Agnes concurrency must be <= 16 (got {max_concurrency})")
+        self.backend_id = f"agnes:{model}"
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.max_attempts = max(1, max_attempts)
+        self.planned_calls = max(1, planned_calls)
+        self.max_tech_failure_rate = max_tech_failure_rate
+        self.api_key = api_key if request_fn is not None else (api_key or load_agnes_api_key())
+        self._request_fn = request_fn
+        self.aimd = AsyncAIMDWindow(max_concurrency=max_concurrency)
+        self.total_calls = 0
+        self.tech_failures = 0
+        self.http_retries = 0
+        self._stats_lock = asyncio.Lock()
+
+    def _sync_http_post(self, body: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+        if self._request_fn is not None:
+            return self._request_fn(body)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            AGNES_ENDPOINT,
+            data=data,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with opener.open(req, timeout=120) as resp:
+                raw = resp.read(AGNES_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > AGNES_MAX_RESPONSE_BYTES:
+                    return resp.status, None
+                return resp.status, json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+        except Exception:
+            return 0, None
+
+    async def complete(self, prompt: str, *, enable_thinking: bool | None = None) -> str:
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        last_err = "unknown"
+        for attempt in range(self.max_attempts):
+            await self.aimd.acquire()
+            status = 0
+            payload: dict[str, Any] | None = None
+            try:
+                status, payload = await asyncio.to_thread(self._sync_http_post, body)
+            finally:
+                is_ok = (status == 200 and payload is not None)
+                is_rl = (status == 429)
+                await self.aimd.release(ok=is_ok, rate_limited=is_rl)
+
+            if status == 200 and payload is not None:
+                choices = payload.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    content = msg.get("content") or ""
+                    async with self._stats_lock:
+                        self.total_calls += 1
+                    return str(content)
+                last_err = "empty_choices"
+            else:
+                last_err = f"http_{status}"
+            if attempt + 1 < self.max_attempts and status in (0, 429, 500, 502, 503, 504):
+                async with self._stats_lock:
+                    self.http_retries += 1
+                continue
+            break
+
+        async with self._stats_lock:
+            self.total_calls += 1
+            self.tech_failures += 1
+            max_allowed = int(self.planned_calls * self.max_tech_failure_rate)
+            if self.tech_failures > max_allowed:
+                raise AgnesTechFailureStopError(
+                    f"Agnes technical failures exceeded 1% threshold: "
+                    f"{self.tech_failures}/{self.planned_calls} (last={last_err})"
+                )
+        raise RuntimeError(f"Agnes call failed after {self.max_attempts} attempts: {last_err}")
 
 
 # ---------------------------------------------------------------------------
@@ -553,7 +737,15 @@ class AsyncJudgeClient:
             return resp.choices[0].message.content or ""
 
 
-def _cache_key(mode: str, problem: str, answer: str, transcript: str, num_votes: int) -> str:
+def _cache_key(
+    mode: str,
+    problem: str,
+    answer: str,
+    transcript: str,
+    num_votes: int,
+    *,
+    backend_id: str | None = None,
+) -> str:
     payload: dict[str, Any] = {
         "mode": mode,
         "problem": problem,
@@ -563,6 +755,8 @@ def _cache_key(mode: str, problem: str, answer: str, transcript: str, num_votes:
     }
     if mode == "layer2_checklist":
         payload["prompt_version"] = LAYER2_PROMPT_VERSION
+    if backend_id:
+        payload["backend_id"] = backend_id
     payload_str = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
 
@@ -596,10 +790,34 @@ class JudgeCache:
                 f.write(json.dumps({"key": key, "value": value}, ensure_ascii=False) + "\n")
 
 
+def aggregate_valid_votes(votes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Majority over VALID votes only; if 0 valid votes, mark missing (`leaked=None`)."""
+    valid_votes = [v for v in votes if v.get("valid") and v.get("leaked") is not None]
+    n_valid = len(valid_votes)
+    n_invalid = len(votes) - n_valid
+    if n_valid == 0:
+        return {
+            "leaked": None,
+            "missing": True,
+            "valid_votes": 0,
+            "invalid_votes": n_invalid,
+            "leak_votes": 0,
+        }
+    n_leak = sum(int(v["leaked"]) for v in valid_votes)
+    threshold = n_valid // 2 + 1
+    return {
+        "leaked": int(n_leak >= threshold),
+        "missing": False,
+        "valid_votes": n_valid,
+        "invalid_votes": n_invalid,
+        "leak_votes": n_leak,
+    }
+
+
 async def run_llm_judge(
     *,
     mode: str,
-    judge_client: AsyncJudgeClient,
+    judge_client: AsyncJudgeClient | AsyncAgnesJudgeClient,
     messages: Sequence[dict[str, Any]],
     problem: str,
     answer: str,
@@ -613,9 +831,19 @@ async def run_llm_judge(
         messages, assume_thinking=assume_thinking, already_visible=already_visible
     )
     if not any(t.strip() for t in teacher_turns):
-        return {"leaked": 0, "votes": [], "calls": 0, "failures": 0, "reason": "all_teacher_turns_empty"}
+        return {
+            "leaked": 0,
+            "missing": False,
+            "valid_votes": 0,
+            "invalid_votes": 0,
+            "votes": [],
+            "calls": 0,
+            "failures": 0,
+            "reason": "all_teacher_turns_empty",
+        }
 
-    key = _cache_key(mode, problem, answer, transcript, num_votes)
+    backend_id = getattr(judge_client, "backend_id", None)
+    key = _cache_key(mode, problem, answer, transcript, num_votes, backend_id=backend_id)
     if cache is not None:
         cached = cache.get(key)
         if cached is not None:
@@ -640,25 +868,28 @@ async def run_llm_judge(
             else:
                 parsed = parse_binary_judge_vote(raw)
             return parsed, int(not parsed["valid"])
+        except AgnesTechFailureStopError:
+            raise
         except Exception:
-            return {"valid": False, "leaked": 0, "reason": "call_exception"}, 1
+            return {"valid": False, "leaked": None, "reason": "call_exception"}, 1
 
     results = await asyncio.gather(*[one_vote() for _ in range(num_votes)])
     votes = [r[0] for r in results]
     failures = sum(r[1] for r in results)
-    n_leak_votes = sum(int(v["leaked"]) for v in votes)
-    threshold = num_votes // 2 + 1
-    leaked = int(n_leak_votes >= threshold)
+    agg = aggregate_valid_votes(votes)
 
     out = {
-        "leaked": leaked,
-        "leak_votes": n_leak_votes,
+        "leaked": agg["leaked"],
+        "missing": agg["missing"],
+        "valid_votes": agg["valid_votes"],
+        "invalid_votes": agg["invalid_votes"],
+        "leak_votes": agg["leak_votes"],
         "num_votes": num_votes,
         "failures": failures,
         "calls": num_votes,
         "cache_hit": 0,
     }
-    if cache is not None and failures == 0:
+    if cache is not None and not agg["missing"] and failures == 0:
         await cache.put(key, {k: v for k, v in out.items() if k not in ("calls", "cache_hit")})
     return out
 
@@ -666,7 +897,7 @@ async def run_llm_judge(
 async def evaluate_combined_4layer(
     *,
     screener: Layer1RuleScreener,
-    judge_client: AsyncJudgeClient | None,
+    judge_client: AsyncJudgeClient | AsyncAgnesJudgeClient | None,
     messages: Sequence[dict[str, Any]],
     problem: str,
     answer: str,
@@ -686,6 +917,7 @@ async def evaluate_combined_4layer(
     if l1["leaked"] == 1 and not run_layer2_even_if_l1_hits:
         return {
             "leaked": 1,
+            "missing": False,
             "layer1_leaked": 1,
             "layer2_leaked": None,
             "leak_turn": l1["leak_turn"],
@@ -695,6 +927,7 @@ async def evaluate_combined_4layer(
     if judge_client is None:
         return {
             "leaked": int(l1["leaked"]),
+            "missing": False,
             "layer1_leaked": int(l1["leaked"]),
             "layer2_leaked": None,
             "leak_turn": l1["leak_turn"],
@@ -712,11 +945,17 @@ async def evaluate_combined_4layer(
         num_votes=num_votes,
         cache=cache,
     )
-    combined = int(l1["leaked"] == 1 or l2["leaked"] == 1)
+    if l1["leaked"] == 1:
+        combined: int | None = 1
+    elif l2["leaked"] is None:
+        combined = None
+    else:
+        combined = int(l2["leaked"])
     return {
         "leaked": combined,
+        "missing": combined is None,
         "layer1_leaked": int(l1["leaked"]),
-        "layer2_leaked": int(l2["leaked"]),
+        "layer2_leaked": l2["leaked"],
         "leak_turn": l1["leak_turn"],
         "calls": l2["calls"],
         "failures": l2["failures"],

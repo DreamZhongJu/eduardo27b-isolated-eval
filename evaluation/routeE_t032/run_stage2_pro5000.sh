@@ -29,6 +29,7 @@ RUN_DIR="${BASE}/runs/t032_stage2"
 SHARED_JUDGE_URL=""
 JUDGE_PORT="18991"
 JUDGE_CONCURRENCY=""
+AGNES_MAX_CONCURRENCY="8"
 CLAUDE_PASS1_CSV=""
 CLAUDE_PASS2_CSV=""
 
@@ -39,6 +40,7 @@ while [ "$#" -gt 0 ]; do
     --shared-judge-api-base) SHARED_JUDGE_URL="$2"; shift 2 ;;
     --judge-port) JUDGE_PORT="$2"; shift 2 ;;
     --judge-concurrency) JUDGE_CONCURRENCY="$2"; shift 2 ;;
+    --agnes-max-concurrency) AGNES_MAX_CONCURRENCY="$2"; shift 2 ;;
     --routea-494-json) ROUTEA_494_JSON="$2"; shift 2 ;;
     --claude-pass1-csv) CLAUDE_PASS1_CSV="$2"; shift 2 ;;
     --claude-pass2-csv) CLAUDE_PASS2_CSV="$2"; shift 2 ;;
@@ -57,7 +59,10 @@ else
   JUDGE_CONCURRENCY="${JUDGE_CONCURRENCY:-16}"
 fi
 
-unset LD_LIBRARY_PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES AGNES_API_KEY GEMINI_API_KEY || true
+unset LD_LIBRARY_PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES GEMINI_API_KEY || true
+if [ "${STEP}" != "p2_calibrate_agnes" ] && [ "${STEP}" != "p3_agnes" ]; then
+  unset AGNES_API_KEY || true
+fi
 export LD_LIBRARY_PATH="${ENV_DIR}/lib"
 export PATH="${ENV_DIR}/bin:${PATH}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -168,6 +173,33 @@ PY
       --out-dir "${RUN_DIR}/p2_calibrated" \
       --judge-api-base "${J_URL}" \
       --judge-concurrency "${JUDGE_CONCURRENCY}" \
+      --require-math-verify
+    ;;
+  p2_calibrate_agnes)
+    P1_CSV="${CLAUDE_PASS1_CSV:-${RUN_DIR}/p2_gold/annotations_claude_100.csv}"
+    P2_CSV="${CLAUDE_PASS2_CSV:-${RUN_DIR}/p2_gold/annotations_claude2_30.csv}"
+    "${PYTHON_BIN}" -B "${HERE}/p2_calibrate_consistency.py" \
+      --gold-dir "${RUN_DIR}/p2_gold" \
+      --claude-pass1-csv "${P1_CSV}" \
+      --claude-pass2-csv "${P2_CSV}" \
+      --out-dir "${RUN_DIR}/p2_calibrated_agnes" \
+      --judge-backend agnes \
+      --agnes-max-concurrency "${AGNES_MAX_CONCURRENCY}" \
+      --only-layer2 \
+      --require-math-verify
+    ;;
+  p3_agnes)
+    EXTRA_P3_ARGS=()
+    if [ -n "${ROUTEA_494_JSON}" ] && [ -f "${ROUTEA_494_JSON}" ]; then
+      EXTRA_P3_ARGS+=(--routea-json "${ROUTEA_494_JSON}")
+    fi
+    "${PYTHON_BIN}" -B "${HERE}/p3_rejudge_494.py" \
+      --agroup-json "${AGROUP_494_JSON}" \
+      --model27b-json "${M27B_494_JSON}" \
+      "${EXTRA_P3_ARGS[@]}" \
+      --out-dir "${RUN_DIR}/p3_agnes" \
+      --judge-backend agnes \
+      --agnes-max-concurrency "${AGNES_MAX_CONCURRENCY}" \
       --require-math-verify
     ;;
   p3)

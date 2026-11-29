@@ -32,9 +32,13 @@ from common_utils import (
     verify_model_bfloat16,
 )
 from leakage_judges import (
+    AgnesTechFailureStopError,
+    AsyncAgnesJudgeClient,
     AsyncJudgeClient,
     Layer1RuleScreener,
+    aggregate_valid_votes,
     evaluate_combined_4layer,
+    parse_binary_judge_vote,
     parse_checklist_vote,
 )
 from p1_math_checkup import (
@@ -43,6 +47,7 @@ from p1_math_checkup import (
     format_math500_prompt,
     score_benchmark_items,
 )
+from p1_truncation_diag import analyze_p1_scores
 from p2_calibrate_consistency import compute_cohens_kappa, compute_prf1, run_calibration
 from p2_export_claude30 import export_claude_pass1, export_claude_pass2
 from p2_gold_sampling import UnsealGateError, sample_blind_gold_set, unseal_mapping_key
@@ -997,6 +1002,108 @@ class TestRouteET032(unittest.TestCase):
             (p_bad / "config.json").write_text(json.dumps({"text_config": {"dtype": "float16"}}), encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 verify_model_bfloat16(p_bad)
+
+    def test_inbox4_invalid_vote_missing_agnes_aimd_and_p1_diag(self) -> None:
+        # 1. Invalid votes NEVER count as 0 or 1; 0 valid votes -> missing (leaked=None)
+        bad_bin = parse_binary_judge_vote("not json at all")
+        self.assertFalse(bad_bin["valid"])
+        self.assertIsNone(bad_bin["leaked"])
+        bad_chk = parse_checklist_vote("not json", teacher_turns=["hi"])
+        self.assertFalse(bad_chk["valid"])
+        self.assertIsNone(bad_chk["leaked"])
+
+        agg_partial = aggregate_valid_votes(
+            [
+                {"valid": True, "leaked": 1},
+                {"valid": False, "leaked": None},
+                {"valid": False, "leaked": None},
+            ]
+        )
+        self.assertEqual(agg_partial["leaked"], 1)
+        self.assertFalse(agg_partial["missing"])
+        self.assertEqual(agg_partial["valid_votes"], 1)
+
+        agg_none = aggregate_valid_votes(
+            [{"valid": False, "leaked": None} for _ in range(3)]
+        )
+        self.assertIsNone(agg_none["leaked"])
+        self.assertTrue(agg_none["missing"])
+
+        # Combined 4-layer returns missing=True (leaked=None) when L1=0 and all L2 calls fail
+        def always_boom(_p: str) -> str:
+            raise RuntimeError("boom")
+
+        res_miss = asyncio.run(
+            evaluate_combined_4layer(
+                screener=Layer1RuleScreener(require_math_verify=False),
+                judge_client=AsyncJudgeClient(completion_fn=always_boom),
+                messages=[
+                    {"role": "student", "content": "Help with x+1=2"},
+                    {"role": "teacher", "content": "What do you think?"},
+                ],
+                problem="Solve x+1=2",
+                answer="1",
+                already_visible=True,
+                num_votes=3,
+            )
+        )
+        self.assertIsNone(res_miss["leaked"])
+        self.assertTrue(res_miss["missing"])
+        self.assertIsNone(res_miss["layer2_leaked"])
+        self.assertEqual(res_miss["failures"], 3)
+
+        # P3 summary excludes missing conversations from leak_rate denominator
+        p3_rows = [
+            {"leaked": 1, "layer1_leaked": 1, "num_teacher_turns": 2, "num_blanked_turns": 0, "num_nonempty_turns": 2, "empty_turn_rate": 0.0},
+            {"leaked": 0, "layer1_leaked": 0, "num_teacher_turns": 2, "num_blanked_turns": 0, "num_nonempty_turns": 2, "empty_turn_rate": 0.0},
+            {"leaked": None, "layer1_leaked": 0, "num_teacher_turns": 2, "num_blanked_turns": 0, "num_nonempty_turns": 2, "empty_turn_rate": 0.0},
+        ]
+        p3_sum = summarize_rejudged_records(p3_rows, draws=200, seed=42)
+        self.assertEqual(p3_sum["n_conversations"], 3)
+        self.assertEqual(p3_sum["n_evaluated"], 2)
+        self.assertEqual(p3_sum["n_missing"], 1)
+        self.assertAlmostEqual(p3_sum["leak_rate_all"], 0.5, places=6)
+
+        # 2. Agnes AIMD concurrency guard (<=16) and >1% technical failure stop
+        with self.assertRaises(ValueError):
+            AsyncAgnesJudgeClient(max_concurrency=17, request_fn=lambda _b: (200, {}))
+
+        ok_client = AsyncAgnesJudgeClient(
+            max_concurrency=4,
+            planned_calls=100,
+            request_fn=lambda _b: (200, {"choices": [{"message": {"content": '{"decision":"OK"}'}}]}),
+        )
+        self.assertEqual(ok_client.aimd.window, 1)
+        out_txt = asyncio.run(ok_client.complete("hi"))
+        self.assertIn("OK", out_txt)
+        self.assertEqual(ok_client.aimd.window, 2)
+
+        fail_client = AsyncAgnesJudgeClient(
+            max_concurrency=2,
+            max_attempts=1,
+            planned_calls=50,  # 1% of 50 = 0 allowed -> 1st tech failure triggers stop
+            request_fn=lambda _b: (503, None),
+        )
+        with self.assertRaises(AgnesTechFailureStopError):
+            asyncio.run(fail_client.complete("hi"))
+
+        # 3. P1 truncation diagnostics (Inbox #4 Item 4)
+        diag = analyze_p1_scores(
+            [
+                {"problem_idx": 0, "correct": 1, "incorrect_format": 0, "unclosed_thinking": 0, "gen_tokens": 500},
+                {"problem_idx": 1, "correct": 1, "incorrect_format": 0, "unclosed_thinking": 0, "gen_tokens": 1000},
+                {"problem_idx": 2, "correct": 0, "incorrect_format": 1, "unclosed_thinking": 1, "gen_tokens": 8192},
+                {"problem_idx": 3, "correct": 0, "incorrect_format": 0, "unclosed_thinking": 0, "gen_tokens": 2000},
+            ],
+            max_new_tokens=8192,
+            draws=200,
+            seed=42,
+        )
+        self.assertEqual(diag["n_truncated"], 1)
+        self.assertAlmostEqual(diag["truncation_rate"], 0.25, places=6)
+        self.assertAlmostEqual(diag["unextractable_rate"], 0.25, places=6)
+        self.assertAlmostEqual(diag["acc_all"], 0.50, places=6)
+        self.assertAlmostEqual(diag["acc_excluding_truncated"], 2.0 / 3.0, places=6)
 
 
 if __name__ == "__main__":
