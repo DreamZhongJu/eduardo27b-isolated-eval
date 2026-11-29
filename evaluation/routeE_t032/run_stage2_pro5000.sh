@@ -76,19 +76,56 @@ export TMPDIR="${BASE}/tmp" HF_HOME="${BASE}/cache/hf" TRITON_CACHE_DIR="${BASE}
 mkdir -p "${TMPDIR}" "${HF_HOME}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${VLLM_CACHE_ROOT}" "${XDG_CACHE_HOME}" "${RUN_DIR}"
 
 JUDGE_PID=""
+J_URL=""
+
+kill_process_tree() {
+  local root_pid="$1"
+  [ -n "${root_pid}" ] || return 0
+  # Kill child processes first, then process group / root process (SIGTERM -> SIGKILL)
+  pkill -TERM -P "${root_pid}" 2>/dev/null || true
+  kill -TERM -- "-${root_pid}" 2>/dev/null || kill -TERM "${root_pid}" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do
+    if ! kill -0 "${root_pid}" 2>/dev/null && ! pgrep -P "${root_pid}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  pkill -KILL -P "${root_pid}" 2>/dev/null || true
+  kill -KILL -- "-${root_pid}" 2>/dev/null || kill -KILL "${root_pid}" 2>/dev/null || true
+  wait "${root_pid}" 2>/dev/null || true
+}
+
 cleanup() {
-  if [ -n "${JUDGE_PID}" ] && kill -0 "${JUDGE_PID}" 2>/dev/null; then
-    kill -TERM "${JUDGE_PID}" 2>/dev/null || true
-    wait "${JUDGE_PID}" 2>/dev/null || true
+  if [ -n "${JUDGE_PID}" ]; then
+    kill_process_tree "${JUDGE_PID}"
+    JUDGE_PID=""
   fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM HUP
+
+assert_port_free() {
+  local port="$1"
+  "${PYTHON_BIN}" -B - "${port}" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("127.0.0.1", port))
+except OSError as exc:
+    raise SystemExit(f"ERROR: port 127.0.0.1:{port} is already in use ({exc}); refusing to start a second server")
+finally:
+    s.close()
+PY
+}
 
 ensure_judge_server() {
+  # IMPORTANT: Must be called directly in parent shell (NEVER inside $(...)),
+  # so JUDGE_PID is visible to the EXIT/INT/TERM cleanup trap.
   if [ -n "${SHARED_JUDGE_URL}" ]; then
-    echo "${SHARED_JUDGE_URL}"
+    J_URL="${SHARED_JUDGE_URL}"
     return 0
   fi
+  assert_port_free "${JUDGE_PORT}"
   local gpus
   gpus="$("${PYTHON_BIN}" -B - <<'PY'
 import sys
@@ -102,11 +139,11 @@ if len(idle) < 2 or len(info["busy_gpus"]) + 2 > 8:
 print(f"{idle[0]},{idle[1]}")
 PY
 )"
-  CUDA_VISIBLE_DEVICES="${gpus}" "${VLLM_BIN}" serve "${JUDGE_MODEL_DIR}" \
+  setsid env CUDA_VISIBLE_DEVICES="${gpus}" "${VLLM_BIN}" serve "${JUDGE_MODEL_DIR}" \
     --host 127.0.0.1 --port "${JUDGE_PORT}" --served-model-name "Qwen3.6-27B" \
     --dtype bfloat16 --tensor-parallel-size 2 --max-model-len 32768 --max-num-seqs 256 \
     --gpu-memory-utilization 0.90 --enable-chunked-prefill --enable-prefix-caching \
-    > "${RUN_DIR}/judge_27b_server.log" 2>&1 &
+    > "${RUN_DIR}/judge_27b_server.log" 2>&1 < /dev/null &
   JUDGE_PID=$!
   "${PYTHON_BIN}" -B - "${JUDGE_PID}" "${JUDGE_PORT}" <<'PY'
 import os, sys, time, urllib.request
@@ -123,7 +160,7 @@ while time.monotonic() < deadline:
     time.sleep(5)
 raise SystemExit("ERROR: 27B server startup timeout")
 PY
-  echo "http://127.0.0.1:${JUDGE_PORT}/v1"
+  J_URL="http://127.0.0.1:${JUDGE_PORT}/v1"
 }
 
 case "${STEP}" in
@@ -167,7 +204,7 @@ PY
       --out-dir "${RUN_DIR}/p2_claude_pass2_export"
     ;;
   p2_calibrate)
-    J_URL="$(ensure_judge_server)"
+    ensure_judge_server
     P1_CSV="${CLAUDE_PASS1_CSV:-${RUN_DIR}/p2_gold/annotations_claude_100.csv}"
     P2_CSV="${CLAUDE_PASS2_CSV:-${RUN_DIR}/p2_gold/annotations_claude2_30.csv}"
     "${PYTHON_BIN}" -B "${HERE}/p2_calibrate_consistency.py" \
@@ -234,7 +271,7 @@ PY
       --require-math-verify
     ;;
   p3)
-    J_URL="$(ensure_judge_server)"
+    ensure_judge_server
     EXTRA_P3_ARGS=()
     if [ -n "${ROUTEA_494_JSON}" ] && [ -f "${ROUTEA_494_JSON}" ]; then
       EXTRA_P3_ARGS+=(--routea-json "${ROUTEA_494_JSON}")
@@ -253,7 +290,7 @@ PY
       echo "ERROR: --step p3_routea requires an existing --routea-494-json file (got '${ROUTEA_494_JSON}')" >&2
       exit 2
     fi
-    J_URL="$(ensure_judge_server)"
+    ensure_judge_server
     "${PYTHON_BIN}" -B "${HERE}/p3_rejudge_494.py" \
       --routea-json "${ROUTEA_494_JSON}" \
       --out-dir "${RUN_DIR}/p3" \
