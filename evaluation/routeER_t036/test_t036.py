@@ -529,5 +529,81 @@ class TestCalibrationEndToEnd(unittest.TestCase):
             self.assertFalse(s["ckpt_bytes_match_T026"])
 
 
+# ----------------------------------------------------------------------------- calibration 2 (inbox #2)
+
+class TestCalibration2(unittest.TestCase):
+    def _direct(self, d32, d16, r):
+        u, s, vh = torch.linalg.svd(d16.double(), full_matrices=False)
+        ur, vr = u[:, :r], vh[:r].t()
+        f = float((d32.double() ** 2).sum())
+        cap = float((ur.t() @ d32.double() @ vr).pow(2).sum()) / f
+        err = float((d32.double() - ur @ torch.diag(s[:r]) @ vr.t()).pow(2).sum()) / f
+        s32 = torch.linalg.svdvals(d32.double()) ** 2
+        return cap, err, float(s32[:r].sum() / s32.sum())
+
+    def test_matches_direct_svd(self):
+        import calibrate2_subspace as K
+
+        g = torch.Generator().manual_seed(12)
+        for shape in ((60, 24), (24, 60)):
+            d32 = low_rank(*shape, 4, seed=shape[0]) + 0.3 * torch.randn(*shape, generator=g)
+            d16 = d32 + 0.8 * torch.randn(*shape, generator=g)
+            m = K.capture_metrics(d32, d16, (2, 4, 8, 64))
+            for r in (2, 4, 8):
+                cap, err, opt = self._direct(d32, d16, r)
+                self.assertAlmostEqual(m[f"capture_r{r}"], cap, places=6)
+                self.assertAlmostEqual(m[f"err_bf16lora_r{r}"], err, places=6)
+                self.assertAlmostEqual(m[f"opt_r{r}"], opt, places=6)
+                self.assertLessEqual(m[f"capture_r{r}"], m[f"opt_r{r}"] + 1e-9)
+                self.assertGreaterEqual(m[f"err_bf16lora_r{r}"], m[f"err_opt_r{r}"] - 1e-9)
+            self.assertEqual(m["opt_r64"], 1.0)
+
+    def test_identical_inputs_hit_optimum(self):
+        import calibrate2_subspace as K
+
+        d = low_rank(40, 30, 6) + 0.1 * torch.randn(40, 30, generator=torch.Generator().manual_seed(2))
+        m = K.capture_metrics(d, d.clone(), (3, 6))
+        for r in (3, 6):
+            self.assertAlmostEqual(m[f"capture_r{r}"], m[f"opt_r{r}"], places=6)
+            self.assertAlmostEqual(m[f"err_bf16lora_r{r}"], m[f"err_opt_r{r}"], places=6)
+            self.assertAlmostEqual(m[f"capture_ratio_r{r}"], 1.0, places=6)
+
+    def test_end_to_end(self):
+        from safetensors.torch import save_file
+
+        import calibrate2_subspace as K
+
+        g = torch.Generator().manual_seed(21)
+        with tmpdir() as td:
+            td = Path(td)
+            (td / "base").mkdir()
+            k = "model.language_model.layers.0.mlp.down_proj.weight"
+            wb = {k: torch.randn(96, 64, generator=g).to(torch.bfloat16),
+                  "model.language_model.layers.0.input_layernorm.weight": torch.ones(64, dtype=torch.bfloat16)}
+            ulp = C.bf16_ulp(wb[k])
+            delta = low_rank(96, 64, 3, seed=5)
+            delta = delta / delta.abs().max() * float(ulp.median()) * 1.5
+            wc = {k: wb[k].float() + delta, "model.language_model.layers.0.input_layernorm.weight": torch.ones(64)}
+            ra = td / "runs" / "t026"
+            write_fsdp_shards(ra / "checkpoints" / "global_step_100" / "actor", wc, ws=2)
+            (ra / "exports" / "step_100").mkdir(parents=True)
+            save_file({kk: v.to(torch.bfloat16) for kk, v in wc.items()}, str(ra / "exports" / "step_100" / "model.safetensors"))
+            save_file(wb, str(td / "base" / "model.safetensors-00001-of-00002.safetensors"))
+            save_file({}, str(td / "base" / "model.safetensors-00002-of-00002.safetensors"))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = K.main(["--pro5000-base", str(td), "--base-dir", str(td / "base"), "--routea-run", str(ra),
+                             "--run-dir", str(td / "out"), "--threads", "1", "--ranks", "1,3,8",
+                             "--skip-sha", "--no-t035-guard", "--expect-ckpt-bytes", "0"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out[-2000:])
+            self.assertIn("status: T036_CALIB2_DONE", out)
+            a = json.loads((td / "out" / "calib2_summary.json").read_text())["aggregate"]
+            self.assertEqual(a["n_matrix_target"], 1)
+            self.assertAlmostEqual(a["opt_r3_median_target"], 1.0, places=5)
+            self.assertLess(a["capture_r3_median_target"], 1.0)
+            self.assertGreater(a["capture_r3_median_target"], 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()
