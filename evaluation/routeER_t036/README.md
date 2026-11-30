@@ -1,0 +1,20 @@
+# T-036：把 A 组第 100 步的权重差压成 LoRA（路线 E 支线 E-R 第一步）
+
+任务卡：`组织/任务/T-036_A组权重差压成LoRA.md`。这个包只有代码，不含数据、权重或日志。
+
+| 文件 | 阶段 | 做什么 |
+|---|---|---|
+| `common_t036.py` | 共用 | 命名归一、模块分类、Gram 矩阵求 σ²、能量、bf16 刻度、LoRA 分解、PEFT 读写、合并、KL、T-035 减速闸 |
+| `stage1_spectrum.py`、`run_t036_stage1.sh` | 1（只用 CPU） | 逐个张量算 ΔW = W_A − W_base（fp32），报改动比例、相对范数、秩 8/32/128/512 的能量；A 侧是 bf16 时加报取整诊断，以及把 ≤1 刻度的元素清零后的能量 |
+| `stage2_fidelity.py`、`stage2_vllm_check.py`、`run_t036_stage2.sh` | 2（1 张卡） | GPU 上精确 SVD，存 PEFT 适配器（秩 32/128/512）；在 A 组开发集对话的导师 token 上算 KL(A‖M)、保真度和 top-1 一致率；用 vLLM 把秩 32 当插件挂上，和合并版比 log-prob |
+| `stage3_dev_eval.py`、`run_t036_stage3.sh` | 3（空档卡） | 把选中的档合并成完整模型，跑 T-033 的 ③ 开发集模拟（代码不改，只换导师锁），再做配对差、保留率和卡上的判据 |
+| `test_t036.py` | 单测 | 卡第 6 条的三项，以及谱、取整、命名、KL、减速闸、判据，外加阶段 1 的小模型端到端测试 |
+| `build_release_kit.py` | 打包 | 白名单只放 `.py`、`.sh`、`.md`，另附 `SHA256SUMS` |
+
+口径说明：
+
+- 能量是 Σ_{i≤r} σ_i² / Σ σ_i²。σ² 由短边 Gram 矩阵在 fp64 下求特征值得到，ΔW 本身按 fp32 算。248320×2560 的 embedding 分块累加，不会复制出整份 fp64。
+- `random_floor` 等于 r / min(m, n)，是 i.i.d. 满秩噪声的大致下限，只作参考。
+- 取整诊断：刻度指 base 权重处的 bf16 间隔。`frac_lt_1ulp` 是改动绝对值小于 1 个刻度（在 bf16 导出里就是没变）的元素比例；`energy_share_le_1ulp` 是改动正好 1 个刻度（多半是取整造成的）的那部分元素占 ‖ΔW‖² 的比例；`denoised_energy_r*` 是把这些元素清零以后重算的能量。
+- 非矩阵参数（norm、conv1d、A_log、dt_bias）只报改动范数，阶段 2、3 一律用 base 的。embedding 和 lm_head 也不进 LoRA。
+- T-035 减速闸读最新的 `runs/t035_*/**/step-statistics/<N>.json`。我们开跑以后完成的某一步，如果 `timing_s/step` 比前一步慢 10% 以上，就停下，状态写 `T036_STAGE1_STOPPED_T035_SLOWDOWN`。

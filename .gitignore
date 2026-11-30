@@ -170,6 +170,14 @@
 !/evaluation/routeA_t033/*.md
 !/evaluation/routeA_t033/*.zip
 !/evaluation/routeA_t033/*.sha256
+!/evaluation/routeER_t036/
+/evaluation/routeER_t036/*
+!/evaluation/routeER_t036/*.py
+!/evaluation/routeER_t036/*.sh
+!/evaluation/routeER_t036/*.md
+!/evaluation/routeER_t036/*.zip
+!/evaluation/routeER_t036/*.sha256
+!/evaluation/routeER_t036/SHA256SUMS
 !/evaluation/author494/
 /evaluation/author494/*
 !/evaluation/author494/*.py

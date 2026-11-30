@@ -1,0 +1,396 @@
+"""T-036 unit tests (CPU, random small matrices).  Card item 6:
+  - a matrix of known rank r is reconstructed exactly by the rank-r LoRA;
+  - the merged weight equals base + B A;
+  - the adapter is saved in PEFT format and reads back (our loader, and PEFT when installed).
+Plus checks for the spectrum maths, bf16 rounding diagnostics, naming, KL fidelity, the
+T-035 guard, the stage 2/3 decision rules and an end-to-end stage 1 run on tiny shards.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import torch  # noqa: E402
+
+import common_t036 as C  # noqa: E402
+
+
+def tmpdir():
+    # safetensors keeps mmaps open; on NFS that leaves .nfs* files behind at cleanup
+    return tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+
+
+def low_rank(m: int, n: int, r: int, seed: int = 0) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(m, r, generator=g) @ torch.randn(r, n, generator=g)
+
+
+class TestLoRAFactors(unittest.TestCase):
+    def test_known_rank_exact_reconstruction(self):
+        for (m, n, r) in ((48, 32, 4), (20, 64, 8), (33, 17, 1)):
+            d = low_rank(m, n, r, seed=m)
+            b, a = C.lora_factors(d, r)
+            self.assertEqual(tuple(b.shape), (m, r))
+            self.assertEqual(tuple(a.shape), (r, n))
+            err = (b @ a - d).norm() / d.norm()
+            self.assertLess(float(err), 1e-5)
+            ev, fro2 = C.squared_singular_values(d)
+            prof = C.energy_profile(ev, (r, r + 1))
+            self.assertAlmostEqual(prof[f"energy_r{r}"], 1.0, places=6)
+            self.assertLessEqual(prof["rank99"], r)
+            # rank r-1 cannot reconstruct a rank-r matrix
+            if r > 1:
+                b2, a2 = C.lora_factors(d, r - 1)
+                self.assertGreater(float((b2 @ a2 - d).norm() / d.norm()), 1e-3)
+
+    def test_padding_to_uniform_rank(self):
+        d = low_rank(8, 40, 3)
+        b, a = C.lora_factors(d, 16)
+        self.assertEqual(tuple(b.shape), (8, 16))
+        self.assertEqual(tuple(a.shape), (16, 40))
+        self.assertLess(float((b @ a - d).norm() / d.norm()), 1e-5)
+
+    def test_balanced_split(self):
+        d = torch.randn(30, 20, generator=torch.Generator().manual_seed(3))
+        u, s, vh = torch.linalg.svd(d, full_matrices=False)
+        b, a = C.lora_factors_from_svd(u, s, vh, 5)
+        self.assertTrue(torch.allclose(b.norm(dim=0), a.norm(dim=1), atol=1e-4))
+        self.assertTrue(torch.allclose(b.norm(dim=0) ** 2, s[:5], atol=1e-4))
+
+    def test_merge_equals_base_plus_ba(self):
+        g = torch.Generator().manual_seed(7)
+        w = torch.randn(24, 16, generator=g)
+        b, a = torch.randn(24, 4, generator=g) * 1e-2, torch.randn(4, 16, generator=g) * 1e-2
+        self.assertTrue(torch.allclose(C.merge_weight(w, b, a), w + b @ a, atol=1e-6))
+        wb = w.to(torch.bfloat16)
+        self.assertTrue(torch.equal(C.merge_weight(wb, b, a), (wb.float() + b @ a).to(torch.bfloat16)))
+        self.assertTrue(torch.allclose(C.merge_weight(w, b, a, scaling=2.0), w + 2 * b @ a, atol=1e-6))
+
+
+class TestSpectrum(unittest.TestCase):
+    def test_gram_matches_svdvals(self):
+        g = torch.Generator().manual_seed(11)
+        for shape in ((50, 20), (20, 50)):
+            d = torch.randn(*shape, generator=g)
+            ev, fro2 = C.squared_singular_values(d, chunk_rows=7)
+            ref = torch.linalg.svdvals(d.double()) ** 2
+            self.assertTrue(torch.allclose(ev[: ref.numel()], ref, rtol=1e-8, atol=1e-8))
+            self.assertAlmostEqual(fro2, float((d.double() ** 2).sum()), places=6)
+
+    def test_energy_profile_edges(self):
+        self.assertIsNone(C.energy_profile(torch.zeros(4), (2,))["energy_r2"])
+        prof = C.energy_profile(torch.tensor([4.0, 3.0, 2.0, 1.0], dtype=torch.float64), (1, 2, 8))
+        self.assertAlmostEqual(prof["energy_r1"], 0.4)
+        self.assertAlmostEqual(prof["energy_r2"], 0.7)
+        self.assertEqual(prof["energy_r8"], 1.0)
+        self.assertEqual(prof["rank90"], 3)
+
+    def test_bf16_ulp(self):
+        w = torch.tensor([1.0, -1.0, 0.75, 2.0, 1e-3])
+        ulp = C.bf16_ulp(w)
+        self.assertEqual(float(ulp[0]), 2.0 ** -7)
+        self.assertEqual(float(ulp[1]), 2.0 ** -7)
+        self.assertEqual(float(ulp[2]), 2.0 ** -8)
+        self.assertEqual(float(ulp[3]), 2.0 ** -6)
+        x = torch.tensor([1e-3]).to(torch.bfloat16)
+        self.assertGreater(float((x.float() + ulp[4]).to(torch.bfloat16).float()), float(x.float()))
+
+    def test_rounding_diagnostics(self):
+        wb = torch.ones(10, 10).to(torch.bfloat16)
+        ulp = 2.0 ** -7
+        d = torch.zeros(10, 10)
+        d[0, :5] = ulp          # exactly one step
+        d[1, :5] = 3 * ulp      # three steps
+        diag, le = C.rounding_diagnostics(wb, d)
+        self.assertAlmostEqual(diag["frac_lt_1ulp"], 0.90)
+        self.assertAlmostEqual(diag["frac_le_1ulp"], 0.95)
+        self.assertAlmostEqual(diag["frac_changed_gt_1ulp"], 0.05)
+        self.assertAlmostEqual(diag["energy_share_le_1ulp"], 5 / (5 + 45))
+        self.assertEqual(int(le.sum()), 95)
+
+
+class TestNaming(unittest.TestCase):
+    def test_canonical_and_types(self):
+        cases = {
+            "model.language_model.layers.3.self_attn.q_proj.weight": ("lm.layers.3.self_attn.q_proj.weight", "attn.q_proj"),
+            "model.layers.0.linear_attn.in_proj_qkv.weight": ("lm.layers.0.linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_qkv"),
+            "model.language_model.layers.1.linear_attn.in_proj_b.weight": (None, "linear_attn.in_proj_b"),
+            "model.language_model.layers.9.mlp.down_proj.weight": (None, "mlp.down_proj"),
+            "model.language_model.embed_tokens.weight": ("lm.embed_tokens.weight", "embed_tokens"),
+            "lm_head.weight": ("lm_head.weight", "lm_head"),
+            "model.visual.blocks.0.attn.qkv.weight": ("visual.blocks.0.attn.qkv.weight", "visual.matrix"),
+            "mtp.layers.0.mlp.down_proj.weight": ("mtp.layers.0.mlp.down_proj.weight", "mtp.matrix"),
+        }
+        for key, (canon, mtype) in cases.items():
+            c = C.canonical_name(key)
+            if canon:
+                self.assertEqual(c, canon)
+            self.assertEqual(C.module_type(c, 2), mtype)
+        self.assertEqual(C.module_type("lm.layers.0.input_layernorm.weight", 1), "non_matrix.norm")
+        self.assertEqual(C.module_type("lm.layers.0.linear_attn.norm.weight", 1), "non_matrix.norm")
+        self.assertEqual(C.module_type("lm.layers.0.linear_attn.conv1d.weight", 3), "non_matrix.other")
+        self.assertEqual(C.module_type("lm.layers.0.linear_attn.A_log", 1), "non_matrix.other")
+        self.assertEqual(C.module_type("visual.blocks.0.attn.qkv.bias", 1), "non_matrix.bias")
+        self.assertTrue(C.is_lora_target("linear_attn.out_proj"))
+        self.assertFalse(C.is_lora_target("embed_tokens"))
+        self.assertFalse(C.is_lora_target("mtp.matrix"))
+
+
+class TestPeftFormat(unittest.TestCase):
+    def _factors(self):
+        g = torch.Generator().manual_seed(5)
+        return {
+            "model.language_model.layers.0.mlp.down_proj": (torch.randn(12, 4, generator=g), torch.randn(4, 20, generator=g)),
+            "model.language_model.layers.0.linear_attn.in_proj_qkv": (torch.randn(16, 4, generator=g), torch.randn(4, 12, generator=g)),
+        }
+
+    def test_save_and_reload(self):
+        f = self._factors()
+        with tmpdir() as td:
+            C.save_peft_adapter(Path(td), f, 4, base_model_path="/x/base", dtype=torch.float32)
+            cfg = json.loads((Path(td) / "adapter_config.json").read_text())
+            self.assertEqual(cfg["peft_type"], "LORA")
+            self.assertEqual(cfg["r"], 4)
+            self.assertEqual(cfg["lora_alpha"], 4)
+            self.assertEqual(sorted(cfg["target_modules"]), ["down_proj", "in_proj_qkv"])
+            from safetensors import safe_open
+
+            with safe_open(str(Path(td) / "adapter_model.safetensors"), framework="pt") as h:
+                keys = sorted(h.keys())
+            self.assertIn("base_model.model.model.language_model.layers.0.mlp.down_proj.lora_A.weight", keys)
+            self.assertIn("base_model.model.model.language_model.layers.0.mlp.down_proj.lora_B.weight", keys)
+            cfg2, f2 = C.load_peft_adapter(Path(td))
+            self.assertEqual(C.peft_scaling(cfg2), 1.0)
+            for k, (b, a) in f.items():
+                self.assertTrue(torch.equal(f2[k][0], b))
+                self.assertTrue(torch.equal(f2[k][1], a))
+
+    def test_rank_mismatch_rejected(self):
+        with tmpdir() as td, self.assertRaises(ValueError):
+            C.save_peft_adapter(Path(td), self._factors(), 8, base_model_path="/x")
+
+    def test_peft_library_reads_adapter(self):
+        try:
+            import peft
+        except ImportError:
+            self.skipTest("peft not installed")
+        torch.manual_seed(0)
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.down_proj = torch.nn.Linear(20, 12, bias=False)
+
+        class Layers(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([torch.nn.Module()])
+                self.layers[0].mlp = Block()
+
+        class Tiny(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = torch.nn.Module()
+                self.model.language_model = Layers()
+
+            def forward(self, x):
+                return self.model.language_model.layers[0].mlp.down_proj(x)
+
+        base = Tiny()
+        w0 = base.model.language_model.layers[0].mlp.down_proj.weight.detach().clone()
+        b, a = torch.randn(12, 4) * 0.1, torch.randn(4, 20) * 0.1
+        with tmpdir() as td:
+            C.save_peft_adapter(Path(td), {"model.language_model.layers.0.mlp.down_proj": (b, a)}, 4,
+                                base_model_path="tiny", dtype=torch.float32)
+            cfg = peft.PeftConfig.from_pretrained(td)
+            self.assertEqual((cfg.peft_type, cfg.r, cfg.lora_alpha), (peft.PeftType.LORA, 4, 4))
+            cfg.task_type = None  # CAUSAL_LM wrapper needs a full HF model; plain PeftModel reads the same files
+            pm = peft.PeftModel.from_pretrained(base, td, config=cfg)
+            x = torch.randn(3, 20)
+            got = pm(x)
+            want = x @ (w0 + b @ a).t()
+            self.assertTrue(torch.allclose(got, want, atol=1e-5))
+            merged = pm.merge_and_unload()
+            self.assertTrue(torch.allclose(merged.model.language_model.layers[0].mlp.down_proj.weight, w0 + b @ a, atol=1e-6))
+
+    def test_materialize_merged_model(self):
+        from safetensors.torch import load_file, save_file
+
+        g = torch.Generator().manual_seed(9)
+        with tmpdir() as td:
+            base = Path(td) / "base"
+            base.mkdir()
+            w = {"model.language_model.layers.0.mlp.down_proj.weight": torch.randn(12, 20, generator=g).to(torch.bfloat16),
+                 "model.language_model.layers.0.input_layernorm.weight": torch.ones(20, dtype=torch.bfloat16)}
+            save_file(w, str(base / "model.safetensors"))
+            (base / "config.json").write_text("{}")
+            b, a = torch.randn(12, 4, generator=g) * 1e-2, torch.randn(4, 20, generator=g) * 1e-2
+            out = Path(td) / "merged"
+            st = C.materialize_merged_model(base, {"model.language_model.layers.0.mlp.down_proj": (b, a)}, out)
+            self.assertEqual(st["merged_tensors"], 1)
+            m = load_file(str(out / "model.safetensors"))
+            k = "model.language_model.layers.0.mlp.down_proj.weight"
+            self.assertTrue(torch.equal(m[k], (w[k].float() + b @ a).to(torch.bfloat16)))
+            self.assertTrue(torch.equal(m["model.language_model.layers.0.input_layernorm.weight"], w["model.language_model.layers.0.input_layernorm.weight"]))
+            self.assertTrue((out / "config.json").is_file())
+            sums = C.write_sha256_manifest(out, Path(td) / "m.txt")
+            self.assertEqual(C.parse_sha256_manifest(Path(td) / "m.txt"), sums)
+            with self.assertRaises(RuntimeError):
+                C.materialize_merged_model(base, {"model.nope": (b, a)}, Path(td) / "merged2")
+
+
+class TestFidelity(unittest.TestCase):
+    def test_kl_and_fidelity(self):
+        g = torch.Generator().manual_seed(1)
+        la = torch.randn(10, 50, generator=g)
+        kl, n, ag = C.kl_top1_chunk(la, la.clone())
+        self.assertAlmostEqual(kl, 0.0, places=5)
+        self.assertEqual((n, ag), (10, 10))
+        lb = la + torch.randn(10, 50, generator=g)
+        kl2, _, _ = C.kl_top1_chunk(la, lb)
+        p = torch.softmax(la, -1)
+        ref = float((p * (torch.log_softmax(la, -1) - torch.log_softmax(lb, -1))).sum())
+        self.assertAlmostEqual(kl2, ref, places=4)
+        self.assertAlmostEqual(C.fidelity(0.2, 1.0), 0.8)
+        self.assertIsNone(C.fidelity(0.1, 0.0))
+
+    def test_teacher_turn_tokens(self):
+        class FakeTok:
+            """chat template: '<s>role:content<e>' per message; generation prompt '<s>assistant:'."""
+
+            vocab = {}
+
+            def _id(self, piece):
+                return self.vocab.setdefault(piece, len(self.vocab))
+
+            def apply_chat_template(self, msgs, tokenize, add_generation_prompt, enable_thinking):
+                s = "".join(f"<s> {m['role']}: {m['content']} <|im_end|> " for m in msgs)
+                return s + ("<s> assistant: " if add_generation_prompt else "")
+
+            def __call__(self, text, add_special_tokens):
+                return {"input_ids": [self._id(w) for w in text.split()]}
+
+            def convert_tokens_to_ids(self, t):
+                return self._id(t)
+
+            def decode(self, ids):
+                inv = {v: k for k, v in self.vocab.items()}
+                return " ".join(inv[i] for i in ids)
+
+        tok = FakeTok()
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi there"},
+                {"role": "assistant", "content": "hello you"}, {"role": "user", "content": "more"},
+                {"role": "assistant", "content": "ok"}]
+        turns, fb = C.teacher_turn_tokens(tok, msgs)
+        self.assertEqual(fb, 0)
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(tok.decode(turns[0][1]), "hello you <|im_end|>")
+        self.assertEqual(tok.decode(turns[1][1]), "ok <|im_end|>")
+        self.assertTrue(tok.decode(turns[1][0]).endswith("more <|im_end|> <s> assistant:"))
+
+
+class TestGuardAndRules(unittest.TestCase):
+    def test_slowdown_reason(self):
+        t = {1: 100.0, 2: 105.0, 3: 120.0}
+        self.assertIsNone(C.slowdown_reason(t, [2]))
+        self.assertIn("step 3", C.slowdown_reason(t, [2, 3]))
+        self.assertIsNone(C.slowdown_reason(t, [1]))
+
+    def test_guard_reads_step_statistics(self):
+        with tmpdir() as td:
+            sd = Path(td) / "runs" / "t035_stage4_formal_x" / "work" / "step-statistics"
+            sd.mkdir(parents=True)
+            (sd / "1.json").write_text(json.dumps({"metrics": {"timing_s/step": 1000.0}}))
+            guard = C.T035Guard(Path(td), poll_s=0)
+            self.assertEqual(guard.steps_dir, sd)
+            self.assertIsNone(guard.check(force=True))
+            (sd / "2.json").write_text(json.dumps({"metrics": {"timing_s/step": 1050.0}}))
+            self.assertIsNone(guard.check(force=True))
+            (sd / "3.json").write_text(json.dumps({"metrics": {"timing_s/step": 1200.0}}))
+            self.assertIn("step 3", guard.check(force=True))
+            self.assertIsNone(C.T035Guard(Path(td) / "none").check(force=True))
+
+    def test_stage2_select(self):
+        self.assertEqual(C.stage2_select({32: 0.5, 128: 0.81, 512: 0.95}), [128, 512])
+        self.assertEqual(C.stage2_select({32: 0.85, 128: 0.9, 512: 0.95}), [32, 128])
+        self.assertEqual(C.stage2_select({32: 0.1, 128: None, 512: 0.79}), [])
+
+    def test_stage3_decision_and_retention(self):
+        self.assertEqual(C.stage3_decision(0.85, (0.1, 0.5), 0.02, 0.0), "TEACHER_LORA")
+        self.assertEqual(C.stage3_decision(0.85, (0.1, 0.5), 0.08, 0.02), "FALLBACK_E1_LORA_RL")
+        self.assertEqual(C.stage3_decision(0.5, (0.1, 0.5), 0.0, 0.0), "FALLBACK_E1_LORA_RL")
+        self.assertEqual(C.stage3_decision(0.9, (-0.1, 0.5), 0.0, 0.0), "AGROUP_CI_CONTAINS_0_USE_STAGE2_FIDELITY")
+        base = {str(i): 0.0 for i in range(50)}
+        agrp = {str(i): 1.0 + (i % 3) * 0.1 for i in range(50)}
+        lora = {k: 0.5 * v for k, v in agrp.items()}
+        r = C.retention_bootstrap(lora, agrp, base, n_boot=500)
+        self.assertAlmostEqual(r["retention"], 0.5)
+        self.assertLessEqual(r["lo"], 0.5 + 1e-9)
+        self.assertGreaterEqual(r["hi"], 0.5 - 1e-9)
+        pb = C.paired_bootstrap([1.0] * 10, n_boot=200)
+        self.assertEqual((pb["mean"], pb["lo"], pb["hi"]), (1.0, 1.0, 1.0))
+
+
+class TestStage1EndToEnd(unittest.TestCase):
+    def test_tiny_models(self):
+        from safetensors.torch import save_file
+
+        import stage1_spectrum
+
+        g = torch.Generator().manual_seed(2)
+        with tmpdir() as td:
+            td = Path(td)
+            base, agr = td / "base", td / "runs" / "x" / "exports" / "step_100"
+            base.mkdir()
+            agr.mkdir(parents=True)
+            wb = {
+                "model.language_model.layers.0.mlp.down_proj.weight": torch.randn(64, 48, generator=g),
+                "model.language_model.layers.0.self_attn.q_proj.weight": torch.randn(40, 48, generator=g),
+                "model.language_model.layers.0.input_layernorm.weight": torch.ones(48),
+                "model.language_model.embed_tokens.weight": torch.randn(100, 48, generator=g),
+            }
+            wb = {k: v.to(torch.bfloat16) for k, v in wb.items()}
+            wa = dict(wb)
+            k = "model.language_model.layers.0.mlp.down_proj.weight"
+            wa[k] = (wb[k].float() + 0.05 * low_rank(64, 48, 3)).to(torch.bfloat16)
+            wa["lm_head.weight"] = wa["model.language_model.embed_tokens.weight"].clone()
+            save_file(wb, str(base / "model.safetensors-00001-of-00002.safetensors"))
+            save_file({}, str(base / "model.safetensors-00002-of-00002.safetensors"))
+            save_file(wa, str(agr / "model.safetensors"))
+            (td / "runs" / "x" / "export_step100_sha256.txt").write_text(f"{C.sha256_file(agr / 'model.safetensors')}  model.safetensors\n")
+            run = td / "out"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = stage1_spectrum.main(["--base-dir", str(base), "--agroup-dir", str(agr),
+                                           "--agroup-sha-file", str(td / "runs" / "x" / "export_step100_sha256.txt"),
+                                           "--run-dir", str(run), "--threads", "1", "--ranks", "1,3,8",
+                                           "--skip-sha", "--no-t035-guard"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out[-2000:])
+            self.assertIn("status: T036_STAGE1_DONE", out)
+            self.assertIn("failures: 0", out)
+            s = json.loads((run / "stage1_summary.json").read_text())
+            self.assertEqual(s["agroup_dtypes"], ["BF16"])
+            self.assertEqual(s["fp32_actor_shards"], 0)
+            self.assertTrue(s["agroup_lm_head_equals_agroup_embed"])
+            rows = [json.loads(l) for l in (run / "stage1_layers.jsonl").read_text().splitlines()]
+            down = next(r for r in rows if r["type"] == "mlp.down_proj")
+            self.assertGreater(down["energy_r3"], 0.9)
+            self.assertIn("frac_lt_1ulp", down)
+            q = next(r for r in rows if r["type"] == "attn.q_proj")
+            self.assertEqual(q["frac_changed"], 0.0)
+            self.assertIsNone(q["energy_r1"])
+            self.assertEqual(s["aggregate"]["n_matrix_target"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
