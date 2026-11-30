@@ -71,6 +71,17 @@ def _load_numbered_json_dir(directory: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def fresh_run_dir_ok(work: Path) -> bool:
+    """A fresh run dir may only hold what run_stage4_formal.sh writes before Python starts."""
+    if not work.exists():
+        return True
+    for p in work.iterdir():
+        if p.name == "stage4.pid" or (p.name.startswith("stage4_") and p.name.endswith(".log")):
+            continue
+        return False
+    return True
+
+
 def find_latest_stage4_run(runs_dir: Path) -> Path:
     candidates = sorted(
         (p for p in runs_dir.glob(f"{RUN_PREFIX}*") if p.is_dir() and not p.is_symlink() and (p / "run_meta.json").is_file()),
@@ -403,7 +414,7 @@ def main() -> int:
             work = Path(tempfile.mkdtemp(dir=base / "tmp", prefix=".t035_s4_pf_"))
         else:
             work = args.run_dir.resolve() if args.run_dir else (base / "runs" / f"{RUN_PREFIX}{time.strftime('%Y%m%d_%H%M%S')}")
-        if work.exists() and any(work.iterdir()):
+        if not fresh_run_dir_ok(work):
             raise RuntimeError(f"全新阶段 4 目录已存在非空文件: {work}（如要续训请加 --resume）")
         work.mkdir(mode=0o700, parents=True, exist_ok=True)
         ckpt_dir = ckpt_root / work.name

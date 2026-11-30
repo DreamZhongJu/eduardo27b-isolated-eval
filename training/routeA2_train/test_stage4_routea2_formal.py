@@ -84,6 +84,20 @@ class TestStage4Helpers(unittest.TestCase):
                 self.assertIn(k, out)
 
 
+class TestFreshRunDir(unittest.TestCase):
+    def test_wrapper_files_allowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "run"
+            self.assertTrue(s4.fresh_run_dir_ok(d))
+            d.mkdir()
+            (d / "stage4.pid").write_text("1")
+            (d / "stage4_20261130_120000.log").write_text("x")
+            (d / "stage4_bg.log").write_text("x")
+            self.assertTrue(s4.fresh_run_dir_ok(d))
+            (d / "run_meta.json").write_text("{}")
+            self.assertFalse(s4.fresh_run_dir_ok(d))
+
+
 class TestTurnBaseline(unittest.TestCase):
     def test_assign_rows_by_n_rollouts(self):
         with tempfile.TemporaryDirectory() as td:
