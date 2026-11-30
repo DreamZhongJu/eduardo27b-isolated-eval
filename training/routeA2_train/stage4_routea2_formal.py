@@ -8,7 +8,10 @@ Copied from T-026 ``training/routeA_train/stage3_routea_formal.py`` (left untouc
     from step 10 / > 0.35 from step 25; leak-gate ma5 > 0.5; hybrid tech fail > 1%; post-test student
     failures > 1%; step-2 old_log_prob / update_actor ms per token > 1.3x step 1;
   - per-checkpoint line, validation and four-quarter summaries with Route A-2 metrics, including
-    visible tokens per teacher turn and teacher turns per dialogue (inbox #6).
+    visible tokens per teacher turn and teacher turns per dialogue (inbox #6; turns ma5 < 5 is
+    flagged, not a stop), and G for teaching-gate-passing dialogues and for all dialogues;
+  - inbox #8: after step 30 is logged and its checkpoint verified, stop if mean G (teaching-gate
+    passing) over steps 26-30 is not >= 0.03 above steps 1-5 (monitor only, reward untouched).
 Numbers only: no problem text, answers, dialogues or student responses are printed or written.
 """
 from __future__ import annotations
@@ -41,7 +44,16 @@ from training.routeA2_train.stage3_routea2_pilot import (  # noqa: E402
 
 DEFAULT_LAMBDA_LEN = 0.3
 DEFAULT_CKPT_ROOT = SHM_GROUP_DIR / "t035_ckpt"
-DEFAULT_DATA_FLOOR_GB = 55  # card Stage 4; checkpoints now live in shm, see T-035_阶段3.md
+DEFAULT_DATA_FLOOR_GB = 20  # inbox #7: checkpoints live in shm; /data holds export + logs only
+# inbox #8: at step 30, mean G of teaching-gate-passing dialogues over steps 26-30 must exceed
+# steps 1-5 by >= 0.03, else stop (the step-30 checkpoint is already saved).
+G_GAIN_CHECK_STEP = 30
+G_GAIN_EARLY = (1, 5)
+G_GAIN_LATE = (26, 30)
+G_GAIN_MIN_DELTA = 0.03
+G_GAIN_FILE = "g_gain_check_30.json"
+TURNS_MA5_FLAG = 5.0
+MONITOR_POLL_S = 30.0
 CKPT_FS_FLOOR_BYTES = 70 * 10**9  # one kept ckpt (~21 GB) + one being written + trainer's 20 GB margin
 DEFAULT_TOTAL_STEPS = 100
 DEFAULT_SAVE_FREQ = 5
@@ -137,7 +149,95 @@ def a2_brief(metrics: Dict[str, Any]) -> Dict[str, float]:
         "turns_per_dialogue": f("turns_per_dialogue"),
         "within_group_rg_r2": f("within_group_rg_r2"),
         "all_failed_simple_dialogues": f("simple_all_failed_dialogues"),
+        # G over all dialogues: teaching-gate rejects get no post-test, counted as G = 0
+        "g_all_mean": f("g_mean") * f("g_valid_rate"),
+        "teaching_pass_rate": 1.0 - f("gate_teaching_any_rate"),
+        "any_gate_pass_rate": 1.0 - f("gate_any_fail_rate"),
     }
+
+
+def _window_mean(table: List[Dict[str, Any]], lo: int, hi: int, key: str) -> Optional[float]:
+    vals = [float(r[key]) for r in table if isinstance(r.get("step"), int) and lo <= r["step"] <= hi]
+    return (sum(vals) / len(vals)) if len(vals) == hi - lo + 1 else None
+
+
+def g_gain_check(table: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Inbox #8 rule on steps 1-5 vs 26-30; None until all ten steps are logged."""
+    keys = ("g_mean", "g_all_mean", "teaching_pass_rate", "any_gate_pass_rate", "u_mean", "thinking_tokens_per_turn")
+    early = {k: _window_mean(table, *G_GAIN_EARLY, k) for k in keys}
+    late = {k: _window_mean(table, *G_GAIN_LATE, k) for k in keys}
+    if early["g_mean"] is None or late["g_mean"] is None:
+        return None
+    delta = late["g_mean"] - early["g_mean"]
+    return {
+        "step": G_GAIN_CHECK_STEP,
+        "g_teaching_ok_early_1_5": round(early["g_mean"], 6),
+        "g_teaching_ok_late_26_30": round(late["g_mean"], 6),
+        "delta": round(delta, 6),
+        "min_delta": G_GAIN_MIN_DELTA,
+        "passed": delta >= G_GAIN_MIN_DELTA - 1e-12,
+        "early_1_5": {k: round(v, 6) for k, v in early.items()},
+        "late_26_30": {k: round(v, 6) for k, v in late.items()},
+    }
+
+
+def evaluate_g_gain_if_due(work: Path, t026_step_s: Dict[int, float]) -> Optional[Dict[str, Any]]:
+    """Run the step-30 G check once, after step 30 is logged AND its checkpoint is verified."""
+    out = work / G_GAIN_FILE
+    if out.is_file():
+        return json.loads(out.read_text(encoding="utf-8"))
+    if not (work / f"ckpt-verified-{G_GAIN_CHECK_STEP}.json").is_file():
+        return None
+    res = g_gain_check(build_step_table(work, t026_step_s))
+    if res is None:
+        return None
+    res["checked_at"] = time.time()
+    res["ckpt_verified_step30"] = True
+    tmp = out.with_name(f".{out.name}.tmp")
+    tmp.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, out)
+    return res
+
+
+def format_g_gain(res: Dict[str, Any]) -> List[str]:
+    e, l = res["early_1_5"], res["late_26_30"]
+    lines = [
+        f"g_gain_check_step30: passed={res['passed']} G_teaching_ok 1-5={res['g_teaching_ok_early_1_5']:.4f} "
+        f"26-30={res['g_teaching_ok_late_26_30']:.4f} delta={res['delta']:+.4f} (min {res['min_delta']})"
+    ]
+    for tag, w in (("1-5", e), ("26-30", l)):
+        lines.append(
+            f"g_gain_window_{tag}: teaching_pass={w['teaching_pass_rate']:.4f} any_gate_pass={w['any_gate_pass_rate']:.4f} "
+            f"G_all={w['g_all_mean']:.4f} u={w['u_mean']:.4f} think_tok_turn={w['thinking_tokens_per_turn']:.1f}"
+        )
+    return lines
+
+
+def wait_trainer_with_g_check(
+    proc: Any,
+    work: Path,
+    t026_step_s: Dict[int, float],
+    stop_fn: Any,
+    poll_s: float = MONITOR_POLL_S,
+    sleep_fn: Any = time.sleep,
+) -> tuple[int, Optional[Dict[str, Any]]]:
+    """Wait for the trainer; stop it (via stop_fn) right after a failed step-30 G check."""
+    checked: Optional[Dict[str, Any]] = None
+    while True:
+        rc = proc.poll()
+        if checked is None:
+            checked = evaluate_g_gain_if_due(work, t026_step_s)
+            if checked is not None:
+                for ln in format_g_gain(checked):
+                    print(f"[monitor] {ln}", flush=True)
+                if not checked["passed"] and rc is None and not (work / "g_gain_stop_done.json").is_file():
+                    print("[monitor] 第 30 步 G 没涨够 0.03，检查点已存好，停训练（收件箱第 8 条）", flush=True)
+                    stop_fn(proc)
+                    (work / "g_gain_stop_done.json").write_text(json.dumps({"stopped_at": time.time()}), encoding="utf-8")
+                    return -1, checked
+        if rc is not None:
+            return int(rc), checked
+        sleep_fn(poll_s)
 
 
 def step_brief(row: Dict[str, Any], t026_step_s: Dict[int, float], recent_secs: List[float], recent_t026: List[float]) -> Dict[str, Any]:
@@ -182,6 +282,10 @@ def build_step_table(work: Path, t026_step_s: Dict[int, float]) -> List[Dict[str
                 [t026_step_s[s] for s in window if s in t026_step_s],
             )
         )
+    for i, row in enumerate(out):
+        recent = [float(x["turns_per_dialogue"]) for x in out[max(0, i - 4): i + 1]]
+        row["turns_ma5"] = round(sum(recent) / len(recent), 4)
+        row["turns_ma5_lt5"] = row["turns_ma5"] < TURNS_MA5_FLAG
     return out
 
 
@@ -238,9 +342,10 @@ def summarize_stage4(work: Path, base: Path, layout: Dict[str, Any], total_steps
 def format_ckpt_line(r: Dict[str, Any]) -> str:
     return (
         f"ckpt_step{r['step']}: avg5_s={r['avg5_s']} ratio_t026={r['avg5_ratio_t026']} R={r['reward_mean']:.4f} "
-        f"G={r['g_mean']:.4f} leak={r['leak_any_rate']:.4f} teach_rej={r['teaching_any_rate']:.4f} "
+        f"G_teach_ok={r['g_mean']:.4f} G_all={r['g_all_mean']:.4f} leak={r['leak_any_rate']:.4f} teach_rej={r['teaching_any_rate']:.4f} "
         f"u={r['u_mean']:.4f} unterm={r['unterminated_think_turn_rate']:.4f} think_tok_turn={r['thinking_tokens_per_turn']:.1f} "
-        f"vis_tok_turn={r['visible_tokens_per_turn']:.1f} turns_dlg={r['turns_per_dialogue']:.2f} "
+        f"vis_tok_turn={r['visible_tokens_per_turn']:.1f} turns_dlg={r['turns_per_dialogue']:.2f} turns_ma5={r.get('turns_ma5')}"
+        f"{' FLAG_TURNS_MA5_LT5' if r.get('turns_ma5_lt5') else ''} "
         f"rg_r2={r['within_group_rg_r2']:.4f} hybrid_llm={r['hybrid_llm_calls']} disk_gb={r['disk_free_gb']}"
     )
 
@@ -268,6 +373,10 @@ def print_fixed_summary(summary: Dict[str, Any]) -> None:
         )
     for seg, vals in summary.get("quarters", {}).items():
         print(f"quarter_{seg}: {json.dumps(vals, separators=(',', ':'))}")
+    if summary.get("g_gain_check"):
+        for ln in format_g_gain(summary["g_gain_check"]):
+            print(ln)
+    print(f"checkpoints_kept: {summary.get('checkpoints_kept')}")
 
 
 def format_status(base: Path, run_dir: Optional[Path]) -> str:
@@ -301,6 +410,11 @@ def format_status(base: Path, run_dir: Optional[Path]) -> str:
     for r in table:
         if r["step"] % DEFAULT_SAVE_FREQ == 0:
             lines.append("  " + format_ckpt_line(r))
+    gfile = work / G_GAIN_FILE
+    if gfile.is_file():
+        lines.extend("  " + ln for ln in format_g_gain(json.loads(gfile.read_text(encoding="utf-8"))))
+    else:
+        lines.append(f"  g_gain_check_step30: 未到（第 {G_GAIN_CHECK_STEP} 步检查点核验后自动判）")
     try:
         gpu_csv = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv,noheader"], text=True, timeout=5
@@ -622,17 +736,36 @@ def main() -> int:
                 )
             finally:
                 log_t.close()
+            t026_ref = load_t026_reference(base)["step_seconds"]
             try:
-                rc = proc_t.wait()
+                rc, g_check = wait_trainer_with_g_check(
+                    proc_t, work, t026_ref, stop_fn=lambda p: terminate_pg(p.pid)
+                )
             finally:
                 terminate_pg(proc_t.pid)
-            if rc != 0:
-                raise RuntimeError(f"阶段 4 路线 A-2 训练退出异常 rc={rc}（停机规则见 step-statistics 最后一步的 routeA_gates）")
             if sampler is not None:
                 sampler.stop()
                 sampler = None
             terminate_procs(managed_procs)
             managed_procs.clear()
+            if g_check is not None and not g_check["passed"] and rc == -1:
+                summary = summarize_stage4(
+                    work, base, layout, args.total_steps,
+                    {
+                        "g_gain_check": g_check,
+                        "checkpoints_kept": list_verified_checkpoints(work, ckpt_dir, world_size=len(tutor_gpus)),
+                        "ckpt_dir": str(ckpt_dir),
+                        "shm_models_preserved": True,
+                    },
+                )
+                summary["status"] = "STAGE4_G_GAIN_STOP"
+                summary["rc"] = 5
+                write_json(work / "stage4_summary.json", summary)
+                print("=== STAGE 4 SUMMARY (stopped at step 30, inbox #8) ===")
+                print_fixed_summary(summary)
+                return 5
+            if rc != 0:
+                raise RuntimeError(f"阶段 4 路线 A-2 训练退出异常 rc={rc}（停机规则见 step-statistics 最后一步的 routeA_gates）")
 
         final_ckpt = ckpt_dir / f"global_step_{args.total_steps}"
         final_info = verify_model_extra_checkpoint(final_ckpt, world_size=len(tutor_gpus))
@@ -650,6 +783,9 @@ def main() -> int:
                 "checkpoints_kept": ckpt_kept,
                 "ckpt_dir": str(ckpt_dir),
                 "shm_models_preserved": True,
+                "g_gain_check": (
+                    json.loads((work / G_GAIN_FILE).read_text(encoding="utf-8")) if (work / G_GAIN_FILE).is_file() else None
+                ),
             },
         )
         write_json(work / "stage4_summary.json", summary)

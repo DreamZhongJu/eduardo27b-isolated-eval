@@ -38,13 +38,18 @@ def _metrics(**over):
     return out
 
 
-def _write_steps(d: Path, n: int, sec: float = 1300.0):
+def _write_steps(d: Path, n: int, sec: float = 1300.0, g_of_step=None, turns_of_step=None):
     (d / "step-statistics").mkdir(parents=True, exist_ok=True)
     for st in range(1, n + 1):
+        over = {"visible_tokens_per_turn": 100.0 + st, "g_valid_rate": 0.5}
+        if g_of_step is not None:
+            over["g_mean"] = g_of_step(st)
+        if turns_of_step is not None:
+            over["turns_per_dialogue"] = turns_of_step(st)
         row = {
             "step": st,
             "metrics": {"timing_s/step": sec + st},
-            "routeA_metrics": {"n_rollouts": 2, "metrics": _metrics(visible_tokens_per_turn=100.0 + st)},
+            "routeA_metrics": {"n_rollouts": 2, "metrics": _metrics(**over)},
             "routeA_gates": {"gated_ma5": 0.1, "leak_ma5": 0.02, "passed": True},
             "disk_free_gb": 50.0,
         }
@@ -82,6 +87,90 @@ class TestStage4Helpers(unittest.TestCase):
             out = buf.getvalue()
             for k in ("status: STAGE4_FORMAL_DONE", "rc: 0", "calls: 30000", "failures: 0", "ckpt_step10:", "quarter_"):
                 self.assertIn(k, out)
+
+
+class _FakeProc:
+    def __init__(self, finish_after_polls=None):
+        self.polls = 0
+        self.finish_after = finish_after_polls
+        self.stopped = False
+
+    def poll(self):
+        self.polls += 1
+        if self.stopped:
+            return -15
+        if self.finish_after is not None and self.polls > self.finish_after:
+            return 0
+        return None
+
+
+class TestGGainStopAtStep30(unittest.TestCase):
+    """Inbox #8: G (teaching-gate passing) steps 26-30 vs 1-5 must rise by >= 0.03."""
+
+    def test_enough_gain_does_not_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write_steps(d, 32, g_of_step=lambda s: 0.10 if s <= 5 else 0.135)
+            (d / "ckpt-verified-30.json").write_text("{}")
+            proc = _FakeProc(finish_after_polls=3)
+            calls = []
+            rc, chk = s4.wait_trainer_with_g_check(proc, d, {}, stop_fn=lambda p: calls.append(p), poll_s=0, sleep_fn=lambda s: None)
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [])
+            self.assertTrue(chk["passed"])
+            self.assertAlmostEqual(chk["delta"], 0.035, places=6)
+            self.assertTrue((d / s4.G_GAIN_FILE).is_file())
+
+    def test_insufficient_gain_stops_only_after_step30_ckpt_saved(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write_steps(d, 30, g_of_step=lambda s: 0.10 if s <= 5 else 0.125)
+            proc = _FakeProc()
+            events = []
+
+            def sleep_fn(_s):
+                events.append("sleep")
+                if len(events) == 2:  # checkpoint for step 30 gets verified a bit later
+                    (d / "ckpt-verified-30.json").write_text("{}")
+
+            def stop_fn(p):
+                events.append("stop")
+                self.assertTrue((d / "ckpt-verified-30.json").is_file(), "stopped before step-30 checkpoint was saved")
+                p.stopped = True
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc, chk = s4.wait_trainer_with_g_check(proc, d, {}, stop_fn=stop_fn, poll_s=0, sleep_fn=sleep_fn)
+            self.assertEqual(rc, -1)
+            self.assertEqual(events, ["sleep", "sleep", "stop"])
+            self.assertFalse(chk["passed"])
+            self.assertAlmostEqual(chk["delta"], 0.025, places=6)
+            for k in ("teaching_pass_rate", "any_gate_pass_rate", "g_all_mean", "u_mean", "thinking_tokens_per_turn"):
+                self.assertIn(k, chk["late_26_30"])
+            self.assertAlmostEqual(chk["late_26_30"]["g_all_mean"], 0.125 * 0.5, places=6)
+            self.assertIn("g_gain_check_step30: passed=False", buf.getvalue())
+            # a later resume must not stop again on the same (already reported) check
+            proc2 = _FakeProc(finish_after_polls=1)
+            rc2, chk2 = s4.wait_trainer_with_g_check(proc2, d, {}, stop_fn=lambda p: self.fail("stopped twice"), poll_s=0, sleep_fn=lambda s: None)
+            self.assertEqual(rc2, 0)
+            self.assertFalse(chk2["passed"])
+
+    def test_not_due_before_step30(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write_steps(d, 25)
+            (d / "ckpt-verified-25.json").write_text("{}")
+            self.assertIsNone(s4.evaluate_g_gain_if_due(d, {}))
+
+    def test_ckpt_line_g_columns_and_turns_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write_steps(d, 10, turns_of_step=lambda s: 8.0 if s <= 5 else 3.0)
+            table = s4.build_step_table(d, {})
+            line5, line10 = s4.format_ckpt_line(table[4]), s4.format_ckpt_line(table[9])
+            self.assertIn("G_teach_ok=0.1200 G_all=0.0600", line5)
+            self.assertNotIn("FLAG_TURNS_MA5_LT5", line5)
+            self.assertIn("FLAG_TURNS_MA5_LT5", line10)
 
 
 class TestFreshRunDir(unittest.TestCase):
