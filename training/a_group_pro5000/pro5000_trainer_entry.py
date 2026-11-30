@@ -45,6 +45,7 @@ ALLOWED_REWARD_FUNCS = frozenset({
 ROUTEA_TECH_FAIL_MAX_PERCENT = 1
 ROUTEA_GATED_REBOUND_MAX = 0.15
 ROUTEA_GATED_ABS_MAX = 0.35
+ROUTEA2_LEAK_MA5_MAX = 0.5
 T017_VAL_GATED_REF = {25: 0.23, 50: 0.09, 75: 0.15, 100: 0.08}
 
 
@@ -183,8 +184,13 @@ def assess_routea_stage3_gates(
     steps_dir: Path,
     current_row: dict,
     t017_steps: dict[int, dict] | None = None,
+    simple_mode: bool = False,
 ) -> dict:
-    """Evaluate Route A Stage 3 stop rules (hybrid tech fail >1%, self-curve gated ma5 rebound/cap)."""
+    """Evaluate Route A Stage 3 stop rules (hybrid tech fail >1%, self-curve gated ma5 rebound/cap).
+
+    ``simple_mode`` (T-035 Route A-2; ``gated`` == teaching-gate REJECT) adds: leak-gate ma5 > 0.5
+    and post-test student failures > 1%.
+    """
     del t017_steps  # T-017 training logs lack per-step gated_rate; validation refs are reported separately.
     ra = current_row.get('routeA_metrics', {}).get('metrics', {})
     llm_calls = int(round(ra.get('eduardo/routeA_grader_llm_calls_total', 0.0)))
@@ -229,6 +235,30 @@ def assess_routea_stage3_gates(
     if gated_abs_exceeded:
         failures.append(f'step>={25} gated_ma5={gated_ma5:.4f}>0.35')
 
+    leak_ma5 = None
+    stu_calls = stu_failed = 0
+    if simple_mode:
+        step_leak: dict[int, float] = {}
+        for s in range(max(1, step - 4), step):
+            p = steps_dir / f'{s}.json'
+            if p.is_file():
+                try:
+                    v = json.loads(p.read_text(encoding='utf-8')).get('metrics', {}).get('eduardo/routeA2_gate_leak_any_rate')
+                    if isinstance(v, (int, float)):
+                        step_leak[s] = float(v)
+                except ValueError:
+                    pass
+        cur_leak = ra.get('eduardo/routeA2_gate_leak_any_rate')
+        if isinstance(cur_leak, (int, float)):
+            step_leak[step] = float(cur_leak)
+        leak_ma5 = (sum(step_leak.values()) / len(step_leak)) if step_leak else None
+        if leak_ma5 is not None and leak_ma5 > ROUTEA2_LEAK_MA5_MAX:
+            failures.append(f'leak_ma5={leak_ma5:.4f}>{ROUTEA2_LEAK_MA5_MAX}')
+        stu_calls = int(round(ra.get('eduardo/routeA_student_calls_total', 0.0)))
+        stu_failed = int(round(ra.get('eduardo/routeA_student_failed_total', 0.0)))
+        if stu_calls > 0 and 100 * stu_failed > ROUTEA_TECH_FAIL_MAX_PERCENT * stu_calls:
+            failures.append(f'posttest_student_failed={stu_failed}/{stu_calls}>1%')
+
     return {
         'llm_calls': llm_calls,
         'tech_failed': tech_failed,
@@ -241,6 +271,9 @@ def assess_routea_stage3_gates(
         'gated_rebound_exceeded': gated_rebound_exceeded,
         'gated_abs_exceeded': gated_abs_exceeded,
         't017_val_gated_ref': T017_VAL_GATED_REF.get(step),
+        'leak_ma5': round(leak_ma5, 6) if leak_ma5 is not None else None,
+        'posttest_student_calls': stu_calls,
+        'posttest_student_failed': stu_failed,
         'passed': not failures,
         'failures': failures,
     }
@@ -496,6 +529,7 @@ def bound_trainer(native):
                     steps_dir=steps_dir,
                     current_row=row,
                     t017_steps=self.formal_t017_steps,
+                    simple_mode=os.environ.get('PRO5000_REWARD_MODE', '') == 'simple',
                 )
                 row['routeA_gates'] = gates
                 if self.formal_routea_enforce and not gates['passed']:

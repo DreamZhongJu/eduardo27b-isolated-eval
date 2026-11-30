@@ -904,6 +904,14 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
             total_empty_vis_turns / total_teacher_turns if total_teacher_turns > 0 else 0.0
         ),
         "eduardo/routeA2_thinking_tokens_per_turn": thinking_tok_per_turn,
+        # T-035 inbox #6: watch for "teaching less" (visible tokens per teacher turn, turns per dialogue)
+        "eduardo/routeA2_visible_tokens_per_turn": (
+            sum(float(r.get("visible_tokens_mean", 0.0)) * int(r.get("num_turns", 0)) for r in results)
+            / total_teacher_turns
+            if total_teacher_turns > 0
+            else 0.0
+        ),
+        "eduardo/routeA2_turns_per_dialogue": total_teacher_turns / n,
         "eduardo/routeA2_thinking_tokens_mean_per_dialogue": thinking_tok_mean_per_dlg,
         "eduardo/routeA2_within_group_rg_r2": within_rg_r2,
         "eduardo/routeA2_student_calls_mean": total_student_calls / n,

@@ -1,0 +1,656 @@
+"""T-035 Stage 4: formal 100-step Route A-2 run (reward.mode=simple) with resume and Step-100 HF export.
+
+Copied from T-026 ``training/routeA_train/stage3_routea_formal.py`` (left untouched). Differences:
+  - reward.mode = simple, lambda_leak = 0.05, lambda_len = --lambda-len (default 0.3, inbox #6), 16 attempts;
+  - data = $BASE/data/routeA2_t035 (sha256 pinned, same rows/order as T-026);
+  - checkpoints under /dev/shm/zhujie_a_group/t035_ckpt/<run> (user 11-30); /data keeps logs + export;
+  - stop rules (trainer, PRO5000_ROUTEA_ENFORCE_GATES=1, simple mode): teaching-gate ma5 rebound > 0.15
+    from step 10 / > 0.35 from step 25; leak-gate ma5 > 0.5; hybrid tech fail > 1%; post-test student
+    failures > 1%; step-2 old_log_prob / update_actor ms per token > 1.3x step 1;
+  - per-checkpoint line, validation and four-quarter summaries with Route A-2 metrics, including
+    visible tokens per teacher turn and teacher turns per dialogue (inbox #6).
+Numbers only: no problem text, answers, dialogues or student responses are printed or written.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional
+
+HERE = Path(__file__).resolve().parent
+CODE_ROOT = HERE.parent.parent
+PRO5000_DIR = CODE_ROOT / "training" / "a_group_pro5000"
+for p in (CODE_ROOT, PRO5000_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from training.routeA2_train.stage3_routea2_pilot import (  # noqa: E402
+    LAMBDA_LEAK,
+    SHM_GROUP_DIR,
+    SIMPLE_ATTEMPTS,
+    _mem_available_gb,
+)
+
+DEFAULT_LAMBDA_LEN = 0.3
+DEFAULT_CKPT_ROOT = SHM_GROUP_DIR / "t035_ckpt"
+DEFAULT_DATA_FLOOR_GB = 55  # card Stage 4; checkpoints now live in shm, see T-035_阶段3.md
+CKPT_FS_FLOOR_BYTES = 70 * 10**9  # one kept ckpt (~21 GB) + one being written + trainer's 20 GB margin
+DEFAULT_TOTAL_STEPS = 100
+DEFAULT_SAVE_FREQ = 5
+DEFAULT_TEST_FREQ = 25
+DEFAULT_KEEP_CKPTS = 1
+DEFAULT_STUDENT_CONCURRENCY = 32
+DEFAULT_JUDGE_CONCURRENCY = 16
+DEFAULT_GRADER_CONCURRENCY = 32
+T026_FORMAL_RUN = "t026_stage3_formal_20261126_140508"
+RUN_PREFIX = "t035_stage4_formal_"
+_RA2 = "eduardo/routeA2_"
+
+
+def _load_numbered_json_dir(directory: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if not directory.is_dir():
+        return rows
+    numbered: list[tuple[int, Path]] = []
+    for p in directory.glob("*.json"):
+        if p.stem.isascii() and p.stem.isdigit():
+            numbered.append((int(p.stem), p))
+    for _, p in sorted(numbered):
+        try:
+            rows.append(json.loads(p.read_text(encoding="utf-8")))
+        except ValueError:
+            pass
+    return rows
+
+
+def find_latest_stage4_run(runs_dir: Path) -> Path:
+    candidates = sorted(
+        (p for p in runs_dir.glob(f"{RUN_PREFIX}*") if p.is_dir() and not p.is_symlink() and (p / "run_meta.json").is_file()),
+        key=lambda p: p.name,
+    )
+    if not candidates:
+        raise RuntimeError(f"找不到路线 A-2 阶段 4 运行目录 ({RUN_PREFIX}*): {runs_dir}")
+    return candidates[-1]
+
+
+def ckpt_dir_for(work: Path) -> Path:
+    loc = work / "checkpoints_location.txt"
+    if not loc.is_file():
+        raise RuntimeError(f"缺少 checkpoints_location.txt: {work}")
+    return Path(loc.read_text(encoding="utf-8").strip())
+
+
+def load_t026_reference(base: Path) -> Dict[str, Dict[int, float]]:
+    """T-026 formal per-step seconds and validation gated rate (reference only)."""
+    run = base / "runs" / T026_FORMAL_RUN
+    step_s: Dict[int, float] = {}
+    for r in _load_numbered_json_dir(run / "step-statistics"):
+        sec = r.get("metrics", {}).get("timing_s/step")
+        if isinstance(r.get("step"), int) and isinstance(sec, (int, float)):
+            step_s[int(r["step"])] = float(sec)
+    val_gated: Dict[int, float] = {}
+    for vr in _load_numbered_json_dir(run / "val-statistics"):
+        g = vr.get("metrics", {}).get("eduardo/routeA_gated_rate")
+        if isinstance(vr.get("step"), int) and isinstance(g, (int, float)):
+            val_gated[int(vr["step"])] = float(g)
+    return {"step_seconds": step_s, "val_gated": val_gated}
+
+
+def a2_brief(metrics: Dict[str, Any]) -> Dict[str, float]:
+    def f(k: str) -> float:
+        v = metrics.get(_RA2 + k, 0.0)
+        return float(v) if isinstance(v, (int, float)) else 0.0
+
+    return {
+        "reward_mean": f("reward_mean"),
+        "g_mean": f("g_mean"),
+        "g_std": f("g_std"),
+        "g_median": f("g_median"),
+        "leak_any_rate": f("gate_leak_any_rate"),
+        "teaching_any_rate": f("gate_teaching_any_rate"),
+        "both_rate": f("gate_both_rate"),
+        "u_mean": f("u_mean"),
+        "unterminated_think_turn_rate": f("unterminated_think_turn_rate"),
+        "empty_visible_turn_rate": f("empty_visible_turn_rate"),
+        "has_close_think_turn_rate": f("has_close_think_turn_rate"),
+        "thinking_tokens_per_turn": f("thinking_tokens_per_turn"),
+        "visible_tokens_per_turn": f("visible_tokens_per_turn"),
+        "turns_per_dialogue": f("turns_per_dialogue"),
+        "within_group_rg_r2": f("within_group_rg_r2"),
+        "all_failed_simple_dialogues": f("simple_all_failed_dialogues"),
+    }
+
+
+def step_brief(row: Dict[str, Any], t026_step_s: Dict[int, float], recent_secs: List[float], recent_t026: List[float]) -> Dict[str, Any]:
+    ram = row.get("routeA_metrics", {}).get("metrics", {})
+    rg = row.get("routeA_gates", {})
+    sec = row.get("metrics", {}).get("timing_s/step")
+    avg5 = (sum(recent_secs) / len(recent_secs)) if recent_secs else None
+    avg5_t026 = (sum(recent_t026) / len(recent_t026)) if recent_t026 and len(recent_t026) == len(recent_secs) else None
+    return {
+        "step": row.get("step"),
+        "step_seconds": sec,
+        "avg5_s": round(avg5, 1) if avg5 is not None else None,
+        "avg5_ratio_t026": round(avg5 / avg5_t026, 4) if (avg5 and avg5_t026) else None,
+        "hybrid_llm_calls": int(round(ram.get("eduardo/routeA_grader_llm_calls_total", 0.0))),
+        "hybrid_tech_failed": int(round(ram.get("eduardo/routeA_grader_tech_failed_total", 0.0))),
+        "posttest_student_failed": int(round(ram.get("eduardo/routeA_student_failed_total", 0.0))),
+        "teaching_ma5": rg.get("gated_ma5"),
+        "leak_ma5": rg.get("leak_ma5"),
+        "gates_passed": rg.get("passed"),
+        "disk_free_gb": row.get("disk_free_gb"),
+        **a2_brief(ram),
+    }
+
+
+def build_step_table(work: Path, t026_step_s: Dict[int, float]) -> List[Dict[str, Any]]:
+    rows = _load_numbered_json_dir(work / "step-statistics")
+    secs: Dict[int, float] = {}
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        st = r.get("step")
+        if not isinstance(st, int):
+            continue
+        sec = r.get("metrics", {}).get("timing_s/step")
+        if isinstance(sec, (int, float)):
+            secs[st] = float(sec)
+        window = [s for s in range(max(1, st - 4), st + 1) if s in secs]
+        out.append(
+            step_brief(
+                r,
+                t026_step_s,
+                [secs[s] for s in window],
+                [t026_step_s[s] for s in window if s in t026_step_s],
+            )
+        )
+    return out
+
+
+def quarter_averages(table: List[Dict[str, Any]], total_steps: int) -> Dict[str, Dict[str, float]]:
+    keys = (
+        "teaching_any_rate", "leak_any_rate", "both_rate", "g_mean", "g_std", "g_median", "u_mean",
+        "unterminated_think_turn_rate", "empty_visible_turn_rate", "thinking_tokens_per_turn",
+        "visible_tokens_per_turn", "turns_per_dialogue", "reward_mean", "within_group_rg_r2",
+    )
+    q = max(1, total_steps // 4)
+    out: Dict[str, Dict[str, float]] = {}
+    for i in range(4):
+        lo, hi = i * q + 1, (i + 1) * q if i < 3 else total_steps
+        seg = [r for r in table if isinstance(r.get("step"), int) and lo <= r["step"] <= hi]
+        if seg:
+            out[f"{lo}-{hi}"] = {k: round(sum(float(r[k]) for r in seg) / len(seg), 4) for k in keys}
+    return out
+
+
+def summarize_stage4(work: Path, base: Path, layout: Dict[str, Any], total_steps: int, extra: Dict[str, Any]) -> Dict[str, Any]:
+    ref = load_t026_reference(base)
+    table = build_step_table(work, ref["step_seconds"])
+    vals = []
+    for vr in _load_numbered_json_dir(work / "val-statistics"):
+        st = vr.get("step")
+        vals.append(
+            {
+                "step": st,
+                "n_rollouts": vr.get("n_rollouts", 0),
+                **a2_brief(vr.get("metrics", {})),
+                "any_fail_rate": float(vr.get("metrics", {}).get(_RA2 + "gate_any_fail_rate", 0.0) or 0.0),
+                "t026_val_gated": ref["val_gated"].get(st) if isinstance(st, int) else None,
+            }
+        )
+    secs = [float(r["step_seconds"]) for r in table if isinstance(r.get("step_seconds"), (int, float))]
+    return {
+        "status": "STAGE4_FORMAL_DONE",
+        "rc": 0,
+        "work_dir": str(work),
+        "layout": layout,
+        "total_steps": total_steps,
+        "steps_completed": table[-1]["step"] if table else 0,
+        "total_training_hours": round(sum(secs) / 3600.0, 2) if secs else 0.0,
+        "avg_step_s": round(sum(secs) / len(secs), 2) if secs else 0.0,
+        "steps": table,
+        "checkpoint_lines": [r for r in table if isinstance(r.get("step"), int) and r["step"] % DEFAULT_SAVE_FREQ == 0],
+        "val": vals,
+        "quarters": quarter_averages(table, total_steps),
+        "post_run_disk_free_gb": round(shutil.disk_usage("/data" if Path("/data").exists() else work).free / 1e9, 2),
+        **extra,
+    }
+
+
+def format_ckpt_line(r: Dict[str, Any]) -> str:
+    return (
+        f"ckpt_step{r['step']}: avg5_s={r['avg5_s']} ratio_t026={r['avg5_ratio_t026']} R={r['reward_mean']:.4f} "
+        f"G={r['g_mean']:.4f} leak={r['leak_any_rate']:.4f} teach_rej={r['teaching_any_rate']:.4f} "
+        f"u={r['u_mean']:.4f} unterm={r['unterminated_think_turn_rate']:.4f} think_tok_turn={r['thinking_tokens_per_turn']:.1f} "
+        f"vis_tok_turn={r['visible_tokens_per_turn']:.1f} turns_dlg={r['turns_per_dialogue']:.2f} "
+        f"rg_r2={r['within_group_rg_r2']:.4f} hybrid_llm={r['hybrid_llm_calls']} disk_gb={r['disk_free_gb']}"
+    )
+
+
+def print_fixed_summary(summary: Dict[str, Any]) -> None:
+    table = summary.get("steps", [])
+    print(f"status: {summary['status']}")
+    print(f"rc: {summary['rc']}")
+    print(f"calls: {sum(int(r.get('hybrid_llm_calls', 0)) for r in table)}")
+    print(f"failures: {sum(int(r.get('hybrid_tech_failed', 0)) + int(r.get('posttest_student_failed', 0)) for r in table)}")
+    print(f"steps_completed: {summary.get('steps_completed')}")
+    print(f"total_training_hours: {summary.get('total_training_hours')}")
+    print(f"avg_step_s: {summary.get('avg_step_s')}")
+    print(f"export_sha256_file: {summary.get('export_step100_sha256_file')}")
+    print(f"export_file_count: {summary.get('export_file_count')}")
+    print(f"post_run_disk_free_gb: {summary.get('post_run_disk_free_gb')}")
+    for r in summary.get("checkpoint_lines", []):
+        print(format_ckpt_line(r))
+    for v in summary.get("val", []):
+        print(
+            f"val_step{v['step']}: n={v['n_rollouts']} G={v['g_mean']:.4f} teach_rej={v['teaching_any_rate']:.4f} "
+            f"leak={v['leak_any_rate']:.4f} any_fail={v['any_fail_rate']:.4f} u={v['u_mean']:.4f} "
+            f"think_tok_turn={v['thinking_tokens_per_turn']:.1f} vis_tok_turn={v['visible_tokens_per_turn']:.1f} "
+            f"turns_dlg={v['turns_per_dialogue']:.2f} t026_val_gated={v['t026_val_gated']}"
+        )
+    for seg, vals in summary.get("quarters", {}).items():
+        print(f"quarter_{seg}: {json.dumps(vals, separators=(',', ':'))}")
+
+
+def format_status(base: Path, run_dir: Optional[Path]) -> str:
+    work = run_dir.resolve() if run_dir is not None else find_latest_stage4_run(base / "runs")
+    meta = json.loads((work / "run_meta.json").read_text(encoding="utf-8")) if (work / "run_meta.json").is_file() else {}
+    total = int(meta.get("total_steps", DEFAULT_TOTAL_STEPS))
+    ref = load_t026_reference(base)
+    table = build_step_table(work, ref["step_seconds"])
+    latest = table[-1]["step"] if table else 0
+    steady = [float(r["step_seconds"]) for r in table[1:] if isinstance(r.get("step_seconds"), (int, float))]
+    eta = f"{max(0, total - latest) * (sum(steady) / len(steady)) / 3600.0:.2f}h" if steady else "N/A"
+    ckpts = sorted(int(p.stem.split("-")[-1]) for p in work.glob("ckpt-verified-*.json") if p.stem.split("-")[-1].isdigit())
+    du = shutil.disk_usage("/data" if Path("/data").exists() else base)
+    lines = [
+        f"=== T-035 阶段 4 进度 ({work.name}) λ_len={meta.get('layout', {}).get('lambda_len')} ===",
+        f"最新步号: {latest} / {total} | 最近存盘: {('global_step_' + str(ckpts[-1])) if ckpts else '无'} | 预计剩余: {eta}",
+        f"/data 剩余: {du.free / 1e9:.2f} GB",
+    ]
+    try:
+        cdir = ckpt_dir_for(work)
+        lines.append(f"检查点目录: {cdir} | 所在盘剩余 {shutil.disk_usage(cdir.parent).free / 1e9:.2f} GB | {_mem_available_gb()}")
+    except (RuntimeError, OSError):
+        pass
+    for r in table[-5:]:
+        lines.append(
+            f"  step {r['step']:3d}: {r['step_seconds']}s R={r['reward_mean']:.3f} G={r['g_mean']:.3f} "
+            f"teach_rej={r['teaching_any_rate']:.3f}(ma5={r['teaching_ma5']}) leak={r['leak_any_rate']:.3f}(ma5={r['leak_ma5']}) "
+            f"u={r['u_mean']:.3f} unterm={r['unterminated_think_turn_rate']:.3f} vis_tok={r['visible_tokens_per_turn']:.1f} "
+            f"turns={r['turns_per_dialogue']:.2f} gates={r['gates_passed']}"
+        )
+    for r in table:
+        if r["step"] % DEFAULT_SAVE_FREQ == 0:
+            lines.append("  " + format_ckpt_line(r))
+    try:
+        gpu_csv = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv,noheader"], text=True, timeout=5
+        )
+        lines.append("GPU: " + " | ".join(ln.strip() for ln in gpu_csv.splitlines() if ln.strip()))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", type=Path, default=None)
+    parser.add_argument("--tutor-model", type=Path, default=None)
+    parser.add_argument("--run-dir", type=Path, default=None)
+    parser.add_argument("--total-steps", type=int, default=DEFAULT_TOTAL_STEPS)
+    parser.add_argument("--lambda-len", type=float, default=DEFAULT_LAMBDA_LEN)
+    parser.add_argument("--ckpt-root", type=Path, default=DEFAULT_CKPT_ROOT)
+    parser.add_argument("--data-floor-gb", type=float, default=DEFAULT_DATA_FLOOR_GB)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    args = parser.parse_args()
+    os.umask(0o077)
+
+    import pro5000_config as pcfg
+    from stage2_pilot import default_base
+
+    base = (args.base or default_base()).resolve()
+    if args.status:
+        print(format_status(base, args.run_dir))
+        return 0
+
+    from pro5000_trainer_entry import verify_model_extra_checkpoint, write_json
+    from stage1_collect import find_local_model
+    from stage2_pilot import (
+        base_subprocess_env,
+        build_trainer_env,
+        ensure_eduardo_repo,
+        make_ray_tmp,
+        pick_free_ports,
+        terminate_pg,
+        terminate_procs,
+        verify_model_dir,
+        wait_for_http_health,
+        write_access_log_config,
+        write_interaction_yaml,
+    )
+    from stage2_precheck import snapshot_gpus
+    from stage3_formal import (
+        STAGE3_CKPT_HINT_BYTES,
+        export_hf_step,
+        list_verified_checkpoints,
+        prepare_resume_checkpoint,
+        verify_stage3_gpus_clean,
+    )
+    from telemetry import Sampler
+    from training.routeA_train.stage3_routea_formal import write_export_sha256_manifest
+    from training.routeA2_train.stage3_routea2_pilot import verify_routea2_prereqs
+
+    tutor_model = args.tutor_model or pcfg.TEACHER_MODEL_DEFAULT
+    lambda_len = float(args.lambda_len)
+    py_exe = Path(sys.executable).resolve()
+    data_dir = base / "data" / "routeA2_t035"
+    prereq_info = verify_routea2_prereqs(base, tutor_model, data_dir)
+    print(
+        f"[preflight] math-verify={prereq_info['math-verify']} latex2sympy2-extended={prereq_info['latex2sympy2-extended']} "
+        f"hg={prereq_info['hybrid_grader_sha256'][:8]} train={prereq_info['parquet_sha256']['train.parquet'][:8]} "
+        f"reward=simple lambda_leak={LAMBDA_LEAK} lambda_len={lambda_len} attempts={SIMPLE_ATTEMPTS} dtype=bfloat16",
+        flush=True,
+    )
+
+    free_bytes = shutil.disk_usage("/data").free
+    print(f"[preflight] /data free = {free_bytes / 1e9:.2f} GB [floor={args.data_floor_gb} GB]", flush=True)
+    if free_bytes < args.data_floor_gb * 1e9:
+        print(f"STOP: /data 剩余低于 {args.data_floor_gb}G")
+        return 3
+    ckpt_root = args.ckpt_root.resolve()
+    if not ckpt_root.parent.is_dir():
+        print(f"STOP: 检查点上级目录不存在（不新建）: {ckpt_root.parent}")
+        return 3
+    ckpt_root.mkdir(mode=0o700, exist_ok=True)
+
+    models_root = base / "models"
+    if models_root.is_dir():
+        for entry in sorted(models_root.iterdir()):
+            if entry.is_symlink() and not entry.exists():
+                raise RuntimeError(f"models 目录下存在失效软链接（节点若重启过请先恢复 /dev/shm）: {entry}")
+    student_model = verify_model_dir(
+        "Student",
+        find_local_model(models_root, models_root / "Meta-Llama-3.1-8B-Instruct", ("llama-3.1-8b", "8b-instruct")),
+    )
+    judge_model = verify_model_dir(
+        "Judge",
+        find_local_model(models_root, models_root / "Qwen3.6-27B", ("qwen3.6-27b", "27b")),
+    )
+    repo = ensure_eduardo_repo(base)
+
+    is_resume = bool(args.resume)
+    if is_resume:
+        work = args.run_dir.resolve() if args.run_dir else find_latest_stage4_run(base / "runs")
+        ckpt_dir = ckpt_dir_for(work)
+        resume_step = prepare_resume_checkpoint(work, ckpt_dir, world_size=4)
+        prior = json.loads((work / "run_meta.json").read_text(encoding="utf-8"))
+        prior_lam = prior.get("layout", {}).get("lambda_len")
+        if prior_lam is not None and float(prior_lam) != lambda_len:
+            raise RuntimeError(f"续训的 lambda_len={lambda_len} 和原运行 {prior_lam} 不一致")
+        print(f"[resume] 从 {ckpt_dir} 的 global_step_{resume_step} 续训", flush=True)
+    else:
+        if args.check_only and not args.run_dir:
+            work = Path(tempfile.mkdtemp(dir=base / "tmp", prefix=".t035_s4_pf_"))
+        else:
+            work = args.run_dir.resolve() if args.run_dir else (base / "runs" / f"{RUN_PREFIX}{time.strftime('%Y%m%d_%H%M%S')}")
+        if work.exists() and any(work.iterdir()):
+            raise RuntimeError(f"全新阶段 4 目录已存在非空文件: {work}（如要续训请加 --resume）")
+        work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ckpt_dir = ckpt_root / work.name
+        ckpt_dir.mkdir(mode=0o700, exist_ok=True)
+        (work / "checkpoints_location.txt").write_text(f"{ckpt_dir}\n", encoding="utf-8")
+        resume_step = None
+
+    ckpt_fs_free = shutil.disk_usage(ckpt_dir).free
+    print(f"[preflight] ckpt_dir={ckpt_dir} free = {ckpt_fs_free / 1e9:.2f} GB; {_mem_available_gb()}", flush=True)
+    if ckpt_fs_free < CKPT_FS_FLOOR_BYTES:
+        print(f"STOP: {ckpt_dir} 所在盘剩余低于 70G")
+        return 3
+
+    tutor_gpus = [0, 1, 2, 3]
+    student_gpus = [4, 6]
+    judge_gpus = [5, 7]
+    all_gpus = [0, 1, 2, 3, 4, 5, 6, 7]
+    layout = {
+        "mode": "8gpu",
+        "tutor_gpus": tutor_gpus,
+        "student_gpus": student_gpus,
+        "judge_gpus": judge_gpus,
+        "judge_tp": 2,
+        "optimizer_offload": True,
+        "student_concurrency": DEFAULT_STUDENT_CONCURRENCY,
+        "judge_concurrency": DEFAULT_JUDGE_CONCURRENCY,
+        "grader_max_concurrency": DEFAULT_GRADER_CONCURRENCY,
+        "reward_mode": "simple",
+        "lambda_leak": LAMBDA_LEAK,
+        "lambda_len": lambda_len,
+        "simple_total_attempts": SIMPLE_ATTEMPTS,
+    }
+    print(f"[preflight] 固定 8 卡布局: {layout}", flush=True)
+    for sub in ("queue-metrics", "routeA-metrics", "val-statistics"):
+        (work / sub).mkdir(mode=0o700, exist_ok=True)
+
+    ports = pick_free_ports([18961, 18962, 18971, 18972, 18973])
+    s_lb_port, j_proxy_port, s0_port, s1_port, j_port = ports
+    student_api_base = f"http://127.0.0.1:{s_lb_port}/v1"
+    judge_api_base = f"http://127.0.0.1:{j_proxy_port}/v1"
+
+    token = os.environ.get("SERVING_API_KEY") or secrets.token_urlsafe(32)
+    student_name = f"Llama-3.1-8B-Instruct-{os.environ.get('USER') or 'root'}"
+    interaction = write_interaction_yaml(repo, work, student_name, student_api_base, layout["student_concurrency"])
+    access_cfg = write_access_log_config(work)
+    env_base = base_subprocess_env(base)
+    env_base["VLLM_API_KEY"] = token
+    env_base["SERVING_API_KEY"] = token
+    env_base["EDUARDO_CONV_DIR"] = "/dev/null"
+    trainer_entry = PRO5000_DIR / "pro5000_trainer_entry.py"
+    need_step2_gate = resume_step is None or resume_step < 2
+
+    raytmp = make_ray_tmp(base)
+    try:
+        overrides = pcfg.build_overrides(
+            base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, student_name=student_name,
+            interaction=interaction, total_steps=args.total_steps, save_freq=DEFAULT_SAVE_FREQ,
+            test_freq=DEFAULT_TEST_FREQ, tutor_gpus=len(tutor_gpus), optimizer_offload=True,
+            student_concurrency=layout["student_concurrency"], judge_concurrency=layout["judge_concurrency"],
+            max_actor_ckpt_to_keep=DEFAULT_KEEP_CKPTS, resume_step=resume_step, reward_mode="simple",
+            data_dir=data_dir, theta_scale=0.25, ladder_num_climbs=8,
+            grader_max_concurrency=layout["grader_max_concurrency"], lambda_leak=LAMBDA_LEAK,
+            lambda_len=lambda_len, simple_total_attempts=SIMPLE_ATTEMPTS, code_root=CODE_ROOT,
+        )
+        trainer_env = build_trainer_env(
+            base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, tutor_gpus=tutor_gpus, all_gpus=all_gpus,
+            student_gpus=student_gpus, layout=layout, repo=repo, tutor_model=tutor_model,
+            student_api_base=student_api_base, judge_api_base=judge_api_base, start_step=resume_step or 0,
+            total_steps=args.total_steps, save_freq=DEFAULT_SAVE_FREQ, test_freq=DEFAULT_TEST_FREQ,
+            max_ckpt_keep=DEFAULT_KEEP_CKPTS, check_step1_judge=False, check_step2_ratio=need_step2_gate,
+            experiment="routeA2-t035-stage4", ckpt_hint=STAGE3_CKPT_HINT_BYTES,
+        )
+        trainer_env.update(
+            {
+                "PYTHONPATH": f"{CODE_ROOT}:{PRO5000_DIR}:{repo}",
+                "PRO5000_REWARD_MODE": "simple",
+                "PRO5000_DATA_DIR": str(data_dir),
+                "PRO5000_THETA_SCALE": "0.25",
+                "PRO5000_LADDER_CLIMBS": "8",
+                "PRO5000_GRADER_CONC": str(layout["grader_max_concurrency"]),
+                "PRO5000_LAMBDA_LEAK": str(LAMBDA_LEAK),
+                "PRO5000_LAMBDA_LEN": str(lambda_len),
+                "PRO5000_SIMPLE_ATTEMPTS": str(SIMPLE_ATTEMPTS),
+                "ROUTEA_STEP_METRICS_DIR": str(work / "routeA-metrics"),
+                "PRO5000_ROUTEA_ENFORCE_GATES": "1",
+            }
+        )
+        pcfg.run_preflight(
+            python_exe=py_exe, trainer_entry=trainer_entry, repo=repo, work=work, tutor_model=tutor_model,
+            student_api_base=student_api_base, judge_api_base=judge_api_base, overrides=overrides,
+            check_env=dict(env_base, **trainer_env), code_root=CODE_ROOT,
+        )
+        print("[preflight] Hydra Route A-2 阶段 4 预检通过", flush=True)
+    except Exception:
+        shutil.rmtree(raytmp, ignore_errors=True)
+        if args.check_only and not is_resume and not args.run_dir:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+        raise
+
+    if args.check_only:
+        shutil.rmtree(raytmp, ignore_errors=True)
+        if not is_resume and not args.run_dir:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+        print("status: STAGE4_PREFLIGHT_OK")
+        print("rc: 0")
+        print("calls: 0")
+        print("failures: 0")
+        return 0
+
+    write_json(
+        work / "run_meta.json",
+        {
+            "task": "T-035",
+            "stage": "stage4_formal",
+            "prereqs": prereq_info,
+            "layout": layout,
+            "total_steps": args.total_steps,
+            "save_freq": DEFAULT_SAVE_FREQ,
+            "test_freq": DEFAULT_TEST_FREQ,
+            "keep_ckpts": DEFAULT_KEEP_CKPTS,
+            "ckpt_dir": str(ckpt_dir),
+            "started_at": time.time(),
+            "resume_step": resume_step,
+        },
+    )
+
+    managed_procs: list[tuple[str, subprocess.Popen]] = []
+    sampler = None
+    try:
+        if resume_step is None or resume_step < args.total_steps:
+            first = snapshot_gpus()
+            time.sleep(2)
+            second = snapshot_gpus()
+            verify_stage3_gpus_clean(first, second)
+
+            def spawn(name: str, cmd: list[str], extra_env: dict[str, str], log_name: str) -> subprocess.Popen:
+                log = (work / log_name).open("ab")
+                try:
+                    proc = subprocess.Popen(
+                        cmd, env=dict(env_base, **extra_env), cwd=work, stdin=subprocess.DEVNULL,
+                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                    )
+                finally:
+                    log.close()
+                managed_procs.append((name, proc))
+                return proc
+
+            student_backends: list[str] = []
+            for idx, (gpu_id, port) in enumerate(zip(student_gpus, (s0_port, s1_port))):
+                cmd = [
+                    str(py_exe), "-B", "-m", "vllm.entrypoints.openai.api_server",
+                    "--model", str(student_model), "--served-model-name", student_name,
+                    "--host", "127.0.0.1", "--port", str(port),
+                    "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
+                    "--max-model-len", "32768", "--max-num-seqs", "256",
+                    "--tensor-parallel-size", "1", "--data-parallel-size", "1",
+                    "--enable-chunked-prefill", "--enable-prefix-caching",
+                    "--log-config-file", str(access_cfg),
+                ]
+                spawn(f"student_{idx}", cmd, {"CUDA_VISIBLE_DEVICES": str(gpu_id)}, f"student_{idx}.log")
+                student_backends.append(f"http://127.0.0.1:{port}")
+            judge_cmd = [
+                str(py_exe), "-B", "-m", "vllm.entrypoints.openai.api_server",
+                "--model", str(judge_model), "--served-model-name", "judge-local",
+                "--host", "127.0.0.1", "--port", str(j_port),
+                "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
+                "--max-model-len", "32768", "--max-num-seqs", "256",
+                "--tensor-parallel-size", "2", "--data-parallel-size", "1",
+                "--enable-chunked-prefill", "--enable-prefix-caching",
+                "--log-config-file", str(access_cfg),
+            ]
+            spawn("judge", judge_cmd, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, judge_gpus))}, "judge.log")
+            proxy_cmd = [
+                str(py_exe), "-B", str(PRO5000_DIR / "serving_proxy.py"), "--work", str(work),
+                "--student-port", str(s_lb_port), "--student-backends", *student_backends,
+                "--judge-port", str(j_proxy_port), "--judge-backends", f"http://127.0.0.1:{j_port}",
+            ]
+            spawn("proxy", proxy_cmd, {"CUDA_VISIBLE_DEVICES": ""}, "proxy.log")
+            for name, proc in managed_procs:
+                if name.startswith("student_"):
+                    port = s0_port if name == "student_0" else s1_port
+                    wait_for_http_health(f"http://127.0.0.1:{port}/health", proc, name, timeout_s=420)
+                elif name == "judge":
+                    wait_for_http_health(f"http://127.0.0.1:{j_port}/health", proc, name, timeout_s=600)
+                elif name == "proxy":
+                    wait_for_http_health(f"http://127.0.0.1:{s_lb_port}/health", proc, "proxy-student", timeout_s=30)
+                    wait_for_http_health(f"http://127.0.0.1:{j_proxy_port}/health", proc, "proxy-judge", timeout_s=30)
+            print("[serving] all serving backends & proxies healthy!", flush=True)
+
+            sampler = Sampler(work / "tutor-telemetry.jsonl", tuple(all_gpus), lambda: (), interval=10, append=is_resume)
+            sampler.start()
+            cmd_train = [
+                str(py_exe), "-B", str(trainer_entry),
+                "--config-path", str(repo / "eduardo" / "configs"), "--config-name", "eduardo_base",
+                *overrides,
+            ]
+            log_t = (work / "trainer.log").open("ab")
+            proc_t = None
+            try:
+                proc_t = subprocess.Popen(
+                    cmd_train, env=dict(env_base, **trainer_env), cwd=work, stdin=subprocess.DEVNULL,
+                    stdout=log_t, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            finally:
+                log_t.close()
+            try:
+                rc = proc_t.wait()
+            finally:
+                terminate_pg(proc_t.pid)
+            if rc != 0:
+                raise RuntimeError(f"阶段 4 路线 A-2 训练退出异常 rc={rc}（停机规则见 step-statistics 最后一步的 routeA_gates）")
+            if sampler is not None:
+                sampler.stop()
+                sampler = None
+            terminate_procs(managed_procs)
+            managed_procs.clear()
+
+        final_ckpt = ckpt_dir / f"global_step_{args.total_steps}"
+        final_info = verify_model_extra_checkpoint(final_ckpt, world_size=len(tutor_gpus))
+        export_dir = work / "exports" / f"step_{args.total_steps}"
+        export_info = export_hf_step(py_exe, work, final_ckpt, export_dir, env_base)
+        manifest = write_export_sha256_manifest(export_dir, work / "export_step100_sha256.txt")
+        ckpt_kept = list_verified_checkpoints(work, ckpt_dir, world_size=len(tutor_gpus))
+        summary = summarize_stage4(
+            work, base, layout, args.total_steps,
+            {
+                "final_checkpoint": final_info,
+                "hf_export": export_info,
+                "export_step100_sha256_file": manifest.get("manifest_path"),
+                "export_file_count": manifest.get("file_count"),
+                "checkpoints_kept": ckpt_kept,
+                "ckpt_dir": str(ckpt_dir),
+                "shm_models_preserved": True,
+            },
+        )
+        write_json(work / "stage4_summary.json", summary)
+        print("=== STAGE 4 SUMMARY ===")
+        print_fixed_summary(summary)
+        return 0
+    finally:
+        shutil.rmtree(raytmp, ignore_errors=True)
+        if sampler is not None:
+            sampler.stop()
+        terminate_procs(managed_procs)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
