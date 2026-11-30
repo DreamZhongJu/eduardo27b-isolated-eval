@@ -182,6 +182,84 @@ class TensorReader:
         return list(self._handles[self.key_map[key]].get_slice(key).get_shape())
 
 
+_FSDP_WRAPPER_PARTS = ("_fsdp_wrapped_module.", "_checkpoint_wrapped_module.", "_orig_mod.")
+
+
+def clean_fsdp_key(key: str) -> str:
+    for part in _FSDP_WRAPPER_PARTS:
+        key = key.replace(part, "")
+    return key
+
+
+def _local_and_dim(t: Any) -> Tuple[torch.Tensor, Optional[int], Optional[List[int]], Optional[List[int]]]:
+    """(local tensor, shard dim or None for replicate, global shape, local offsets) for one rank's value.
+
+    DTensor (FSDP2 / FSDP1 with a device mesh): placements give Shard(dim) or Replicate.
+    ShardedTensor (FSDP1 without a mesh): the single local shard carries its offsets.
+    Plain tensor: treated like veRL's model_merger does, i.e. concatenated on dim 0.
+    """
+    if hasattr(t, "placements") and hasattr(t, "_local_tensor"):
+        p = t.placements[-1]
+        dim = getattr(p, "dim", None)
+        if dim is None and "Replicate" not in type(p).__name__:
+            raise RuntimeError(f"unsupported placement {p!r}")
+        return t._local_tensor, dim, list(t.shape), None
+    if hasattr(t, "local_shards"):
+        shards = t.local_shards()
+        if len(shards) != 1:
+            raise RuntimeError(f"{len(shards)} local shards per rank")
+        return shards[0].tensor, None, list(t.size()), list(shards[0].metadata.shard_offsets)
+    return t, 0, None, None
+
+
+class FSDPShardReader:
+    """Reassembles full fp32 tensors from veRL FSDP `model_world_size_W_rank_R.pt` files without
+    casting (veRL's model_merger casts to bf16 on merge; this is the fp32 counterpart)."""
+
+    def __init__(self, actor_dir: Path):
+        actor_dir = Path(actor_dir)
+        files = sorted(actor_dir.glob("model_world_size_*_rank_*.pt"),
+                       key=lambda p: int(re.search(r"_rank_(\d+)\.pt$", p.name).group(1)))
+        if not files:
+            raise RuntimeError(f"no FSDP model shards in {actor_dir}")
+        ws = {int(re.search(r"model_world_size_(\d+)_rank_", p.name).group(1)) for p in files}
+        if len(ws) != 1 or len(files) != ws.pop():
+            raise RuntimeError(f"incomplete FSDP shard set in {actor_dir}: {[p.name for p in files]}")
+        self.files = files
+        self.states = []
+        for p in files:
+            try:
+                sd = torch.load(str(p), map_location="cpu", weights_only=False, mmap=True)
+            except (RuntimeError, TypeError):
+                sd = torch.load(str(p), map_location="cpu", weights_only=False)
+            self.states.append(sd)
+        k0 = set(self.states[0])
+        for sd in self.states[1:]:
+            if set(sd) != k0:
+                raise RuntimeError("ranks disagree on state-dict keys")
+        self.key_map = {clean_fsdp_key(k): k for k in self.states[0]}
+
+    def keys(self) -> List[str]:
+        return sorted(self.key_map)
+
+    def get(self, key: str) -> torch.Tensor:
+        raw = self.key_map[key]
+        parts = [_local_and_dim(sd[raw]) for sd in self.states]
+        local0, dim, gshape, off0 = parts[0]
+        if off0 is not None:  # ShardedTensor: place each shard by offset
+            full = torch.empty(gshape, dtype=local0.dtype)
+            for loc, _, _, off in parts:
+                idx = tuple(slice(o, o + s) for o, s in zip(off, loc.shape))
+                full[idx] = loc
+            return full
+        if dim is None:
+            return local0.clone()
+        full = torch.cat([p[0] for p in parts], dim=dim)
+        if gshape is not None and list(full.shape) != gshape:
+            raise RuntimeError(f"{key}: merged shape {list(full.shape)} != global {gshape}")
+        return full
+
+
 # ----------------------------------------------------------------------------- spectrum
 
 def squared_singular_values(delta: torch.Tensor, chunk_rows: int = 16384) -> Tuple[torch.Tensor, float]:

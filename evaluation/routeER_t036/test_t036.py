@@ -392,5 +392,142 @@ class TestStage1EndToEnd(unittest.TestCase):
             self.assertEqual(s["aggregate"]["n_matrix_target"], 1)
 
 
+# ----------------------------------------------------------------------------- fp32 calibration (inbox #1)
+
+class FakeShard:  # stands in for torch.distributed.tensor.Shard
+    def __init__(self, dim):
+        self.dim = dim
+
+
+class FakeReplicate:
+    pass
+
+
+class FakeDTensor:
+    def __init__(self, local, placement, shape):
+        self._local_tensor = local
+        self.placements = (placement,)
+        self.shape = torch.Size(shape)
+
+
+class FakeShardMeta:
+    def __init__(self, off):
+        self.shard_offsets = off
+
+
+class FakeLocalShard:
+    def __init__(self, t, off):
+        self.tensor = t
+        self.metadata = FakeShardMeta(off)
+
+
+class FakeShardedTensor:
+    def __init__(self, t, off, size):
+        self._s = [FakeLocalShard(t, off)]
+        self._size = size
+
+    def local_shards(self):
+        return self._s
+
+    def size(self):
+        return torch.Size(self._size)
+
+
+def write_fsdp_shards(actor: Path, full: dict, ws: int = 2, kind: str = "dtensor"):
+    """Split full tensors the way FSDP does and save model_world_size_W_rank_R.pt files."""
+    actor.mkdir(parents=True, exist_ok=True)
+    per_rank = [dict() for _ in range(ws)]
+    for k, t in full.items():
+        if t.dim() == 0 or t.shape[0] < ws:
+            for r in range(ws):
+                per_rank[r][k] = FakeDTensor(t.clone(), FakeReplicate(), t.shape) if kind == "dtensor" else t.clone()
+            continue
+        chunks = list(torch.chunk(t, ws, dim=0))
+        off = 0
+        for r, c in enumerate(chunks):
+            if kind == "dtensor":
+                v = FakeDTensor(c.clone(), FakeShard(0), t.shape)
+            elif kind == "sharded":
+                v = FakeShardedTensor(c.clone(), [off] + [0] * (t.dim() - 1), list(t.shape))
+            else:
+                v = c.clone()
+            per_rank[r]["_fsdp_wrapped_module." + k] = v
+            off += c.shape[0]
+    for r, sd in enumerate(per_rank):
+        torch.save(sd, str(actor / f"model_world_size_{ws}_rank_{r}.pt"))
+
+
+class TestFSDPReader(unittest.TestCase):
+    def test_reassembly_all_kinds(self):
+        g = torch.Generator().manual_seed(4)
+        full = {"model.language_model.layers.0.mlp.down_proj.weight": torch.randn(7, 5, generator=g),
+                "model.language_model.layers.0.input_layernorm.weight": torch.randn(9, generator=g)}
+        for kind in ("dtensor", "sharded", "plain"):
+            with tmpdir() as td:
+                write_fsdp_shards(Path(td) / "actor", full, ws=3, kind=kind)
+                rd = C.FSDPShardReader(Path(td) / "actor")
+                self.assertEqual(rd.keys(), sorted(full))
+                for k, t in full.items():
+                    self.assertTrue(torch.equal(rd.get(k), t), (kind, k))
+
+    def test_replicate_and_incomplete(self):
+        t = torch.randn(1, 4)
+        with tmpdir() as td:
+            write_fsdp_shards(Path(td) / "a", {"x.weight": t}, ws=2)
+            self.assertTrue(torch.equal(C.FSDPShardReader(Path(td) / "a").get("x.weight"), t))
+            (Path(td) / "a" / "model_world_size_2_rank_1.pt").unlink()
+            with self.assertRaises(RuntimeError):
+                C.FSDPShardReader(Path(td) / "a")
+
+    def test_clean_key(self):
+        self.assertEqual(C.clean_fsdp_key("_fsdp_wrapped_module.model._checkpoint_wrapped_module.layers.0.w"), "model.layers.0.w")
+
+
+class TestCalibrationEndToEnd(unittest.TestCase):
+    def test_tiny_fp32_vs_bf16(self):
+        from safetensors.torch import save_file
+
+        import calibrate_fp32
+
+        g = torch.Generator().manual_seed(8)
+        with tmpdir() as td:
+            td = Path(td)
+            base = td / "base"
+            base.mkdir()
+            wb = {"model.language_model.layers.0.mlp.down_proj.weight": torch.randn(96, 64, generator=g).to(torch.bfloat16),
+                  "model.language_model.layers.0.input_layernorm.weight": torch.ones(64, dtype=torch.bfloat16)}
+            k = "model.language_model.layers.0.mlp.down_proj.weight"
+            # true update: rank 3, about one bf16 step in size, so rounding hides part of it
+            ulp = C.bf16_ulp(wb[k])
+            delta = low_rank(96, 64, 3, seed=1)
+            delta = delta / delta.abs().max() * float(ulp.median()) * 1.5
+            wc = {k: wb[k].float() + delta,
+                  "model.language_model.layers.0.input_layernorm.weight": torch.ones(64) + 1e-3}
+            ra = td / "runs" / "t026"
+            write_fsdp_shards(ra / "checkpoints" / "global_step_100" / "actor", wc, ws=2)
+            (ra / "exports" / "step_100").mkdir(parents=True)
+            save_file({kk: v.to(torch.bfloat16) for kk, v in wc.items()}, str(ra / "exports" / "step_100" / "model.safetensors"))
+            save_file(wb, str(base / "model.safetensors-00001-of-00002.safetensors"))
+            save_file({}, str(base / "model.safetensors-00002-of-00002.safetensors"))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = calibrate_fp32.main(["--base-dir", str(base), "--routea-run", str(ra), "--run-dir", str(td / "out"),
+                                          "--threads", "1", "--ranks", "1,3,8", "--skip-sha", "--no-t035-guard",
+                                          "--expect-ckpt-bytes", "0"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out[-2000:])
+            self.assertIn("status: T036_CALIB_DONE", out)
+            self.assertIn("failures: 0", out)
+            s = json.loads((td / "out" / "calib_summary.json").read_text())
+            a = s["aggregate"]
+            self.assertEqual(a["n_matrix_target"], 1)
+            self.assertAlmostEqual(a["fp32_energy_r3_median_target"], 1.0, places=5)
+            self.assertLess(a["bf16_energy_r3_median_target"], 0.99)
+            self.assertGreater(a["diff_energy_r3_median_target"], 0.0)
+            self.assertGreater(a["fp32_frac_lt_half_ulp_median_target"], 0.0)
+            self.assertEqual(a["export_eq_rounded_ckpt_min_all"], 1.0)
+            self.assertFalse(s["ckpt_bytes_match_T026"])
+
+
 if __name__ == "__main__":
     unittest.main()

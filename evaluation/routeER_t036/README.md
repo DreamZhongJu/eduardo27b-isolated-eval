@@ -8,6 +8,7 @@
 | `stage1_spectrum.py`、`run_t036_stage1.sh` | 1（只用 CPU） | 逐个张量算 ΔW = W_A − W_base（fp32），报改动比例、相对范数、秩 8/32/128/512 的能量；A 侧是 bf16 时加报取整诊断，以及把 ≤1 刻度的元素清零后的能量 |
 | `stage2_fidelity.py`、`stage2_vllm_check.py`、`run_t036_stage2.sh` | 2（1 张卡） | GPU 上精确 SVD，存 PEFT 适配器（秩 32/128/512）；在 A 组开发集对话的导师 token 上算 KL(A‖M)、保真度和 top-1 一致率；用 vLLM 把秩 32 当插件挂上，和合并版比 log-prob |
 | `stage3_dev_eval.py`、`run_t036_stage3.sh` | 3（空档卡） | 把选中的档合并成完整模型，跑 T-033 的 ③ 开发集模拟（代码不改，只换导师锁），再做配对差、保留率和卡上的判据 |
+| `calibrate_fp32.py`、`run_t036_calib.sh` | fp32 标定（收件箱第 1 条，只用 CPU、4 线程） | 拿 T-026 的 FSDP fp32 检查点和它自己的 bf16 导出，各对 base 算一份 ΔW 谱，报每档的能量差、fp32 里小于半个刻度的元素比例、取整误差，以及导出是否等于检查点取整到 bf16 |
 | `test_t036.py` | 单测 | 卡第 6 条的三项，以及谱、取整、命名、KL、减速闸、判据，外加阶段 1 的小模型端到端测试 |
 | `build_release_kit.py` | 打包 | 白名单只放 `.py`、`.sh`、`.md`，另附 `SHA256SUMS` |
 
