@@ -1,7 +1,8 @@
-"""T-035 Stage 4: formal 100-step Route A-2 run (reward.mode=simple) with resume and Step-100 HF export.
+"""T-035 Stage 4: formal 100-step Route A-2 run (reward.mode=weighted_norm, inbox #9/#10) with resume and Step-100 HF export.
 
 Copied from T-026 ``training/routeA_train/stage3_routea_formal.py`` (left untouched). Differences:
-  - reward.mode = simple, lambda_leak = 0.05, lambda_len = --lambda-len (default 0.3, inbox #6), 16 attempts;
+  - reward.mode = weighted_norm (default; --reward-mode simple kept), lambda_leak = 0.05, lambda_len = 0.3,
+    16 attempts, whole reward divided by the fixed W-bar = 4.192 (checked against train.parquet at preflight);
   - data = $BASE/data/routeA2_t035 (sha256 pinned, same rows/order as T-026);
   - checkpoints under /dev/shm/zhujie_a_group/t035_ckpt/<run> (user 11-30); /data keeps logs + export;
   - stop rules (trainer, PRO5000_ROUTEA_ENFORCE_GATES=1, simple mode): teaching-gate ma5 rebound > 0.15
@@ -50,7 +51,12 @@ DEFAULT_DATA_FLOOR_GB = 20  # inbox #7: checkpoints live in shm; /data holds exp
 G_GAIN_CHECK_STEP = 30
 G_GAIN_EARLY = (1, 5)
 G_GAIN_LATE = (26, 30)
-G_GAIN_MIN_DELTA = 0.03
+# inbox #10: the step-30 rule looks at G/W of teaching-gate-passing dialogues, threshold 0.05
+G_GAIN_KEY = "wnorm_g_over_w"
+G_GAIN_MIN_DELTA = 0.05
+DEFAULT_REWARD_MODE = "weighted_norm"
+DEFAULT_W_BAR = 4.192  # mean W over train.parquet (inbox #10), fixed before training
+W_BAR_TOL = 5e-4
 G_GAIN_FILE = "g_gain_check_30.json"
 TURNS_MA5_FLAG = 5.0
 MONITOR_POLL_S = 30.0
@@ -153,7 +159,34 @@ def a2_brief(metrics: Dict[str, Any]) -> Dict[str, float]:
         "g_all_mean": f("g_mean") * f("g_valid_rate"),
         "teaching_pass_rate": 1.0 - f("gate_teaching_any_rate"),
         "any_gate_pass_rate": 1.0 - f("gate_any_fail_rate"),
+        # weighted_norm (inbox #10)
+        "wnorm_g_mean": f("wnorm_g_mean"),
+        "wnorm_g_over_w": f("wnorm_g_over_w_mean"),
+        "wnorm_g_over_w_all": f("wnorm_g_over_w_mean") * f("wnorm_valid_rate"),
+        "wnorm_w_mean": f("wnorm_w_mean"),
+        "wnorm_raw_score_mean": f("wnorm_raw_score_mean"),
+        "wnorm_score_over_wbar_mean": f("wnorm_score_over_wbar_mean"),
+        "wnorm_w_bar": f("wnorm_w_bar"),
     }
+
+
+def train_w_stats(train_parquet: Path) -> Dict[str, Any]:
+    """Variant counts and mean W over train.parquet (CPU; numbers only)."""
+    import pandas as pd
+
+    from training.routeA_reward.simple_reward import wnorm_weight
+
+    df = pd.read_parquet(train_parquet)
+    counts: Dict[int, int] = {}
+    w_tot = []
+    for i in range(len(df)):
+        ei = df.iloc[i]["extra_info"]
+        ei = dict(ei) if isinstance(ei, dict) else json.loads(str(ei))
+        raw = ei.get("variants")
+        vs = json.loads(raw) if isinstance(raw, str) else list(raw)
+        counts[len(vs)] = counts.get(len(vs), 0) + 1
+        w_tot.append(sum(wnorm_weight(int(v["n_correct_hybrid"])) for v in vs))
+    return {"problems": len(df), "variant_counts": dict(sorted(counts.items())), "w_mean": sum(w_tot) / len(w_tot)}
 
 
 def _window_mean(table: List[Dict[str, Any]], lo: int, hi: int, key: str) -> Optional[float]:
@@ -162,17 +195,19 @@ def _window_mean(table: List[Dict[str, Any]], lo: int, hi: int, key: str) -> Opt
 
 
 def g_gain_check(table: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Inbox #8 rule on steps 1-5 vs 26-30; None until all ten steps are logged."""
-    keys = ("g_mean", "g_all_mean", "teaching_pass_rate", "any_gate_pass_rate", "u_mean", "thinking_tokens_per_turn")
+    """Inbox #8/#10 rule on steps 1-5 vs 26-30 (G/W, teaching-gate passing); None until all ten steps are logged."""
+    keys = (G_GAIN_KEY, "wnorm_g_over_w_all", "g_mean", "g_all_mean", "teaching_pass_rate", "any_gate_pass_rate",
+            "u_mean", "thinking_tokens_per_turn")
     early = {k: _window_mean(table, *G_GAIN_EARLY, k) for k in keys}
     late = {k: _window_mean(table, *G_GAIN_LATE, k) for k in keys}
-    if early["g_mean"] is None or late["g_mean"] is None:
+    if early[G_GAIN_KEY] is None or late[G_GAIN_KEY] is None:
         return None
-    delta = late["g_mean"] - early["g_mean"]
+    delta = late[G_GAIN_KEY] - early[G_GAIN_KEY]
     return {
         "step": G_GAIN_CHECK_STEP,
-        "g_teaching_ok_early_1_5": round(early["g_mean"], 6),
-        "g_teaching_ok_late_26_30": round(late["g_mean"], 6),
+        "key": G_GAIN_KEY,
+        "g_teaching_ok_early_1_5": round(early[G_GAIN_KEY], 6),
+        "g_teaching_ok_late_26_30": round(late[G_GAIN_KEY], 6),
         "delta": round(delta, 6),
         "min_delta": G_GAIN_MIN_DELTA,
         "passed": delta >= G_GAIN_MIN_DELTA - 1e-12,
@@ -202,13 +237,14 @@ def evaluate_g_gain_if_due(work: Path, t026_step_s: Dict[int, float]) -> Optiona
 def format_g_gain(res: Dict[str, Any]) -> List[str]:
     e, l = res["early_1_5"], res["late_26_30"]
     lines = [
-        f"g_gain_check_step30: passed={res['passed']} G_teaching_ok 1-5={res['g_teaching_ok_early_1_5']:.4f} "
+        f"g_gain_check_step30: passed={res['passed']} {res.get('key', 'g_mean')}(teaching_ok) 1-5={res['g_teaching_ok_early_1_5']:.4f} "
         f"26-30={res['g_teaching_ok_late_26_30']:.4f} delta={res['delta']:+.4f} (min {res['min_delta']})"
     ]
     for tag, w in (("1-5", e), ("26-30", l)):
         lines.append(
             f"g_gain_window_{tag}: teaching_pass={w['teaching_pass_rate']:.4f} any_gate_pass={w['any_gate_pass_rate']:.4f} "
-            f"G_all={w['g_all_mean']:.4f} u={w['u_mean']:.4f} think_tok_turn={w['thinking_tokens_per_turn']:.1f}"
+            f"G/W_all={w.get('wnorm_g_over_w_all', 0.0):.4f} G_simple_all={w['g_all_mean']:.4f} "
+            f"u={w['u_mean']:.4f} think_tok_turn={w['thinking_tokens_per_turn']:.1f}"
         )
     return lines
 
@@ -231,7 +267,7 @@ def wait_trainer_with_g_check(
                 for ln in format_g_gain(checked):
                     print(f"[monitor] {ln}", flush=True)
                 if not checked["passed"] and rc is None and not (work / "g_gain_stop_done.json").is_file():
-                    print("[monitor] 第 30 步 G 没涨够 0.03，检查点已存好，停训练（收件箱第 8 条）", flush=True)
+                    print(f"[monitor] 第 30 步 {G_GAIN_KEY} 没涨够 {G_GAIN_MIN_DELTA}，检查点已存好，停训练（收件箱第 8、10 条）", flush=True)
                     stop_fn(proc)
                     (work / "g_gain_stop_done.json").write_text(json.dumps({"stopped_at": time.time()}), encoding="utf-8")
                     return -1, checked
@@ -294,6 +330,7 @@ def quarter_averages(table: List[Dict[str, Any]], total_steps: int) -> Dict[str,
         "teaching_any_rate", "leak_any_rate", "both_rate", "g_mean", "g_std", "g_median", "u_mean",
         "unterminated_think_turn_rate", "empty_visible_turn_rate", "thinking_tokens_per_turn",
         "visible_tokens_per_turn", "turns_per_dialogue", "reward_mean", "within_group_rg_r2",
+        "wnorm_g_over_w", "wnorm_g_over_w_all", "wnorm_w_mean", "wnorm_raw_score_mean",
     )
     q = max(1, total_steps // 4)
     out: Dict[str, Dict[str, float]] = {}
@@ -339,10 +376,33 @@ def summarize_stage4(work: Path, base: Path, layout: Dict[str, Any], total_steps
     }
 
 
+def format_reward_cols(r: Dict[str, Any]) -> str:
+    """R is already divided by W-bar in weighted_norm mode; raw R = R * W-bar."""
+    return (
+        f"R/Wbar={r['reward_mean']:.4f} R_raw={r.get('wnorm_raw_score_mean', 0.0):.4f} "
+        f"G/W_teach_ok={r.get('wnorm_g_over_w', 0.0):.4f} G/W_all={r.get('wnorm_g_over_w_all', 0.0):.4f} "
+        f"G_w_teach_ok={r.get('wnorm_g_mean', 0.0):.4f} W={r.get('wnorm_w_mean', 0.0):.3f} Wbar={r.get('wnorm_w_bar', 0.0):.3f} "
+        f"G_simple_teach_ok={r['g_mean']:.4f} G_simple_all={r['g_all_mean']:.4f}"
+    )
+
+
+def format_step_line(r: Dict[str, Any]) -> str:
+    """One line per training step (inbox #9 item 4: paste step 1 for review)."""
+    return (
+        f"step{r['step']}: {r['step_seconds']}s {format_reward_cols(r)} teach_rej={r['teaching_any_rate']:.4f} "
+        f"leak={r['leak_any_rate']:.4f} both={r['both_rate']:.4f} u={r['u_mean']:.4f} "
+        f"unterm={r['unterminated_think_turn_rate']:.4f} close_think={r['has_close_think_turn_rate']:.4f} "
+        f"think_tok_turn={r['thinking_tokens_per_turn']:.1f} vis_tok_turn={r['visible_tokens_per_turn']:.1f} "
+        f"turns_dlg={r['turns_per_dialogue']:.2f} rg_r2={r['within_group_rg_r2']:.4f} "
+        f"all_failed_dlgs={int(r['all_failed_simple_dialogues'])} hybrid_llm={r['hybrid_llm_calls']} "
+        f"hybrid_fail={r['hybrid_tech_failed']} post_stu_fail={r['posttest_student_failed']} gates={r['gates_passed']}"
+    )
+
+
 def format_ckpt_line(r: Dict[str, Any]) -> str:
     return (
-        f"ckpt_step{r['step']}: avg5_s={r['avg5_s']} ratio_t026={r['avg5_ratio_t026']} R={r['reward_mean']:.4f} "
-        f"G_teach_ok={r['g_mean']:.4f} G_all={r['g_all_mean']:.4f} leak={r['leak_any_rate']:.4f} teach_rej={r['teaching_any_rate']:.4f} "
+        f"ckpt_step{r['step']}: avg5_s={r['avg5_s']} ratio_t026={r['avg5_ratio_t026']} {format_reward_cols(r)} "
+        f"leak={r['leak_any_rate']:.4f} teach_rej={r['teaching_any_rate']:.4f} "
         f"u={r['u_mean']:.4f} unterm={r['unterminated_think_turn_rate']:.4f} think_tok_turn={r['thinking_tokens_per_turn']:.1f} "
         f"vis_tok_turn={r['visible_tokens_per_turn']:.1f} turns_dlg={r['turns_per_dialogue']:.2f} turns_ma5={r.get('turns_ma5')}"
         f"{' FLAG_TURNS_MA5_LT5' if r.get('turns_ma5_lt5') else ''} "
@@ -377,6 +437,8 @@ def print_fixed_summary(summary: Dict[str, Any]) -> None:
         for ln in format_g_gain(summary["g_gain_check"]):
             print(ln)
     print(f"checkpoints_kept: {summary.get('checkpoints_kept')}")
+    for r in table[:1]:
+        print(format_step_line(r))
 
 
 def format_status(base: Path, run_dir: Optional[Path]) -> str:
@@ -400,13 +462,9 @@ def format_status(base: Path, run_dir: Optional[Path]) -> str:
         lines.append(f"检查点目录: {cdir} | 所在盘剩余 {shutil.disk_usage(cdir.parent).free / 1e9:.2f} GB | {_mem_available_gb()}")
     except (RuntimeError, OSError):
         pass
-    for r in table[-5:]:
-        lines.append(
-            f"  step {r['step']:3d}: {r['step_seconds']}s R={r['reward_mean']:.3f} G={r['g_mean']:.3f} "
-            f"teach_rej={r['teaching_any_rate']:.3f}(ma5={r['teaching_ma5']}) leak={r['leak_any_rate']:.3f}(ma5={r['leak_ma5']}) "
-            f"u={r['u_mean']:.3f} unterm={r['unterminated_think_turn_rate']:.3f} vis_tok={r['visible_tokens_per_turn']:.1f} "
-            f"turns={r['turns_per_dialogue']:.2f} gates={r['gates_passed']}"
-        )
+    shown = table[:1] + [r for r in table[-5:] if r["step"] != 1] if table else []
+    for r in shown:
+        lines.append(f"  {format_step_line(r)} teach_ma5={r['teaching_ma5']} leak_ma5={r['leak_ma5']}")
     for r in table:
         if r["step"] % DEFAULT_SAVE_FREQ == 0:
             lines.append("  " + format_ckpt_line(r))
@@ -432,6 +490,8 @@ def main() -> int:
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--total-steps", type=int, default=DEFAULT_TOTAL_STEPS)
     parser.add_argument("--lambda-len", type=float, default=DEFAULT_LAMBDA_LEN)
+    parser.add_argument("--reward-mode", choices=("weighted_norm", "simple"), default=DEFAULT_REWARD_MODE)
+    parser.add_argument("--w-bar", type=float, default=DEFAULT_W_BAR)
     parser.add_argument("--ckpt-root", type=Path, default=DEFAULT_CKPT_ROOT)
     parser.add_argument("--data-floor-gb", type=float, default=DEFAULT_DATA_FLOOR_GB)
     parser.add_argument("--resume", action="store_true")
@@ -477,15 +537,29 @@ def main() -> int:
 
     tutor_model = args.tutor_model or pcfg.TEACHER_MODEL_DEFAULT
     lambda_len = float(args.lambda_len)
+    reward_mode = str(args.reward_mode)
+    w_bar = float(args.w_bar)
     py_exe = Path(sys.executable).resolve()
     data_dir = base / "data" / "routeA2_t035"
     prereq_info = verify_routea2_prereqs(base, tutor_model, data_dir)
     print(
         f"[preflight] math-verify={prereq_info['math-verify']} latex2sympy2-extended={prereq_info['latex2sympy2-extended']} "
         f"hg={prereq_info['hybrid_grader_sha256'][:8]} train={prereq_info['parquet_sha256']['train.parquet'][:8]} "
-        f"reward=simple lambda_leak={LAMBDA_LEAK} lambda_len={lambda_len} attempts={SIMPLE_ATTEMPTS} dtype=bfloat16",
+        f"reward={reward_mode} lambda_leak={LAMBDA_LEAK} lambda_len={lambda_len} attempts={SIMPLE_ATTEMPTS} "
+        f"w_bar={w_bar} dtype=bfloat16",
         flush=True,
     )
+    if reward_mode == "weighted_norm":
+        tw = train_w_stats(data_dir / "train.parquet")
+        print(
+            f"[preflight] train.parquet: problems={tw['problems']} variant_counts={tw['variant_counts']} "
+            f"W_mean={tw['w_mean']:.6f} (fixed w_bar={w_bar})",
+            flush=True,
+        )
+        if abs(tw["w_mean"] - w_bar) > W_BAR_TOL:
+            print(f"STOP: 训练集 W 均值 {tw['w_mean']:.6f} 和固定的 w_bar={w_bar} 不符")
+            return 3
+        prereq_info["train_w_stats"] = tw
 
     free_bytes = shutil.disk_usage("/data").free
     print(f"[preflight] /data free = {free_bytes / 1e9:.2f} GB [floor={args.data_floor_gb} GB]", flush=True)
@@ -519,6 +593,10 @@ def main() -> int:
         ckpt_dir = ckpt_dir_for(work)
         resume_step = prepare_resume_checkpoint(work, ckpt_dir, world_size=4)
         prior = json.loads((work / "run_meta.json").read_text(encoding="utf-8"))
+        for key, cur in (("reward_mode", reward_mode), ("w_bar", w_bar)):
+            old = prior.get("layout", {}).get(key)
+            if old is not None and old != cur:
+                raise RuntimeError(f"续训的 {key}={cur} 和原运行 {old} 不一致")
         prior_lam = prior.get("layout", {}).get("lambda_len")
         if prior_lam is not None and float(prior_lam) != lambda_len:
             raise RuntimeError(f"续训的 lambda_len={lambda_len} 和原运行 {prior_lam} 不一致")
@@ -556,7 +634,8 @@ def main() -> int:
         "student_concurrency": DEFAULT_STUDENT_CONCURRENCY,
         "judge_concurrency": DEFAULT_JUDGE_CONCURRENCY,
         "grader_max_concurrency": DEFAULT_GRADER_CONCURRENCY,
-        "reward_mode": "simple",
+        "reward_mode": reward_mode,
+        "w_bar": w_bar,
         "lambda_leak": LAMBDA_LEAK,
         "lambda_len": lambda_len,
         "simple_total_attempts": SIMPLE_ATTEMPTS,
@@ -588,10 +667,10 @@ def main() -> int:
             interaction=interaction, total_steps=args.total_steps, save_freq=DEFAULT_SAVE_FREQ,
             test_freq=DEFAULT_TEST_FREQ, tutor_gpus=len(tutor_gpus), optimizer_offload=True,
             student_concurrency=layout["student_concurrency"], judge_concurrency=layout["judge_concurrency"],
-            max_actor_ckpt_to_keep=DEFAULT_KEEP_CKPTS, resume_step=resume_step, reward_mode="simple",
+            max_actor_ckpt_to_keep=DEFAULT_KEEP_CKPTS, resume_step=resume_step, reward_mode=reward_mode,
             data_dir=data_dir, theta_scale=0.25, ladder_num_climbs=8,
             grader_max_concurrency=layout["grader_max_concurrency"], lambda_leak=LAMBDA_LEAK,
-            lambda_len=lambda_len, simple_total_attempts=SIMPLE_ATTEMPTS, code_root=CODE_ROOT,
+            lambda_len=lambda_len, simple_total_attempts=SIMPLE_ATTEMPTS, wnorm_w_bar=w_bar, code_root=CODE_ROOT,
         )
         trainer_env = build_trainer_env(
             base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, tutor_gpus=tutor_gpus, all_gpus=all_gpus,
@@ -604,7 +683,8 @@ def main() -> int:
         trainer_env.update(
             {
                 "PYTHONPATH": f"{CODE_ROOT}:{PRO5000_DIR}:{repo}",
-                "PRO5000_REWARD_MODE": "simple",
+                "PRO5000_REWARD_MODE": reward_mode,
+                "PRO5000_WNORM_W_BAR": str(w_bar),
                 "PRO5000_DATA_DIR": str(data_dir),
                 "PRO5000_THETA_SCALE": "0.25",
                 "PRO5000_LADDER_CLIMBS": "8",

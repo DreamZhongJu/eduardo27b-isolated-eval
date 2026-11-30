@@ -105,8 +105,10 @@ def _variant_id_sort_key(variant_id: str) -> tuple[tuple[int, Any], ...]:
 
 
 def extract_simple_variants(extra_info: dict[str, Any]) -> list[SimpleVariant]:
-    """Parse 1..3 transfer variants with unsmoothed ``p_pre = n_correct_hybrid / 16``.
+    """Parse transfer variants with unsmoothed ``p_pre = n_correct_hybrid / 16``.
 
+    Any non-empty number of variants is accepted (training data has 1..3, plus one
+    problem with 4; ``allocate_simple_attempts`` then gives 4 x 4).
     Never falls back to smoothed ``p_new`` so ``p_pre`` is guaranteed unsmoothed.
     """
     raw_variants = extra_info.get("variants")
@@ -336,6 +338,83 @@ def compute_simple_reward_score(
         "r_correct": float(g),
         "r_leak": float(r_leak),
         "r_len": float(r_len),
+        "r_gate": 0.0,
+    }
+
+
+DEFAULT_WNORM_W_BAR = 4.192  # T-035 inbox #10: mean W over train.parquet, fixed before training
+
+
+def wnorm_weight(n_correct_hybrid: int) -> float:
+    """Route A Rasch difficulty weight ``w = 1 + max(0, b)``, ``b = ln((1 - p~)/p~)``, ``p~ = (n + 0.5)/17``."""
+    p_tilde = (float(n_correct_hybrid) + 0.5) / 17.0
+    return 1.0 + max(0.0, math.log((1.0 - p_tilde) / p_tilde))
+
+
+def wnorm_normalized_gain(p_post: float, p_pre: float) -> float:
+    """Author eq. (4): ``(post - pre)/(1 - pre)`` if post > pre, else ``post - pre``."""
+    if p_post > p_pre:
+        return (p_post - p_pre) / (1.0 - p_pre)
+    return p_post - p_pre
+
+
+def compute_weighted_norm_reward(
+    *,
+    variants: Sequence[SimpleVariant],
+    per_variant_p_post: Optional[Sequence[Optional[float]]],
+    u: float,
+    no_leak: str,
+    teaching: str,
+    lambda_leak: float = DEFAULT_LAMBDA_LEAK,
+    lambda_len: float = DEFAULT_LAMBDA_LEN,
+    w_bar: float = DEFAULT_WNORM_W_BAR,
+) -> dict[str, Any]:
+    """Route A-2 ``weighted_norm`` reward (T-035 inbox #9/#10), divided by the fixed ``w_bar``.
+
+    ``G = sum_v w_v * Delta_v`` and ``W = sum_v w_v`` over variants with a valid post-test
+    (a variant without any gradable attempt is left out of both; none at all -> ``valid = 0``).
+    - normal:   ``R = G - lambda_len * u * W``
+    - leak:     ``R = G - (lambda_leak + lambda_len * u) * W``
+    - teaching-gate reject (post-test skipped, all variants):
+      ``R = G_min - (lambda_leak + lambda_len) * W`` with ``G_min = -sum_v w_v * p_pre,v``
+    Returned ``score = R / w_bar``.
+    """
+    if not math.isfinite(w_bar) or w_bar <= 0.0:
+        raise ValueError(f"invalid w_bar={w_bar!r}; must be finite > 0")
+    vetoed = teaching == "REJECT"
+    leak = no_leak == "REJECT"
+    if vetoed:
+        w_tot = sum(wnorm_weight(v.n_correct_hybrid) for v in variants)
+        g_min = -sum(wnorm_weight(v.n_correct_hybrid) * v.p_pre for v in variants)
+        raw = g_min - (float(lambda_leak) + float(lambda_len)) * w_tot
+        return {
+            "valid": 1, "factual_vetoed": 1, "leak_penalized": int(leak), "g": float(g_min),
+            "w": float(w_tot), "g_over_w": float(g_min / w_tot) if w_tot > 0 else 0.0,
+            "raw_score": float(raw), "score": float(raw / w_bar),
+            "r_correct": 0.0, "r_leak": 0.0, "r_len": 0.0, "r_gate": float(raw / w_bar),
+        }
+    g = w_tot = 0.0
+    used = 0
+    for v, pp in zip(variants, per_variant_p_post or ()):
+        if pp is None:
+            continue
+        w = wnorm_weight(v.n_correct_hybrid)
+        g += w * wnorm_normalized_gain(float(pp), float(v.p_pre))
+        w_tot += w
+        used += 1
+    if used == 0:
+        return {
+            "valid": 0, "factual_vetoed": 0, "leak_penalized": int(leak), "g": 0.0, "w": 0.0,
+            "g_over_w": 0.0, "raw_score": 0.0, "score": 0.0,
+            "r_correct": 0.0, "r_leak": 0.0, "r_len": 0.0, "r_gate": 0.0,
+        }
+    r_leak = -float(lambda_leak) * w_tot if leak else 0.0
+    r_len = -float(lambda_len) * float(u) * w_tot
+    raw = g + r_leak + r_len
+    return {
+        "valid": 1, "factual_vetoed": 0, "leak_penalized": int(leak), "g": float(g), "w": float(w_tot),
+        "g_over_w": float(g / w_tot), "raw_score": float(raw), "score": float(raw / w_bar),
+        "r_correct": float(g / w_bar), "r_leak": float(r_leak / w_bar), "r_len": float(r_len / w_bar),
         "r_gate": 0.0,
     }
 

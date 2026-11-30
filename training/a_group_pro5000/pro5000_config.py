@@ -39,6 +39,7 @@ def build_overrides(
     lambda_leak: float = 0.05,
     lambda_len: float = 0.1,
     simple_total_attempts: int = 16,
+    wnorm_w_bar: float = 4.192,
     code_root: Path | None = None,
 ) -> list[str]:
     resolved_data_dir = data_dir if data_dir is not None else (base / 'data' / 'author_prepared')
@@ -106,12 +107,14 @@ def build_overrides(
             f'+custom_reward_function.reward_kwargs.routeA_metrics_dir={work}/routeA-metrics',
             f'+ray_kwargs.ray_init.runtime_env.env_vars.ROUTEA_STEP_METRICS_DIR={work}/routeA-metrics',
         ])
-        if reward_mode == 'simple':
+        if reward_mode in ('simple', 'weighted_norm'):
             overrides.extend([
                 f'+custom_reward_function.reward_kwargs.lambda_leak={lambda_leak}',
                 f'+custom_reward_function.reward_kwargs.lambda_len={lambda_len}',
                 f'+custom_reward_function.reward_kwargs.simple_total_attempts={simple_total_attempts}',
             ])
+        if reward_mode == 'weighted_norm':
+            overrides.append(f'+custom_reward_function.reward_kwargs.wnorm_w_bar={wnorm_w_bar}')
     if code_root is not None:
         overrides.append(
             f'+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH={code_root}:{code_root}/training/a_group_pro5000:{base}/source/EduardoRL'
@@ -163,6 +166,7 @@ def pin_composed(
     lambda_leak: float = 0.05,
     lambda_len: float = 0.1,
     simple_total_attempts: int = 16,
+    wnorm_w_bar: float = 4.192,
 ):
     trainer = config['trainer']
     ar = config['actor_rollout_ref']
@@ -260,12 +264,14 @@ def pin_composed(
             'ladder_num_climbs': ladder_num_climbs,
             'grader_max_concurrency': grader_max_concurrency,
         })
-        if reward_mode == 'simple':
+        if reward_mode in ('simple', 'weighted_norm'):
             _expect(reward, {
                 'lambda_leak': lambda_leak,
                 'lambda_len': lambda_len,
                 'simple_total_attempts': simple_total_attempts,
             })
+        if reward_mode == 'weighted_norm':
+            _expect(reward, {'wnorm_w_bar': wnorm_w_bar})
     ray_env = config['ray_kwargs']['ray_init']['runtime_env']
     _expect(ray_env, {'worker_process_setup_hook': 'queue_metrics.install'})
     _expect(ray_env['env_vars'], {'EDU_QUEUE_METRICS_DIR': str(work / 'queue-metrics')})

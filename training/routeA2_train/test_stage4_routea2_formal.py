@@ -30,6 +30,8 @@ def _metrics(**over):
         "unterminated_think_turn_rate": 0.25, "empty_visible_turn_rate": 0.3, "has_close_think_turn_rate": 0.75,
         "thinking_tokens_per_turn": 360.0, "visible_tokens_per_turn": 120.0, "turns_per_dialogue": 8.5,
         "within_group_rg_r2": 0.97, "simple_all_failed_dialogues": 0.0,
+        "wnorm_g_over_w_mean": 0.2, "wnorm_valid_rate": 0.5, "wnorm_w_mean": 4.0, "wnorm_g_mean": 0.8,
+        "wnorm_raw_score_mean": 0.3, "wnorm_score_over_wbar_mean": 0.1, "wnorm_w_bar": 4.192,
     }
     m.update(over)
     out = {f"eduardo/routeA2_{k}": float(v) for k, v in m.items()}
@@ -43,7 +45,7 @@ def _write_steps(d: Path, n: int, sec: float = 1300.0, g_of_step=None, turns_of_
     for st in range(1, n + 1):
         over = {"visible_tokens_per_turn": 100.0 + st, "g_valid_rate": 0.5}
         if g_of_step is not None:
-            over["g_mean"] = g_of_step(st)
+            over["wnorm_g_over_w_mean"] = g_of_step(st)
         if turns_of_step is not None:
             over["turns_per_dialogue"] = turns_of_step(st)
         row = {
@@ -105,12 +107,12 @@ class _FakeProc:
 
 
 class TestGGainStopAtStep30(unittest.TestCase):
-    """Inbox #8: G (teaching-gate passing) steps 26-30 vs 1-5 must rise by >= 0.03."""
+    """Inbox #8/#10: G/W (teaching-gate passing) steps 26-30 vs 1-5 must rise by >= 0.05."""
 
     def test_enough_gain_does_not_stop(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            _write_steps(d, 32, g_of_step=lambda s: 0.10 if s <= 5 else 0.135)
+            _write_steps(d, 32, g_of_step=lambda s: 0.10 if s <= 5 else 0.155)
             (d / "ckpt-verified-30.json").write_text("{}")
             proc = _FakeProc(finish_after_polls=3)
             calls = []
@@ -118,13 +120,14 @@ class TestGGainStopAtStep30(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(calls, [])
             self.assertTrue(chk["passed"])
-            self.assertAlmostEqual(chk["delta"], 0.035, places=6)
+            self.assertAlmostEqual(chk["delta"], 0.055, places=6)
+            self.assertEqual(chk["key"], "wnorm_g_over_w")
             self.assertTrue((d / s4.G_GAIN_FILE).is_file())
 
     def test_insufficient_gain_stops_only_after_step30_ckpt_saved(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            _write_steps(d, 30, g_of_step=lambda s: 0.10 if s <= 5 else 0.125)
+            _write_steps(d, 30, g_of_step=lambda s: 0.10 if s <= 5 else 0.145)
             proc = _FakeProc()
             events = []
 
@@ -144,10 +147,11 @@ class TestGGainStopAtStep30(unittest.TestCase):
             self.assertEqual(rc, -1)
             self.assertEqual(events, ["sleep", "sleep", "stop"])
             self.assertFalse(chk["passed"])
-            self.assertAlmostEqual(chk["delta"], 0.025, places=6)
-            for k in ("teaching_pass_rate", "any_gate_pass_rate", "g_all_mean", "u_mean", "thinking_tokens_per_turn"):
+            self.assertAlmostEqual(chk["delta"], 0.045, places=6)
+            for k in ("teaching_pass_rate", "any_gate_pass_rate", "wnorm_g_over_w_all", "g_all_mean", "u_mean",
+                      "thinking_tokens_per_turn"):
                 self.assertIn(k, chk["late_26_30"])
-            self.assertAlmostEqual(chk["late_26_30"]["g_all_mean"], 0.125 * 0.5, places=6)
+            self.assertAlmostEqual(chk["late_26_30"]["wnorm_g_over_w_all"], 0.145 * 0.5, places=6)
             self.assertIn("g_gain_check_step30: passed=False", buf.getvalue())
             # a later resume must not stop again on the same (already reported) check
             proc2 = _FakeProc(finish_after_polls=1)
@@ -168,7 +172,10 @@ class TestGGainStopAtStep30(unittest.TestCase):
             _write_steps(d, 10, turns_of_step=lambda s: 8.0 if s <= 5 else 3.0)
             table = s4.build_step_table(d, {})
             line5, line10 = s4.format_ckpt_line(table[4]), s4.format_ckpt_line(table[9])
-            self.assertIn("G_teach_ok=0.1200 G_all=0.0600", line5)
+            self.assertIn("G/W_teach_ok=0.2000 G/W_all=0.1000", line5)
+            self.assertIn("W=4.000 Wbar=4.192", line5)
+            self.assertIn("G_simple_teach_ok=0.1200 G_simple_all=0.0600", line5)
+            self.assertIn("R_raw=0.3000", s4.format_step_line(table[0]))
             self.assertNotIn("FLAG_TURNS_MA5_LT5", line5)
             self.assertIn("FLAG_TURNS_MA5_LT5", line10)
 

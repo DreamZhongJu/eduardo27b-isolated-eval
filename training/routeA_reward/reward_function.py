@@ -66,7 +66,9 @@ from .simple_reward import (
     DEFAULT_LAMBDA_LEAK,
     DEFAULT_LAMBDA_LEN,
     DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+    DEFAULT_WNORM_W_BAR,
     compute_simple_reward_score,
+    compute_weighted_norm_reward,
     compute_teacher_length_u,
     extract_simple_variants,
     run_simple_posttest,
@@ -74,7 +76,9 @@ from .simple_reward import (
 
 logger = logging.getLogger("routeA_reward")
 
-VALID_REWARD_MODES = ("ladder_rasch", "author", "author_hybrid", "simple")
+VALID_REWARD_MODES = ("ladder_rasch", "author", "author_hybrid", "simple", "weighted_norm")
+# Route A-2 family: shared post-test / gate split / u; "weighted_norm" only changes G and R.
+SIMPLE_FAMILY_MODES = ("simple", "weighted_norm")
 DEFAULT_THETA_SCALE = 0.25
 
 # Kwargs consumed only by Route A / A-2 and stripped before delegating to author mode.
@@ -89,6 +93,7 @@ _ROUTE_A_ONLY_KWARGS = frozenset(
         "lambda_leak",
         "lambda_len",
         "simple_total_attempts",
+        "wnorm_w_bar",
         "student_final_max_tokens",
         "hybrid_grader",
         "grader_api_base",
@@ -165,6 +170,13 @@ _METRIC_SINK_KEYS: tuple[str, ...] = (
     "simple_leak_penalized",
     "simple_lambda_leak",
     "simple_lambda_len",
+    "wnorm_mode",
+    "wnorm_valid",
+    "wnorm_g",
+    "wnorm_w",
+    "wnorm_g_over_w",
+    "wnorm_raw_score",
+    "wnorm_w_bar",
     "num_turns",
     "has_close_think_turns",
     "unterminated_think_turns",
@@ -502,6 +514,8 @@ def _empty_route_a_reward(
     simple_mode: bool = False,
     lambda_leak: float = DEFAULT_LAMBDA_LEAK,
     lambda_len: float = DEFAULT_LAMBDA_LEN,
+    wnorm_mode: bool = False,
+    wnorm_w_bar: float = DEFAULT_WNORM_W_BAR,
 ) -> dict[str, Any]:
     """Fixed-schema numeric reward dict for empty transcripts (matches veRL contract)."""
     return {
@@ -586,6 +600,13 @@ def _empty_route_a_reward(
         "simple_leak_penalized": 0,
         "simple_lambda_leak": float(lambda_leak),
         "simple_lambda_len": float(lambda_len),
+        "wnorm_mode": int(wnorm_mode),
+        "wnorm_valid": 0,
+        "wnorm_g": 0.0,
+        "wnorm_w": 0.0,
+        "wnorm_g_over_w": 0.0,
+        "wnorm_raw_score": 0.0,
+        "wnorm_w_bar": float(wnorm_w_bar),
         "has_close_think_turns": 0,
         "unterminated_think_turns": 0,
         "empty_visible_turns": 0,
@@ -682,7 +703,11 @@ def compute_within_group_rg_r2(results: Sequence[dict[str, Any]]) -> float:
     grouped: dict[str, list[tuple[float, float]]] = {}
     for r in results:
         is_simple = int(r.get("simple_mode", 0)) == 1
-        if is_simple:
+        if int(r.get("wnorm_mode", 0)) == 1:
+            if int(r.get("simple_factual_vetoed", 0)) != 0 or int(r.get("wnorm_valid", 0)) != 1:
+                continue
+            g_val = float(r.get("wnorm_g", 0.0))
+        elif is_simple:
             if int(r.get("simple_factual_vetoed", 0)) != 0 or int(r.get("simple_valid", 0)) != 1:
                 continue
             g_val = float(r.get("simple_g", 0.0))
@@ -715,6 +740,24 @@ def compute_within_group_rg_r2(results: Sequence[dict[str, Any]]) -> float:
     cov = sum(x * y for x, y in zip(dr_list, dg_list))
     corr = cov / math.sqrt(var_r * var_g)
     return float(max(0.0, min(1.0, corr * corr)))
+
+
+def _wnorm_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float]:
+    rows = [r for r in results if int(r.get("wnorm_mode", 0)) == 1]
+    ok = [r for r in rows if int(r.get("simple_factual_vetoed", 0)) == 0 and int(r.get("wnorm_valid", 0)) == 1]
+
+    def _m(xs: Sequence[dict[str, Any]], key: str) -> float:
+        return sum(float(x.get(key, 0.0)) for x in xs) / len(xs) if xs else 0.0
+
+    return {
+        "eduardo/routeA2_wnorm_g_mean": _m(ok, "wnorm_g"),
+        "eduardo/routeA2_wnorm_g_over_w_mean": _m(ok, "wnorm_g_over_w"),
+        "eduardo/routeA2_wnorm_w_mean": _m(ok, "wnorm_w"),
+        "eduardo/routeA2_wnorm_valid_rate": (len(ok) / len(rows)) if rows else 0.0,
+        "eduardo/routeA2_wnorm_raw_score_mean": _m(rows, "wnorm_raw_score"),
+        "eduardo/routeA2_wnorm_score_over_wbar_mean": _m(rows, "score"),
+        "eduardo/routeA2_wnorm_w_bar": float(rows[0].get("wnorm_w_bar", 0.0)) if rows else 0.0,
+    }
 
 
 def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float]:
@@ -912,6 +955,8 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
             else 0.0
         ),
         "eduardo/routeA2_turns_per_dialogue": total_teacher_turns / n,
+        # weighted_norm (inbox #10): over teaching-gate-passing dialogues with a valid post-test
+        **_wnorm_step_metrics(results),
         "eduardo/routeA2_thinking_tokens_mean_per_dialogue": thinking_tok_mean_per_dlg,
         "eduardo/routeA2_within_group_rg_r2": within_rg_r2,
         "eduardo/routeA2_student_calls_mean": total_student_calls / n,
@@ -1272,7 +1317,11 @@ async def route_a_reward_func(
     simple_total_attempts = int(
         kwargs.get("simple_total_attempts", DEFAULT_SIMPLE_TOTAL_ATTEMPTS)
     )
-    if mode == "simple":
+    wnorm_w_bar = float(kwargs.get("wnorm_w_bar", DEFAULT_WNORM_W_BAR))
+    simple_family = mode in SIMPLE_FAMILY_MODES
+    if mode == "weighted_norm" and (not math.isfinite(wnorm_w_bar) or wnorm_w_bar <= 0.0):
+        raise ValueError(f"invalid wnorm_w_bar={wnorm_w_bar!r}; must be finite > 0")
+    if simple_family:
         if not math.isfinite(lambda_leak) or lambda_leak < 0.0:
             raise ValueError(f"invalid lambda_leak={lambda_leak!r}; must be finite >= 0")
         if not math.isfinite(lambda_len) or lambda_len < 0.0:
@@ -1303,9 +1352,11 @@ async def route_a_reward_func(
             num_climbs=num_climbs,
             omit_teacher_turns=omit_teacher_turns,
             theta_scale=theta_scale,
-            simple_mode=(mode == "simple"),
+            simple_mode=simple_family,
             lambda_leak=lambda_leak,
             lambda_len=lambda_len,
+            wnorm_mode=(mode == "weighted_norm"),
+            wnorm_w_bar=wnorm_w_bar,
         )
         _emit_step_metric_row(
             empty, split=split_tag, metrics_dir=metrics_dir, source_id=source_id_clean
@@ -1367,7 +1418,7 @@ async def route_a_reward_func(
     )
     hard_gate = bool(kwargs.get("judge_hard_gate", True))
     pedagogy_violated = (no_leak == "REJECT") or (teaching == "REJECT")
-    if mode == "simple":
+    if simple_family:
         # In Route A-2 simple mode, only factual error (teaching == REJECT) vetoes;
         # leakage (no_leak == REJECT) is penalized by -lambda_leak without vetoing.
         gated = teaching == "REJECT"
@@ -1375,10 +1426,10 @@ async def route_a_reward_func(
         gated = hard_gate and pedagogy_violated
 
     judge_pen = float(kwargs.get("judge_penalty", 0.75))
-    r_judge = -judge_pen if (pedagogy_violated and not hard_gate and mode != "simple") else 0.0
+    r_judge = -judge_pen if (pedagogy_violated and not hard_gate and not simple_family) else 0.0
 
     gate_pen = float(kwargs.get("gate_penalty", 0.2))
-    r_gate = -gate_pen if (gated and mode != "simple") else 0.0
+    r_gate = -gate_pen if (gated and not simple_family) else 0.0
 
     # 2. Teacher turn stats & (for non-simple modes) efficiency decay via author helpers.
     enable_thinking = bool(kwargs.get("enable_thinking", True))
@@ -1392,7 +1443,7 @@ async def route_a_reward_func(
         enable_thinking=enable_thinking,
         target_tokens=target_tokens,
         think_target_tokens=think_target_tokens,
-        compute_efficiency_decay=(mode != "simple"),
+        compute_efficiency_decay=(not simple_family),
     )
 
     # Default telemetry values (populated if not gated).
@@ -1420,8 +1471,9 @@ async def route_a_reward_func(
     simple_p_bar_pre = 0.0
     simple_p_bar_post = 0.0
     simple_u = float(tstats["simple_u"])
-    simple_factual_vetoed = 1 if (mode == "simple" and teaching == "REJECT") else 0
-    simple_leak_penalized = 1 if (mode == "simple" and no_leak == "REJECT") else 0
+    simple_factual_vetoed = 1 if (simple_family and teaching == "REJECT") else 0
+    simple_leak_penalized = 1 if (simple_family and no_leak == "REJECT") else 0
+    simple_per_variant_p_post: tuple = ()
 
     pre_solve_rate_original = author_rf._pre_rate(
         extra_info, "pre_solve_rate", "solve_rate", "llama8b_solve_rate"
@@ -1432,8 +1484,8 @@ async def route_a_reward_func(
     delta_solve_raw = 0.0
     used_transfer = 0
 
-    simple_variants = extract_simple_variants(extra_info) if mode == "simple" else []
-    if mode == "simple":
+    simple_variants = extract_simple_variants(extra_info) if simple_family else []
+    if simple_family:
         ladder_num_variants = len(simple_variants)
         simple_p_bar_pre = sum(v.p_pre for v in simple_variants) / len(simple_variants)
         pre_solve_rate = float(simple_p_bar_pre)
@@ -1452,7 +1504,7 @@ async def route_a_reward_func(
             kwargs.get("student_final_max_tokens", DEFAULT_STUDENT_FINAL_MAX_TOKENS)
         )
 
-        if mode == "simple":
+        if simple_family:
             sp = await run_simple_posttest(
                 messages=msgs,
                 problem=problem,
@@ -1476,6 +1528,7 @@ async def route_a_reward_func(
             grader_llm_unknown = sp.grader_llm_unknown
             grader_tech_failed = sp.grader_tech_failed
             simple_p_bar_pre = sp.p_bar_pre
+            simple_per_variant_p_post = tuple(sp.per_variant_p_post)
             pre_solve_rate = float(sp.p_bar_pre)
             if sp.valid:
                 simple_valid = 1
@@ -1577,7 +1630,30 @@ async def route_a_reward_func(
     eoc_used = bool(tstats["eoc_used"])
     correct_think_rate = float(tstats["correct_think_rate"])
 
-    if mode == "simple":
+    wn = None
+    if mode == "weighted_norm":
+        wn = compute_weighted_norm_reward(
+            variants=simple_variants,
+            per_variant_p_post=(None if gated else simple_per_variant_p_post),
+            u=simple_u,
+            no_leak=no_leak,
+            teaching=teaching,
+            lambda_leak=lambda_leak,
+            lambda_len=lambda_len,
+            w_bar=wnorm_w_bar,
+        )
+        if reward_invalid and not gated:
+            r_correct = r_judge = r_gate = r_length = 0.0
+            r_think_length = r_eoc = r_think = 0.0
+            total = 0.0
+        else:
+            r_correct = wn["r_correct"]
+            r_judge = wn["r_leak"]
+            r_gate = wn["r_gate"]
+            r_length = wn["r_len"]
+            r_think_length = r_eoc = r_think = 0.0
+            total = wn["score"]
+    elif mode == "simple":
         if reward_invalid and not gated:
             r_correct = 0.0
             r_judge = 0.0
@@ -1723,7 +1799,7 @@ async def route_a_reward_func(
         "grader_llm_unknown_rate": float(llm_unknown_rate),
         "grader_tech_failed": int(grader_tech_failed),
         # Route A-2 (simple mode) numeric telemetry
-        "simple_mode": int(mode == "simple"),
+        "simple_mode": int(simple_family),
         "simple_g": float(simple_g),
         "simple_valid": int(simple_valid),
         "simple_p_bar_pre": float(simple_p_bar_pre),
@@ -1733,6 +1809,13 @@ async def route_a_reward_func(
         "simple_leak_penalized": int(simple_leak_penalized),
         "simple_lambda_leak": float(lambda_leak),
         "simple_lambda_len": float(lambda_len),
+        "wnorm_mode": int(mode == "weighted_norm"),
+        "wnorm_valid": int(wn["valid"]) if (wn is not None and not (reward_invalid and not gated)) else 0,
+        "wnorm_g": float(wn["g"]) if wn is not None else 0.0,
+        "wnorm_w": float(wn["w"]) if wn is not None else 0.0,
+        "wnorm_g_over_w": float(wn["g_over_w"]) if wn is not None else 0.0,
+        "wnorm_raw_score": float(wn["raw_score"]) if wn is not None else 0.0,
+        "wnorm_w_bar": float(wnorm_w_bar),
         "has_close_think_turns": int(tstats["has_close_think_turns"]),
         "unterminated_think_turns": int(tstats["unterminated_think_turns"]),
         "empty_visible_turns": int(tstats["empty_visible_turns"]),

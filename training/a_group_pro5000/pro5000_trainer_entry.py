@@ -529,7 +529,7 @@ def bound_trainer(native):
                     steps_dir=steps_dir,
                     current_row=row,
                     t017_steps=self.formal_t017_steps,
-                    simple_mode=os.environ.get('PRO5000_REWARD_MODE', '') == 'simple',
+                    simple_mode=os.environ.get('PRO5000_REWARD_MODE', '') in ('simple', 'weighted_norm'),
                 )
                 row['routeA_gates'] = gates
                 if self.formal_routea_enforce and not gates['passed']:
@@ -653,6 +653,7 @@ def run(check_only: bool):
         lambda_leak = float(os.environ.get('PRO5000_LAMBDA_LEAK', '0.05'))
         lambda_len = float(os.environ.get('PRO5000_LAMBDA_LEN', '0.1'))
         simple_attempts = int(os.environ.get('PRO5000_SIMPLE_ATTEMPTS', '16'))
+        wnorm_w_bar = float(os.environ.get('PRO5000_WNORM_W_BAR', '4.192'))
 
         pcfg.pin_composed(
             OmegaConf.to_container(cfg, resolve=True),
@@ -678,6 +679,7 @@ def run(check_only: bool):
             lambda_leak=lambda_leak,
             lambda_len=lambda_len,
             simple_total_attempts=simple_attempts,
+            wnorm_w_bar=wnorm_w_bar,
         )
         auto_set_device(cfg)
         cfg = migrate_legacy_reward_impl(cfg)
