@@ -50,7 +50,8 @@ GPU_TOTAL_MIB_DEFAULT = 73415.0
 # The trainer's save guard needs ckpt hint (20 GB) + 20 GB free on the checkpoint filesystem.
 PILOT_DATA_FLOOR_BYTES = 5 * 10**9
 PILOT_CKPT_FS_FLOOR_BYTES = 40 * 10**9
-DEFAULT_CKPT_ROOT = Path("/dev/shm") / f"{os.environ.get('USER') or 'user'}_t035_ckpt"
+SHM_GROUP_DIR = Path("/dev/shm/zhujie_a_group")  # existing shared-memory dir (models live here)
+DEFAULT_CKPT_ROOT = SHM_GROUP_DIR / "t035_ckpt"
 LAMBDA_LEAK = 0.05
 SIMPLE_ATTEMPTS = 16
 MAX_FAIL_FRAC = 0.01
@@ -661,7 +662,10 @@ def main() -> int:
         print("STOP: /data 剩余低于 5G")
         return 3
     ckpt_root = args.ckpt_root.resolve()
-    ckpt_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not ckpt_root.parent.is_dir():
+        print(f"STOP: 检查点上级目录不存在（不新建）: {ckpt_root.parent}")
+        return 3
+    ckpt_root.mkdir(mode=0o700, exist_ok=True)
     ckpt_fs_free = shutil.disk_usage(ckpt_root).free
     print(
         f"[preflight] ckpt_root={ckpt_root} free = {ckpt_fs_free / 1e9:.2f} GB; {_mem_available_gb()}",
