@@ -407,7 +407,9 @@ def bound_trainer(native):
             return out
 
         def _save_checkpoint(self):
-            free = shutil.disk_usage(self.formal_work).free
+            # Measure the filesystem the checkpoint is written to (T-035: may be /dev/shm), not the run dir.
+            ckpt_fs = Path(self.config.trainer.default_local_dir)
+            free = shutil.disk_usage(ckpt_fs if ckpt_fs.is_dir() else self.formal_work).free
             needed = self.formal_ckpt_bytes_hint + MIN_EXTRA_FREE_BYTES
             if free < needed:
                 gen_spans = self.formal_phase_windows.get('gen', [])

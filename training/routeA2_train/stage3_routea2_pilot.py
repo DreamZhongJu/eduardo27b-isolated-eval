@@ -46,9 +46,11 @@ MAX_STEP_RATIO_VS_T026 = 1.6
 MAX_SERVICE_P95_MS = 300_000.0
 MAX_VRAM_FRAC = 0.95
 GPU_TOTAL_MIB_DEFAULT = 73415.0
-# One step-2 [model, extra] checkpoint is ~20.7 GB; T-026's 45 GB floor would block the pilot
-# (T-026 global_step_100 is only deleted before Stage 4, per the card).
-PILOT_DISK_FLOOR_BYTES = 30 * 10**9
+# kit v2 (user 11-30): checkpoints go to /dev/shm; /data only holds logs and metrics.
+# The trainer's save guard needs ckpt hint (20 GB) + 20 GB free on the checkpoint filesystem.
+PILOT_DATA_FLOOR_BYTES = 5 * 10**9
+PILOT_CKPT_FS_FLOOR_BYTES = 40 * 10**9
+DEFAULT_CKPT_ROOT = Path("/dev/shm") / f"{os.environ.get('USER') or 'user'}_t035_ckpt"
 LAMBDA_LEAK = 0.05
 SIMPLE_ATTEMPTS = 16
 MAX_FAIL_FRAC = 0.01
@@ -184,6 +186,13 @@ def format_stage3_status(base: Path, run_dir: Path | None = None) -> str:
         f"已完成步数: {len(step_rows)} / 3 | restore_step_2={'YES' if (work / 'restore_step_2.json').is_file() else 'NO'} | summary={'READY' if (work / 'stage3_summary.json').is_file() else 'PENDING'}",
         f"/data 剩余: {du.free / 1e9:.2f} GB ({du.free / 1024**3:.2f} GiB)",
     ]
+    loc = work / "checkpoints_location.txt"
+    if loc.is_file():
+        cdir = Path(loc.read_text(encoding="utf-8").strip())
+        if cdir.parent.is_dir():
+            lines.append(
+                f"检查点目录: {cdir} | 所在盘剩余 {shutil.disk_usage(cdir.parent).free / 1e9:.2f} GB | {_mem_available_gb()}"
+            )
     for step_num in sorted(step_rows):
         r = step_rows[step_num]
         m = r.get("metrics", {})
@@ -221,6 +230,18 @@ def format_stage3_status(base: Path, run_dir: Path | None = None) -> str:
                 lines.append("最近日志:")
                 lines.extend(f"  {ln}" for ln in tail)
     return "\n".join(lines)
+
+
+def _mem_available_gb() -> str:
+    try:
+        info = {
+            ln.split(":")[0]: int(ln.split()[1])
+            for ln in Path("/proc/meminfo").read_text(encoding="ascii").splitlines()
+            if ln.startswith(("MemTotal:", "MemAvailable:", "Shmem:"))
+        }
+        return " ".join(f"{k}={v / 1e6:.1f}GB" for k, v in info.items())
+    except (OSError, ValueError, IndexError):
+        return "meminfo=NA"
 
 
 def _load_step_rows(steps_dir: Path) -> Dict[int, Dict[str, Any]]:
@@ -540,6 +561,8 @@ def print_fixed_summary(summary: Dict[str, Any]) -> None:
     print(f"restore: {json.dumps(summary.get('restore', {}), separators=(',', ':'))}")
     print(f"step2_ckpt_gb: {summary.get('step2_ckpt_gb')}")
     print(f"pilot_ckpts_deleted: {summary.get('pilot_ckpts_deleted')}")
+    print(f"ckpt_dir: {summary.get('ckpt_dir')}")
+    print(f"post_run_ckpt_fs_free_gb: {summary.get('post_run_ckpt_fs_free_gb')}")
     print(f"post_run_disk_free_gb: {summary.get('post_run_disk_free_gb')}")
     print(f"vram_peak_pct: {json.dumps(summary.get('gpu_peak_pct_of_capacity', {}), separators=(',', ':'))}")
     print(f"estimated_100_steps_hours_steady: {summary.get('estimated_100_steps_hours_steady')}")
@@ -585,6 +608,7 @@ def main() -> int:
     parser.add_argument("--grader-max-concurrency", type=int, default=32)
     parser.add_argument("--student-concurrency", type=int, default=32)
     parser.add_argument("--lambda-len", type=float, default=0.1)
+    parser.add_argument("--ckpt-root", type=Path, default=DEFAULT_CKPT_ROOT)
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--status", action="store_true")
     args = parser.parse_args()
@@ -633,8 +657,18 @@ def main() -> int:
 
     free_bytes = shutil.disk_usage("/data").free
     print(f"[preflight] /data free = {free_bytes / 1e9:.2f} GB ({free_bytes / 1024**3:.2f} GiB)", flush=True)
-    if free_bytes < PILOT_DISK_FLOOR_BYTES:
-        print("STOP: /data 剩余低于 30G")
+    if free_bytes < PILOT_DATA_FLOOR_BYTES:
+        print("STOP: /data 剩余低于 5G")
+        return 3
+    ckpt_root = args.ckpt_root.resolve()
+    ckpt_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ckpt_fs_free = shutil.disk_usage(ckpt_root).free
+    print(
+        f"[preflight] ckpt_root={ckpt_root} free = {ckpt_fs_free / 1e9:.2f} GB; {_mem_available_gb()}",
+        flush=True,
+    )
+    if ckpt_fs_free < PILOT_CKPT_FS_FLOOR_BYTES:
+        print(f"STOP: {ckpt_root} 剩余低于 40G（一份检查点 20G + 20G 余量）")
         return 3
 
     first = snapshot_gpus()
@@ -687,8 +721,10 @@ def main() -> int:
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     (work / "queue-metrics").mkdir(mode=0o700, exist_ok=True)
     (work / "routeA-metrics").mkdir(mode=0o700, exist_ok=True)
-    ckpt_dir = work / "checkpoints"
+    ckpt_dir = ckpt_root / work.name
     ckpt_dir.mkdir(mode=0o700, exist_ok=True)
+    (work / "checkpoints_location.txt").write_text(f"{ckpt_dir}\n", encoding="utf-8")
+    print(f"[preflight] ckpt_dir={ckpt_dir}", flush=True)
 
     # Stage 1 sampler dry run (CPU-only subprocess): expected 16 source ids for steps 1-3
     # (and T-026 parity again).
@@ -1000,13 +1036,13 @@ def main() -> int:
             expected_source_ids=expected_sids,
         )
         if summary["gates_passed"]:
-            for gdir in sorted(ckpt_dir.glob("global_step_*")):
-                if gdir.is_dir():
-                    shutil.rmtree(gdir)
-            summary["pilot_ckpts_deleted"] = not any(ckpt_dir.glob("global_step_*"))
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+            summary["pilot_ckpts_deleted"] = not ckpt_dir.exists()
         else:
             summary["pilot_ckpts_deleted"] = False
 
+        summary["ckpt_dir"] = str(ckpt_dir)
+        summary["post_run_ckpt_fs_free_gb"] = round(shutil.disk_usage(ckpt_root).free / 1e9, 2)
         summary["post_run_disk_free_gb"] = round(shutil.disk_usage("/data").free / 1e9, 2)
         summary["work_dir"] = str(work)
         write_json(work / "stage3_summary.json", summary)
