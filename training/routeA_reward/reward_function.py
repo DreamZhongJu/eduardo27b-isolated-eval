@@ -59,6 +59,7 @@ from .ladder import (
     DEFAULT_STUDENT_TEMPERATURE,
     climb_ladder_batch,
     extract_ladder_variants,
+    sample_student_attempts,
     select_middle_variant,
 )
 from .rasch import rasch_map_estimate
@@ -111,6 +112,8 @@ _ROUTE_A_ONLY_KWARGS = frozenset(
         "batch_log_interval",
         "enable_batch_logging",
         "routeA_metrics_dir",
+        "judge_batch_n",
+        "student_batch_n",
     }
 )
 
@@ -1133,6 +1136,122 @@ def _record_and_maybe_log_batch(
     return summary
 
 
+
+async def _judge_batch_once(
+    client: Any,
+    model: str,
+    judge_prompt: str,
+    temperature: float,
+    max_tokens: int,
+    n: int,
+    extra_body: dict[str, Any] | None = None,
+) -> list[str]:
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": judge_prompt}],
+        temperature=temperature,
+        max_tokens=max_tokens,
+        n=n,
+        extra_body=(
+            author_judge_quality._VLLM_NO_THINKING
+            if extra_body is None
+            else extra_body
+        ),
+    )
+    return [(c.message.content or "") for c in resp.choices]
+
+
+async def _majority_vote_with_batch(
+    *,
+    messages: list[dict],
+    problem: str,
+    answer: str,
+    client: Any,
+    model: str,
+    num_votes: int = 3,
+    temperature: float = 0.6,
+    max_tokens: int = 4096,
+    retry_kwargs: dict[str, Any] | None = None,
+    semaphore: Optional[asyncio.Semaphore] = None,
+    extra_body: dict[str, Any] | None = None,
+    batch_n: bool = False,
+) -> tuple[str, str, dict[str, str]]:
+    """Run judge majority vote using ``n=num_votes`` when ``batch_n=True``, else upstream ``n=1``."""
+    if not batch_n or int(num_votes) <= 1:
+        return await author_judge_quality.majority_vote(
+            messages=messages,
+            problem=problem,
+            answer=answer,
+            client=client,
+            model=model,
+            num_votes=num_votes,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            retry_kwargs=retry_kwargs,
+            semaphore=semaphore,
+            extra_body=extra_body,
+        )
+
+    retry_kw = dict(retry_kwargs or {})
+    conv_text = author_judge_quality._render_conversation(messages)
+    n_votes = int(num_votes)
+
+    async def _criterion(key: str) -> tuple[str, str]:
+        prompt = author_judge_quality._JUDGE_PROMPTS[key].format(
+            problem=problem, answer=answer, conversation=conv_text
+        )
+        raw_list = await call_openai_with_retries(
+            _judge_batch_once,
+            client,
+            model,
+            prompt,
+            temperature,
+            max_tokens,
+            n_votes,
+            extra_body,
+            label="judge",
+            use_fallback=True,
+            fallback=None,
+            semaphore=semaphore,
+            **retry_kw,
+        )
+        votes: list[dict[str, str]] = []
+        if raw_list is None:
+            for _ in range(n_votes):
+                votes.append(
+                    {
+                        "decision": "REJECT",
+                        "reasoning": "Judge call failed after retries",
+                    }
+                )
+        else:
+            for item in raw_list[:n_votes]:
+                votes.append(author_judge_quality._parse_judge_response(item))
+            while len(votes) < n_votes:
+                votes.append(
+                    {
+                        "decision": "REJECT",
+                        "reasoning": "Missing choice in judge response",
+                    }
+                )
+        rejects = sum(1 for v in votes if v["decision"] == "REJECT")
+        threshold = len(votes) // 2 + 1
+        decision = "REJECT" if rejects >= threshold else "OK"
+        reasoning = " | ".join(
+            f"[Vote {i + 1}: {v['decision']}] {v['reasoning']}"
+            for i, v in enumerate(votes)
+        )
+        return decision, reasoning
+
+    (no_leak, no_leak_reasoning), (teaching, teaching_reasoning) = await asyncio.gather(
+        _criterion("no_leak"), _criterion("teaching")
+    )
+    return no_leak, teaching, {
+        "no_leak": no_leak_reasoning,
+        "teaching": teaching_reasoning,
+    }
+
+
 async def _run_author_hybrid_posttest(
     *,
     msgs: list[dict[str, Any]],
@@ -1150,6 +1269,7 @@ async def _run_author_hybrid_posttest(
     middle_variant_policy: str,
     retry_kwargs: dict[str, Any],
     student_semaphore: Optional[asyncio.Semaphore],
+    student_batch_n: bool = False,
 ) -> dict[str, Any]:
     """Run author-style single-variant post-test with hybrid grading (ablation A1)."""
     transfer_problem = extra_info.get("transfer_problem") or ""
@@ -1189,22 +1309,17 @@ async def _run_author_hybrid_posttest(
         omit_teacher_turns=omit_teacher_turns,
     )
 
-    async def _one() -> Optional[str]:
-        return await call_openai_with_retries(
-            author_correctness._sample_once,
-            student_client,
-            student_model,
-            final_msgs,
-            temperature,
-            max_tokens,
-            label="student_final",
-            use_fallback=True,
-            fallback=None,
-            semaphore=student_semaphore,
-            **retry_kwargs,
-        )
-
-    texts = await asyncio.gather(*[_one() for _ in range(num_attempts)])
+    texts = await sample_student_attempts(
+        client=student_client,
+        model=student_model,
+        final_msgs=final_msgs,
+        total_attempts=num_attempts,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        retry_kwargs=retry_kwargs,
+        student_semaphore=student_semaphore,
+        batch_n=student_batch_n,
+    )
 
     n_student_failed = 0
     gradable: list[str] = []
@@ -1396,7 +1511,7 @@ async def route_a_reward_func(
         (no_leak, teaching, _judge_reasoning),
         eval_judge_metrics,
     ) = await asyncio.gather(
-        author_judge_quality.majority_vote(
+        _majority_vote_with_batch(
             messages=judge_msgs,
             problem=problem,
             answer=ground_truth,
@@ -1407,6 +1522,7 @@ async def route_a_reward_func(
             max_tokens=int(kwargs.get("judge_max_tokens", 4096)),
             retry_kwargs=retry_kwargs,
             semaphore=judge_semaphore,
+            batch_n=bool(kwargs.get("judge_batch_n", False)),
         ),
         author_rf._maybe_eval_judge(
             judge_msgs, problem, ground_truth, extra_info, kwargs, retry_kwargs
@@ -1518,6 +1634,7 @@ async def route_a_reward_func(
                 omit_teacher_turns=omit_teacher_turns,
                 retry_kwargs=retry_kwargs,
                 student_semaphore=student_semaphore,
+                student_batch_n=bool(kwargs.get("student_batch_n", False)),
             )
             ladder_student_calls = sp.student_calls
             ladder_student_failed = sp.student_failed
@@ -1558,6 +1675,7 @@ async def route_a_reward_func(
                 omit_teacher_turns=omit_teacher_turns,
                 retry_kwargs=retry_kwargs,
                 student_semaphore=student_semaphore,
+                student_batch_n=bool(kwargs.get("student_batch_n", False)),
             )
             ladder_student_calls = batch_res.student_calls
             ladder_student_failed = batch_res.student_failed
@@ -1607,6 +1725,7 @@ async def route_a_reward_func(
                 middle_variant_policy=str(kwargs.get("middle_variant_policy", "lower")),
                 retry_kwargs=retry_kwargs,
                 student_semaphore=student_semaphore,
+                student_batch_n=bool(kwargs.get("student_batch_n", False)),
             )
             post_solve_rate = ah["post_solve_rate"]
             pre_solve_rate = ah["pre_solve_rate"]

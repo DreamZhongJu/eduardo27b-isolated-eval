@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import os
+import json
 from pathlib import Path
 import re
 import stat
@@ -82,7 +83,21 @@ class RunMonitor:
         self.cursors = {}
 
     def _files(self, *, phase):
-        yield ('judge' if phase else 'trainer'), self.work / ('judge.log' if phase else 'trainer.log')
+        if phase:
+            judge_logs = []
+            single = self.work / 'judge.log'
+            if single.exists() or single.is_symlink():
+                judge_logs.append(single)
+            for p in sorted(self.work.glob('judge_[0-9]*.log')):
+                if p not in judge_logs:
+                    judge_logs.append(p)
+            for p in judge_logs or [single]:
+                yield 'judge', p
+            proxy_judge = self.work / 'proxy-judge.jsonl'
+            if proxy_judge.exists() or proxy_judge.is_symlink():
+                yield 'judge_proxy', proxy_judge
+        else:
+            yield 'trainer', self.work / 'trainer.log'
         alias = self.raytmp / 'session_latest' / 'logs'
         if not alias.is_dir():
             return
@@ -155,6 +170,15 @@ class RunMonitor:
         if kind == 'judge':
             counts['requests'] += int(HTTP.search(line) is not None)
             return
+        if kind == 'judge_proxy':
+            try:
+                row = json.loads(line)
+            except ValueError:
+                return
+            if isinstance(row, list) and len(row) >= 7 and row[4]:
+                c = row[7] if (len(row) >= 8 and isinstance(row[7], int) and row[7] >= 0) else 1
+                counts['proxy_choices'] += c
+            return
         marker = classify(line)
         if marker is not None and (phase or marker.stop):
             counts[marker.name] += 1
@@ -195,7 +219,15 @@ class RunMonitor:
             found, _ = self._read(key, end, start, phase=True, final=True)
             counts.update(found)
         reject_terminal(counts)
-        summary = {name: counts[name] for name in ('requests', 'parse', 'recovery')}
+        http_reqs = counts['requests']
+        proxy_choices = counts['proxy_choices']
+        summary = {
+            'requests': max(http_reqs, proxy_choices),
+            'http_requests': http_reqs,
+            'proxy_choices': proxy_choices,
+            'parse': counts['parse'],
+            'recovery': counts['recovery'],
+        }
         if enforce and excess_parse_failures(summary['parse'], summary['requests']):
             raise MonitoringFailure('本步裁判解析失败超过请求的 1%', summary)
         return summary

@@ -68,9 +68,15 @@ DEFAULT_TOTAL_STEPS = 100
 DEFAULT_SAVE_FREQ = 5
 DEFAULT_TEST_FREQ = 25
 DEFAULT_KEEP_CKPTS = 1
-DEFAULT_STUDENT_CONCURRENCY = 32
-DEFAULT_JUDGE_CONCURRENCY = 16
+DEFAULT_STUDENT_CONCURRENCY = 16
+DEFAULT_STUDENT_CONCURRENCY_UNBATCHED = 32
+DEFAULT_JUDGE_CONCURRENCY = 24
 DEFAULT_GRADER_CONCURRENCY = 32
+DEFAULT_TUTOR_ROLLOUT_GPU_MEM_UTIL = 0.35
+DEFAULT_STUDENT_GPU_MEM_UTIL = 0.40
+DEFAULT_JUDGE_GPU_MEM_UTIL = 0.90
+DEFAULT_STUDENT_MAX_NUM_SEQS = 256
+DEFAULT_JUDGE_MAX_NUM_SEQS = 256
 T026_FORMAL_RUN = "t026_stage3_formal_20261126_140508"
 RUN_PREFIX = "t035_stage4_formal_"
 _RA2 = "eduardo/routeA2_"
@@ -326,6 +332,56 @@ def wait_trainer_with_g_check(
         sleep_fn(poll_s)
 
 
+def build_student_cmd(
+    py_exe: Path,
+    *,
+    student_model: Path,
+    student_name: str,
+    port: int,
+    access_cfg: Path,
+    gpu_mem_util: float = DEFAULT_STUDENT_GPU_MEM_UTIL,
+    max_num_seqs: int = DEFAULT_STUDENT_MAX_NUM_SEQS,
+    use_numactl: bool = True,
+) -> list[str]:
+    """Build vLLM launch command for colocated Student TP=1 replica with sleep mode."""
+    cmd: list[str] = []
+    if use_numactl:
+        cmd.extend(["numactl", "--cpunodebind=0", "--membind=0"])
+    cmd.extend([
+        str(py_exe), "-B", "-m", "vllm.entrypoints.openai.api_server",
+        "--model", str(student_model), "--served-model-name", student_name,
+        "--host", "127.0.0.1", "--port", str(port),
+        "--dtype", "bfloat16", "--gpu-memory-utilization", f"{float(gpu_mem_util):.2f}",
+        "--max-model-len", "32768", "--max-num-seqs", str(int(max_num_seqs)),
+        "--tensor-parallel-size", "1", "--data-parallel-size", "1",
+        "--enable-sleep-mode", "--enable-chunked-prefill", "--enable-prefix-caching",
+        "--log-config-file", str(access_cfg),
+    ])
+    return cmd
+
+
+def build_judge_cmd(
+    py_exe: Path,
+    *,
+    judge_model: Path,
+    port: int,
+    access_cfg: Path,
+    gpu_mem_util: float = DEFAULT_JUDGE_GPU_MEM_UTIL,
+    max_num_seqs: int = DEFAULT_JUDGE_MAX_NUM_SEQS,
+) -> list[str]:
+    """Build vLLM launch command for Judge TP=2 replica."""
+    return [
+        str(py_exe), "-B", "-m", "vllm.entrypoints.openai.api_server",
+        "--model", str(judge_model), "--served-model-name", "judge-local",
+        "--host", "127.0.0.1", "--port", str(port),
+        "--dtype", "bfloat16", "--gpu-memory-utilization", f"{float(gpu_mem_util):.2f}",
+        "--max-model-len", "32768", "--max-num-seqs", str(int(max_num_seqs)),
+        "--tensor-parallel-size", "2", "--data-parallel-size", "1",
+        "--enable-chunked-prefill", "--enable-prefix-caching",
+        "--log-config-file", str(access_cfg),
+    ]
+
+
 def step_brief(row: Dict[str, Any], t026_step_s: Dict[int, float], recent_secs: List[float], recent_t026: List[float]) -> Dict[str, Any]:
     ram = row.get("routeA_metrics", {}).get("metrics", {})
     rg = row.get("routeA_gates", {})
@@ -344,6 +400,8 @@ def step_brief(row: Dict[str, Any], t026_step_s: Dict[int, float], recent_secs: 
         "leak_ma5": rg.get("leak_ma5"),
         "gates_passed": rg.get("passed"),
         "disk_free_gb": row.get("disk_free_gb"),
+        "student_sleep_wake_s": (row.get("student_sleep_wake") or {}).get("total_s"),
+        "student_sleep_wake_ratio": (row.get("student_sleep_wake") or {}).get("ratio_of_step"),
         **a2_brief(ram),
     }
 
@@ -539,6 +597,20 @@ def main() -> int:
     parser.add_argument("--tutor-model", type=Path, default=None)
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--total-steps", type=int, default=DEFAULT_TOTAL_STEPS)
+    parser.add_argument("--save-freq", type=int, default=DEFAULT_SAVE_FREQ)
+    parser.add_argument("--test-freq", type=int, default=DEFAULT_TEST_FREQ)
+    parser.add_argument("--tutor-rollout-gpu-mem-util", type=float, default=DEFAULT_TUTOR_ROLLOUT_GPU_MEM_UTIL)
+    parser.add_argument("--student-gpu-mem-util", type=float, default=DEFAULT_STUDENT_GPU_MEM_UTIL)
+    parser.add_argument("--student-concurrency", type=int, default=None)
+    parser.add_argument("--judge-concurrency", type=int, default=DEFAULT_JUDGE_CONCURRENCY)
+    parser.add_argument("--grader-concurrency", type=int, default=DEFAULT_GRADER_CONCURRENCY)
+    parser.add_argument("--judge-batch-n", dest="judge_batch_n", action="store_true", default=True)
+    parser.add_argument("--no-judge-batch-n", dest="judge_batch_n", action="store_false")
+    parser.add_argument("--student-batch-n", dest="student_batch_n", action="store_true", default=True)
+    parser.add_argument("--no-student-batch-n", dest="student_batch_n", action="store_false")
+    parser.add_argument("--no-batch-n", action="store_true")
+    parser.add_argument("--check-step1-judge", action="store_true")
+    parser.add_argument("--skip-export", action="store_true")
     parser.add_argument("--lambda-leak", type=float, default=DEFAULT_LAMBDA_LEAK)
     parser.add_argument("--lambda-len", type=float, default=DEFAULT_LAMBDA_LEN)
     parser.add_argument("--norm-adv-by-std", dest="norm_adv_by_std_in_grpo", action="store_true", default=DEFAULT_NORM_ADV_BY_STD)
@@ -561,7 +633,7 @@ def main() -> int:
         print(format_status(base, args.run_dir))
         return 0
 
-    from pro5000_trainer_entry import verify_model_extra_checkpoint, write_json
+    from pro5000_trainer_entry import sleep_student_endpoints, verify_model_extra_checkpoint, write_json
     from stage1_collect import find_local_model
     from stage2_pilot import (
         base_subprocess_env,
@@ -675,20 +747,38 @@ def main() -> int:
         print(f"STOP: {ckpt_dir} 所在盘剩余低于 70G")
         return 3
 
+    judge_batch_n = False if args.no_batch_n else bool(args.judge_batch_n)
+    student_batch_n = False if args.no_batch_n else bool(args.student_batch_n)
+    student_conc = (
+        int(args.student_concurrency)
+        if args.student_concurrency is not None
+        else (DEFAULT_STUDENT_CONCURRENCY if student_batch_n else DEFAULT_STUDENT_CONCURRENCY_UNBATCHED)
+    )
+    judge_conc = int(args.judge_concurrency)
+    grader_conc = int(args.grader_concurrency)
+    tutor_rollout_gpu_mem_util = float(args.tutor_rollout_gpu_mem_util)
+    student_gpu_mem_util = float(args.student_gpu_mem_util)
+
     tutor_gpus = [0, 1, 2, 3]
-    student_gpus = [4, 6]
-    judge_gpus = [5, 7]
+    student_gpus = [0, 1]
+    judge_gpus = [[4, 5], [6, 7]]
     all_gpus = [0, 1, 2, 3, 4, 5, 6, 7]
     layout = {
-        "mode": "8gpu",
+        "mode": "8gpu_colocated_dual_judge_v2",
         "tutor_gpus": tutor_gpus,
         "student_gpus": student_gpus,
         "judge_gpus": judge_gpus,
+        "judge_replicas": len(judge_gpus),
         "judge_tp": 2,
         "optimizer_offload": True,
-        "student_concurrency": DEFAULT_STUDENT_CONCURRENCY,
-        "judge_concurrency": DEFAULT_JUDGE_CONCURRENCY,
-        "grader_max_concurrency": DEFAULT_GRADER_CONCURRENCY,
+        "tutor_rollout_gpu_mem_util": tutor_rollout_gpu_mem_util,
+        "student_gpu_mem_util": student_gpu_mem_util,
+        "student_sleep_mode": True,
+        "judge_batch_n": judge_batch_n,
+        "student_batch_n": student_batch_n,
+        "student_concurrency": student_conc,
+        "judge_concurrency": judge_conc,
+        "grader_max_concurrency": grader_conc,
         "reward_mode": reward_mode,
         "w_bar": w_bar,
         "lambda_leak": lambda_leak,
@@ -696,12 +786,12 @@ def main() -> int:
         "simple_total_attempts": SIMPLE_ATTEMPTS,
         "norm_adv_by_std_in_grpo": norm_adv_by_std,
     }
-    print(f"[preflight] 固定 8 卡布局: {layout}", flush=True)
+    print(f"[preflight] 固定 8 卡共卡+双Judge布局: {layout}", flush=True)
     for sub in ("queue-metrics", "routeA-metrics", "val-statistics"):
         (work / sub).mkdir(mode=0o700, exist_ok=True)
 
-    ports = pick_free_ports([18961, 18962, 18971, 18972, 18973])
-    s_lb_port, j_proxy_port, s0_port, s1_port, j_port = ports
+    ports = pick_free_ports([18961, 18962, 18971, 18972, 18973, 18974])
+    s_lb_port, j_proxy_port, s0_port, s1_port, j0_port, j1_port = ports
     student_api_base = f"http://127.0.0.1:{s_lb_port}/v1"
     judge_api_base = f"http://127.0.0.1:{j_proxy_port}/v1"
 
@@ -720,21 +810,29 @@ def main() -> int:
     try:
         overrides = pcfg.build_overrides(
             base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, student_name=student_name,
-            interaction=interaction, total_steps=args.total_steps, save_freq=DEFAULT_SAVE_FREQ,
-            test_freq=DEFAULT_TEST_FREQ, tutor_gpus=len(tutor_gpus), optimizer_offload=True,
+            interaction=interaction, total_steps=args.total_steps, save_freq=args.save_freq,
+            test_freq=args.test_freq, tutor_gpus=len(tutor_gpus), optimizer_offload=True,
             student_concurrency=layout["student_concurrency"], judge_concurrency=layout["judge_concurrency"],
             max_actor_ckpt_to_keep=DEFAULT_KEEP_CKPTS, resume_step=resume_step, reward_mode=reward_mode,
             data_dir=data_dir, theta_scale=0.25, ladder_num_climbs=8,
             grader_max_concurrency=layout["grader_max_concurrency"], lambda_leak=lambda_leak,
             lambda_len=lambda_len, simple_total_attempts=SIMPLE_ATTEMPTS, wnorm_w_bar=w_bar,
-            norm_adv_by_std_in_grpo=norm_adv_by_std, code_root=CODE_ROOT,
+            norm_adv_by_std_in_grpo=norm_adv_by_std,
+            tutor_rollout_gpu_mem_util=tutor_rollout_gpu_mem_util,
+            num_judge_replicas=len(judge_gpus),
+            num_student_replicas=len(student_gpus),
+            judge_batch_n=judge_batch_n,
+            student_batch_n=student_batch_n,
+            code_root=CODE_ROOT,
         )
+        student_ctrl_urls = [f"http://127.0.0.1:{s0_port}", f"http://127.0.0.1:{s1_port}"]
         trainer_env = build_trainer_env(
             base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, tutor_gpus=tutor_gpus, all_gpus=all_gpus,
             student_gpus=student_gpus, layout=layout, repo=repo, tutor_model=tutor_model,
             student_api_base=student_api_base, judge_api_base=judge_api_base, start_step=resume_step or 0,
-            total_steps=args.total_steps, save_freq=DEFAULT_SAVE_FREQ, test_freq=DEFAULT_TEST_FREQ,
-            max_ckpt_keep=DEFAULT_KEEP_CKPTS, check_step1_judge=False, check_step2_ratio=need_step2_gate,
+            total_steps=args.total_steps, save_freq=args.save_freq, test_freq=args.test_freq,
+            max_ckpt_keep=DEFAULT_KEEP_CKPTS, check_step1_judge=bool(args.check_step1_judge),
+            check_step2_ratio=need_step2_gate,
             experiment="routeA2-t035-stage4", ckpt_hint=STAGE3_CKPT_HINT_BYTES,
         )
         trainer_env.update(
@@ -750,6 +848,12 @@ def main() -> int:
                 "PRO5000_NORM_ADV_BY_STD": "1" if norm_adv_by_std else "0",
                 "PRO5000_LAMBDA_LEN": str(lambda_len),
                 "PRO5000_SIMPLE_ATTEMPTS": str(SIMPLE_ATTEMPTS),
+                "PRO5000_TUTOR_ROLLOUT_GPU_MEM_UTIL": str(tutor_rollout_gpu_mem_util),
+                "PRO5000_JUDGE_REPLICAS": str(len(judge_gpus)),
+                "PRO5000_JUDGE_BATCH_N": "1" if judge_batch_n else "0",
+                "PRO5000_STUDENT_BATCH_N": "1" if student_batch_n else "0",
+                "PRO5000_STUDENT_CTRL_URLS": ",".join(student_ctrl_urls),
+                "PRO5000_STUDENT_GPUS": ",".join(map(str, student_gpus)),
                 "ROUTEA_STEP_METRICS_DIR": str(work / "routeA-metrics"),
                 "PRO5000_ROUTEA_ENFORCE_GATES": "1",
             }
@@ -786,8 +890,8 @@ def main() -> int:
             "prereqs": prereq_info,
             "layout": layout,
             "total_steps": args.total_steps,
-            "save_freq": DEFAULT_SAVE_FREQ,
-            "test_freq": DEFAULT_TEST_FREQ,
+            "save_freq": args.save_freq,
+            "test_freq": args.test_freq,
             "keep_ckpts": DEFAULT_KEEP_CKPTS,
             "ckpt_dir": str(ckpt_dir),
             "started_at": time.time(),
@@ -816,47 +920,51 @@ def main() -> int:
                 managed_procs.append((name, proc))
                 return proc
 
+            has_numactl = shutil.which("numactl") is not None
+            if not has_numactl:
+                print("[serving] WARNING: numactl not found; launching Student without --cpunodebind=0 --membind=0", flush=True)
+            judge_ports = (j0_port, j1_port)
+            judge_backends: list[str] = []
+            for j_idx, (j_pair, j_port) in enumerate(zip(judge_gpus, judge_ports)):
+                judge_cmd = build_judge_cmd(
+                    py_exe, judge_model=judge_model, port=j_port, access_cfg=access_cfg,
+                    gpu_mem_util=DEFAULT_JUDGE_GPU_MEM_UTIL, max_num_seqs=DEFAULT_JUDGE_MAX_NUM_SEQS,
+                )
+                spawn(f"judge_{j_idx}", judge_cmd, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, j_pair))}, f"judge_{j_idx}.log")
+                judge_backends.append(f"http://127.0.0.1:{j_port}")
+
             student_backends: list[str] = []
             for idx, (gpu_id, port) in enumerate(zip(student_gpus, (s0_port, s1_port))):
-                cmd = [
-                    str(py_exe), "-B", "-m", "vllm.entrypoints.openai.api_server",
-                    "--model", str(student_model), "--served-model-name", student_name,
-                    "--host", "127.0.0.1", "--port", str(port),
-                    "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
-                    "--max-model-len", "32768", "--max-num-seqs", "256",
-                    "--tensor-parallel-size", "1", "--data-parallel-size", "1",
-                    "--enable-chunked-prefill", "--enable-prefix-caching",
-                    "--log-config-file", str(access_cfg),
-                ]
-                spawn(f"student_{idx}", cmd, {"CUDA_VISIBLE_DEVICES": str(gpu_id)}, f"student_{idx}.log")
+                cmd = build_student_cmd(
+                    py_exe, student_model=student_model, student_name=student_name,
+                    port=port, access_cfg=access_cfg, gpu_mem_util=student_gpu_mem_util,
+                    max_num_seqs=DEFAULT_STUDENT_MAX_NUM_SEQS, use_numactl=has_numactl,
+                )
+                spawn(
+                    f"student_{idx}", cmd,
+                    {"CUDA_VISIBLE_DEVICES": str(gpu_id), "VLLM_SERVER_DEV_MODE": "1"},
+                    f"student_{idx}.log",
+                )
                 student_backends.append(f"http://127.0.0.1:{port}")
-            judge_cmd = [
-                str(py_exe), "-B", "-m", "vllm.entrypoints.openai.api_server",
-                "--model", str(judge_model), "--served-model-name", "judge-local",
-                "--host", "127.0.0.1", "--port", str(j_port),
-                "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
-                "--max-model-len", "32768", "--max-num-seqs", "256",
-                "--tensor-parallel-size", "2", "--data-parallel-size", "1",
-                "--enable-chunked-prefill", "--enable-prefix-caching",
-                "--log-config-file", str(access_cfg),
-            ]
-            spawn("judge", judge_cmd, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, judge_gpus))}, "judge.log")
+
             proxy_cmd = [
                 str(py_exe), "-B", str(PRO5000_DIR / "serving_proxy.py"), "--work", str(work),
                 "--student-port", str(s_lb_port), "--student-backends", *student_backends,
-                "--judge-port", str(j_proxy_port), "--judge-backends", f"http://127.0.0.1:{j_port}",
+                "--judge-port", str(j_proxy_port), "--judge-backends", *judge_backends,
             ]
             spawn("proxy", proxy_cmd, {"CUDA_VISIBLE_DEVICES": ""}, "proxy.log")
             for name, proc in managed_procs:
                 if name.startswith("student_"):
                     port = s0_port if name == "student_0" else s1_port
                     wait_for_http_health(f"http://127.0.0.1:{port}/health", proc, name, timeout_s=420)
-                elif name == "judge":
-                    wait_for_http_health(f"http://127.0.0.1:{j_port}/health", proc, name, timeout_s=600)
+                elif name.startswith("judge_"):
+                    j_idx = int(name.split("_")[1])
+                    wait_for_http_health(f"http://127.0.0.1:{judge_ports[j_idx]}/health", proc, name, timeout_s=600)
                 elif name == "proxy":
                     wait_for_http_health(f"http://127.0.0.1:{s_lb_port}/health", proc, "proxy-student", timeout_s=30)
                     wait_for_http_health(f"http://127.0.0.1:{j_proxy_port}/health", proc, "proxy-judge", timeout_s=30)
-            print("[serving] all serving backends & proxies healthy!", flush=True)
+            sleep_dt = sleep_student_endpoints(student_backends, api_key=token)
+            print(f"[serving] all serving backends & proxies healthy! student_0/1 slept (level=1) in {sleep_dt:.2f}s", flush=True)
 
             sampler = Sampler(work / "tutor-telemetry.jsonl", tuple(all_gpus), lambda: (), interval=10, append=is_resume)
             sampler.start()
@@ -907,10 +1015,14 @@ def main() -> int:
                 raise RuntimeError(f"阶段 4 路线 A-2 训练退出异常 rc={rc}（停机规则见 step-statistics 最后一步的 routeA_gates）")
 
         final_ckpt = ckpt_dir / f"global_step_{args.total_steps}"
-        final_info = verify_model_extra_checkpoint(final_ckpt, world_size=len(tutor_gpus))
-        export_dir = work / "exports" / f"step_{args.total_steps}"
-        export_info = export_hf_step(py_exe, work, final_ckpt, export_dir, env_base)
-        manifest = write_export_sha256_manifest(export_dir, work / "export_step100_sha256.txt")
+        final_info = verify_model_extra_checkpoint(final_ckpt, world_size=len(tutor_gpus)) if (not args.skip_export or final_ckpt.is_dir()) else None
+        if args.skip_export:
+            export_info = {"skipped": True}
+            manifest = {}
+        else:
+            export_dir = work / "exports" / f"step_{args.total_steps}"
+            export_info = export_hf_step(py_exe, work, final_ckpt, export_dir, env_base)
+            manifest = write_export_sha256_manifest(export_dir, work / "export_step100_sha256.txt")
         ckpt_kept = list_verified_checkpoints(work, ckpt_dir, world_size=len(tutor_gpus))
         summary = summarize_stage4(
             work, base, layout, args.total_steps,

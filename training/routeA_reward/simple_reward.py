@@ -41,12 +41,14 @@ import re
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from eduardo.metrics import correctness as author_correctness
-from eduardo.utils import call_openai_with_retries, strip_teacher_controls
+from eduardo.utils import strip_teacher_controls
 
 from .ladder import (
     AsyncGraderProtocol,
     DEFAULT_STUDENT_FINAL_MAX_TOKENS,
+    DEFAULT_STUDENT_MAX_BATCH_N,
     DEFAULT_STUDENT_TEMPERATURE,
+    sample_student_attempts,
 )
 
 DEFAULT_LAMBDA_LEAK = 0.05
@@ -436,6 +438,8 @@ async def run_simple_posttest(
     student_sampler: Optional[
         Callable[[list[dict[str, Any]]], Awaitable[Optional[str]]]
     ] = None,
+    student_batch_n: bool = False,
+    max_batch_n: int = DEFAULT_STUDENT_MAX_BATCH_N,
 ) -> SimplePosttestResult:
     """Run all ``V`` variants independently with total ``total_attempts`` (16) student calls.
 
@@ -455,24 +459,19 @@ async def run_simple_posttest(
             omit_teacher_turns=omit_teacher_turns,
         )
 
-        async def _sample_one() -> Optional[str]:
-            if student_sampler is not None:
-                return await student_sampler(final_msgs)
-            return await call_openai_with_retries(
-                author_correctness._sample_once,
-                student_client,
-                student_model,
-                final_msgs,
-                temperature,
-                max_tokens,
-                label="student_final",
-                use_fallback=True,
-                fallback=None,
-                semaphore=student_semaphore,
-                **retry_kw,
-            )
-
-        texts = await asyncio.gather(*[_sample_one() for _ in range(n_att)])
+        texts = await sample_student_attempts(
+            client=student_client,
+            model=student_model,
+            final_msgs=final_msgs,
+            total_attempts=n_att,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            retry_kwargs=retry_kw,
+            student_semaphore=student_semaphore,
+            batch_n=student_batch_n,
+            max_batch_n=max_batch_n,
+            student_sampler=student_sampler,
+        )
         n_student_failed = 0
         gradable: list[str] = []
         for t in texts:

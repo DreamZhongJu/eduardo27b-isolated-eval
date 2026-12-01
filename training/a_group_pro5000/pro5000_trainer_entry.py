@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import importlib
 import json
@@ -11,9 +12,12 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -289,6 +293,153 @@ def extract_numeric_metrics(data: dict) -> dict[str, float]:
     return out
 
 
+DEFAULT_STUDENT_MIN_FREE_MIB = 30_000
+DEFAULT_STUDENT_WAKE_TIMEOUT_S = 120.0
+DEFAULT_STUDENT_SLEEP_TIMEOUT_S = 120.0
+
+
+def query_gpu_free_mib(gpu_ids) -> dict[int, int]:
+    """Query per-GPU free memory (MiB) via nvidia-smi."""
+    wanted = [int(g) for g in gpu_ids]
+    if not wanted:
+        return {}
+    out = subprocess.check_output(
+        ['nvidia-smi', '--query-gpu=index,memory.free', '--format=csv,noheader,nounits'],
+        text=True,
+        timeout=10,
+    )
+    parsed: dict[int, int] = {}
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(',')]
+        if len(parts) == 2 and parts[0].isdigit():
+            parsed[int(parts[0])] = int(float(parts[1]))
+    missing = [g for g in wanted if g not in parsed]
+    if missing:
+        raise RuntimeError(f'nvidia-smi 缺少 GPU {missing} 显存信息')
+    return {g: parsed[g] for g in wanted}
+
+
+def _student_http_post(url: str, path: str, timeout_s: float, api_key: str = '') -> int:
+    target = url.rstrip('/') + path
+    headers = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+    req = urllib.request.Request(target, data=b'', headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f'POST {target} 返回异常状态码 {exc.code}') from exc
+    except (OSError, urllib.error.URLError) as exc:
+        raise RuntimeError(f'POST {target} 请求失败: {exc}') from exc
+    if not (200 <= status < 300):
+        raise RuntimeError(f'POST {target} 返回异常状态码 {status}')
+    return status
+
+
+def _student_health_poll(url: str, timeout_s: float) -> None:
+    target = url.rstrip('/') + '/health'
+    deadline = time.monotonic() + float(timeout_s)
+    last_err = 'timeout'
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(target, timeout=min(5.0, max(1.0, deadline - time.monotonic()))) as resp:
+                if int(resp.status) == 200:
+                    return
+                last_err = f'status={resp.status}'
+        except (OSError, urllib.error.URLError) as exc:
+            last_err = str(exc)
+        time.sleep(0.25)
+    raise RuntimeError(f'Student /health 检查超时 ({target}): {last_err}')
+
+
+def _invoke_worker_empty_cache(actor_rollout_wg) -> bool:
+    if actor_rollout_wg is None:
+        return False
+    fn = getattr(actor_rollout_wg, 'empty_cache', None)
+    if callable(fn):
+        fn()
+        return True
+    exec_all = getattr(actor_rollout_wg, 'execute_all', None)
+    if callable(exec_all):
+        exec_all('empty_cache')
+        return True
+    return False
+
+
+def ensure_rollout_cache_cleared(
+    actor_rollout_wg,
+    student_gpus,
+    *,
+    cache_cleared_hint: bool,
+    min_free_mib: int = DEFAULT_STUDENT_MIN_FREE_MIB,
+    free_mib_fn=None,
+) -> dict[int, int]:
+    """Verify caching allocator is flushed and colocated GPUs have enough free VRAM before waking Students."""
+    if free_mib_fn is None:
+        free_mib_fn = query_gpu_free_mib
+    if not cache_cleared_hint:
+        _invoke_worker_empty_cache(actor_rollout_wg)
+    gpu_list = [int(g) for g in student_gpus]
+    if not gpu_list:
+        return {}
+    free_map = free_mib_fn(gpu_list)
+    low = {g: mib for g, mib in free_map.items() if mib < int(min_free_mib)}
+    if low and cache_cleared_hint:
+        if _invoke_worker_empty_cache(actor_rollout_wg):
+            free_map = free_mib_fn(gpu_list)
+            low = {g: mib for g, mib in free_map.items() if mib < int(min_free_mib)}
+    if low:
+        raise RuntimeError(f'Student 唤醒前共卡空闲显存不足 (< {min_free_mib} MiB): {low}')
+    return free_map
+
+
+def wake_student_endpoints(
+    urls,
+    *,
+    wake_timeout_s: float = DEFAULT_STUDENT_WAKE_TIMEOUT_S,
+    api_key: str = '',
+    post_fn=None,
+    health_fn=None,
+) -> float:
+    """Concurrently POST /wake_up to all Student replicas and require /health 200."""
+    if post_fn is None:
+        post_fn = _student_http_post
+    if health_fn is None:
+        health_fn = _student_health_poll
+    url_list = [u.rstrip('/') for u in urls if u and u.strip()]
+    if not url_list:
+        return 0.0
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=len(url_list)) as pool:
+        wake_futs = [pool.submit(post_fn, u, '/wake_up', wake_timeout_s, api_key) for u in url_list]
+        for f in wake_futs:
+            f.result()
+        health_futs = [pool.submit(health_fn, u, wake_timeout_s) for u in url_list]
+        for f in health_futs:
+            f.result()
+    return max(0.0, time.monotonic() - t0)
+
+
+def sleep_student_endpoints(
+    urls,
+    *,
+    sleep_timeout_s: float = DEFAULT_STUDENT_SLEEP_TIMEOUT_S,
+    api_key: str = '',
+    post_fn=None,
+) -> float:
+    """Concurrently POST /sleep?level=1 to all Student replicas and require HTTP 200."""
+    if post_fn is None:
+        post_fn = _student_http_post
+    url_list = [u.rstrip('/') for u in urls if u and u.strip()]
+    if not url_list:
+        return 0.0
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=len(url_list)) as pool:
+        futs = [pool.submit(post_fn, u, '/sleep?level=1', sleep_timeout_s, api_key) for u in url_list]
+        for f in futs:
+            f.result()
+    return max(0.0, time.monotonic() - t0)
+
+
 def bound_trainer(native):
     class ObservedTrainer(native):
         def fit(self):
@@ -303,7 +454,30 @@ def bound_trainer(native):
                 int(x) for x in os.environ.get('PRO5000_ALL_GPUS', '0,1,2,3,4,5,6,7').split(',') if x.strip()
             )
             self.formal_num_student_replicas = int(os.environ.get('PRO5000_STUDENT_REPLICAS', '2'))
+            self.formal_num_judge_replicas = int(os.environ.get('PRO5000_JUDGE_REPLICAS', '1'))
             self.formal_judge_conc = int(os.environ.get('PRO5000_JUDGE_CONC', '16'))
+            self.formal_student_ctrl_urls = tuple(
+                u.strip().rstrip('/') for u in os.environ.get('PRO5000_STUDENT_CTRL_URLS', '').split(',') if u.strip()
+            )
+            self.formal_student_gpus = tuple(
+                int(x) for x in os.environ.get('PRO5000_STUDENT_GPUS', '').split(',') if x.strip()
+            )
+            self.formal_student_min_free_mib = int(
+                os.environ.get('PRO5000_STUDENT_MIN_FREE_MIB', str(DEFAULT_STUDENT_MIN_FREE_MIB))
+            )
+            self.formal_student_wake_timeout_s = float(
+                os.environ.get('PRO5000_STUDENT_WAKE_TIMEOUT_S', str(DEFAULT_STUDENT_WAKE_TIMEOUT_S))
+            )
+            self.formal_student_sleep_timeout_s = float(
+                os.environ.get('PRO5000_STUDENT_SLEEP_TIMEOUT_S', str(DEFAULT_STUDENT_SLEEP_TIMEOUT_S))
+            )
+            self.formal_student_api_key = (
+                os.environ.get('SERVING_API_KEY') or os.environ.get('VLLM_API_KEY') or ''
+            )
+            self.formal_students_awake = False
+            self.formal_rollout_cache_cleared = False
+            self.formal_student_wake_s = 0.0
+            self.formal_student_sleep_s = 0.0
             self.formal_check_step1_judge = os.environ.get('PRO5000_CHECK_STEP1_JUDGE', '0') == '1'
             self.formal_check_step2 = os.environ.get('PRO5000_CHECK_STEP2_RATIO', '0') == '1'
             self.formal_routea_metrics_dir = os.environ.get('ROUTEA_STEP_METRICS_DIR', '').strip()
@@ -336,13 +510,40 @@ def bound_trainer(native):
             def observed_timer(name, *args, **kwargs):
                 windows = getattr(self, 'formal_phase_windows', {})
                 track = name in windows and not self.formal_validation
+                if name in ('old_log_prob', 'update_actor', 'testing'):
+                    self.formal_rollout_cache_cleared = False
                 started = time.time() if track else None
                 with native_timer(name, *args, **kwargs) as timer:
                     yield timer
+                if name == 'update_weights':
+                    self.formal_rollout_cache_cleared = True
                 if track:
                     windows[name].append((started, time.time()))
 
             ray_trainer.marked_timer = observed_timer
+            rollout_mgr = getattr(self, 'async_rollout_manager', None)
+            orig_generate = getattr(rollout_mgr, 'generate_sequences', None) if rollout_mgr is not None else None
+            if callable(orig_generate) and self.formal_student_ctrl_urls:
+                def wrapped_generate(*args, **kwargs):
+                    if not self.formal_students_awake:
+                        self.wake_students()
+                    gen_exc = False
+                    try:
+                        return orig_generate(*args, **kwargs)
+                    except BaseException:
+                        gen_exc = True
+                        raise
+                    finally:
+                        if not self.formal_validation and self.formal_students_awake:
+                            if gen_exc:
+                                try:
+                                    self.sleep_students()
+                                except Exception as exc:
+                                    print(f'[WARN] sleep_students cleanup failed during exception: {exc}', flush=True)
+                            else:
+                                self.sleep_students()
+
+                rollout_mgr.generate_sequences = wrapped_generate
 
             class Tracking(original_tracking):
                 def log(self, data, step):
@@ -353,6 +554,8 @@ def bound_trainer(native):
             try:
                 return super().fit()
             finally:
+                if callable(orig_generate) and rollout_mgr is not None:
+                    rollout_mgr.generate_sequences = orig_generate
                 tracking.Tracking = original_tracking
                 ray_trainer.marked_timer = native_timer
 
@@ -372,12 +575,44 @@ def bound_trainer(native):
                 })
             return result
 
+        def wake_students(self):
+            if not getattr(self, 'formal_student_ctrl_urls', ()):
+                return 0.0
+            ensure_rollout_cache_cleared(
+                getattr(self, 'actor_rollout_wg', None),
+                getattr(self, 'formal_student_gpus', ()),
+                cache_cleared_hint=bool(getattr(self, 'formal_rollout_cache_cleared', False)),
+                min_free_mib=int(getattr(self, 'formal_student_min_free_mib', DEFAULT_STUDENT_MIN_FREE_MIB)),
+            )
+            dt = wake_student_endpoints(
+                self.formal_student_ctrl_urls,
+                wake_timeout_s=float(getattr(self, 'formal_student_wake_timeout_s', DEFAULT_STUDENT_WAKE_TIMEOUT_S)),
+                api_key=str(getattr(self, 'formal_student_api_key', '')),
+            )
+            self.formal_students_awake = True
+            self.formal_student_wake_s = float(getattr(self, 'formal_student_wake_s', 0.0)) + dt
+            return dt
+
+        def sleep_students(self):
+            if not getattr(self, 'formal_student_ctrl_urls', ()):
+                return 0.0
+            dt = sleep_student_endpoints(
+                self.formal_student_ctrl_urls,
+                sleep_timeout_s=float(getattr(self, 'formal_student_sleep_timeout_s', DEFAULT_STUDENT_SLEEP_TIMEOUT_S)),
+                api_key=str(getattr(self, 'formal_student_api_key', '')),
+            )
+            self.formal_students_awake = False
+            self.formal_student_sleep_s = float(getattr(self, 'formal_student_sleep_s', 0.0)) + dt
+            return dt
+
         def _get_gen_batch(self, batch):
             # _validate() also builds gen batches via _get_gen_batch; never clobber training step state during validation.
             if not self.formal_validation:
                 self.formal_queue_start = time.monotonic_ns()
                 self.formal_step_wall = time.time()
                 self.formal_phase_windows = {phase: [] for phase in PHASES}
+                self.formal_student_wake_s = 0.0
+                self.formal_student_sleep_s = 0.0
                 self.formal_vote_snap = self.formal_monitor.begin()
             return super()._get_gen_batch(batch)
 
@@ -394,10 +629,24 @@ def bound_trainer(native):
         def _validate(self, merged=False):
             self.formal_validation = True
             val_start_ns = time.monotonic_ns()
+            val_exc = False
             try:
                 out = super()._validate(merged=merged)
+            except BaseException:
+                val_exc = True
+                raise
             finally:
-                self.formal_validation = False
+                try:
+                    if getattr(self, 'formal_student_ctrl_urls', ()) and getattr(self, 'formal_students_awake', False):
+                        if val_exc:
+                            try:
+                                self.sleep_students()
+                            except Exception as exc:
+                                print(f'[WARN] _validate sleep_students cleanup failed: {exc}', flush=True)
+                        else:
+                            self.sleep_students()
+                finally:
+                    self.formal_validation = False
             val_end_ns = time.monotonic_ns()
             routea_metrics_dir = getattr(self, 'formal_routea_metrics_dir', None)
             if routea_metrics_dir:
@@ -458,7 +707,7 @@ def bound_trainer(native):
                     'student_proxy': summarize_proxy_window(
                         self.formal_work / 'proxy-student.jsonl', gen_spans, self.formal_num_student_replicas
                     ),
-                    'judge_proxy': summarize_proxy_window(self.formal_work / 'proxy-judge.jsonl', gen_spans, 1),
+                    'judge_proxy': summarize_proxy_window(self.formal_work / 'proxy-judge.jsonl', gen_spans, self.formal_num_judge_replicas),
                     'telemetry': summarize_telemetry(
                         self.formal_work / 'tutor-telemetry.jsonl', self.formal_phase_windows, self.formal_all_gpus
                     ),
@@ -482,7 +731,7 @@ def bound_trainer(native):
             student_proxy = summarize_proxy_window(
                 self.formal_work / 'proxy-student.jsonl', gen_spans, self.formal_num_student_replicas
             )
-            judge_proxy = summarize_proxy_window(self.formal_work / 'proxy-judge.jsonl', gen_spans, 1)
+            judge_proxy = summarize_proxy_window(self.formal_work / 'proxy-judge.jsonl', gen_spans, self.formal_num_judge_replicas)
             queues = queue_metrics.summarize(
                 self.formal_work / 'queue-metrics', self.formal_queue_start, self.formal_queue_end
             )
@@ -505,6 +754,17 @@ def bound_trainer(native):
                 'wall_start': self.formal_step_wall,
                 'wall_end': time.time(),
             }
+            if getattr(self, 'formal_student_ctrl_urls', ()):
+                wake_s = round(float(getattr(self, 'formal_student_wake_s', 0.0)), 4)
+                sleep_s = round(float(getattr(self, 'formal_student_sleep_s', 0.0)), 4)
+                total_sw = round(wake_s + sleep_s, 4)
+                step_s = metrics.get('timing_s/step')
+                row['student_sleep_wake'] = {
+                    'wake_s': wake_s,
+                    'sleep_s': sleep_s,
+                    'total_s': total_sw,
+                    'ratio_of_step': round(total_sw / float(step_s), 6) if isinstance(step_s, (int, float)) and step_s > 0 else None,
+                }
 
             if self.formal_routea_metrics_dir:
                 try:
@@ -655,6 +915,11 @@ def run(check_only: bool):
         simple_attempts = int(os.environ.get('PRO5000_SIMPLE_ATTEMPTS', '16'))
         wnorm_w_bar = float(os.environ.get('PRO5000_WNORM_W_BAR', '4.192'))
         norm_adv_by_std_in_grpo = os.environ.get('PRO5000_NORM_ADV_BY_STD', '0').strip().lower() in ('1', 'true', 'yes')
+        tutor_rollout_gpu_mem_util = float(os.environ.get('PRO5000_TUTOR_ROLLOUT_GPU_MEM_UTIL', '0.58'))
+        num_judge_replicas = int(os.environ.get('PRO5000_JUDGE_REPLICAS', '1'))
+        num_student_replicas = int(os.environ.get('PRO5000_STUDENT_REPLICAS', '2'))
+        judge_batch_n = os.environ.get('PRO5000_JUDGE_BATCH_N', '0').strip().lower() in ('1', 'true', 'yes')
+        student_batch_n = os.environ.get('PRO5000_STUDENT_BATCH_N', '0').strip().lower() in ('1', 'true', 'yes')
 
         pcfg.pin_composed(
             OmegaConf.to_container(cfg, resolve=True),
@@ -682,6 +947,11 @@ def run(check_only: bool):
             simple_total_attempts=simple_attempts,
             wnorm_w_bar=wnorm_w_bar,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            tutor_rollout_gpu_mem_util=tutor_rollout_gpu_mem_util,
+            num_judge_replicas=num_judge_replicas,
+            num_student_replicas=num_student_replicas,
+            judge_batch_n=judge_batch_n,
+            student_batch_n=student_batch_n,
         )
         auto_set_device(cfg)
         cfg = migrate_legacy_reward_impl(cfg)

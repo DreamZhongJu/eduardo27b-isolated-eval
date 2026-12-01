@@ -11,6 +11,7 @@ TEACHER_MODEL_DEFAULT = Path('/data/models/Qwen3.5-4B')
 AUTHOR_COMMIT = 'e8c89b7293e65e632149571b16a1c2d4e33c77fe'
 SPLIT_ROWS = {'train.parquet': 4712, 'val.parquet': 100}
 VLLM_MAX_NUM_SEQS_27B = 256
+VLLM_MAX_NUM_SEQS_8B = 256
 REWARD_NUM_WORKERS = 2
 
 
@@ -41,8 +42,19 @@ def build_overrides(
     simple_total_attempts: int = 16,
     wnorm_w_bar: float = 4.192,
     norm_adv_by_std_in_grpo: bool = False,
+    tutor_rollout_gpu_mem_util: float = 0.58,
+    num_judge_replicas: int = 1,
+    num_student_replicas: int = 2,
+    judge_batch_n: bool = False,
+    student_batch_n: bool = False,
     code_root: Path | None = None,
 ) -> list[str]:
+    if num_judge_replicas < 1:
+        raise ValueError(f'num_judge_replicas must be >= 1, got {num_judge_replicas}')
+    if num_student_replicas < 1:
+        raise ValueError(f'num_student_replicas must be >= 1, got {num_student_replicas}')
+    if not (0.0 < float(tutor_rollout_gpu_mem_util) <= 1.0):
+        raise ValueError(f'tutor_rollout_gpu_mem_util must be in (0, 1], got {tutor_rollout_gpu_mem_util}')
     resolved_data_dir = data_dir if data_dir is not None else (base / 'data' / 'author_prepared')
     overrides = [
         'trainer.nnodes=1',
@@ -61,7 +73,7 @@ def build_overrides(
         'actor_rollout_ref.actor.checkpoint.load_contents=[model,extra]',
         'actor_rollout_ref.rollout.n=16',
         'actor_rollout_ref.rollout.tensor_model_parallel_size=1',
-        'actor_rollout_ref.rollout.gpu_memory_utilization=0.58',
+        f'actor_rollout_ref.rollout.gpu_memory_utilization={tutor_rollout_gpu_mem_util}',
         'actor_rollout_ref.rollout.free_cache_engine=true',
         'actor_rollout_ref.rollout.temperature=1.15',
         'actor_rollout_ref.rollout.calculate_log_probs=true',
@@ -92,12 +104,22 @@ def build_overrides(
         '+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR=/dev/null',
     ]
     if reward_mode != 'author':
-        total_27b_conc = REWARD_NUM_WORKERS * (judge_concurrency + grader_max_concurrency)
-        if total_27b_conc > VLLM_MAX_NUM_SEQS_27B:
+        judge_n = 3 if judge_batch_n else 1
+        max_27b_seqs = VLLM_MAX_NUM_SEQS_27B * num_judge_replicas
+        total_27b_conc = REWARD_NUM_WORKERS * (judge_concurrency * judge_n + grader_max_concurrency)
+        if total_27b_conc > max_27b_seqs:
             raise ValueError(
-                f'27B 并发超限: {REWARD_NUM_WORKERS} * ({judge_concurrency} + {grader_max_concurrency}) '
-                f'= {total_27b_conc} > {VLLM_MAX_NUM_SEQS_27B}'
+                f'27B 并发超限: {REWARD_NUM_WORKERS} * ({judge_concurrency} * {judge_n} + {grader_max_concurrency}) '
+                f'= {total_27b_conc} > {max_27b_seqs}'
             )
+        if student_batch_n:
+            max_8b_seqs = VLLM_MAX_NUM_SEQS_8B * num_student_replicas
+            total_8b_post_seqs = REWARD_NUM_WORKERS * student_concurrency * 8
+            if total_8b_post_seqs > max_8b_seqs:
+                raise ValueError(
+                    f'8B 后测并发超限: {REWARD_NUM_WORKERS} * {student_concurrency} * 8 '
+                    f'= {total_8b_post_seqs} > {max_8b_seqs}'
+                )
         overrides.extend([
             'custom_reward_function.path=pkg://training.routeA_reward.reward_function',
             'custom_reward_function.name=route_a_reward_func',
@@ -116,6 +138,10 @@ def build_overrides(
             ])
         if reward_mode == 'weighted_norm':
             overrides.append(f'+custom_reward_function.reward_kwargs.wnorm_w_bar={wnorm_w_bar}')
+        if judge_batch_n:
+            overrides.append('+custom_reward_function.reward_kwargs.judge_batch_n=true')
+        if student_batch_n:
+            overrides.append('+custom_reward_function.reward_kwargs.student_batch_n=true')
     if norm_adv_by_std_in_grpo:
         overrides.append('algorithm.norm_adv_by_std_in_grpo=true')
     if code_root is not None:
@@ -171,6 +197,11 @@ def pin_composed(
     simple_total_attempts: int = 16,
     wnorm_w_bar: float = 4.192,
     norm_adv_by_std_in_grpo: bool = False,
+    tutor_rollout_gpu_mem_util: float = 0.58,
+    num_judge_replicas: int = 1,
+    num_student_replicas: int = 2,
+    judge_batch_n: bool = False,
+    student_batch_n: bool = False,
 ):
     trainer = config['trainer']
     ar = config['actor_rollout_ref']
@@ -224,7 +255,7 @@ def pin_composed(
     _expect(roll, {
         'n': 16,
         'temperature': 1.15,
-        'gpu_memory_utilization': 0.58,
+        'gpu_memory_utilization': float(tutor_rollout_gpu_mem_util),
         'free_cache_engine': True,
         'tensor_model_parallel_size': 1,
         'calculate_log_probs': True,
@@ -251,13 +282,27 @@ def pin_composed(
         'judge_model': 'judge-local',
         'student_model': student_name,
     })
+    if num_judge_replicas < 1:
+        raise ValueError(f'num_judge_replicas must be >= 1, got {num_judge_replicas}')
+    if num_student_replicas < 1:
+        raise ValueError(f'num_student_replicas must be >= 1, got {num_student_replicas}')
     if reward_mode != 'author':
-        total_27b_conc = REWARD_NUM_WORKERS * (judge_concurrency + grader_max_concurrency)
-        if total_27b_conc > VLLM_MAX_NUM_SEQS_27B:
+        judge_n = 3 if judge_batch_n else 1
+        max_27b_seqs = VLLM_MAX_NUM_SEQS_27B * num_judge_replicas
+        total_27b_conc = REWARD_NUM_WORKERS * (judge_concurrency * judge_n + grader_max_concurrency)
+        if total_27b_conc > max_27b_seqs:
             raise ValueError(
-                f'27B 并发超限: {REWARD_NUM_WORKERS} * ({judge_concurrency} + {grader_max_concurrency}) '
-                f'= {total_27b_conc} > {VLLM_MAX_NUM_SEQS_27B}'
+                f'27B 并发超限: {REWARD_NUM_WORKERS} * ({judge_concurrency} * {judge_n} + {grader_max_concurrency}) '
+                f'= {total_27b_conc} > {max_27b_seqs}'
             )
+        if student_batch_n:
+            max_8b_seqs = VLLM_MAX_NUM_SEQS_8B * num_student_replicas
+            total_8b_post_seqs = REWARD_NUM_WORKERS * student_concurrency * 8
+            if total_8b_post_seqs > max_8b_seqs:
+                raise ValueError(
+                    f'8B 后测并发超限: {REWARD_NUM_WORKERS} * {student_concurrency} * 8 '
+                    f'= {total_8b_post_seqs} > {max_8b_seqs}'
+                )
         _expect(config['custom_reward_function'], {
             'path': 'pkg://training.routeA_reward.reward_function',
             'name': 'route_a_reward_func',
@@ -276,6 +321,10 @@ def pin_composed(
             })
         if reward_mode == 'weighted_norm':
             _expect(reward, {'wnorm_w_bar': wnorm_w_bar})
+        if judge_batch_n or 'judge_batch_n' in reward:
+            _expect(reward, {'judge_batch_n': judge_batch_n})
+        if student_batch_n or 'student_batch_n' in reward:
+            _expect(reward, {'student_batch_n': student_batch_n})
     if norm_adv_by_std_in_grpo or 'algorithm' in config:
         _expect(config['algorithm'], {'norm_adv_by_std_in_grpo': norm_adv_by_std_in_grpo})
     ray_env = config['ray_kwargs']['ray_init']['runtime_env']
