@@ -180,6 +180,29 @@ class TestGGainStopAtStep30(unittest.TestCase):
             self.assertIn("FLAG_TURNS_MA5_LT5", line10)
 
 
+
+    def test_skip_g_gain_stop_on_resume_and_step60_monitor(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write_steps(d, 60, g_of_step=lambda s: 0.10 if s <= 5 else (0.145 if s <= 30 else 0.22))
+            (d / "ckpt-verified-30.json").write_text("{}")
+            proc = _FakeProc(finish_after_polls=2)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc, chk = s4.wait_trainer_with_g_check(
+                    proc, d, {}, stop_fn=lambda p: self.fail("should not stop when skip_g_gain_stop=True"),
+                    poll_s=0, sleep_fn=lambda s: None, skip_g_gain_stop=True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(chk["passed"])
+            self.assertFalse((d / "g_gain_stop_done.json").is_file())
+            self.assertTrue((d / s4.STEP60_MONITOR_FILE).is_file())
+            out = buf.getvalue()
+            self.assertIn("step60_window_56_60:", out)
+            m60 = json.loads((d / s4.STEP60_MONITOR_FILE).read_text(encoding="utf-8"))
+            self.assertAlmostEqual(m60["window_56_60"][s4.G_GAIN_KEY], 0.22, places=6)
+
+
 class TestFreshRunDir(unittest.TestCase):
     def test_wrapper_files_allowed(self):
         with tempfile.TemporaryDirectory() as td:
@@ -257,6 +280,92 @@ class TestTrainerSimpleGates(unittest.TestCase):
             g = self.te.assess_routea_stage3_gates(step=25, steps_dir=d, current_row=self._row(teach=0.4, leak=0.0), simple_mode=True)
             self.assertFalse(g["passed"])
             self.assertTrue(g["gated_abs_exceeded"])
+
+
+
+
+class TestStage4DefaultsAndNormAdvOverrides(unittest.TestCase):
+    def test_defaults_and_pro5000_config_overrides_and_pin(self):
+        import pro5000_config as pcfg
+
+        self.assertEqual(s4.DEFAULT_LAMBDA_LEAK, 0.15)
+        self.assertTrue(s4.DEFAULT_NORM_ADV_BY_STD)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            common = dict(
+                base=d, work=d / "work", ckpt_dir=d / "ckpt", raytmp=d / "ray",
+                student_name="stu", interaction=d / "inter.yaml", total_steps=100,
+                save_freq=5, test_freq=25, tutor_gpus=4, optimizer_offload=True,
+                student_concurrency=32, judge_concurrency=16, max_actor_ckpt_to_keep=1,
+                resume_step=30, reward_mode="weighted_norm", data_dir=d / "data",
+                theta_scale=0.25, ladder_num_climbs=8, grader_max_concurrency=32,
+                lambda_leak=0.15, lambda_len=0.3, simple_total_attempts=16, wnorm_w_bar=4.192,
+            )
+            ovr_on = pcfg.build_overrides(**common, norm_adv_by_std_in_grpo=True)
+            self.assertIn("algorithm.norm_adv_by_std_in_grpo=true", ovr_on)
+            self.assertIn("+custom_reward_function.reward_kwargs.lambda_leak=0.15", ovr_on)
+
+            ovr_off = pcfg.build_overrides(**common, norm_adv_by_std_in_grpo=False)
+            self.assertNotIn("algorithm.norm_adv_by_std_in_grpo=true", ovr_off)
+
+            cfg = {
+                "trainer": {
+                    "total_training_steps": 100, "save_freq": 5, "test_freq": 25,
+                    "val_before_train": False, "val_only": False, "logger": ["console"],
+                    "nnodes": 1, "n_gpus_per_node": 4, "max_actor_ckpt_to_keep": 1,
+                    "del_local_ckpt_after_load": False, "default_local_dir": str(d / "ckpt"),
+                    "resume_mode": "resume_path", "resume_from_path": str(d / "ckpt" / "global_step_30"),
+                },
+                "data": {
+                    "train_batch_size": 16, "train_files": str(d / "data" / "train.parquet"),
+                    "val_files": str(d / "data" / "val.parquet"), "shuffle": True,
+                    "max_prompt_length": 2048, "max_response_length": 8192,
+                },
+                "actor_rollout_ref": {
+                    "actor": {
+                        "ppo_mini_batch_size": 8, "ppo_epochs": 1, "ppo_micro_batch_size_per_gpu": 1,
+                        "use_dynamic_bsz": False, "loss_agg_mode": "token-mean", "use_kl_loss": False,
+                        "optim": {"lr": 1e-6}, "policy_loss": {"loss_mode": "dppo_tv"},
+                        "fsdp_config": {"fsdp_size": 4, "param_offload": False, "optimizer_offload": True},
+                        "checkpoint": {"save_contents": ["model", "extra"], "load_contents": ["model", "extra"]},
+                    },
+                    "rollout": {
+                        "n": 16, "temperature": 1.15, "gpu_memory_utilization": 0.58,
+                        "free_cache_engine": True, "tensor_model_parallel_size": 1,
+                        "calculate_log_probs": True, "max_model_len": 10240,
+                        "multi_turn": {"enable": True, "interaction_config_path": str(d / "inter.yaml")},
+                        "agent": {"num_workers": 2},
+                    },
+                },
+                "reward": {"num_workers": pcfg.REWARD_NUM_WORKERS},
+                "reward_model": {"num_workers": None},
+                "custom_reward_function": {
+                    "path": "pkg://training.routeA_reward.reward_function",
+                    "name": "route_a_reward_func",
+                    "reward_kwargs": {
+                        "num_student_attempts": 16, "max_thinking_tokens_per_turn": 512,
+                        "max_tokens_per_turn": 150, "judge_votes": 3, "judge_hard_gate": True,
+                        "omit_teacher_turns": True, "test_on_transfer": True, "enable_thinking": True,
+                        "judge_concurrency": 16, "student_concurrency": 32,
+                        "student_temperature": 0.6, "judge_temperature": 0.6,
+                        "eval_judge_model": "", "judge_model": "judge-local", "student_model": "stu",
+                        "mode": "weighted_norm", "theta_scale": 0.25, "ladder_num_climbs": 8,
+                        "grader_max_concurrency": 32, "lambda_leak": 0.15, "lambda_len": 0.3,
+                        "simple_total_attempts": 16, "wnorm_w_bar": 4.192,
+                    },
+                },
+                "algorithm": {"norm_adv_by_std_in_grpo": True},
+                "ray_kwargs": {"ray_init": {"runtime_env": {
+                    "worker_process_setup_hook": "queue_metrics.install",
+                    "env_vars": {"EDU_QUEUE_METRICS_DIR": str(d / "work" / "queue-metrics")},
+                }}},
+            }
+            pin_kw = {k: v for k, v in common.items() if k != "raytmp"}
+            pcfg.pin_composed(cfg, **pin_kw, norm_adv_by_std_in_grpo=True)
+            cfg["algorithm"]["norm_adv_by_std_in_grpo"] = False
+            with self.assertRaises(ValueError):
+                pcfg.pin_composed(cfg, **pin_kw, norm_adv_by_std_in_grpo=True)
 
 
 if __name__ == "__main__":

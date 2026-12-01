@@ -37,13 +37,16 @@ for p in (CODE_ROOT, PRO5000_DIR):
         sys.path.insert(0, str(p))
 
 from training.routeA2_train.stage3_routea2_pilot import (  # noqa: E402
-    LAMBDA_LEAK,
     SHM_GROUP_DIR,
     SIMPLE_ATTEMPTS,
     _mem_available_gb,
 )
 
+DEFAULT_LAMBDA_LEAK = 0.15
 DEFAULT_LAMBDA_LEN = 0.3
+DEFAULT_NORM_ADV_BY_STD = True
+STEP60_MONITOR_STEP = 60
+STEP60_MONITOR_FILE = "step60_monitor.json"
 DEFAULT_CKPT_ROOT = SHM_GROUP_DIR / "t035_ckpt"
 DEFAULT_DATA_FLOOR_GB = 20  # inbox #7: checkpoints live in shm; /data holds export + logs only
 # inbox #8: at step 30, mean G of teaching-gate-passing dialogues over steps 26-30 must exceed
@@ -143,7 +146,7 @@ def a2_brief(metrics: Dict[str, Any]) -> Dict[str, float]:
         "g_mean": f("g_mean"),
         "g_std": f("g_std"),
         "g_median": f("g_median"),
-        "leak_any_rate": f("gate_leak_any_rate"),
+        "leak_any_rate": f("leak_any_rate"),
         "teaching_any_rate": f("gate_teaching_any_rate"),
         "both_rate": f("gate_both_rate"),
         "u_mean": f("u_mean"),
@@ -249,6 +252,32 @@ def format_g_gain(res: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def evaluate_step60_monitor_if_due(work: Path, t026_step_s: Dict[int, float]) -> Optional[Dict[str, Any]]:
+    """Log a one-time monitoring summary at step 60 (never stops training)."""
+    out = work / STEP60_MONITOR_FILE
+    if out.is_file():
+        return json.loads(out.read_text(encoding="utf-8"))
+    if not (work / "step-statistics" / f"{STEP60_MONITOR_STEP}.json").is_file():
+        return None
+    table = build_step_table(work, t026_step_s)
+    keys = (G_GAIN_KEY, "wnorm_g_over_w_all", "teaching_pass_rate", "leak_any_rate",
+            "u_mean", "thinking_tokens_per_turn", "visible_tokens_per_turn", "turns_per_dialogue")
+    w_post = {k: _window_mean(table, 31, 35, k) for k in keys}
+    w_60 = {k: _window_mean(table, 56, 60, k) for k in keys}
+    if w_60[G_GAIN_KEY] is None:
+        return None
+    res = {
+        "step": STEP60_MONITOR_STEP,
+        "window_31_35": {k: round(v, 6) for k, v in w_post.items() if v is not None},
+        "window_56_60": {k: round(v, 6) for k, v in w_60.items() if v is not None},
+        "checked_at": time.time(),
+    }
+    tmp = out.with_name(f".{out.name}.tmp")
+    tmp.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, out)
+    return res
+
+
 def wait_trainer_with_g_check(
     proc: Any,
     work: Path,
@@ -256,9 +285,11 @@ def wait_trainer_with_g_check(
     stop_fn: Any,
     poll_s: float = MONITOR_POLL_S,
     sleep_fn: Any = time.sleep,
+    skip_g_gain_stop: bool = False,
 ) -> tuple[int, Optional[Dict[str, Any]]]:
-    """Wait for the trainer; stop it (via stop_fn) right after a failed step-30 G check."""
+    """Wait for the trainer; stop it (via stop_fn) right after a failed step-30 G check unless skipped."""
     checked: Optional[Dict[str, Any]] = None
+    step60_logged = (work / STEP60_MONITOR_FILE).is_file()
     while True:
         rc = proc.poll()
         if checked is None:
@@ -266,11 +297,30 @@ def wait_trainer_with_g_check(
             if checked is not None:
                 for ln in format_g_gain(checked):
                     print(f"[monitor] {ln}", flush=True)
-                if not checked["passed"] and rc is None and not (work / "g_gain_stop_done.json").is_file():
+                if (
+                    not skip_g_gain_stop
+                    and not checked["passed"]
+                    and rc is None
+                    and not (work / "g_gain_stop_done.json").is_file()
+                ):
                     print(f"[monitor] 第 30 步 {G_GAIN_KEY} 没涨够 {G_GAIN_MIN_DELTA}，检查点已存好，停训练（收件箱第 8、10 条）", flush=True)
                     stop_fn(proc)
                     (work / "g_gain_stop_done.json").write_text(json.dumps({"stopped_at": time.time()}), encoding="utf-8")
                     return -1, checked
+        if not step60_logged:
+            m60 = evaluate_step60_monitor_if_due(work, t026_step_s)
+            if m60 is not None:
+                step60_logged = True
+                w60 = m60["window_56_60"]
+                print(
+                    f"[monitor] step60_window_56_60: G/W_teach_ok={w60.get(G_GAIN_KEY, 0.0):.4f} "
+                    f"G/W_all={w60.get('wnorm_g_over_w_all', 0.0):.4f} "
+                    f"teach_pass={w60.get('teaching_pass_rate', 0.0):.4f} "
+                    f"leak={w60.get('leak_any_rate', 0.0):.4f} "
+                    f"u={w60.get('u_mean', 0.0):.4f} "
+                    f"think_tok_turn={w60.get('thinking_tokens_per_turn', 0.0):.1f}",
+                    flush=True,
+                )
         if rc is not None:
             return int(rc), checked
         sleep_fn(poll_s)
@@ -489,7 +539,10 @@ def main() -> int:
     parser.add_argument("--tutor-model", type=Path, default=None)
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--total-steps", type=int, default=DEFAULT_TOTAL_STEPS)
+    parser.add_argument("--lambda-leak", type=float, default=DEFAULT_LAMBDA_LEAK)
     parser.add_argument("--lambda-len", type=float, default=DEFAULT_LAMBDA_LEN)
+    parser.add_argument("--norm-adv-by-std", dest="norm_adv_by_std_in_grpo", action="store_true", default=DEFAULT_NORM_ADV_BY_STD)
+    parser.add_argument("--no-norm-adv-by-std", dest="norm_adv_by_std_in_grpo", action="store_false")
     parser.add_argument("--reward-mode", choices=("weighted_norm", "simple"), default=DEFAULT_REWARD_MODE)
     parser.add_argument("--w-bar", type=float, default=DEFAULT_W_BAR)
     parser.add_argument("--ckpt-root", type=Path, default=DEFAULT_CKPT_ROOT)
@@ -536,7 +589,9 @@ def main() -> int:
     from training.routeA2_train.stage3_routea2_pilot import verify_routea2_prereqs
 
     tutor_model = args.tutor_model or pcfg.TEACHER_MODEL_DEFAULT
+    lambda_leak = float(args.lambda_leak)
     lambda_len = float(args.lambda_len)
+    norm_adv_by_std = bool(args.norm_adv_by_std_in_grpo)
     reward_mode = str(args.reward_mode)
     w_bar = float(args.w_bar)
     py_exe = Path(sys.executable).resolve()
@@ -545,8 +600,8 @@ def main() -> int:
     print(
         f"[preflight] math-verify={prereq_info['math-verify']} latex2sympy2-extended={prereq_info['latex2sympy2-extended']} "
         f"hg={prereq_info['hybrid_grader_sha256'][:8]} train={prereq_info['parquet_sha256']['train.parquet'][:8]} "
-        f"reward={reward_mode} lambda_leak={LAMBDA_LEAK} lambda_len={lambda_len} attempts={SIMPLE_ATTEMPTS} "
-        f"w_bar={w_bar} dtype=bfloat16",
+        f"reward={reward_mode} lambda_leak={lambda_leak} lambda_len={lambda_len} attempts={SIMPLE_ATTEMPTS} "
+        f"w_bar={w_bar} norm_adv_by_std={norm_adv_by_std} dtype=bfloat16",
         flush=True,
     )
     if reward_mode == "weighted_norm":
@@ -636,9 +691,10 @@ def main() -> int:
         "grader_max_concurrency": DEFAULT_GRADER_CONCURRENCY,
         "reward_mode": reward_mode,
         "w_bar": w_bar,
-        "lambda_leak": LAMBDA_LEAK,
+        "lambda_leak": lambda_leak,
         "lambda_len": lambda_len,
         "simple_total_attempts": SIMPLE_ATTEMPTS,
+        "norm_adv_by_std_in_grpo": norm_adv_by_std,
     }
     print(f"[preflight] 固定 8 卡布局: {layout}", flush=True)
     for sub in ("queue-metrics", "routeA-metrics", "val-statistics"):
@@ -669,8 +725,9 @@ def main() -> int:
             student_concurrency=layout["student_concurrency"], judge_concurrency=layout["judge_concurrency"],
             max_actor_ckpt_to_keep=DEFAULT_KEEP_CKPTS, resume_step=resume_step, reward_mode=reward_mode,
             data_dir=data_dir, theta_scale=0.25, ladder_num_climbs=8,
-            grader_max_concurrency=layout["grader_max_concurrency"], lambda_leak=LAMBDA_LEAK,
-            lambda_len=lambda_len, simple_total_attempts=SIMPLE_ATTEMPTS, wnorm_w_bar=w_bar, code_root=CODE_ROOT,
+            grader_max_concurrency=layout["grader_max_concurrency"], lambda_leak=lambda_leak,
+            lambda_len=lambda_len, simple_total_attempts=SIMPLE_ATTEMPTS, wnorm_w_bar=w_bar,
+            norm_adv_by_std_in_grpo=norm_adv_by_std, code_root=CODE_ROOT,
         )
         trainer_env = build_trainer_env(
             base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, tutor_gpus=tutor_gpus, all_gpus=all_gpus,
@@ -689,7 +746,8 @@ def main() -> int:
                 "PRO5000_THETA_SCALE": "0.25",
                 "PRO5000_LADDER_CLIMBS": "8",
                 "PRO5000_GRADER_CONC": str(layout["grader_max_concurrency"]),
-                "PRO5000_LAMBDA_LEAK": str(LAMBDA_LEAK),
+                "PRO5000_LAMBDA_LEAK": str(lambda_leak),
+                "PRO5000_NORM_ADV_BY_STD": "1" if norm_adv_by_std else "0",
                 "PRO5000_LAMBDA_LEN": str(lambda_len),
                 "PRO5000_SIMPLE_ATTEMPTS": str(SIMPLE_ATTEMPTS),
                 "ROUTEA_STEP_METRICS_DIR": str(work / "routeA-metrics"),
@@ -819,7 +877,8 @@ def main() -> int:
             t026_ref = load_t026_reference(base)["step_seconds"]
             try:
                 rc, g_check = wait_trainer_with_g_check(
-                    proc_t, work, t026_ref, stop_fn=lambda p: terminate_pg(p.pid)
+                    proc_t, work, t026_ref, stop_fn=lambda p: terminate_pg(p.pid),
+                    skip_g_gain_stop=bool(is_resume and resume_step is not None and resume_step >= G_GAIN_CHECK_STEP),
                 )
             finally:
                 terminate_pg(proc_t.pid)

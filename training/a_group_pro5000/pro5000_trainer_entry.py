@@ -654,6 +654,7 @@ def run(check_only: bool):
         lambda_len = float(os.environ.get('PRO5000_LAMBDA_LEN', '0.1'))
         simple_attempts = int(os.environ.get('PRO5000_SIMPLE_ATTEMPTS', '16'))
         wnorm_w_bar = float(os.environ.get('PRO5000_WNORM_W_BAR', '4.192'))
+        norm_adv_by_std_in_grpo = os.environ.get('PRO5000_NORM_ADV_BY_STD', '0').strip().lower() in ('1', 'true', 'yes')
 
         pcfg.pin_composed(
             OmegaConf.to_container(cfg, resolve=True),
@@ -680,6 +681,7 @@ def run(check_only: bool):
             lambda_len=lambda_len,
             simple_total_attempts=simple_attempts,
             wnorm_w_bar=wnorm_w_bar,
+            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
         )
         auto_set_device(cfg)
         cfg = migrate_legacy_reward_impl(cfg)

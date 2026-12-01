@@ -40,6 +40,7 @@ def build_overrides(
     lambda_len: float = 0.1,
     simple_total_attempts: int = 16,
     wnorm_w_bar: float = 4.192,
+    norm_adv_by_std_in_grpo: bool = False,
     code_root: Path | None = None,
 ) -> list[str]:
     resolved_data_dir = data_dir if data_dir is not None else (base / 'data' / 'author_prepared')
@@ -115,6 +116,8 @@ def build_overrides(
             ])
         if reward_mode == 'weighted_norm':
             overrides.append(f'+custom_reward_function.reward_kwargs.wnorm_w_bar={wnorm_w_bar}')
+    if norm_adv_by_std_in_grpo:
+        overrides.append('algorithm.norm_adv_by_std_in_grpo=true')
     if code_root is not None:
         overrides.append(
             f'+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH={code_root}:{code_root}/training/a_group_pro5000:{base}/source/EduardoRL'
@@ -167,6 +170,7 @@ def pin_composed(
     lambda_len: float = 0.1,
     simple_total_attempts: int = 16,
     wnorm_w_bar: float = 4.192,
+    norm_adv_by_std_in_grpo: bool = False,
 ):
     trainer = config['trainer']
     ar = config['actor_rollout_ref']
@@ -272,6 +276,8 @@ def pin_composed(
             })
         if reward_mode == 'weighted_norm':
             _expect(reward, {'wnorm_w_bar': wnorm_w_bar})
+    if norm_adv_by_std_in_grpo or 'algorithm' in config:
+        _expect(config['algorithm'], {'norm_adv_by_std_in_grpo': norm_adv_by_std_in_grpo})
     ray_env = config['ray_kwargs']['ray_init']['runtime_env']
     _expect(ray_env, {'worker_process_setup_hook': 'queue_metrics.install'})
     _expect(ray_env['env_vars'], {'EDU_QUEUE_METRICS_DIR': str(work / 'queue-metrics')})
