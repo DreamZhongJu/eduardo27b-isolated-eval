@@ -368,5 +368,30 @@ class TestStage4DefaultsAndNormAdvOverrides(unittest.TestCase):
                 pcfg.pin_composed(cfg, **pin_kw, norm_adv_by_std_in_grpo=True)
 
 
+
+    def test_prepare_resume_checkpoint_same_fs_tmp(self):
+        import errno
+        import os
+        from unittest import mock
+        from stage3_formal import prepare_resume_checkpoint
+        from test_stage3_formal import _write_fake_ckpt
+
+        with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
+            work, ckpt_dir = Path(td1), Path(td2)
+            _write_fake_ckpt(work, ckpt_dir, 30)
+
+            real_replace = os.replace
+
+            def guarded_replace(src, dst):
+                if Path(src).parent != Path(dst).parent:
+                    raise OSError(errno.EXDEV, "Invalid cross-device link")
+                return real_replace(src, dst)
+
+            with mock.patch("stage3_formal.os.replace", side_effect=guarded_replace):
+                step = prepare_resume_checkpoint(work, ckpt_dir, world_size=4)
+            self.assertEqual(step, 30)
+            self.assertEqual((ckpt_dir / "latest_checkpointed_iteration.txt").read_text().strip(), "30")
+
+
 if __name__ == "__main__":
     unittest.main()

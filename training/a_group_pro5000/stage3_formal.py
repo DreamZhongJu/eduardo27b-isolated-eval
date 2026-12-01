@@ -102,7 +102,7 @@ def prepare_resume_checkpoint(work: Path, ckpt_dir: Path, world_size: int = 4) -
     pointer = ckpt_dir / 'latest_checkpointed_iteration.txt'
     if pointer.is_symlink():
         raise RuntimeError(f'检查点指针不可为软链接: {pointer}')
-    tmp = work / '.latest_iter.tmp'
+    tmp = pointer.with_name('.latest_iter.tmp')
     tmp.write_text(f'{latest}\n', encoding='utf-8')
     os.replace(tmp, pointer)
     return latest
