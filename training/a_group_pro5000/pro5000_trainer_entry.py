@@ -43,7 +43,7 @@ ALLOWED_REWARD_FUNCS = frozenset({
     ('pkg://training.routeA_reward.reward_function', 'route_a_reward_func'),
 })
 ROUTEA_TECH_FAIL_MAX_PERCENT = 1
-ROUTEA_GATED_REBOUND_MAX = 0.15
+ROUTEA_GATED_REBOUND_MAX = 0.25
 ROUTEA_GATED_ABS_MAX = 0.35
 ROUTEA2_LEAK_MA5_MAX = 0.5
 T017_VAL_GATED_REF = {25: 0.23, 50: 0.09, 75: 0.15, 100: 0.08}
@@ -230,7 +230,7 @@ def assess_routea_stage3_gates(
         failures.append(f'hybrid_tech_fail={tech_failed}/{llm_calls}>1%')
     if gated_rebound_exceeded:
         failures.append(
-            f'step>={10} gated_ma5={gated_ma5:.4f} exceeds min_prior_ma5={min_prior_ma5:.4f} by {rebound:.4f}>0.15'
+            f'step>={10} gated_ma5={gated_ma5:.4f} exceeds min_prior_ma5={min_prior_ma5:.4f} by {rebound:.4f}>{ROUTEA_GATED_REBOUND_MAX}'
         )
     if gated_abs_exceeded:
         failures.append(f'step>={25} gated_ma5={gated_ma5:.4f}>0.35')

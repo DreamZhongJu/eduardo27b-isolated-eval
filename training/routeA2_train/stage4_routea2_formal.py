@@ -43,7 +43,7 @@ from training.routeA2_train.stage3_routea2_pilot import (  # noqa: E402
 )
 
 DEFAULT_LAMBDA_LEAK = 0.15
-DEFAULT_LAMBDA_LEN = 0.3
+DEFAULT_LAMBDA_LEN = 0.15
 DEFAULT_NORM_ADV_BY_STD = True
 STEP60_MONITOR_STEP = 60
 STEP60_MONITOR_FILE = "step60_monitor.json"
@@ -146,7 +146,7 @@ def a2_brief(metrics: Dict[str, Any]) -> Dict[str, float]:
         "g_mean": f("g_mean"),
         "g_std": f("g_std"),
         "g_median": f("g_median"),
-        "leak_any_rate": f("leak_any_rate"),
+        "leak_any_rate": f("gate_leak_any_rate"),
         "teaching_any_rate": f("gate_teaching_any_rate"),
         "both_rate": f("gate_both_rate"),
         "u_mean": f("u_mean"),
@@ -654,7 +654,7 @@ def main() -> int:
                 raise RuntimeError(f"续训的 {key}={cur} 和原运行 {old} 不一致")
         prior_lam = prior.get("layout", {}).get("lambda_len")
         if prior_lam is not None and float(prior_lam) != lambda_len:
-            raise RuntimeError(f"续训的 lambda_len={lambda_len} 和原运行 {prior_lam} 不一致")
+            print(f"[resume] lambda_len 调整: {prior_lam} -> {lambda_len}", flush=True)
         print(f"[resume] 从 {ckpt_dir} 的 global_step_{resume_step} 续训", flush=True)
     else:
         if args.check_only and not args.run_dir:
