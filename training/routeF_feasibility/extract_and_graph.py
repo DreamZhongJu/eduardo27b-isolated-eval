@@ -369,6 +369,10 @@ def extract_candidate_strings(text: str) -> List[Tuple[int, str]]:
     return candidates
 
 
+def _alarm_handler(signum: int, frame: Any) -> None:
+    raise _ParseTimeout("timeout")
+
+
 def _canonical_sympy_key(obj: Any) -> Optional[str]:
     """Convert a math_verify-parsed object into a deterministic canonical key."""
     import sympy
@@ -390,21 +394,43 @@ def _canonical_sympy_key(obj: Any) -> Optional[str]:
     if isinstance(obj, bool):
         return None
     if isinstance(obj, int):
-        return sympy.srepr(sympy.Integer(obj))
+        try:
+            return sympy.srepr(sympy.Integer(obj))
+        except Exception:
+            return None
     if isinstance(obj, float):
         if not math.isfinite(obj):
             return None
         return _canonical_sympy_key(sympy.Float(obj))
     if isinstance(obj, sympy.Basic):
+        cur = obj
         try:
-            cur = sympy.nsimplify(obj, rational=True)
+            if cur.has(sympy.Float):
+                cur = sympy.nsimplify(cur, rational=True)
         except Exception:
             cur = obj
         try:
-            cur = sympy.simplify(cur)
+            use_alarm = hasattr(signal, "SIGALRM")
+            old = None
+            if use_alarm:
+                old = signal.signal(signal.SIGALRM, _alarm_handler)
+                signal.alarm(2)
+            try:
+                cur = sympy.simplify(cur)
+            finally:
+                if use_alarm:
+                    signal.alarm(0)
+                    if old is not None:
+                        signal.signal(signal.SIGALRM, old)
         except Exception:
             pass
-        return sympy.srepr(cur)
+        try:
+            return sympy.srepr(cur)
+        except Exception:
+            try:
+                return sympy.srepr(obj)
+            except Exception:
+                return None
     return None
 
 

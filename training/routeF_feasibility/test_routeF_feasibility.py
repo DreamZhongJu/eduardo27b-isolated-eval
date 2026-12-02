@@ -355,6 +355,17 @@ class TestRouteFExtractionAndStates(unittest.TestCase):
             self.assertEqual(inv["src2_t035_stage2"]["align_mismatch_count"], 0)
             self.assertFalse(inv["has_student_text_1_or_2"])
 
+    def test_huge_integer_srepr_valueerror_safe(self):
+        """Expressions whose srepr triggers Python 3.12 4300-digit ValueError do not crash."""
+        from unittest import mock
+
+        canon = ProblemCanonicalizer()
+        with mock.patch("sympy.srepr", side_effect=ValueError("Exceeds the limit (4300 digits)")):
+            self.assertIsNone(canon.normalize("2^{20000}"))
+        # Real parse of huge power should also never raise
+        ext = extract_utterance_results("Result is $2^{20000}$ and then x = 4", ProblemCanonicalizer())
+        self.assertGreaterEqual(ext.ok_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
