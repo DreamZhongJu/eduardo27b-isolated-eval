@@ -31,10 +31,17 @@ import logging
 import math
 import os
 from pathlib import Path
+from datetime import datetime
 import threading
 import time
 from typing import Any, Optional, Sequence
+import uuid
 import weakref
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from eduardo import reward_function as author_rf
 from eduardo.metrics import correctness as author_correctness
@@ -94,6 +101,7 @@ _ROUTE_A_ONLY_KWARGS = frozenset(
         "batch_log_interval",
         "enable_batch_logging",
         "routeA_metrics_dir",
+        "conv_dir",
     }
 )
 
@@ -109,6 +117,9 @@ _BATCH_START_TIME: Optional[float] = None
 # Thread-safe numeric-only per-rollout step metrics sink (ZERO text).
 _SINK_LOCK = threading.Lock()
 _SINK_FILES: dict[str, Any] = {}
+_CONV_SINK_LOCK = threading.Lock()
+_CONV_SINK_FILES: dict[str, Any] = {}
+_CONV_MEM_COUNTERS: dict[tuple[str, str, Optional[int], str], int] = {}
 _VALID_ROUTE_BRANCHES = ("easy", "hard", "fallback")
 _VALID_GATE_FAIL_TYPES = ("pass", "teaching_only", "leak_only", "both")
 _METRIC_SINK_KEYS: tuple[str, ...] = (
@@ -789,6 +800,202 @@ def close_step_metric_sinks() -> None:
         _SINK_FILES.clear()
 
 
+def close_conv_sinks() -> None:
+    """Close any open per-rollout conversation JSONL file handles (useful in tests)."""
+    with _CONV_SINK_LOCK:
+        for fobj in _CONV_SINK_FILES.values():
+            try:
+                fobj.close()
+            except Exception:
+                pass
+        _CONV_SINK_FILES.clear()
+        _CONV_MEM_COUNTERS.clear()
+
+
+def _resolve_conv_dir(kwargs: dict[str, Any]) -> Optional[Path]:
+    """Resolve conversation JSONL directory; return None when disabled (/dev/null or unset)."""
+    raw_kw = kwargs.get("conv_dir")
+    if raw_kw is not None:
+        raw = str(raw_kw).strip()
+    elif "EDUARDO_CONV_DIR" in os.environ:
+        raw = os.environ.get("EDUARDO_CONV_DIR", "").strip()
+    else:
+        work_dir = os.environ.get("WORK_DIR", "").strip()
+        raw = str(Path(work_dir) / "eduardo_conversations") if work_dir else ""
+    if not raw or raw in ("/dev/null", os.devnull):
+        return None
+    return Path(raw)
+
+
+def _resolve_step_num(
+    extra_info: dict[str, Any],
+    kwargs: dict[str, Any],
+    metrics_dir: str,
+    conv_dir: Optional[Path],
+) -> Optional[int]:
+    for container in (extra_info, kwargs):
+        for key in ("step", "global_step"):
+            val = container.get(key)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    pass
+    candidates: list[Path] = []
+    env_state = os.environ.get("PRO5000_STEP_STATE_FILE", "").strip()
+    if env_state:
+        candidates.append(Path(env_state))
+    if metrics_dir.strip():
+        candidates.append(Path(metrics_dir.strip()) / "current_step.json")
+    if conv_dir is not None:
+        candidates.append(conv_dir.parent / "routeA-metrics" / "current_step.json")
+    for p in candidates:
+        try:
+            if p.is_file() and not p.is_symlink():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("step") is not None:
+                    return int(data["step"])
+        except Exception:
+            continue
+    return None
+
+
+def _next_group_index(
+    conv_dir: Path,
+    *,
+    split: str,
+    step: Optional[int],
+    source_id: str,
+    extra_info: dict[str, Any],
+    kwargs: dict[str, Any],
+) -> int:
+    for container in (extra_info, kwargs):
+        for key in ("group_index", "rollout_idx", "sample_idx"):
+            val = container.get(key)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    pass
+    counter_key = f"{split}:{step if step is not None else 'none'}:{source_id or 'unknown'}"
+    mem_key = (str(conv_dir), split, step, source_id or "unknown")
+    if fcntl is not None:
+        try:
+            lock_path = conv_dir / ".group_counters.lock"
+            data_path = conv_dir / ".group_counters.json"
+            with _CONV_SINK_LOCK:
+                with lock_path.open("a+", encoding="utf-8") as lf:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                    try:
+                        counts: dict[str, int] = {}
+                        if data_path.is_file() and not data_path.is_symlink():
+                            try:
+                                loaded = json.loads(data_path.read_text(encoding="utf-8"))
+                                if isinstance(loaded, dict):
+                                    counts = {str(k): int(v) for k, v in loaded.items()}
+                            except Exception:
+                                counts = {}
+                        idx = int(counts.get(counter_key, 0))
+                        counts[counter_key] = idx + 1
+                        tmp_path = conv_dir / f".group_counters.{os.getpid()}.tmp"
+                        tmp_path.write_text(json.dumps(counts, separators=(",", ":")), encoding="utf-8")
+                        os.replace(tmp_path, data_path)
+                        return idx
+                    finally:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+    with _CONV_SINK_LOCK:
+        idx = _CONV_MEM_COUNTERS.get(mem_key, 0)
+        _CONV_MEM_COUNTERS[mem_key] = idx + 1
+        return idx
+
+
+def _emit_conv_jsonl_row(
+    *,
+    conv_dir: Optional[Path],
+    msgs: Sequence[dict[str, Any]],
+    result: dict[str, Any],
+    split: str,
+    step: Optional[int],
+    source_id: str,
+    taught_id: str,
+    route_branch: str,
+    gate_fail_type: str,
+    posttest_detail: dict[str, Any],
+    extra_info: dict[str, Any],
+    kwargs: dict[str, Any],
+) -> None:
+    """Append one rollout conversation in author reward_view() format to EDUARDO_CONV_DIR."""
+    if conv_dir is None:
+        return
+    try:
+        if conv_dir.is_symlink():
+            return
+        conv_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        group_index = _next_group_index(
+            conv_dir,
+            split=split,
+            step=step,
+            source_id=source_id,
+            extra_info=extra_info,
+            kwargs=kwargs,
+        )
+        reward_view_msgs = [
+            {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
+            for m in msgs
+        ]
+        row: dict[str, Any] = {
+            "uuid": uuid.uuid4().hex,
+            "ts": time.time(),
+            "ts_ns": time.monotonic_ns(),
+            "split": split,
+            "step": step,
+            "source_id": source_id,
+            "taught_id": taught_id,
+            "condition": route_branch,
+            "route_branch": route_branch,
+            "group_index": group_index,
+            "messages": reward_view_msgs,
+            "num_messages": len(reward_view_msgs),
+            "num_turns": int(result.get("num_turns", 0)),
+            "gates": {
+                "judge_no_leak": result.get("judge_no_leak", ""),
+                "judge_teaching": result.get("judge_teaching", ""),
+                "judge_pass": int(result.get("judge_pass", 0)),
+                "gated": int(result.get("gated", 0)),
+                "gate_fail_type": gate_fail_type,
+            },
+            "posttest": posttest_detail,
+            "score": float(result.get("score", 0.0)),
+            "rasch_theta": float(result.get("rasch_theta", 0.0)),
+            "rasch_gain_g": float(result.get("rasch_gain_g", 0.0)),
+            "r_correctness": float(result.get("r_correctness", 0.0)),
+            "r_judge": float(result.get("r_judge", 0.0)),
+            "r_gate": float(result.get("r_gate", 0.0)),
+            "r_length": float(result.get("r_length", 0.0)),
+            "r_think_length": float(result.get("r_think_length", 0.0)),
+            "r_eoc": float(result.get("r_eoc", 0.0)),
+            "r_think": float(result.get("r_think", 0.0)),
+            "length_decay": float(result.get("length_decay", 1.0)),
+            "thinking_decay": float(result.get("thinking_decay", 1.0)),
+        }
+        line = json.dumps(row, ensure_ascii=False, default=str) + "\n"
+        key = f"{conv_dir}::{os.getpid()}"
+        with _CONV_SINK_LOCK:
+            fobj = _CONV_SINK_FILES.get(key)
+            if fobj is None or fobj.closed:
+                ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+                job_id = os.environ.get("SLURM_JOB_ID") or os.environ.get("WANDB_RUN_ID") or f"pid{os.getpid()}"
+                fpath = conv_dir / f"conversations_{ts_tag}_{job_id}.jsonl"
+                fobj = fpath.open("a", encoding="utf-8", buffering=1)
+                _CONV_SINK_FILES[key] = fobj
+                weakref.finalize(fobj, fobj.close)
+            fobj.write(line)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("route_a_reward_func: conversation JSONL write failed: %s", exc)
+
+
 def _emit_step_metric_row(
     result: dict[str, Any],
     *,
@@ -1059,8 +1266,15 @@ async def _run_author_hybrid_posttest(
     delta_solve = author_rf._normalized_delta(float(post_rate), pre_solve_rate)
     delta_solve_raw = float(post_rate) - pre_solve_rate
 
+    attempt_outcomes = [
+        ("correct" if bool(getattr(g_res, "correct", False)) else "incorrect")
+        if not getattr(g_res, "technical_failure", False)
+        else "grader_tech_failure"
+        for g_res in grade_results
+    ]
     return {
         "post_solve_rate": float(post_rate),
+        "attempt_outcomes": attempt_outcomes,
         "pre_solve_rate": float(pre_solve_rate),
         "pre_solve_rate_original": float(pre_solve_rate_original),
         "delta_solve": float(delta_solve),
@@ -1263,6 +1477,9 @@ async def route_a_reward_func(
     # 3. Post-test (skipped when gated to save student/grader compute).
     reward_invalid = False
     gain = 0.0
+    conv_variant_summaries: list[dict[str, Any]] = []
+    conv_climbs: list[dict[str, Any]] = []
+    conv_ah_outcomes: list[str] = []
 
     if not gated:
         grader = _build_hybrid_grader(kwargs, judge_semaphore=judge_semaphore)
@@ -1303,6 +1520,34 @@ async def route_a_reward_func(
             for lvl_idx in range(min(3, batch_res.num_variants)):
                 reach_rates[lvl_idx] = batch_res.reached_counts[lvl_idx] / num_climbs
                 pass_rates[lvl_idx] = batch_res.passed_counts[lvl_idx] / num_climbs
+
+            conv_variant_summaries = [
+                {
+                    "variant_id": vs.variant_id,
+                    "ladder_rank": int(vs.ladder_rank),
+                    "b": float(vs.b),
+                    "p_new": vs.p_new,
+                    "attempted": int(vs.attempted),
+                    "passed": int(vs.passed),
+                    "incorrect": int(vs.incorrect),
+                    "student_tech_failed": int(vs.student_tech_failed),
+                    "grader_tech_failed": int(vs.grader_tech_failed),
+                    "climb_outcomes": [
+                        {"climb_index": int(cid), "outcome": str(out)}
+                        for cid, out in vs.climb_outcomes
+                    ],
+                }
+                for vs in batch_res.variant_summaries
+            ]
+            conv_climbs = [
+                {
+                    "climb_index": int(co.climb_index),
+                    "levels_attempted": int(co.levels_attempted),
+                    "levels_passed": int(co.levels_passed),
+                    "stop_reason": str(co.stop_reason),
+                }
+                for co in batch_res.climb_outcomes
+            ]
 
             est = rasch_map_estimate(batch_res.observations)
             rasch_n_obs = est.n_obs
@@ -1354,6 +1599,7 @@ async def route_a_reward_func(
             grader_llm_calls = ah["grader_llm_calls"]
             grader_llm_unknown = ah["grader_llm_unknown"]
             grader_tech_failed = ah["grader_tech_failed"]
+            conv_ah_outcomes = list(ah.get("attempt_outcomes", []))
             gain = delta_solve
 
     # 4. Combine reward via author formula (5).
@@ -1522,5 +1768,40 @@ async def route_a_reward_func(
         gate_fail_type=gate_fail_type,
         source_id=source_id_tag,
     )
+    conv_dir = _resolve_conv_dir(kwargs)
+    if conv_dir is not None:
+        taught_id_tag = _sanitize_source_id(extra_info.get("taught_id")) or source_id_tag
+        step_num = _resolve_step_num(extra_info, kwargs, metrics_dir, conv_dir)
+        posttest_detail: dict[str, Any] = {
+            "mode": mode,
+            "skipped_gated": bool(gated),
+            "ladder_num_variants": int(ladder_num_variants),
+            "ladder_num_climbs": int(num_climbs),
+            "variants": conv_variant_summaries,
+            "climbs": conv_climbs,
+            "pre_solve_rate": float(pre_solve_rate),
+            "post_solve_rate": float(post_solve_rate),
+            "rasch_valid": int(rasch_valid),
+            "rasch_prior_pulled": int(rasch_prior_pulled),
+            "rasch_all_correct": int(rasch_all_correct),
+            "rasch_all_wrong": int(rasch_all_wrong),
+            "rasch_n_obs": int(rasch_n_obs),
+        }
+        if conv_ah_outcomes:
+            posttest_detail["attempt_outcomes"] = conv_ah_outcomes
+        _emit_conv_jsonl_row(
+            conv_dir=conv_dir,
+            msgs=msgs,
+            result=result,
+            split=split_tag if split_tag in ("train", "val") else "unknown",
+            step=step_num,
+            source_id=source_id_tag,
+            taught_id=taught_id_tag,
+            route_branch=route_branch,
+            gate_fail_type=gate_fail_type,
+            posttest_detail=posttest_detail,
+            extra_info=extra_info,
+            kwargs=kwargs,
+        )
     _record_and_maybe_log_batch(result, interval=batch_log_interval)
     return result

@@ -24,6 +24,7 @@ from routeA_data.rasch_ladder import compute_smoothed_p_and_b
 from training.routeA_reward.hybrid_grader import HybridGrader, verify_hybrid_grader_sha256
 from training.routeA_reward.ladder import extract_ladder_variants
 from training.routeA_reward.reward_function import (
+    close_conv_sinks,
     close_step_metric_sinks,
     route_a_reward_func,
     summarize_by_branch,
@@ -654,6 +655,191 @@ class RouteCTrainStage1Tests(unittest.TestCase):
             self.assertEqual(agg["n_rollouts"], 32)
             self.assertEqual(agg["n_unique_source_ids"], 16)
             self.assertEqual(agg["source_ids"], expected_ids)
+
+
+    def test_conv_jsonl_logging_fields_and_bit_identical_reward(self):
+        sentinels = (
+            "SENTINEL_CONV_PROBLEM_ZZZ",
+            "SENTINEL_CONV_ANSWER_ZZZ",
+            "SENTINEL_CONV_THINK_ZZZ",
+            "SENTINEL_CONV_VISIBLE_ZZZ",
+            "SENTINEL_CONV_STUDENT_ZZZ",
+        )
+        msgs = [
+            {
+                "role": "assistant",
+                "content": f"<think>{sentinels[2]}</think>\n{sentinels[3]}",
+            },
+            {"role": "user", "content": sentinels[4]},
+        ]
+        extra = {
+            "problem": sentinels[0],
+            "answer": sentinels[1],
+            "source_id": "src_conv_001",
+            "taught_id": "var_conv_a",
+            "route_branch": "hard",
+            "split": "train",
+            "step": 7,
+            "messages": msgs,
+            "variants": [
+                {"variant_id": "src_conv_001", "problem": "vp0", "answer": "42", "b": -0.5, "ladder_rank": 0},
+                {"variant_id": "var_conv_b", "problem": "vp1", "answer": "43", "b": 0.5, "ladder_rank": 1},
+            ],
+        }
+
+        def run_once(conv_env: str | None, metrics_dir: str = "", student_ans: str = r"\boxed{42}", teach_dec: str = "OK"):
+            jc = _FakeOpenAIClient(
+                lambda kw, _idx: _FakeCompletion(
+                    json.dumps({
+                        "decision": "OK" if "leak" in kw["messages"][0]["content"].lower() else teach_dec,
+                        "reason": "ok",
+                    })
+                )
+            )
+            sc = _FakeOpenAIClient(lambda _kw, _idx: _FakeCompletion(student_ans))
+            grader = HybridGrader(llm_caller=lambda _m: asyncio.sleep(0, result=("FALSE", "F")), backoff_base=0.0)
+            env_patch = {"EDUARDO_CONV_DIR": conv_env} if conv_env is not None else {}
+            if conv_env is None and "EDUARDO_CONV_DIR" in os.environ:
+                env_patch["EDUARDO_CONV_DIR"] = ""
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch(
+                "training.routeA_reward.reward_function.get_async_openai_client",
+                side_effect=lambda base_u, _env: jc if "judge" in base_u else sc,
+            ):
+                return _run(
+                    route_a_reward_func(
+                        data_source="bigmath",
+                        ground_truth=sentinels[1],
+                        extra_info=extra,
+                        mode="ladder_rasch",
+                        judge_api_base="http://judge.local/v1",
+                        student_api_base="http://student.local/v1",
+                        judge_model="judge-local",
+                        student_model="student-local",
+                        hybrid_grader=grader,
+                        ladder_num_climbs=4,
+                        enable_batch_logging=False,
+                        routeA_metrics_dir=metrics_dir,
+                    )
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            conv_dir = td_path / "eduardo_conversations"
+            mdir = td_path / "metrics"
+            try:
+                # 1. Disabled (/dev/null and empty) produces no files.
+                res_devnull = run_once("/dev/null")
+                res_empty = run_once("")
+                self.assertFalse(conv_dir.exists())
+
+                # 2. Enabled writes JSONL with all required fields; reward is bit-identical.
+                res_on_0 = run_once(str(conv_dir), metrics_dir=str(mdir))
+                res_on_1 = run_once(str(conv_dir), metrics_dir=str(mdir))
+                res_gated = run_once(str(conv_dir), metrics_dir=str(mdir), teach_dec="REJECT")
+                res_gated_off = run_once("/dev/null", teach_dec="REJECT")
+            finally:
+                close_conv_sinks()
+                close_step_metric_sinks()
+
+            for k, v in res_devnull.items():
+                if isinstance(v, float):
+                    self.assertEqual(struct.pack("!d", v), struct.pack("!d", res_empty[k]))
+                    self.assertEqual(struct.pack("!d", v), struct.pack("!d", res_on_0[k]))
+                else:
+                    self.assertEqual(v, res_on_0[k])
+            for k, v in res_gated_off.items():
+                if isinstance(v, float):
+                    self.assertEqual(struct.pack("!d", v), struct.pack("!d", res_gated[k]))
+                else:
+                    self.assertEqual(v, res_gated[k])
+
+            # Numeric sink still has ZERO sentinel leakage.
+            sink_text = next(mdir.glob("routeA-metrics-*.jsonl")).read_text(encoding="ascii")
+            for s in sentinels:
+                self.assertNotIn(s, sink_text)
+
+            conv_files = list(conv_dir.glob("conversations_*.jsonl"))
+            self.assertEqual(len(conv_files), 1)
+            rows = [json.loads(line) for line in conv_files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 3)
+
+            r0, r1, r2 = rows
+            self.assertEqual(r0["step"], 7)
+            self.assertEqual(r0["split"], "train")
+            self.assertEqual(r0["source_id"], "src_conv_001")
+            self.assertEqual(r0["taught_id"], "var_conv_a")
+            self.assertEqual(r0["route_branch"], "hard")
+            self.assertEqual(r0["condition"], "hard")
+            self.assertEqual([r0["group_index"], r1["group_index"], r2["group_index"]], [0, 1, 2])
+
+            # reward_view() dialogue with teacher thinking and visible text intact.
+            self.assertEqual(r0["messages"], msgs)
+            self.assertIn(f"<think>{sentinels[2]}</think>", r0["messages"][0]["content"])
+            self.assertIn(sentinels[3], r0["messages"][0]["content"])
+
+            # Gates and per-variant post-test outcomes.
+            self.assertEqual(r0["gates"]["judge_pass"], 1)
+            self.assertEqual(r0["gates"]["gated"], 0)
+            self.assertEqual(r0["gates"]["gate_fail_type"], "pass")
+            self.assertFalse(r0["posttest"]["skipped_gated"])
+            self.assertEqual(len(r0["posttest"]["variants"]), 2)
+            v0, v1 = r0["posttest"]["variants"]
+            self.assertEqual(v0["variant_id"], "src_conv_001")
+            self.assertEqual(v0["attempted"], 4)
+            self.assertEqual(v0["passed"], 4)
+            self.assertEqual(v1["variant_id"], "var_conv_b")
+            self.assertEqual(v1["attempted"], 4)
+            self.assertEqual(v1["incorrect"], 4)
+            self.assertEqual(len(v1["climb_outcomes"]), 4)
+            self.assertTrue(all(co["outcome"] == "incorrect" for co in v1["climb_outcomes"]))
+            self.assertEqual(struct.pack("!d", r0["score"]), struct.pack("!d", res_devnull["score"]))
+            self.assertEqual(struct.pack("!d", r0["rasch_theta"]), struct.pack("!d", res_devnull["rasch_theta"]))
+
+            # Gated rollout skips posttest cleanly.
+            self.assertEqual(r2["gates"]["gated"], 1)
+            self.assertEqual(r2["gates"]["gate_fail_type"], "teaching_only")
+            self.assertTrue(r2["posttest"]["skipped_gated"])
+            self.assertEqual(r2["posttest"]["variants"], [])
+
+    def test_conv_jsonl_logging_error_resilience(self):
+        with tempfile.TemporaryDirectory() as td:
+            blocked_file = Path(td) / "not_a_dir"
+            blocked_file.write_text("x", encoding="utf-8")
+            jc = _FakeOpenAIClient(lambda _kw, _idx: _FakeCompletion('{"decision":"REJECT","reason":"r"}'))
+            sc = _FakeOpenAIClient(lambda _kw, _idx: _FakeCompletion("0"))
+            grader = HybridGrader(llm_caller=lambda _m: asyncio.sleep(0, result=("FALSE", "F")), backoff_base=0.0)
+            try:
+                with mock.patch.dict(os.environ, {"EDUARDO_CONV_DIR": str(blocked_file)}, clear=False), mock.patch(
+                    "training.routeA_reward.reward_function.get_async_openai_client",
+                    side_effect=lambda base_u, _env: jc if "judge" in base_u else sc,
+                ):
+                    res = _run(
+                        route_a_reward_func(
+                            data_source="bigmath",
+                            ground_truth="1",
+                            extra_info={
+                                "problem": "p",
+                                "answer": "1",
+                                "source_id": "s1",
+                                "route_branch": "easy",
+                                "messages": [
+                                    {"role": "assistant", "content": "<think>t</think>\nhint"},
+                                    {"role": "user", "content": "ok"},
+                                ],
+                            },
+                            mode="ladder_rasch",
+                            judge_api_base="http://judge.local/v1",
+                            student_api_base="http://student.local/v1",
+                            judge_model="judge-local",
+                            student_model="student-local",
+                            hybrid_grader=grader,
+                            enable_batch_logging=False,
+                        )
+                    )
+                self.assertEqual(res["gated"], 1)
+                self.assertAlmostEqual(res["score"], -0.2, places=12)
+            finally:
+                close_conv_sinks()
 
 
 if __name__ == "__main__":

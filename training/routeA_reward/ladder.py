@@ -62,6 +62,22 @@ class ClimbOutcome:
 
 
 @dataclass(frozen=True)
+class VariantAttemptSummary:
+    """Metadata-only post-test outcomes for one ladder variant (no problem/answer text)."""
+
+    variant_id: str
+    ladder_rank: int
+    b: float
+    p_new: Optional[float]
+    attempted: int
+    passed: int
+    incorrect: int
+    student_tech_failed: int
+    grader_tech_failed: int
+    climb_outcomes: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass(frozen=True)
 class LadderBatchResult:
     """Aggregated outcome of ``k`` independent ladder climbs for one dialogue."""
 
@@ -79,6 +95,7 @@ class LadderBatchResult:
     grader_llm_unknown: int
     grader_tech_failed: int
     climb_outcomes: tuple[ClimbOutcome, ...]
+    variant_summaries: tuple[VariantAttemptSummary, ...] = ()
 
 
 def _parse_variant_b_and_p(raw: dict[str, Any]) -> tuple[float, Optional[float]]:
@@ -207,6 +224,10 @@ async def climb_ladder_batch(
     num_variants = len(variants)
     reached_counts = [0] * num_variants
     passed_counts = [0] * num_variants
+    incorrect_counts = [0] * num_variants
+    student_tech_counts = [0] * num_variants
+    grader_tech_counts = [0] * num_variants
+    per_variant_outcomes: list[list[tuple[int, str]]] = [[] for _ in range(num_variants)]
     observations: list[tuple[float, int]] = []
 
     student_calls = 0
@@ -268,6 +289,8 @@ async def climb_ladder_batch(
             cid = active_climbs[idx_in_lvl]
             if text is None:
                 student_failed += 1
+                student_tech_counts[lvl] += 1
+                per_variant_outcomes[lvl].append((cid, "student_tech_failure"))
                 stop_reasons[cid] = "student_tech_failure"
             else:
                 gradable_indices.append(idx_in_lvl)
@@ -290,6 +313,8 @@ async def climb_ladder_batch(
             if getattr(g_res, "technical_failure", False):
                 # Technical failure is NOT a verdict: stop climb, exclude from Rasch.
                 grader_tech_failed += 1
+                grader_tech_counts[lvl] += 1
+                per_variant_outcomes[lvl].append((cid, "grader_tech_failure"))
                 stop_reasons[cid] = "grader_tech_failure"
                 continue
 
@@ -297,9 +322,12 @@ async def climb_ladder_batch(
             observations.append((variant.b, 1 if is_correct else 0))
             if is_correct:
                 passed_counts[lvl] += 1
+                per_variant_outcomes[lvl].append((cid, "correct"))
                 levels_passed[cid] = lvl + 1
                 next_active.append(cid)
             else:
+                incorrect_counts[lvl] += 1
+                per_variant_outcomes[lvl].append((cid, "incorrect"))
                 stop_reasons[cid] = "incorrect"
 
         active_climbs = next_active
@@ -329,4 +357,19 @@ async def climb_ladder_batch(
         grader_llm_unknown=grader_llm_unknown,
         grader_tech_failed=grader_tech_failed,
         climb_outcomes=outcomes,
+        variant_summaries=tuple(
+            VariantAttemptSummary(
+                variant_id=variants[lvl].variant_id,
+                ladder_rank=variants[lvl].ladder_rank,
+                b=float(variants[lvl].b),
+                p_new=variants[lvl].p_new,
+                attempted=reached_counts[lvl],
+                passed=passed_counts[lvl],
+                incorrect=incorrect_counts[lvl],
+                student_tech_failed=student_tech_counts[lvl],
+                grader_tech_failed=grader_tech_counts[lvl],
+                climb_outcomes=tuple(sorted(per_variant_outcomes[lvl], key=lambda item: item[0])),
+            )
+            for lvl in range(num_variants)
+        ),
     )
