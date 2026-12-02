@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""T-036 inbox #3: A-2 (T-035) step 100 as a second LoRA source.
+"""T-036 A-2 line, A2-0 + A2-1 (card v2; inbox #3 and #4): A-2 (T-035) step 100 as a second source.
 
+A2-0 preconditions: base shards match the HF 851bf6e8 sha256 (the base T-035 trained from);
+   every matrix of the fp32 checkpoint is within --base-max-relf of base (else the two deltas
+   cannot be added, stop); the repro-A step-100 bf16 export matches its machine manifest and the
+   T-017/T-020 value; /dev/shm and /data free space.
+A2-1:
 1. Spectrum: dW_fp32 = W(T-035 FSDP fp32 checkpoint in /dev/shm) - W_base and dW_bf16 =
    W(T-035's own bf16 export) - W_base, side by side, per tensor and per type (same metrics as
    the route A calibration: energy at r = 8/32/128/512, rounding stats, export == rounded ckpt).
 2. LoRA from the fp32 delta (ranks 32/128/512, PEFT layout, bf16 factors, alpha = r) for the
    248 target matrices: written to this task's own /dev/shm dir; r32 and r128 also copied to the
    run dir on /data (<= 1 GB together); r512 stays in shm only.  No merged models anywhere.
+3. Full-rank dW_A2 (fp32 delta stored as bf16 safetensors, base key names, every tensor with a
+   nonzero delta) in <shm-out>/full_delta, plus its cosine to the fp32 delta.  Skipped (not
+   failed) when /dev/shm would drop below --shm-reserve-gb, which is kept for T-034.
 CPU only, read-only on the checkpoint.  Stops if T-034 slows down >10% step over step, or if the
 checkpoint files disappear.
 """
@@ -16,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -30,6 +39,9 @@ import torch  # noqa: E402
 from calibrate2_subspace import gram_top  # noqa: E402
 from calibrate_fp32 import calib_pair, summarize  # noqa: E402
 from common_t036 import (  # noqa: E402
+    AGROUP_EXPORT_REL,
+    AGROUP_MODEL_SHA256_REPORTED,
+    AGROUP_SHA_REL,
     BASE_MODEL_DIR,
     BASE_SHARD_SHA256,
     PRO5000_BASE,
@@ -56,6 +68,8 @@ SHM_GROUP = Path("/dev/shm/zhujie_a_group")
 LORA_RANKS = (32, 128, 512)
 DATA_COPY_RANKS = (32, 128)
 DATA_COPY_MAX_BYTES = 1_000_000_000
+ADAPTER_SHM_EST_BYTES = 3_000_000_000
+_MODEL_PATH_RE = re.compile(r"(/[\w.\-/]*/models/[\w.\-]+)")
 
 
 def log(msg: str) -> None:
@@ -64,6 +78,102 @@ def log(msg: str) -> None:
 
 def dir_bytes(p: Path) -> int:
     return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
+
+
+class BaseMismatch(RuntimeError):
+    pass
+
+
+def free_gb(p: Path) -> float:
+    anc = next(q for q in [p, *p.parents] if q.exists())
+    return shutil.disk_usage(anc).free / 1e9
+
+
+def model_path_refs(work: Path, max_bytes: int = 2_000_000) -> List[str]:
+    """Model paths named in T-035's small config/meta files (paths only, nothing else is printed)."""
+    refs = set()
+    for f in sorted(work.glob("**/*")):
+        if (f.is_file() and f.suffix in (".json", ".yaml", ".yml", ".sh", ".txt", ".cfg")
+                and len(f.relative_to(work).parts) <= 3 and f.stat().st_size <= max_bytes):
+            refs.update(_MODEL_PATH_RE.findall(f.read_text(encoding="utf-8", errors="ignore")))
+    return sorted(refs)
+
+
+def verify_repro_a_export(pro5000_base: Path) -> Dict[str, Any]:
+    """A2-0.2: repro-A step-100 bf16 export == its machine manifest (the files T-020 checked) and T-017's value."""
+    exp_dir, man_file = pro5000_base / AGROUP_EXPORT_REL, pro5000_base / AGROUP_SHA_REL
+    man = parse_sha256_manifest(man_file)
+    if not man:
+        raise RuntimeError(f"repro-A manifest empty or missing: {man_file}")
+    ok = 0
+    for name, exp in sorted(man.items()):
+        act = sha256_file(exp_dir / name) if (exp_dir / name).is_file() else "missing"
+        ok += act == exp
+        if act != exp:
+            log(f"[a2-0] repro-A {name} sha256 mismatch")
+    model_ok = man.get("model.safetensors") == AGROUP_MODEL_SHA256_REPORTED
+    log(f"[a2-0] repro-A export files_ok={ok}/{len(man)} model_equals_T017_T020={model_ok}")
+    if ok != len(man) or not model_ok:
+        raise RuntimeError("repro-A step-100 export does not match its manifest / T-017 value")
+    return {"repro_a_files_ok": f"{ok}/{len(man)}", "repro_a_model_sha256": man["model.safetensors"]}
+
+
+class FullDeltaWriter:
+    """Streams bf16(dW_fp32) into sharded safetensors with an index, and accumulates the cosine to fp32."""
+
+    def __init__(self, out_dir: Path, shard_bytes: int):
+        self.out_dir, self.shard_bytes = out_dir, shard_bytes
+        out_dir.mkdir(parents=True, exist_ok=False)
+        self.buf: Dict[str, torch.Tensor] = {}
+        self.buf_bytes, self.files, self.weight_map = 0, [], {}
+        self.dot = self.n32 = self.n16 = self.err = 0.0
+        self.cos_min, self.n_tensors, self.n_zero, self.n_elems = 1.0, 0, 0, 0
+
+    def add(self, key: str, d32: torch.Tensor) -> None:
+        if not bool((d32 != 0).any()):
+            self.n_zero += 1
+            return
+        d16 = d32.to(torch.bfloat16)
+        a, b = d32.double(), d16.double()
+        dot, n32, n16 = float((a * b).sum()), float((a * a).sum()), float((b * b).sum())
+        self.dot, self.n32, self.n16 = self.dot + dot, self.n32 + n32, self.n16 + n16
+        self.err += float(((b - a) ** 2).sum())
+        if n16 > 0:
+            self.cos_min = min(self.cos_min, dot / (n32 * n16) ** 0.5)
+        else:
+            self.cos_min = 0.0
+        self.buf[key] = d16.contiguous()
+        self.buf_bytes += d16.numel() * 2
+        self.n_tensors += 1
+        self.n_elems += d16.numel()
+        if self.buf_bytes >= self.shard_bytes:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.buf:
+            return
+        from safetensors.torch import save_file
+
+        name = f"delta-{len(self.files) + 1:05d}.safetensors"
+        save_file(self.buf, str(self.out_dir / name), metadata={"format": "pt", "content": "T-036 A2 dW=fp32(T-035 step100)-base, stored bf16"})
+        self.files.append(name)
+        self.weight_map.update({k: name for k in self.buf})
+        self.buf, self.buf_bytes = {}, 0
+
+    def finish(self) -> Dict[str, Any]:
+        self.flush()
+        write_json_atomic(self.out_dir / "delta.safetensors.index.json",
+                          {"metadata": {"key_style": "base", "dtype": "bfloat16", "n_zero_delta_skipped": self.n_zero},
+                           "weight_map": self.weight_map})
+        sums = write_sha256_manifest(self.out_dir, self.out_dir.parent / "full_delta_sha256.txt")
+        return {
+            "dir": str(self.out_dir), "files": len(self.files), "tensors": self.n_tensors, "zero_delta_tensors": self.n_zero,
+            "elements": self.n_elems, "bytes": dir_bytes(self.out_dir),
+            "cos_global": self.dot / (self.n32 * self.n16) ** 0.5 if self.n32 and self.n16 else None,
+            "cos_min_tensor": self.cos_min if self.n_tensors else None,
+            "rel_err_global": (self.err / self.n32) ** 0.5 if self.n32 else None,
+            "sha256_manifest": str(self.out_dir.parent / "full_delta_sha256.txt"), "n_files_hashed": len(sums),
+        }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -80,6 +190,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--data-copy-ranks", default=",".join(map(str, DATA_COPY_RANKS)))
     ap.add_argument("--guard-glob", default="t034_*")
     ap.add_argument("--guard-threshold", type=float, default=1.10)
+    ap.add_argument("--base-max-relf", type=float, default=0.02, help="A2-0: any matrix with ||dW||/||W_base|| above this = not the same base")
+    ap.add_argument("--shm-reserve-gb", type=float, default=100.0, help="free /dev/shm left for T-034 after our writes")
+    ap.add_argument("--full-delta-shard-gb", type=float, default=2.0)
+    ap.add_argument("--no-full-delta", action="store_true")
+    ap.add_argument("--skip-repro-a-check", action="store_true", help="tests only")
     ap.add_argument("--skip-sha", action="store_true", help="tests only")
     ap.add_argument("--no-guard", action="store_true", help="tests only")
     args = ap.parse_args(argv)
@@ -126,12 +241,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 log(f"[preflight] a2 export {p.name} sha256_ok={ok} sha256={act}")
                 if not ok:
                     raise RuntimeError(f"A-2 export sha256 mismatch: {p.name}")
-        anc = next(p for p in [shm_out, *shm_out.parents] if p.exists())
-        shm_free = shutil.disk_usage(anc).free / 1e9
-        data_free = shutil.disk_usage(run_dir).free / 1e9
-        log(f"[preflight] shm_free_gb={shm_free:.1f} run_dir_free_gb={data_free:.1f}")
-        if shm_free < 10:
-            raise RuntimeError(f"/dev/shm free {shm_free:.1f} GB < 10 GB")
+            extra["base_sha256_ok"] = True
+        extra["t035_model_path_refs"] = model_path_refs(work)
+        log(f"[a2-0] t035 model paths named in its run dir: {json.dumps(extra['t035_model_path_refs'])}")
+        if not args.skip_repro_a_check:
+            extra.update(verify_repro_a_export(args.pro5000_base))
+        shm_free, data_free = free_gb(shm_out), free_gb(run_dir)
+        extra["shm_free_gb_start"], extra["data_free_gb_start"] = round(shm_free, 1), round(data_free, 1)
+        full_est = sum(p.stat().st_size for p in args.base_dir.glob("*.safetensors"))
+        need_adapters = ADAPTER_SHM_EST_BYTES / 1e9 + args.shm_reserve_gb
+        do_full = not args.no_full_delta and shm_free - full_est / 1e9 >= need_adapters
+        extra["full_delta_planned"] = do_full
+        log(f"[a2-0] shm_free_gb={shm_free:.1f} data_free_gb={data_free:.1f} full_delta_est_gb={full_est / 1e9:.1f} "
+            f"shm_reserve_gb={args.shm_reserve_gb:.0f} full_delta_planned={do_full}")
+        if shm_free < need_adapters:
+            raise RuntimeError(f"/dev/shm free {shm_free:.1f} GB < adapters + reserve {need_adapters:.1f} GB")
         guard = None if args.no_guard else T035Guard(args.pro5000_base, args.guard_threshold, 60.0, run_glob=args.guard_glob)
         if guard is not None:
             log(f"[preflight] {guard.describe()}")
@@ -147,6 +271,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         extra["missing"] = {"in_ckpt": len(set(bc) - set(cc)), "in_export": len(set(bc) - set(ec)),
                             "ckpt_not_in_base": len(set(cc) - set(bc))}
         log(f"[preflight] ckpt_shards={len(cr.files)} tensors base={len(bc)} ckpt={len(cc)} export={len(ec)} paired={len(common)} missing={json.dumps(extra['missing'])}")
+        shm_out.mkdir(parents=True, exist_ok=False)
+        fdw = FullDeltaWriter(shm_out / "full_delta", int(args.full_delta_shard_gb * 1e9)) if do_full else None
+        relf_max, n_unchanged = 0.0, 0
         jl = (run_dir / "a2_layers.jsonl").open("w", encoding="utf-8")
         for i, c in enumerate(common, 1):
             if not all(p.exists() for p in cr.files):
@@ -163,12 +290,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                     raise RuntimeError(f"shape/dtype mismatch {list(wb.shape)} {list(we.shape)} {list(wc.shape)} {wc.dtype}")
                 mt = module_type(c, wb.dim())
                 row = calib_pair(c, mt, wb, wc, we, ranks)
+                n_unchanged += row["frac_changed_fp32"] == 0
+                if wb.dim() == 2 and row["rel_fro_fp32"] is not None:
+                    relf_max = max(relf_max, row["rel_fro_fp32"])
+                    if row["rel_fro_fp32"] > args.base_max_relf:
+                        raise BaseMismatch(f"{c}: ||dW||/||W_base|| = {row['rel_fro_fp32']:.4g} > {args.base_max_relf}")
+                d32 = wc.float() - wb.float()
+                if fdw is not None:
+                    fdw.add(bc[c], d32)
                 if is_lora_target(mt):
-                    d32 = wc.float() - wb.float()
                     u, sig, v, _ = gram_top(d32, rmax)
                     b, a = lora_factors_from_svd(u.float(), sig.float(), v.t().float(), rmax)
                     factors[module_path_of(bc[c])] = (b.to(torch.bfloat16), a.to(torch.bfloat16))
                     row["lora_rank_available"] = int(sig.numel())
+            except BaseMismatch:
+                jl.close()
+                raise
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 row = {"name": c, "type": "error", "error": str(exc)[:200]}
@@ -181,12 +318,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 log(f"[progress] {i}/{len(common)} elapsed_s={time.time() - t0:.0f}")
         jl.close()
         del cr
+        extra["base_check"] = {"matrix_relf_max": relf_max, "threshold": args.base_max_relf, "unchanged_tensors": n_unchanged}
+        log(f"[a2-0] same base: matrix_relf_max={relf_max:.4g} (<= {args.base_max_relf}) unchanged_tensors={n_unchanged}")
 
-        if status == "T036_A2SPEC_DONE" and failures == 0:
+        if status == "T036_A2SPEC_DONE" and failures:
+            status, rc = "T036_A2SPEC_PARTIAL", 1
+        if status == "T036_A2SPEC_DONE":
             n_target = sum(1 for r in rows if is_lora_target(r.get("type", "")))
             if len(factors) != n_target or n_target == 0:
                 raise RuntimeError(f"factors {len(factors)} != target matrices {n_target}")
-            shm_out.mkdir(parents=True, exist_ok=False)
+            if fdw is not None:
+                extra["full_delta"] = fdw.finish()
+                fd = extra["full_delta"]
+                log(f"[full_delta] tensors={fd['tensors']} zero_skipped={fd['zero_delta_tensors']} bytes={fd['bytes']} "
+                    f"cos_global={fd['cos_global']:.6f} cos_min={fd['cos_min_tensor']:.6f} rel_err={fd['rel_err_global']:.3g}")
             adapters: Dict[str, Any] = {}
             for r in lranks:
                 sub = {p: (b[:, :r], a[:r]) for p, (b, a) in factors.items()}
@@ -208,9 +353,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                         raise RuntimeError(f"/data copy of r{r} does not match shm sha256")
             extra["adapters"] = adapters
             extra["data_adapter_bytes"] = copy_bytes
+            if fdw is None:
+                status, rc = "T036_A2SPEC_DONE_NO_FULL_DELTA", 5
+    except BaseMismatch as exc:
+        status, rc = "T036_A2SPEC_BASE_MISMATCH", 6
+        log(f"[fatal] A2-0 base mismatch, stopping: {str(exc)[:300]}")
     except Exception as exc:  # noqa: BLE001
         status, rc = "T036_A2SPEC_FAILED", 1
         log(f"[fatal] {type(exc).__name__}: {str(exc)[:300]}")
+    partial = shm_out / "full_delta"
+    if not status.startswith("T036_A2SPEC_DONE") and "full_delta" not in extra and partial.is_dir():
+        shutil.rmtree(partial, ignore_errors=True)  # our own unfinished output only; leave shm to T-034
+        log(f"[cleanup] removed unfinished {partial}")
+    extra["shm_free_gb_end"], extra["data_free_gb_end"] = round(free_gb(shm_out), 1), round(free_gb(run_dir), 1)
 
     good = [r for r in rows if r.get("type") != "error"]
     summ = summarize(good, ranks) if good else {"types": {}, "aggregate": {}}
@@ -231,9 +386,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     log("")
     for k in ("status", "rc", "calls", "failures"):
         log(f"{k}: {summary[k]}")
-    for k in ("ckpt_bytes", "ckpt_shards", "missing", "data_adapter_bytes"):
+    for k in ("base_sha256_ok", "repro_a_files_ok", "t035_model_path_refs", "base_check", "ckpt_bytes", "ckpt_shards", "missing",
+              "shm_free_gb_start", "data_free_gb_start", "shm_free_gb_end", "data_free_gb_end", "full_delta_planned",
+              "full_delta", "data_adapter_bytes"):
         if k in summary:
-            log(f"{k}: {json.dumps(summary[k]) if isinstance(summary[k], dict) else summary[k]}")
+            log(f"{k}: {json.dumps(summary[k]) if isinstance(summary[k], (dict, list)) else summary[k]}")
     for r, info in summary.get("adapters", {}).items():
         log(f"adapter_{r}: {json.dumps(info)}")
     for k, v in summ["aggregate"].items():

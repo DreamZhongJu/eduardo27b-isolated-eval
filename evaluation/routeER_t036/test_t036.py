@@ -619,42 +619,78 @@ class TestA2Spectrum(unittest.TestCase):
             self.assertIn("step 2", g.check(force=True))
             self.assertIsNone(C.T035Guard(Path(td), poll_s=0).steps_dir)
 
-    def test_end_to_end_adapters(self):
+    @staticmethod
+    def make_a2_fixture(td, delta_scale=3e-3, visual=True):
         from safetensors.torch import save_file
 
+        g = torch.Generator().manual_seed(31)
+        (td / "base").mkdir()
+        k = "model.language_model.layers.0.mlp.down_proj.weight"
+        q = "model.language_model.layers.0.self_attn.q_proj.weight"
+        wb = {k: torch.randn(96, 64, generator=g).to(torch.bfloat16),
+              q: torch.randn(40, 64, generator=g).to(torch.bfloat16),
+              "model.language_model.layers.0.input_layernorm.weight": torch.ones(64, dtype=torch.bfloat16)}
+        if visual:
+            wb["model.visual.blocks.0.mlp.fc1.weight"] = torch.randn(16, 8, generator=g).to(torch.bfloat16)
+        wc = {kk: v.float() for kk, v in wb.items()}
+        wc[k] = wc[k] + delta_scale * low_rank(96, 64, 3, seed=2)
+        wc[q] = wc[q] + delta_scale * low_rank(40, 64, 2, seed=3) + 1e-4 * torch.randn(40, 64, generator=g)
+        wc["model.language_model.layers.0.input_layernorm.weight"] = wc["model.language_model.layers.0.input_layernorm.weight"] + 1e-5
+        work = td / "runs" / "t035_stage4_formal_x"
+        ckpt = td / "shm" / "t035_ckpt" / "t035_stage4_formal_x" / "global_step_100"
+        write_fsdp_shards(ckpt / "actor", wc, ws=2)
+        (work / "exports" / "step_100").mkdir(parents=True)
+        save_file({kk: v.to(torch.bfloat16) for kk, v in wc.items()}, str(work / "exports" / "step_100" / "model.safetensors"))
+        (work / "exports" / "step_100" / "config.json").write_text("{}")
+        (work / "run_meta.json").write_text(json.dumps({"tutor": "/data/models/Qwen3.5-4B", "other": "x"}))
+        save_file(wb, str(td / "base" / "model.safetensors-00001-of-00002.safetensors"))
+        save_file({}, str(td / "base" / "model.safetensors-00002-of-00002.safetensors"))
+        return k, q, wb, wc, work, ckpt
+
+    @staticmethod
+    def run_a2(td, work, ckpt, *more):
         import a2_spectrum
 
-        g = torch.Generator().manual_seed(31)
+        run = td / "runs" / "t036_a2spec_x"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = a2_spectrum.main(["--pro5000-base", str(td), "--base-dir", str(td / "base"), "--t035-work", str(work),
+                                   "--ckpt-step", str(ckpt), "--shm-out", str(td / "shm" / "t036_a2_lora" / "x"),
+                                   "--run-dir", str(run), "--threads", "1", "--ranks", "1,2,8",
+                                   "--lora-ranks", "2,4,8", "--data-copy-ranks", "2,4", "--skip-sha", "--no-guard",
+                                   "--skip-repro-a-check", "--shm-reserve-gb", "0", "--full-delta-shard-gb", "0.00001", *more])
+        return rc, buf.getvalue(), run
+
+    def test_end_to_end_adapters(self):
+        from safetensors import safe_open
+
         with tmpdir() as td:
             td = Path(td)
-            (td / "base").mkdir()
-            k = "model.language_model.layers.0.mlp.down_proj.weight"
-            q = "model.language_model.layers.0.self_attn.q_proj.weight"
-            wb = {k: torch.randn(96, 64, generator=g).to(torch.bfloat16),
-                  q: torch.randn(40, 64, generator=g).to(torch.bfloat16),
-                  "model.language_model.layers.0.input_layernorm.weight": torch.ones(64, dtype=torch.bfloat16)}
-            wc = {kk: v.float() for kk, v in wb.items()}
-            wc[k] = wc[k] + 1e-2 * low_rank(96, 64, 3, seed=2)
-            wc[q] = wc[q] + 1e-2 * low_rank(40, 64, 2, seed=3) + 1e-4 * torch.randn(40, 64, generator=g)
-            work = td / "runs" / "t035_stage4_formal_x"
-            ckpt = td / "shm" / "t035_ckpt" / "t035_stage4_formal_x" / "global_step_100"
-            write_fsdp_shards(ckpt / "actor", wc, ws=2)
-            (work / "exports" / "step_100").mkdir(parents=True)
-            save_file({kk: v.to(torch.bfloat16) for kk, v in wc.items()}, str(work / "exports" / "step_100" / "model.safetensors"))
-            (work / "exports" / "step_100" / "config.json").write_text("{}")
-            save_file(wb, str(td / "base" / "model.safetensors-00001-of-00002.safetensors"))
-            save_file({}, str(td / "base" / "model.safetensors-00002-of-00002.safetensors"))
-            run = td / "runs" / "t036_a2spec_x"
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = a2_spectrum.main(["--pro5000-base", str(td), "--base-dir", str(td / "base"), "--t035-work", str(work),
-                                       "--ckpt-step", str(ckpt), "--shm-out", str(td / "shm" / "t036_a2_lora" / "x"),
-                                       "--run-dir", str(run), "--threads", "1", "--ranks", "1,2,8",
-                                       "--lora-ranks", "2,4,8", "--data-copy-ranks", "2,4", "--skip-sha", "--no-guard"])
-            out = buf.getvalue()
+            k, q, wb, wc, work, ckpt = self.make_a2_fixture(td)
+            rc, out, run = self.run_a2(td, work, ckpt)
             self.assertEqual(rc, 0, out[-2500:])
             self.assertIn("status: T036_A2SPEC_DONE", out)
             s = json.loads((run / "a2_summary.json").read_text())
+            # A2-0: same base, frozen visual tensor unchanged, model path read from run_meta.json
+            self.assertEqual(s["base_check"]["unchanged_tensors"], 1)
+            self.assertLess(s["base_check"]["matrix_relf_max"], 0.02)
+            self.assertEqual(s["t035_model_path_refs"], ["/data/models/Qwen3.5-4B"])
+            # A2-1.2: full-rank delta in shm, bf16, base key names, zero-delta tensors skipped, cosine ~1
+            fd = s["full_delta"]
+            self.assertEqual((fd["tensors"], fd["zero_delta_tensors"]), (3, 1))
+            self.assertGreater(fd["files"], 1)
+            self.assertGreater(fd["cos_global"], 0.999)
+            self.assertGreater(fd["cos_min_tensor"], 0.999)
+            fdir = td / "shm" / "t036_a2_lora" / "x" / "full_delta"
+            idx = json.loads((fdir / "delta.safetensors.index.json").read_text())["weight_map"]
+            self.assertEqual(sorted(idx), sorted(kk for kk in wb if "visual" not in kk))
+            with safe_open(str(fdir / idx[q]), "pt") as f:
+                dq = f.get_tensor(q)
+            self.assertEqual(dq.dtype, torch.bfloat16)
+            self.assertTrue(torch.equal(dq, (wc[q] - wb[q].float()).to(torch.bfloat16)))
+            sums = C.parse_sha256_manifest(fdir.parent / "full_delta_sha256.txt")
+            self.assertEqual(sums[idx[q]], C.sha256_file(fdir / idx[q]))
+            self.assertFalse((run / "full_delta").exists())
             self.assertEqual(s["aggregate"]["n_matrix_target"], 2)
             self.assertEqual(sorted(s["adapters"]), ["r2", "r4", "r8"])
             self.assertTrue(s["adapters"]["r2"]["data_copy_sha256_ok"])
@@ -670,6 +706,62 @@ class TestA2Spectrum(unittest.TestCase):
             self.assertLess(float((b.float() @ a.float() - best).norm() / best.norm()), 2e-2)
             b3, a3 = C.load_peft_adapter(td / "shm" / "t036_a2_lora" / "x" / "r4")[1][module_path_of_k(k)]
             self.assertLess(float((b3.float() @ a3.float() - (wc[k] - wb[k].float())).norm() / (wc[k] - wb[k].float()).norm()), 2e-2)
+
+    def test_base_mismatch_stops_and_cleans_partial_delta(self):
+        with tmpdir() as td:
+            td = Path(td)
+            _, _, _, _, work, ckpt = self.make_a2_fixture(td, delta_scale=1.0)
+            rc, out, run = self.run_a2(td, work, ckpt)
+            self.assertEqual(rc, 6, out[-1500:])
+            self.assertIn("status: T036_A2SPEC_BASE_MISMATCH", out)
+            self.assertFalse((td / "shm" / "t036_a2_lora" / "x" / "full_delta").exists())
+            self.assertFalse((td / "shm" / "t036_a2_lora" / "x" / "r2").exists())
+
+    def test_no_full_delta_flag(self):
+        with tmpdir() as td:
+            td = Path(td)
+            _, _, _, _, work, ckpt = self.make_a2_fixture(td)
+            rc, out, run = self.run_a2(td, work, ckpt, "--no-full-delta")
+            self.assertEqual(rc, 5, out[-1500:])
+            self.assertIn("status: T036_A2SPEC_DONE_NO_FULL_DELTA", out)
+            self.assertTrue((td / "shm" / "t036_a2_lora" / "x" / "r8" / "adapter_model.safetensors").is_file())
+            self.assertFalse((td / "shm" / "t036_a2_lora" / "x" / "full_delta").exists())
+
+    def test_shm_reserve_blocks_start(self):
+        with tmpdir() as td:
+            td = Path(td)
+            _, _, _, _, work, ckpt = self.make_a2_fixture(td)
+            rc, out, run = self.run_a2(td, work, ckpt, "--shm-reserve-gb", "1e9")
+            self.assertEqual(rc, 1)
+            self.assertIn("adapters + reserve", out)
+            self.assertFalse((td / "shm" / "t036_a2_lora" / "x").exists())
+
+    def test_repro_a_export_check(self):
+        import a2_spectrum
+
+        with tmpdir() as td:
+            td = Path(td)
+            ed = td / C.AGROUP_EXPORT_REL
+            ed.mkdir(parents=True)
+            (ed / "model.safetensors").write_bytes(b"abc")
+            (ed / "config.json").write_text("{}")
+            man = td / C.AGROUP_SHA_REL
+            good = {n: C.sha256_file(ed / n) for n in ("model.safetensors", "config.json")}
+            orig = a2_spectrum.AGROUP_MODEL_SHA256_REPORTED
+            try:
+                man.write_text("".join(f"{v}  {n}\n" for n, v in good.items()))
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(RuntimeError):  # manifest fine but != T-017 value
+                        a2_spectrum.verify_repro_a_export(td)
+                a2_spectrum.AGROUP_MODEL_SHA256_REPORTED = good["model.safetensors"]
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(a2_spectrum.verify_repro_a_export(td)["repro_a_files_ok"], "2/2")
+                (ed / "config.json").write_text("{ }")
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(RuntimeError):
+                        a2_spectrum.verify_repro_a_export(td)
+            finally:
+                a2_spectrum.AGROUP_MODEL_SHA256_REPORTED = orig
 
 
 def module_path_of_k(key):
