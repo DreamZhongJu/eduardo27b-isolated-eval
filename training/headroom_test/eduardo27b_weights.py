@@ -28,7 +28,7 @@ MODEL_FILES: dict[str, tuple[int, str]] = {
     "model-00001-of-00002.safetensors": (49972377736, "626abc50901718cd92703c081963ff16f42dff5ec45133d76f201999ec7ac4b4"),
     "model-00002-of-00002.safetensors": (4741230952, "7be58da8a22afb664ebdfdc9226c2ae30790ccd2a74ff076f8cfff92174d6cbf"),
     "model.safetensors.index.json": (111110, "0cc3f04468ef7cbee9fae18b0080428b6aa1f5da0d8cf3b104327e6824ca198f"),
-    "processor_config.json": (1191, "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b"),
+    "processor_config.json": (1191, "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"),
     "tokenizer.json": (19989325, "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"),
     "tokenizer_config.json": (1165, "792fa3f0cb88b111e54ef3134c873531008c4df471d108da17903426e308aa7b"),
 }

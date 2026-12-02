@@ -540,6 +540,15 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertTrue(g_slow["exceeds_12h"])
         self.assertLess(g_slow["projected_reduced_2200_hours"], g_slow["projected_full_2800_hours"])
 
+    def test_10_eduardo27b_model_files_sha256_format(self) -> None:
+        from training.headroom_test.eduardo27b_weights import MODEL_FILES
+
+        self.assertEqual(len(MODEL_FILES), 9)
+        for fname, (size, sha) in MODEL_FILES.items():
+            self.assertGreater(size, 0, fname)
+            self.assertEqual(len(sha), 64, fname)
+            self.assertTrue(all(c in "0123456789abcdef" for c in sha), fname)
+
 
 if __name__ == "__main__":
     unittest.main()
