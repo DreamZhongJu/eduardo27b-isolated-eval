@@ -255,6 +255,11 @@ class TestRouteFExtractionAndStates(unittest.TestCase):
             self.assertIn("src1_t035_stage4", feas["grouped"])
             self.assertIn("src3_t020", feas["single_dialogue_src3"])
             self.assertIn("src3_t022", feas["single_dialogue_src3"])
+            comb = feas["src3_combined_threshold1"]
+            self.assertIsNotNone(comb)
+            self.assertEqual(comb["student_utterances"], 8)
+            self.assertEqual(comb["covered_utterances"], 8)
+            self.assertTrue(comb["threshold1_pass_ge_50pct"])
 
     def test_reuses_simple_reward_wnorm_and_single_dialogue_corr(self):
         """Verify wnorm_weight/gain reuse and Item 6 correlation helper."""
@@ -279,9 +284,21 @@ class TestRouteFExtractionAndStates(unittest.TestCase):
         ]
         s3 = analyze_single_dialogue_stats(recs)
         self.assertEqual(s3["n_dialogues"], 3)
+        self.assertEqual(s3["student_utterances"], 4)
+        self.assertEqual(s3["covered_utterances"], 3)
+        self.assertAlmostEqual(s3["utterance_coverage"], 0.75, places=12)
+        self.assertEqual(s3["total_turns"], 4)
+        self.assertEqual(s3["stagnant_turns_s1"], 1)
+        self.assertAlmostEqual(s3["stagnant_turn_rate_s1"], 0.25, places=12)
+        self.assertAlmostEqual(s3["median_extracted_per_dialogue"], 1.0, places=12)
         self.assertAlmostEqual(s3["num_new_results_mean"], 1.0, places=12)
         self.assertAlmostEqual(s3["corr_with_post_solve_transfer"]["num_new_results"]["r"], 1.0, places=9)
         self.assertAlmostEqual(s3["student_solved_orig_rate"], 1.0 / 3.0, places=12)
+        osv = s3["orig_solved_vs_post_transfer"]
+        self.assertEqual(osv["solved_count"], 1)
+        self.assertEqual(osv["unsolved_count"], 2)
+        self.assertAlmostEqual(osv["solved_post_transfer_mean"], 0.9, places=12)
+        self.assertAlmostEqual(osv["unsolved_post_transfer_mean"], 0.3, places=12)
 
     def test_verify_grader_packages_080(self):
         """Real math-verify 0.8.0 and latex2sympy2-extended 1.10.2 check passes."""

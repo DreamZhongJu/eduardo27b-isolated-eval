@@ -861,48 +861,71 @@ def pearson_r_and_p(xs: Sequence[float], ys: Sequence[float]) -> Tuple[float, Op
 def analyze_single_dialogue_stats(
     records: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """T-037 Item 6: per-dialogue stats and correlation with post_solve_transfer."""
+    """T-037 Stage 2 / Item 6: single-dialogue stats for ③ (T-020 / T-022)."""
     num_new_list: List[float] = []
+    extracted_per_dlg_list: List[float] = []
     stag_s1_list: List[float] = []
     stag_s2_list: List[float] = []
     solved_list: List[float] = []
     post_transfer_list: List[float] = []
+    solved_post_transfers: List[float] = []
+    unsolved_post_transfers: List[float] = []
 
     total_utterances = 0
     covered_utterances = 0
     total_ok = 0
     total_failed = 0
     zero_round_dialogues = 0
+    total_turns = 0
+    stagnant_turns_s1 = 0
+    stagnant_turns_s2 = 0
+    trailing_teacher_turns = 0
 
-    for idx, rec in enumerate(records):
+    for rec in records:
         msgs = (
             rec.get("reward_messages")
             or rec.get("messages")
             or rec.get("judge_messages")
             or []
         )
-        replies, _ = extract_student_rounds(msgs)
+        replies, trailing = extract_student_rounds(msgs)
+        trailing_teacher_turns += trailing
         canon = ProblemCanonicalizer()
         round_ids: List[List[int]] = []
+        dlg_ok = 0
         for rep in replies:
             total_utterances += 1
             ext = extract_utterance_results(rep, canon)
             total_ok += ext.ok_count
             total_failed += ext.failed_count
+            dlg_ok += ext.ok_count
             if ext.ok_count >= 1:
                 covered_utterances += 1
             round_ids.append(ext.result_ids)
 
+        extracted_per_dlg_list.append(float(dlg_ok))
         s1_seq, s2_seq = build_state_sequences(round_ids)
         n_rounds = len(round_ids)
         if n_rounds == 0:
             zero_round_dialogues += 1
             continue
 
-        stag1 = sum(1 for t in range(n_rounds) if s1_seq[t + 1] == s1_seq[t]) / n_rounds
-        stag2 = sum(1 for t in range(n_rounds) if s2_seq[t + 1] == s2_seq[t]) / n_rounds
-        solved = 1.0 if check_student_solved_orig(msgs, str(rec.get("answer") or "")) else 0.0
+        stag_cnt_1 = sum(1 for t in range(n_rounds) if s1_seq[t + 1] == s1_seq[t])
+        stag_cnt_2 = sum(1 for t in range(n_rounds) if s2_seq[t + 1] == s2_seq[t])
+        total_turns += n_rounds
+        stagnant_turns_s1 += stag_cnt_1
+        stagnant_turns_s2 += stag_cnt_2
+
+        stag1 = stag_cnt_1 / n_rounds
+        stag2 = stag_cnt_2 / n_rounds
+        is_solved = check_student_solved_orig(msgs, str(rec.get("answer") or ""))
+        solved = 1.0 if is_solved else 0.0
         post_tr = float(rec["post_solve_transfer"])
+
+        if is_solved:
+            solved_post_transfers.append(post_tr)
+        else:
+            unsolved_post_transfers.append(post_tr)
 
         num_new_list.append(float(len(s1_seq[-1])))
         stag_s1_list.append(stag1)
@@ -919,14 +942,34 @@ def analyze_single_dialogue_stats(
     return {
         "n_dialogues": len(num_new_list),
         "zero_round_dialogues": zero_round_dialogues,
+        "trailing_teacher_only_turns": trailing_teacher_turns,
+        "student_utterances": total_utterances,
+        "covered_utterances": covered_utterances,
         "utterance_coverage": covered_utterances / total_utterances if total_utterances else 0.0,
+        "extracted_ok_total": total_ok,
+        "norm_failed_total": total_failed,
         "norm_failure_rate": total_failed / total_cands if total_cands else 0.0,
+        "median_extracted_per_dialogue": _percentile(extracted_per_dlg_list, 0.50),
+        "mean_extracted_per_dialogue": _mean(extracted_per_dlg_list),
         "num_new_results_mean": _mean(num_new_list),
         "num_new_results_median": _percentile(num_new_list, 0.50),
+        "total_turns": total_turns,
+        "stagnant_turns_s1": stagnant_turns_s1,
+        "stagnant_turn_rate_s1": stagnant_turns_s1 / total_turns if total_turns else 0.0,
+        "stagnant_turns_s2": stagnant_turns_s2,
+        "stagnant_turn_rate_s2": stagnant_turns_s2 / total_turns if total_turns else 0.0,
         "stagnant_rate_s1_mean": _mean(stag_s1_list),
         "stagnant_rate_s2_mean": _mean(stag_s2_list),
         "student_solved_orig_rate": _mean(solved_list),
         "post_solve_transfer_mean": _mean(post_transfer_list),
+        "orig_solved_vs_post_transfer": {
+            "solved_count": len(solved_post_transfers),
+            "solved_post_transfer_mean": _mean(solved_post_transfers) if solved_post_transfers else None,
+            "solved_post_transfer_median": _percentile(solved_post_transfers, 0.50) if solved_post_transfers else None,
+            "unsolved_count": len(unsolved_post_transfers),
+            "unsolved_post_transfer_mean": _mean(unsolved_post_transfers) if unsolved_post_transfers else None,
+            "unsolved_post_transfer_median": _percentile(unsolved_post_transfers, 0.50) if unsolved_post_transfers else None,
+        },
         "corr_with_post_solve_transfer": {
             "num_new_results": {"r": r_new, "p": p_new},
             "stagnant_rate_s1": {"r": r_st1, "p": p_st1},

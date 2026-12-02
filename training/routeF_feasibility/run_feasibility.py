@@ -144,11 +144,16 @@ def _load_author494_eval_records(run_dir: Path) -> List[Dict[str, Any]]:
     if not run_dir.is_dir():
         return []
     eval_files = sorted(run_dir.rglob("transfer_eval_*.json"))
+    best: List[Dict[str, Any]] = []
     for p in eval_files:
+        if "smoke" in p.parts or any("smoke" in part for part in p.parts):
+            continue
         doc = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(doc, dict) and isinstance(doc.get("conversations"), list) and doc["conversations"]:
-            return list(doc["conversations"])
-    return []
+        if isinstance(doc, dict) and isinstance(doc.get("conversations"), list):
+            convs = list(doc["conversations"])
+            if len(convs) > len(best):
+                best = convs
+    return best
 
 
 def _evaluate_thresholds(res: Dict[str, Any]) -> Dict[str, Any]:
@@ -254,12 +259,36 @@ def run_feasibility(
                 k, v = fut.result()
                 single_results[k] = v
 
+    src3_combined_threshold1: Optional[Dict[str, Any]] = None
+    if single_results:
+        tot_utt = sum(int(v.get("student_utterances", 0)) for v in single_results.values())
+        tot_cov = sum(int(v.get("covered_utterances", 0)) for v in single_results.values())
+        tot_ok = sum(int(v.get("extracted_ok_total", 0)) for v in single_results.values())
+        tot_fail = sum(int(v.get("norm_failed_total", 0)) for v in single_results.values())
+        comb_cov = tot_cov / tot_utt if tot_utt else 0.0
+        src3_combined_threshold1 = {
+            "sources": sorted(single_results.keys()),
+            "student_utterances": tot_utt,
+            "covered_utterances": tot_cov,
+            "combined_utterance_coverage": comb_cov,
+            "extracted_ok_total": tot_ok,
+            "norm_failed_total": tot_fail,
+            "combined_norm_failure_rate": (
+                tot_fail / (tot_ok + tot_fail) if (tot_ok + tot_fail) else 0.0
+            ),
+            "threshold1_pass_ge_50pct": comb_cov >= 0.50,
+            "per_source_coverage": {
+                k: float(v.get("utterance_coverage", 0.0)) for k, v in sorted(single_results.items())
+            },
+        }
+
     summary: Dict[str, Any] = {
         "packages": pkgs,
         "workers_used": min(workers, MAX_WORKERS),
         "elapsed_s": round(time.monotonic() - t0, 3),
         "grouped": grouped_results,
         "single_dialogue_src3": single_results,
+        "src3_combined_threshold1": src3_combined_threshold1,
         "note_leak_edges": "leak_edges_not_dropped_in_v1_no_turn_level_leak_labels",
     }
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -292,12 +321,21 @@ def main() -> int:
         workers=args.workers,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
+    comb = res.get("src3_combined_threshold1") or {}
+    per_cov = comb.get("per_source_coverage") or {}
     print("status: ROUTEF_FEASIBILITY_DONE")
     print("rc: 0")
     print("calls: 0")
     print("failures: 0")
     print(f"grouped_sources: {len(res['grouped'])}")
     print(f"single_sources: {len(res['single_dialogue_src3'])}")
+    if comb:
+        print(f"combined_utterance_coverage: {comb['combined_utterance_coverage']:.6f}")
+        if "src3_t020" in per_cov:
+            print(f"t020_utterance_coverage: {per_cov['src3_t020']:.6f}")
+        if "src3_t022" in per_cov:
+            print(f"t022_utterance_coverage: {per_cov['src3_t022']:.6f}")
+        print(f"threshold1_pass_ge_50pct: {comb['threshold1_pass_ge_50pct']}")
     return 0
 
 
