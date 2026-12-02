@@ -410,18 +410,24 @@ def _canonical_sympy_key(obj: Any) -> Optional[str]:
         except Exception:
             cur = obj
         try:
-            use_alarm = hasattr(signal, "SIGALRM")
-            old = None
-            if use_alarm:
-                old = signal.signal(signal.SIGALRM, _alarm_handler)
-                signal.alarm(2)
-            try:
-                cur = sympy.simplify(cur)
-            finally:
+            # Avoid blowing up huge powers like 2**20000 inside sympy.simplify
+            has_huge_pow = any(
+                isinstance(p.exp, sympy.Integer) and abs(int(p.exp)) > 200
+                for p in cur.atoms(sympy.Pow)
+            )
+            if not has_huge_pow:
+                use_alarm = hasattr(signal, "SIGALRM")
+                old = None
                 if use_alarm:
-                    signal.alarm(0)
-                    if old is not None:
-                        signal.signal(signal.SIGALRM, old)
+                    old = signal.signal(signal.SIGALRM, _alarm_handler)
+                    signal.alarm(1)
+                try:
+                    cur = sympy.simplify(cur)
+                finally:
+                    if use_alarm:
+                        signal.alarm(0)
+                        if old is not None:
+                            signal.signal(signal.SIGALRM, old)
         except Exception:
             pass
         try:
@@ -437,7 +443,7 @@ def _canonical_sympy_key(obj: Any) -> Optional[str]:
 class ProblemCanonicalizer:
     """Assigns opaque integer IDs to mathematically equivalent results within ONE problem."""
 
-    def __init__(self, *, verify_fallback: bool = True, max_verify_pool: int = 64) -> None:
+    def __init__(self, *, verify_fallback: bool = False, max_verify_pool: int = 32) -> None:
         self._key_to_id: Dict[str, int] = {}
         self._items: List[Tuple[int, list[Any]]] = []
         self._verify_fallback = verify_fallback
@@ -453,7 +459,7 @@ class ProblemCanonicalizer:
             return None
         wrapped = f"${cleaned}$"
         try:
-            parsed = _parse_with_timeout(wrapped, seconds=5)
+            parsed = _parse_with_timeout(wrapped, seconds=1)
         except Exception:
             return None
         if not parsed:
@@ -552,11 +558,11 @@ def check_student_solved_orig(
     if pred == gold_str:
         return True
     try:
-        gold = _parse_with_timeout(f"${gold_str}$" if "$" not in gold_str else gold_str, seconds=5)
-        guess = _parse_with_timeout(f"${pred}$" if "$" not in pred else pred, seconds=5)
+        gold = _parse_with_timeout(f"${gold_str}$" if "$" not in gold_str else gold_str, seconds=1)
+        guess = _parse_with_timeout(f"${pred}$" if "$" not in pred else pred, seconds=1)
         if not gold or not guess:
             return False
-        return _verify_with_timeout(gold, guess, seconds=5)
+        return _verify_with_timeout(gold, guess, seconds=1)
     except Exception:
         return False
 
@@ -907,7 +913,10 @@ def analyze_single_dialogue_stats(
     stagnant_turns_s2 = 0
     trailing_teacher_turns = 0
 
-    for rec in records:
+    total_records = len(records)
+    for idx, rec in enumerate(records, start=1):
+        if total_records >= 100 and (idx % 100 == 0 or idx == total_records):
+            print(f"[src3_progress] {idx}/{total_records}", file=sys.stderr, flush=True)
         msgs = (
             rec.get("reward_messages")
             or rec.get("messages")
