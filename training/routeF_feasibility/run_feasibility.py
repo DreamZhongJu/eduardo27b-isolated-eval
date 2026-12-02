@@ -32,6 +32,7 @@ from training.routeF_feasibility.extract_and_graph import (  # noqa: E402
     DialogueRecord,
     analyze_grouped_dialogues,
     analyze_single_dialogue_stats,
+    compute_paired_diff_stats,
 )
 from training.routeF_feasibility.inventory_stage1 import (  # noqa: E402
     DEFAULT_SRC1_REL,
@@ -190,9 +191,13 @@ def _run_grouped_task(args: Tuple[str, List[DialogueRecord]]) -> Tuple[str, Dict
     return label, res
 
 
-def _run_single_task(args: Tuple[str, List[Dict[str, Any]]]) -> Tuple[str, Dict[str, Any]]:
+def _run_single_task(
+    args: Tuple[str, List[Dict[str, Any]]],
+) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]]]:
     label, recs = args
-    return label, analyze_single_dialogue_stats(recs)
+    rows: List[Dict[str, Any]] = []
+    res = analyze_single_dialogue_stats(recs, per_row_out=rows)
+    return label, res, rows
 
 
 def run_feasibility(
@@ -240,14 +245,16 @@ def run_feasibility(
 
     grouped_results: Dict[str, Any] = {}
     single_results: Dict[str, Any] = {}
+    single_rows: Dict[str, List[Dict[str, Any]]] = {}
 
     if workers == 1 or (len(grouped_tasks) + len(single_tasks)) <= 1:
         for task in grouped_tasks:
             k, v = _run_grouped_task(task)
             grouped_results[k] = v
         for task in single_tasks:
-            k, v = _run_single_task(task)
+            k, v, rlist = _run_single_task(task)
             single_results[k] = v
+            single_rows[k] = rlist
     else:
         with ProcessPoolExecutor(max_workers=min(workers, MAX_WORKERS)) as pool:
             g_futs = [pool.submit(_run_grouped_task, t) for t in grouped_tasks]
@@ -256,31 +263,48 @@ def run_feasibility(
                 k, v = fut.result()
                 grouped_results[k] = v
             for fut in s_futs:
-                k, v = fut.result()
+                k, v, rlist = fut.result()
                 single_results[k] = v
+                single_rows[k] = rlist
 
     src3_combined_threshold1: Optional[Dict[str, Any]] = None
     if single_results:
-        tot_utt = sum(int(v.get("student_utterances", 0)) for v in single_results.values())
-        tot_cov = sum(int(v.get("covered_utterances", 0)) for v in single_results.values())
-        tot_ok = sum(int(v.get("extracted_ok_total", 0)) for v in single_results.values())
-        tot_fail = sum(int(v.get("norm_failed_total", 0)) for v in single_results.values())
-        comb_cov = tot_cov / tot_utt if tot_utt else 0.0
+        def _comb_for(mode_key: str) -> Dict[str, Any]:
+            tot_utt = sum(int((v.get(mode_key) or {}).get("student_utterances", 0)) for v in single_results.values())
+            tot_cov = sum(int((v.get(mode_key) or {}).get("covered_utterances", 0)) for v in single_results.values())
+            tot_ok = sum(int((v.get(mode_key) or {}).get("extracted_ok_total", 0)) for v in single_results.values())
+            tot_fail = sum(int((v.get(mode_key) or {}).get("norm_failed_total", 0)) for v in single_results.values())
+            comb_cov = tot_cov / tot_utt if tot_utt else 0.0
+            return {
+                "student_utterances": tot_utt,
+                "covered_utterances": tot_cov,
+                "combined_utterance_coverage": comb_cov,
+                "extracted_ok_total": tot_ok,
+                "norm_failed_total": tot_fail,
+                "combined_norm_failure_rate": (
+                    tot_fail / (tot_ok + tot_fail) if (tot_ok + tot_fail) else 0.0
+                ),
+                "threshold1_pass_ge_50pct": comb_cov >= 0.50,
+                "per_source_coverage": {
+                    k: float((v.get(mode_key) or {}).get("utterance_coverage", 0.0))
+                    for k, v in sorted(single_results.items())
+                },
+            }
+
+        wide_c = _comb_for("wide")
+        narrow_c = _comb_for("narrow")
         src3_combined_threshold1 = {
             "sources": sorted(single_results.keys()),
-            "student_utterances": tot_utt,
-            "covered_utterances": tot_cov,
-            "combined_utterance_coverage": comb_cov,
-            "extracted_ok_total": tot_ok,
-            "norm_failed_total": tot_fail,
-            "combined_norm_failure_rate": (
-                tot_fail / (tot_ok + tot_fail) if (tot_ok + tot_fail) else 0.0
-            ),
-            "threshold1_pass_ge_50pct": comb_cov >= 0.50,
-            "per_source_coverage": {
-                k: float(v.get("utterance_coverage", 0.0)) for k, v in sorted(single_results.items())
-            },
+            **wide_c,
+            "wide": wide_c,
+            "narrow": narrow_c,
         }
+
+    paired_t020_vs_t022: Optional[Dict[str, Any]] = None
+    if "src3_t020" in single_rows and "src3_t022" in single_rows:
+        paired_t020_vs_t022 = compute_paired_diff_stats(
+            single_rows["src3_t020"], single_rows["src3_t022"], draws=10000, seed=42
+        )
 
     summary: Dict[str, Any] = {
         "packages": pkgs,
@@ -289,6 +313,7 @@ def run_feasibility(
         "grouped": grouped_results,
         "single_dialogue_src3": single_results,
         "src3_combined_threshold1": src3_combined_threshold1,
+        "paired_t020_vs_t022": paired_t020_vs_t022,
         "note_leak_edges": "leak_edges_not_dropped_in_v1_no_turn_level_leak_labels",
     }
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -336,6 +361,15 @@ def main() -> int:
         if "src3_t022" in per_cov:
             print(f"t022_utterance_coverage: {per_cov['src3_t022']:.6f}")
         print(f"threshold1_pass_ge_50pct: {comb['threshold1_pass_ge_50pct']}")
+        nc = comb.get("narrow") or {}
+        if nc:
+            ncov = nc.get("per_source_coverage") or {}
+            print(f"combined_utterance_coverage_narrow: {nc['combined_utterance_coverage']:.6f}")
+            if "src3_t020" in ncov:
+                print(f"t020_utterance_coverage_narrow: {ncov['src3_t020']:.6f}")
+            if "src3_t022" in ncov:
+                print(f"t022_utterance_coverage_narrow: {ncov['src3_t022']:.6f}")
+            print(f"threshold1_narrow_pass_ge_50pct: {nc['threshold1_pass_ge_50pct']}")
     return 0
 
 

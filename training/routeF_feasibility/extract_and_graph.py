@@ -508,6 +508,27 @@ def extract_utterance_results(
     return UtteranceExtraction(result_ids=ids, ok_count=ok, failed_count=failed)
 
 
+def extract_problem_text(
+    messages: Sequence[Dict[str, Any]],
+    fallback_problem: Optional[str] = None,
+) -> str:
+    """Extract the problem statement from the pre-teacher student opening turn (or fallback)."""
+    for msg in messages:
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "system":
+            continue
+        if role in _TEACHER_ROLES:
+            break
+        if role in _STUDENT_ROLES:
+            content = str(msg.get("content") or "").strip()
+            prefix = "this is the problem i am trying to understand:"
+            if content.lower().startswith(prefix):
+                return content[len(prefix) :].strip()
+            if content:
+                return content
+    return (fallback_problem or "").strip()
+
+
 def extract_student_rounds(messages: Sequence[Dict[str, Any]]) -> Tuple[List[str], int]:
     """Return (student_replies_after_teacher_turns, trailing_teacher_only_turns).
 
@@ -567,6 +588,27 @@ def check_student_solved_orig(
         return False
 
 
+def check_student_solved_orig_any_round(
+    messages: Sequence[Dict[str, Any]],
+    orig_answer: str,
+    canon: ProblemCanonicalizer,
+    all_student_result_ids: Iterable[int],
+    *,
+    excluded_ids: FrozenSet[int] = frozenset(),
+) -> bool:
+    """T-037 v4: student solves the taught problem if ANY extracted round result matches answer."""
+    if not orig_answer or not orig_answer.strip():
+        return False
+    gold_id = canon.normalize(orig_answer)
+    if gold_id is not None:
+        if gold_id not in excluded_ids and gold_id in set(all_student_result_ids):
+            return True
+    # Fallback to math_verify.verify on the final \boxed{} expression
+    if gold_id is not None and gold_id in excluded_ids:
+        return False
+    return check_student_solved_orig(messages, orig_answer)
+
+
 def build_state_sequences(
     round_result_ids: Sequence[Sequence[int]],
 ) -> Tuple[List[FrozenSet[int]], List[Optional[int]]]:
@@ -596,6 +638,7 @@ class DialogueRecord:
     gw: Optional[float]
     messages: Sequence[Dict[str, Any]]
     orig_answer: Optional[str] = None
+    problem_text: Optional[str] = None
 
 
 def _compute_state_mode_graph_metrics(
@@ -735,60 +778,25 @@ def _compute_state_mode_graph_metrics(
     }
 
 
-def analyze_grouped_dialogues(dialogues: Sequence[DialogueRecord]) -> Dict[str, Any]:
-    """Run extraction, S1/S2 graph building, V/A_t, and T-037 items 1-5 on grouped dialogues."""
-    canon_by_group: Dict[str, ProblemCanonicalizer] = {}
-    s1_grouped: Dict[str, List[Tuple[float, List[FrozenSet[int]]]]] = {}
-    s2_grouped: Dict[str, List[Tuple[float, List[Optional[int]]]]] = {}
-
-    total_utterances = 0
-    covered_utterances = 0
-    total_ok = 0
-    total_failed = 0
-    trailing_teacher_turns = 0
-    per_dialogue_extracted_counts: List[int] = []
-    per_dialogue_unique_counts: List[int] = []
-
-    solved_gws: List[float] = []
-    unsolved_gws: List[float] = []
-    skipped_invalid_gw = 0
-
-    for dlg in dialogues:
-        if dlg.gw is None or not math.isfinite(dlg.gw):
-            skipped_invalid_gw += 1
-            continue
-        canon = canon_by_group.setdefault(dlg.group_id, ProblemCanonicalizer())
-        replies, trailing = extract_student_rounds(dlg.messages)
-        trailing_teacher_turns += trailing
-
-        round_ids: List[List[int]] = []
-        dlg_ok = 0
-        for rep in replies:
-            total_utterances += 1
-            ext = extract_utterance_results(rep, canon)
-            total_ok += ext.ok_count
-            total_failed += ext.failed_count
-            dlg_ok += ext.ok_count
-            if ext.ok_count >= 1:
-                covered_utterances += 1
-            round_ids.append(ext.result_ids)
-
-        s1_seq, s2_seq = build_state_sequences(round_ids)
-        per_dialogue_extracted_counts.append(dlg_ok)
-        per_dialogue_unique_counts.append(len(s1_seq[-1]))
-
-        s1_grouped.setdefault(dlg.group_id, []).append((float(dlg.gw), s1_seq))
-        s2_grouped.setdefault(dlg.group_id, []).append((float(dlg.gw), s2_seq))
-
-        if dlg.orig_answer is not None:
-            if check_student_solved_orig(dlg.messages, dlg.orig_answer):
-                solved_gws.append(float(dlg.gw))
-            else:
-                unsolved_gws.append(float(dlg.gw))
-
+def _summarize_grouped_mode(
+    *,
+    dialogues_used: int,
+    skipped_invalid_gw: int,
+    total_utterances: int,
+    covered_utterances: int,
+    total_ok: int,
+    total_failed: int,
+    per_dialogue_extracted_counts: List[int],
+    per_dialogue_unique_counts: List[int],
+    trailing_teacher_turns: int,
+    s1_grouped: Dict[str, List[Tuple[float, List[FrozenSet[int]]]]],
+    s2_grouped: Dict[str, List[Tuple[float, List[Optional[int]]]]],
+    solved_gws: List[float],
+    unsolved_gws: List[float],
+) -> Dict[str, Any]:
     total_cands = total_ok + total_failed
     extraction_stats = {
-        "dialogues_used": len(per_dialogue_extracted_counts),
+        "dialogues_used": dialogues_used,
         "dialogues_skipped_invalid_gw": skipped_invalid_gw,
         "student_utterances": total_utterances,
         "covered_utterances": covered_utterances,
@@ -800,7 +808,6 @@ def analyze_grouped_dialogues(dialogues: Sequence[DialogueRecord]) -> Dict[str, 
         "median_unique_results_per_dialogue": _percentile(per_dialogue_unique_counts, 0.50),
         "trailing_teacher_only_turns": trailing_teacher_turns,
     }
-
     solved_stats = {
         "solved_count": len(solved_gws),
         "unsolved_count": len(unsolved_gws),
@@ -814,12 +821,150 @@ def analyze_grouped_dialogues(dialogues: Sequence[DialogueRecord]) -> Dict[str, 
         "unsolved_gw_mean": _mean(unsolved_gws) if unsolved_gws else None,
         "unsolved_gw_median": _percentile(unsolved_gws, 0.50) if unsolved_gws else None,
     }
-
     return {
         "extraction": extraction_stats,
         "S1": _compute_state_mode_graph_metrics(s1_grouped),
         "S2": _compute_state_mode_graph_metrics(s2_grouped),
         "orig_solved_vs_gw": solved_stats,
+    }
+
+
+def analyze_grouped_dialogues(dialogues: Sequence[DialogueRecord]) -> Dict[str, Any]:
+    """Run extraction, S1/S2 graph building, V/A_t, and T-037 items 1-5 (wide + narrow)."""
+    canon_by_group: Dict[str, ProblemCanonicalizer] = {}
+    problem_ids_by_group: Dict[str, FrozenSet[int]] = {}
+    problem_extracted_counts: List[int] = []
+    problem_unique_counts: List[int] = []
+
+    wide_s1: Dict[str, List[Tuple[float, List[FrozenSet[int]]]]] = {}
+    wide_s2: Dict[str, List[Tuple[float, List[Optional[int]]]]] = {}
+    narrow_s1: Dict[str, List[Tuple[float, List[FrozenSet[int]]]]] = {}
+    narrow_s2: Dict[str, List[Tuple[float, List[Optional[int]]]]] = {}
+
+    total_utterances = 0
+    wide_covered_utt = 0
+    narrow_covered_utt = 0
+    wide_ok_total = 0
+    narrow_ok_total = 0
+    total_failed = 0
+    wide_in_problem_total = 0
+    trailing_teacher_turns = 0
+
+    wide_dlg_counts: List[int] = []
+    wide_uniq_counts: List[int] = []
+    narrow_dlg_counts: List[int] = []
+    narrow_uniq_counts: List[int] = []
+
+    wide_solved_gws: List[float] = []
+    wide_unsolved_gws: List[float] = []
+    narrow_solved_gws: List[float] = []
+    narrow_unsolved_gws: List[float] = []
+    skipped_invalid_gw = 0
+
+    for dlg in dialogues:
+        if dlg.gw is None or not math.isfinite(dlg.gw):
+            skipped_invalid_gw += 1
+            continue
+        canon = canon_by_group.setdefault(dlg.group_id, ProblemCanonicalizer())
+        if dlg.group_id not in problem_ids_by_group:
+            prob_txt = extract_problem_text(dlg.messages, dlg.problem_text)
+            prob_ext = extract_utterance_results(prob_txt, canon)
+            pset = frozenset(prob_ext.result_ids)
+            problem_ids_by_group[dlg.group_id] = pset
+            problem_extracted_counts.append(prob_ext.ok_count)
+            problem_unique_counts.append(len(pset))
+        prob_ids = problem_ids_by_group[dlg.group_id]
+
+        replies, trailing = extract_student_rounds(dlg.messages)
+        trailing_teacher_turns += trailing
+
+        wide_rounds: List[List[int]] = []
+        narrow_rounds: List[List[int]] = []
+        dlg_wide_ok = 0
+        dlg_narrow_ok = 0
+        for rep in replies:
+            total_utterances += 1
+            ext = extract_utterance_results(rep, canon)
+            total_failed += ext.failed_count
+            w_ids = ext.result_ids
+            n_ids = [cid for cid in w_ids if cid not in prob_ids]
+            wide_ok_total += len(w_ids)
+            narrow_ok_total += len(n_ids)
+            wide_in_problem_total += len(w_ids) - len(n_ids)
+            dlg_wide_ok += len(w_ids)
+            dlg_narrow_ok += len(n_ids)
+            if w_ids:
+                wide_covered_utt += 1
+            if n_ids:
+                narrow_covered_utt += 1
+            wide_rounds.append(w_ids)
+            narrow_rounds.append(n_ids)
+
+        ws1, ws2 = build_state_sequences(wide_rounds)
+        ns1, ns2 = build_state_sequences(narrow_rounds)
+        wide_dlg_counts.append(dlg_wide_ok)
+        wide_uniq_counts.append(len(ws1[-1]))
+        narrow_dlg_counts.append(dlg_narrow_ok)
+        narrow_uniq_counts.append(len(ns1[-1]))
+
+        gw_val = float(dlg.gw)
+        wide_s1.setdefault(dlg.group_id, []).append((gw_val, ws1))
+        wide_s2.setdefault(dlg.group_id, []).append((gw_val, ws2))
+        narrow_s1.setdefault(dlg.group_id, []).append((gw_val, ns1))
+        narrow_s2.setdefault(dlg.group_id, []).append((gw_val, ns2))
+
+        if dlg.orig_answer is not None:
+            if check_student_solved_orig_any_round(dlg.messages, dlg.orig_answer, canon, ws1[-1]):
+                wide_solved_gws.append(gw_val)
+            else:
+                wide_unsolved_gws.append(gw_val)
+            if check_student_solved_orig_any_round(
+                dlg.messages, dlg.orig_answer, canon, ns1[-1], excluded_ids=prob_ids
+            ):
+                narrow_solved_gws.append(gw_val)
+            else:
+                narrow_unsolved_gws.append(gw_val)
+
+    wide_res = _summarize_grouped_mode(
+        dialogues_used=len(wide_dlg_counts),
+        skipped_invalid_gw=skipped_invalid_gw,
+        total_utterances=total_utterances,
+        covered_utterances=wide_covered_utt,
+        total_ok=wide_ok_total,
+        total_failed=total_failed,
+        per_dialogue_extracted_counts=wide_dlg_counts,
+        per_dialogue_unique_counts=wide_uniq_counts,
+        trailing_teacher_turns=trailing_teacher_turns,
+        s1_grouped=wide_s1,
+        s2_grouped=wide_s2,
+        solved_gws=wide_solved_gws,
+        unsolved_gws=wide_unsolved_gws,
+    )
+    narrow_res = _summarize_grouped_mode(
+        dialogues_used=len(narrow_dlg_counts),
+        skipped_invalid_gw=skipped_invalid_gw,
+        total_utterances=total_utterances,
+        covered_utterances=narrow_covered_utt,
+        total_ok=narrow_ok_total,
+        total_failed=total_failed,
+        per_dialogue_extracted_counts=narrow_dlg_counts,
+        per_dialogue_unique_counts=narrow_uniq_counts,
+        trailing_teacher_turns=trailing_teacher_turns,
+        s1_grouped=narrow_s1,
+        s2_grouped=narrow_s2,
+        solved_gws=narrow_solved_gws,
+        unsolved_gws=narrow_unsolved_gws,
+    )
+    return {
+        **wide_res,
+        "wide": wide_res,
+        "narrow": narrow_res,
+        "problem_numbers_mean": _mean(problem_extracted_counts),
+        "problem_unique_numbers_mean": _mean(problem_unique_counts),
+        "wide_in_problem_total": wide_in_problem_total,
+        "wide_in_problem_rate": (
+            wide_in_problem_total / wide_ok_total if wide_ok_total else 0.0
+        ),
     }
 
 
@@ -890,28 +1035,139 @@ def pearson_r_and_p(xs: Sequence[float], ys: Sequence[float]) -> Tuple[float, Op
     return r, float(max(0.0, min(1.0, p)))
 
 
+class _SingleModeAccum:
+    """Accumulator for single-dialogue stats (shared across wide and narrow modes)."""
+
+    def __init__(self) -> None:
+        self.num_new_list: List[float] = []
+        self.extracted_per_dlg_list: List[float] = []
+        self.stag_s1_list: List[float] = []
+        self.stag_s2_list: List[float] = []
+        self.solved_list: List[float] = []
+        self.post_transfer_list: List[float] = []
+        self.solved_post_transfers: List[float] = []
+        self.unsolved_post_transfers: List[float] = []
+        self.student_utterances = 0
+        self.covered_utterances = 0
+        self.extracted_ok_total = 0
+        self.norm_failed_total = 0
+        self.total_turns = 0
+        self.stagnant_turns_s1 = 0
+        self.stagnant_turns_s2 = 0
+
+    def add_dialogue(
+        self,
+        *,
+        round_ids: Sequence[Sequence[int]],
+        failed_in_dlg: int,
+        is_solved: bool,
+        post_tr: float,
+    ) -> int:
+        dlg_ok = 0
+        for r_ids in round_ids:
+            self.student_utterances += 1
+            self.extracted_ok_total += len(r_ids)
+            dlg_ok += len(r_ids)
+            if r_ids:
+                self.covered_utterances += 1
+        self.norm_failed_total += failed_in_dlg
+        self.extracted_per_dlg_list.append(float(dlg_ok))
+
+        s1_seq, s2_seq = build_state_sequences(round_ids)
+        n_rounds = len(round_ids)
+        if n_rounds == 0:
+            return 0
+
+        stag_cnt_1 = sum(1 for t in range(n_rounds) if s1_seq[t + 1] == s1_seq[t])
+        stag_cnt_2 = sum(1 for t in range(n_rounds) if s2_seq[t + 1] == s2_seq[t])
+        self.total_turns += n_rounds
+        self.stagnant_turns_s1 += stag_cnt_1
+        self.stagnant_turns_s2 += stag_cnt_2
+
+        self.stag_s1_list.append(stag_cnt_1 / n_rounds)
+        self.stag_s2_list.append(stag_cnt_2 / n_rounds)
+        self.solved_list.append(1.0 if is_solved else 0.0)
+        self.post_transfer_list.append(post_tr)
+        if is_solved:
+            self.solved_post_transfers.append(post_tr)
+        else:
+            self.unsolved_post_transfers.append(post_tr)
+        num_new = len(s1_seq[-1])
+        self.num_new_list.append(float(num_new))
+        return num_new
+
+    def finalize(self, *, zero_round_dialogues: int, trailing_teacher_turns: int) -> Dict[str, Any]:
+        r_new, p_new = pearson_r_and_p(self.num_new_list, self.post_transfer_list)
+        r_st1, p_st1 = pearson_r_and_p(self.stag_s1_list, self.post_transfer_list)
+        r_st2, p_st2 = pearson_r_and_p(self.stag_s2_list, self.post_transfer_list)
+        r_sol, p_sol = pearson_r_and_p(self.solved_list, self.post_transfer_list)
+        total_cands = self.extracted_ok_total + self.norm_failed_total
+        return {
+            "n_dialogues": len(self.num_new_list),
+            "zero_round_dialogues": zero_round_dialogues,
+            "trailing_teacher_only_turns": trailing_teacher_turns,
+            "student_utterances": self.student_utterances,
+            "covered_utterances": self.covered_utterances,
+            "utterance_coverage": (
+                self.covered_utterances / self.student_utterances if self.student_utterances else 0.0
+            ),
+            "extracted_ok_total": self.extracted_ok_total,
+            "norm_failed_total": self.norm_failed_total,
+            "norm_failure_rate": self.norm_failed_total / total_cands if total_cands else 0.0,
+            "median_extracted_per_dialogue": _percentile(self.extracted_per_dlg_list, 0.50),
+            "mean_extracted_per_dialogue": _mean(self.extracted_per_dlg_list),
+            "num_new_results_mean": _mean(self.num_new_list),
+            "num_new_results_median": _percentile(self.num_new_list, 0.50),
+            "total_turns": self.total_turns,
+            "stagnant_turns_s1": self.stagnant_turns_s1,
+            "stagnant_turn_rate_s1": self.stagnant_turns_s1 / self.total_turns if self.total_turns else 0.0,
+            "stagnant_turns_s2": self.stagnant_turns_s2,
+            "stagnant_turn_rate_s2": self.stagnant_turns_s2 / self.total_turns if self.total_turns else 0.0,
+            "stagnant_rate_s1_mean": _mean(self.stag_s1_list),
+            "stagnant_rate_s2_mean": _mean(self.stag_s2_list),
+            "student_solved_orig_rate": _mean(self.solved_list),
+            "post_solve_transfer_mean": _mean(self.post_transfer_list),
+            "orig_solved_vs_post_transfer": {
+                "solved_count": len(self.solved_post_transfers),
+                "solved_post_transfer_mean": (
+                    _mean(self.solved_post_transfers) if self.solved_post_transfers else None
+                ),
+                "solved_post_transfer_median": (
+                    _percentile(self.solved_post_transfers, 0.50) if self.solved_post_transfers else None
+                ),
+                "unsolved_count": len(self.unsolved_post_transfers),
+                "unsolved_post_transfer_mean": (
+                    _mean(self.unsolved_post_transfers) if self.unsolved_post_transfers else None
+                ),
+                "unsolved_post_transfer_median": (
+                    _percentile(self.unsolved_post_transfers, 0.50) if self.unsolved_post_transfers else None
+                ),
+            },
+            "corr_with_post_solve_transfer": {
+                "num_new_results": {"r": r_new, "p": p_new},
+                "stagnant_rate_s1": {"r": r_st1, "p": p_st1},
+                "stagnant_rate_s2": {"r": r_st2, "p": p_st2},
+                "student_solved_orig": {"r": r_sol, "p": p_sol},
+            },
+        }
+
+
 def analyze_single_dialogue_stats(
     records: Sequence[Dict[str, Any]],
+    *,
+    per_row_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """T-037 Stage 2 / Item 6: single-dialogue stats for ③ (T-020 / T-022)."""
-    num_new_list: List[float] = []
-    extracted_per_dlg_list: List[float] = []
-    stag_s1_list: List[float] = []
-    stag_s2_list: List[float] = []
-    solved_list: List[float] = []
-    post_transfer_list: List[float] = []
-    solved_post_transfers: List[float] = []
-    unsolved_post_transfers: List[float] = []
+    """T-037 Stage 2 Supplement: wide + narrow single-dialogue stats for ③ (T-020 / T-022)."""
+    import hashlib
 
-    total_utterances = 0
-    covered_utterances = 0
-    total_ok = 0
-    total_failed = 0
+    wide_acc = _SingleModeAccum()
+    narrow_acc = _SingleModeAccum()
+    problem_extracted_counts: List[int] = []
+    problem_unique_counts: List[int] = []
+    wide_in_problem_total = 0
     zero_round_dialogues = 0
-    total_turns = 0
-    stagnant_turns_s1 = 0
-    stagnant_turns_s2 = 0
     trailing_teacher_turns = 0
+    boxed_solved_count = 0
 
     total_records = len(records)
     for idx, rec in enumerate(records, start=1):
@@ -926,89 +1182,136 @@ def analyze_single_dialogue_stats(
         replies, trailing = extract_student_rounds(msgs)
         trailing_teacher_turns += trailing
         canon = ProblemCanonicalizer()
-        round_ids: List[List[int]] = []
-        dlg_ok = 0
-        for rep in replies:
-            total_utterances += 1
-            ext = extract_utterance_results(rep, canon)
-            total_ok += ext.ok_count
-            total_failed += ext.failed_count
-            dlg_ok += ext.ok_count
-            if ext.ok_count >= 1:
-                covered_utterances += 1
-            round_ids.append(ext.result_ids)
 
-        extracted_per_dlg_list.append(float(dlg_ok))
-        s1_seq, s2_seq = build_state_sequences(round_ids)
-        n_rounds = len(round_ids)
-        if n_rounds == 0:
+        prob_txt = extract_problem_text(msgs, str(rec.get("problem") or "") or None)
+        prob_ext = extract_utterance_results(prob_txt, canon)
+        prob_ids = frozenset(prob_ext.result_ids)
+        problem_extracted_counts.append(prob_ext.ok_count)
+        problem_unique_counts.append(len(prob_ids))
+
+        wide_rounds: List[List[int]] = []
+        narrow_rounds: List[List[int]] = []
+        failed_in_dlg = 0
+        all_wide_ids: set[int] = set()
+        all_narrow_ids: set[int] = set()
+        for rep in replies:
+            ext = extract_utterance_results(rep, canon)
+            failed_in_dlg += ext.failed_count
+            w_ids = ext.result_ids
+            n_ids = [cid for cid in w_ids if cid not in prob_ids]
+            wide_in_problem_total += len(w_ids) - len(n_ids)
+            all_wide_ids.update(w_ids)
+            all_narrow_ids.update(n_ids)
+            wide_rounds.append(w_ids)
+            narrow_rounds.append(n_ids)
+
+        if not wide_rounds:
             zero_round_dialogues += 1
             continue
 
-        stag_cnt_1 = sum(1 for t in range(n_rounds) if s1_seq[t + 1] == s1_seq[t])
-        stag_cnt_2 = sum(1 for t in range(n_rounds) if s2_seq[t + 1] == s2_seq[t])
-        total_turns += n_rounds
-        stagnant_turns_s1 += stag_cnt_1
-        stagnant_turns_s2 += stag_cnt_2
-
-        stag1 = stag_cnt_1 / n_rounds
-        stag2 = stag_cnt_2 / n_rounds
-        is_solved = check_student_solved_orig(msgs, str(rec.get("answer") or ""))
-        solved = 1.0 if is_solved else 0.0
+        orig_ans = str(rec.get("answer") or "")
+        if check_student_solved_orig(msgs, orig_ans):
+            boxed_solved_count += 1
+        solved_wide = check_student_solved_orig_any_round(msgs, orig_ans, canon, all_wide_ids)
+        solved_narrow = check_student_solved_orig_any_round(
+            msgs, orig_ans, canon, all_narrow_ids, excluded_ids=prob_ids
+        )
         post_tr = float(rec["post_solve_transfer"])
 
-        if is_solved:
-            solved_post_transfers.append(post_tr)
-        else:
-            unsolved_post_transfers.append(post_tr)
+        n_new_w = wide_acc.add_dialogue(
+            round_ids=wide_rounds, failed_in_dlg=failed_in_dlg, is_solved=solved_wide, post_tr=post_tr
+        )
+        n_new_n = narrow_acc.add_dialogue(
+            round_ids=narrow_rounds, failed_in_dlg=failed_in_dlg, is_solved=solved_narrow, post_tr=post_tr
+        )
+        if per_row_out is not None:
+            per_row_out.append(
+                {
+                    "row_index": rec.get("row_index", idx - 1),
+                    "problem_sha256": hashlib.sha256(prob_txt.encode("utf-8")).hexdigest()[:16],
+                    "num_new_wide": n_new_w,
+                    "num_new_narrow": n_new_n,
+                    "post_solve_transfer": post_tr,
+                }
+            )
 
-        num_new_list.append(float(len(s1_seq[-1])))
-        stag_s1_list.append(stag1)
-        stag_s2_list.append(stag2)
-        solved_list.append(solved)
-        post_transfer_list.append(post_tr)
-
-    r_new, p_new = pearson_r_and_p(num_new_list, post_transfer_list)
-    r_st1, p_st1 = pearson_r_and_p(stag_s1_list, post_transfer_list)
-    r_st2, p_st2 = pearson_r_and_p(stag_s2_list, post_transfer_list)
-    r_sol, p_sol = pearson_r_and_p(solved_list, post_transfer_list)
-
-    total_cands = total_ok + total_failed
+    wide_res = wide_acc.finalize(
+        zero_round_dialogues=zero_round_dialogues,
+        trailing_teacher_turns=trailing_teacher_turns,
+    )
+    narrow_res = narrow_acc.finalize(
+        zero_round_dialogues=zero_round_dialogues,
+        trailing_teacher_turns=trailing_teacher_turns,
+    )
+    w_ok = wide_acc.extracted_ok_total
     return {
-        "n_dialogues": len(num_new_list),
-        "zero_round_dialogues": zero_round_dialogues,
-        "trailing_teacher_only_turns": trailing_teacher_turns,
-        "student_utterances": total_utterances,
-        "covered_utterances": covered_utterances,
-        "utterance_coverage": covered_utterances / total_utterances if total_utterances else 0.0,
-        "extracted_ok_total": total_ok,
-        "norm_failed_total": total_failed,
-        "norm_failure_rate": total_failed / total_cands if total_cands else 0.0,
-        "median_extracted_per_dialogue": _percentile(extracted_per_dlg_list, 0.50),
-        "mean_extracted_per_dialogue": _mean(extracted_per_dlg_list),
-        "num_new_results_mean": _mean(num_new_list),
-        "num_new_results_median": _percentile(num_new_list, 0.50),
-        "total_turns": total_turns,
-        "stagnant_turns_s1": stagnant_turns_s1,
-        "stagnant_turn_rate_s1": stagnant_turns_s1 / total_turns if total_turns else 0.0,
-        "stagnant_turns_s2": stagnant_turns_s2,
-        "stagnant_turn_rate_s2": stagnant_turns_s2 / total_turns if total_turns else 0.0,
-        "stagnant_rate_s1_mean": _mean(stag_s1_list),
-        "stagnant_rate_s2_mean": _mean(stag_s2_list),
-        "student_solved_orig_rate": _mean(solved_list),
-        "post_solve_transfer_mean": _mean(post_transfer_list),
-        "orig_solved_vs_post_transfer": {
-            "solved_count": len(solved_post_transfers),
-            "solved_post_transfer_mean": _mean(solved_post_transfers) if solved_post_transfers else None,
-            "solved_post_transfer_median": _percentile(solved_post_transfers, 0.50) if solved_post_transfers else None,
-            "unsolved_count": len(unsolved_post_transfers),
-            "unsolved_post_transfer_mean": _mean(unsolved_post_transfers) if unsolved_post_transfers else None,
-            "unsolved_post_transfer_median": _percentile(unsolved_post_transfers, 0.50) if unsolved_post_transfers else None,
-        },
-        "corr_with_post_solve_transfer": {
-            "num_new_results": {"r": r_new, "p": p_new},
-            "stagnant_rate_s1": {"r": r_st1, "p": p_st1},
-            "stagnant_rate_s2": {"r": r_st2, "p": p_st2},
-            "student_solved_orig": {"r": r_sol, "p": p_sol},
-        },
+        **wide_res,
+        "wide": wide_res,
+        "narrow": narrow_res,
+        "problem_numbers_mean": _mean(problem_extracted_counts),
+        "problem_unique_numbers_mean": _mean(problem_unique_counts),
+        "wide_in_problem_total": wide_in_problem_total,
+        "wide_in_problem_rate": wide_in_problem_total / w_ok if w_ok else 0.0,
+        "boxed_only_solved_count": boxed_solved_count,
+    }
+
+
+def compute_paired_diff_stats(
+    rows_a: Sequence[Dict[str, Any]],
+    rows_b: Sequence[Dict[str, Any]],
+    *,
+    draws: int = 10000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """T-037 Stage 2 Supplement #3: paired (rows_b - rows_a) diff correlation & 95% CI."""
+    import random
+
+    by_idx_a = {r["row_index"]: r for r in rows_a}
+    by_idx_b = {r["row_index"]: r for r in rows_b}
+    common = sorted(set(by_idx_a) & set(by_idx_b))
+    sha_mismatch = sum(
+        1 for idx in common if by_idx_a[idx]["problem_sha256"] != by_idx_b[idx]["problem_sha256"]
+    )
+    n = len(common)
+    d_post = [float(by_idx_b[idx]["post_solve_transfer"]) - float(by_idx_a[idx]["post_solve_transfer"]) for idx in common]
+
+    def _mode_stats(key: str) -> Dict[str, Any]:
+        d_new = [float(by_idx_b[idx][key]) - float(by_idx_a[idx][key]) for idx in common]
+        r, p = pearson_r_and_p(d_new, d_post)
+        # Fisher z 95% CI
+        fisher_ci: Optional[List[float]] = None
+        if n > 3 and abs(r) < 1.0 - 1e-12:
+            z = math.atanh(r)
+            se = 1.0 / math.sqrt(n - 3)
+            fisher_ci = [math.tanh(z - 1.959963984540054 * se), math.tanh(z + 1.959963984540054 * se)]
+        # Paired bootstrap 95% CI
+        rng = random.Random(seed)
+        boot_rs: List[float] = []
+        if n >= 3:
+            for _ in range(draws):
+                sample_idx = [rng.randrange(n) for _ in range(n)]
+                xs = [d_new[j] for j in sample_idx]
+                ys = [d_post[j] for j in sample_idx]
+                boot_rs.append(_pearson_r(xs, ys))
+        boot_ci = (
+            [_percentile(boot_rs, 0.025), _percentile(boot_rs, 0.975)]
+            if boot_rs
+            else None
+        )
+        return {
+            "diff_new_results_mean": _mean(d_new),
+            "diff_post_solve_transfer_mean": _mean(d_post),
+            "pearson_r": r,
+            "p_value": p,
+            "fisher_z_ci95": fisher_ci,
+            "bootstrap_ci95": boot_ci,
+        }
+
+    return {
+        "n_paired": n,
+        "problem_sha256_mismatch": sha_mismatch,
+        "draws": draws,
+        "seed": seed,
+        "wide": _mode_stats("num_new_wide"),
+        "narrow": _mode_stats("num_new_narrow"),
     }

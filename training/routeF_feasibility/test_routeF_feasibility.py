@@ -27,6 +27,7 @@ from training.routeF_feasibility.extract_and_graph import (  # noqa: E402
     analyze_grouped_dialogues,
     analyze_single_dialogue_stats,
     build_state_sequences,
+    compute_paired_diff_stats,
     extract_student_rounds,
     extract_utterance_results,
 )
@@ -76,10 +77,9 @@ class TestRouteFExtractionAndStates(unittest.TestCase):
             self.assertAlmostEqual(m["groups_with_shared_nonroot_rate"], 1.0, places=12)
             self.assertAlmostEqual(m["shared_nonroot_mean_dialogues"], 2.0, places=12)
             self.assertAlmostEqual(m["group_shared_dialogue_frac_mean"], 1.0, places=12)
-        self.assertEqual(res["orig_solved_vs_gw"]["solved_count"], 1)
-        self.assertEqual(res["orig_solved_vs_gw"]["unsolved_count"], 1)
-        self.assertAlmostEqual(res["orig_solved_vs_gw"]["solved_gw_mean"], 0.4, places=12)
-        self.assertAlmostEqual(res["orig_solved_vs_gw"]["unsolved_gw_mean"], 0.8, places=12)
+        self.assertEqual(res["orig_solved_vs_gw"]["solved_count"], 2)
+        self.assertEqual(res["orig_solved_vs_gw"]["unsolved_count"], 0)
+        self.assertAlmostEqual(res["orig_solved_vs_gw"]["solved_gw_mean"], 0.6, places=12)
 
     def test_three_turn_s1_s2_sequences_and_opener_ignored(self):
         """3-turn dialogue: opener numbers ignored; S1 and S2 state sequences match."""
@@ -365,6 +365,83 @@ class TestRouteFExtractionAndStates(unittest.TestCase):
         # Real parse of huge power should also never raise
         ext = extract_utterance_results("Result is $2^{20000}$ and then x = 4", ProblemCanonicalizer())
         self.assertGreaterEqual(ext.ok_count, 1)
+
+    def test_narrow_mode_filters_problem_numbers_and_any_round_solved_and_paired(self):
+        """Narrow mode removes problem-statement constants; v4 solved checks any round; paired diff works."""
+        recs_a = [
+            {
+                "row_index": 0,
+                "answer": "4",
+                "post_solve_transfer": 0.2,
+                "reward_messages": _make_msgs(
+                    "Solve 2x + 3 = 11",
+                    [("T0", "We have 2x + 3 = 11"), ("T1", "So 2x = 8 and then 4")],
+                ),
+            },
+            {
+                "row_index": 1,
+                "answer": "9",
+                "post_solve_transfer": 0.6,
+                "reward_messages": _make_msgs(
+                    "Solve y + 1 = 10",
+                    [("T0", "We know y + 1 = 10"), ("T1", "I am stuck")],
+                ),
+            },
+            {
+                "row_index": 2,
+                "answer": "5",
+                "post_solve_transfer": 0.8,
+                "reward_messages": _make_msgs(
+                    "Find z if z - 2 = 3",
+                    [("T0", "z = 5")],
+                ),
+            },
+        ]
+        recs_b = [
+            {
+                "row_index": 0,
+                "answer": "4",
+                "post_solve_transfer": 0.5,
+                "reward_messages": _make_msgs(
+                    "Solve 2x + 3 = 11",
+                    [("T0", "2x = 8"), ("T1", "x = 4")],
+                ),
+            },
+            {
+                "row_index": 1,
+                "answer": "9",
+                "post_solve_transfer": 0.7,
+                "reward_messages": _make_msgs(
+                    "Solve y + 1 = 10",
+                    [("T0", "y = 9")],
+                ),
+            },
+            {
+                "row_index": 2,
+                "answer": "5",
+                "post_solve_transfer": 0.6,
+                "reward_messages": _make_msgs(
+                    "Find z if z - 2 = 3",
+                    [("T0", "not sure")],
+                ),
+            },
+        ]
+        rows_a: list[dict] = []
+        rows_b: list[dict] = []
+        sa = analyze_single_dialogue_stats(recs_a, per_row_out=rows_a)
+        sb = analyze_single_dialogue_stats(recs_b, per_row_out=rows_b)
+
+        # Problem 0: "11" in T0 is filtered in narrow; "4" in T1 solves orig without \boxed{}
+        self.assertGreater(sa["wide_in_problem_total"], 0)
+        self.assertGreater(sa["wide"]["utterance_coverage"], sa["narrow"]["utterance_coverage"])
+        self.assertAlmostEqual(sa["narrow"]["student_solved_orig_rate"], 2.0 / 3.0, places=12)
+        self.assertEqual(sa["boxed_only_solved_count"], 0)
+
+        paired = compute_paired_diff_stats(rows_a, rows_b, draws=200, seed=42)
+        self.assertEqual(paired["n_paired"], 3)
+        self.assertEqual(paired["problem_sha256_mismatch"], 0)
+        self.assertIsNotNone(paired["narrow"]["bootstrap_ci95"])
+        self.assertIsNotNone(paired["wide"]["pearson_r"])
 
 
 if __name__ == "__main__":
