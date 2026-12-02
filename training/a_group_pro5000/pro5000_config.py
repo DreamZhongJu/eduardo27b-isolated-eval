@@ -47,6 +47,7 @@ def build_overrides(
     num_student_replicas: int = 2,
     judge_batch_n: bool = False,
     student_batch_n: bool = False,
+    eduardo_conv_dir: str = '/dev/null',
     code_root: Path | None = None,
 ) -> list[str]:
     if num_judge_replicas < 1:
@@ -101,7 +102,7 @@ def build_overrides(
         f'+ray_kwargs.ray_init._temp_dir={raytmp}',
         '+ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=queue_metrics.install',
         f'+ray_kwargs.ray_init.runtime_env.env_vars.EDU_QUEUE_METRICS_DIR={work}/queue-metrics',
-        '+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR=/dev/null',
+        f'+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={eduardo_conv_dir}',
     ]
     if reward_mode != 'author':
         judge_n = 3 if judge_batch_n else 1

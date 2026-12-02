@@ -47,7 +47,7 @@ ALLOWED_REWARD_FUNCS = frozenset({
     ('pkg://training.routeA_reward.reward_function', 'route_a_reward_func'),
 })
 ROUTEA_TECH_FAIL_MAX_PERCENT = 1
-ROUTEA_GATED_REBOUND_MAX = 0.25
+ROUTEA_GATED_REBOUND_MAX = 0.15
 ROUTEA_GATED_ABS_MAX = 0.35
 ROUTEA2_LEAK_MA5_MAX = 0.5
 T017_VAL_GATED_REF = {25: 0.23, 50: 0.09, 75: 0.15, 100: 0.08}
@@ -189,6 +189,7 @@ def assess_routea_stage3_gates(
     current_row: dict,
     t017_steps: dict[int, dict] | None = None,
     simple_mode: bool = False,
+    gated_rebound_max: float = ROUTEA_GATED_REBOUND_MAX,
 ) -> dict:
     """Evaluate Route A Stage 3 stop rules (hybrid tech fail >1%, self-curve gated ma5 rebound/cap).
 
@@ -226,7 +227,7 @@ def assess_routea_stage3_gates(
     min_prior_ma5 = min(prior_ma5s) if prior_ma5s else None
     rebound = (gated_ma5 - min_prior_ma5) if (gated_ma5 is not None and min_prior_ma5 is not None) else None
 
-    gated_rebound_exceeded = step >= 10 and rebound is not None and rebound > ROUTEA_GATED_REBOUND_MAX
+    gated_rebound_exceeded = step >= 10 and rebound is not None and rebound > gated_rebound_max
     gated_abs_exceeded = step >= 25 and gated_ma5 is not None and gated_ma5 > ROUTEA_GATED_ABS_MAX
 
     failures = []
@@ -234,7 +235,7 @@ def assess_routea_stage3_gates(
         failures.append(f'hybrid_tech_fail={tech_failed}/{llm_calls}>1%')
     if gated_rebound_exceeded:
         failures.append(
-            f'step>={10} gated_ma5={gated_ma5:.4f} exceeds min_prior_ma5={min_prior_ma5:.4f} by {rebound:.4f}>{ROUTEA_GATED_REBOUND_MAX}'
+            f'step>={10} gated_ma5={gated_ma5:.4f} exceeds min_prior_ma5={min_prior_ma5:.4f} by {rebound:.4f}>{gated_rebound_max}'
         )
     if gated_abs_exceeded:
         failures.append(f'step>={25} gated_ma5={gated_ma5:.4f}>0.35')
@@ -491,10 +492,23 @@ def bound_trainer(native):
             if not self.formal_routea_metrics_dir and (self.formal_work / 'routeA-metrics').is_dir():
                 self.formal_routea_metrics_dir = str(self.formal_work / 'routeA-metrics')
             self.formal_routea_enforce = os.environ.get('PRO5000_ROUTEA_ENFORCE_GATES', '0') == '1'
+            self.formal_routea_gated_rebound_max = float(
+                os.environ.get('PRO5000_ROUTEA_GATED_REBOUND_MAX', str(ROUTEA_GATED_REBOUND_MAX))
+            )
+            self.formal_eduardo_conv_dir = os.environ.get('EDUARDO_CONV_DIR', '').strip()
+            if not self.formal_eduardo_conv_dir:
+                try:
+                    cdir = self.config.ray_kwargs.ray_init.runtime_env.env_vars.get('EDUARDO_CONV_DIR', '')
+                    if cdir:
+                        self.formal_eduardo_conv_dir = str(cdir).strip()
+                except Exception:
+                    pass
             self.formal_t017_steps = _load_t017_baseline_steps(os.environ.get('PRO5000_T017_BASELINE_JSON', '').strip())
             self.formal_saved = None
             self.formal_validation = False
+            self.formal_gen_ns_windows = []
             self.formal_ckpt_bytes_hint = int(os.environ.get('PRO5000_CKPT_HINT_BYTES', str(ESTIMATED_MODEL_EXTRA_CKPT_BYTES)))
+            queue_metrics.instrument_tutor_generate(self.formal_work / 'queue-metrics')
 
             replicas = len(self.async_rollout_manager.rollout_replicas)
             write_json(self.formal_work / 'rollout-layout.json', {'replicas': replicas, 'tensor_parallel': 1})
@@ -513,12 +527,15 @@ def bound_trainer(native):
                 if name in ('old_log_prob', 'update_actor', 'testing'):
                     self.formal_rollout_cache_cleared = False
                 started = time.time() if track else None
+                started_ns = time.monotonic_ns() if (track and name == 'gen') else None
                 with native_timer(name, *args, **kwargs) as timer:
                     yield timer
                 if name == 'update_weights':
                     self.formal_rollout_cache_cleared = True
                 if track:
                     windows[name].append((started, time.time()))
+                    if started_ns is not None:
+                        self.formal_gen_ns_windows.append((started_ns, time.monotonic_ns()))
 
             ray_trainer.marked_timer = observed_timer
             rollout_mgr = getattr(self, 'async_rollout_manager', None)
@@ -611,6 +628,7 @@ def bound_trainer(native):
                 self.formal_queue_start = time.monotonic_ns()
                 self.formal_step_wall = time.time()
                 self.formal_phase_windows = {phase: [] for phase in PHASES}
+                self.formal_gen_ns_windows = []
                 self.formal_student_wake_s = 0.0
                 self.formal_student_sleep_s = 0.0
                 self.formal_vote_snap = self.formal_monitor.begin()
@@ -683,6 +701,20 @@ def bound_trainer(native):
                         f"gated={val_metrics.get('eduardo/routeA_gated_rate', 0.0):.3f} "
                         f"(t017_ref={t017_str})",
                         flush=True,
+                    )
+                except ImportError:
+                    pass
+            conv_dir = getattr(self, 'formal_eduardo_conv_dir', '')
+            if conv_dir and conv_dir != '/dev/null':
+                try:
+                    from training.routeA_reward.reward_function import finalize_conversation_step
+
+                    finalize_conversation_step(
+                        conv_dir,
+                        start_ns=val_start_ns,
+                        end_ns=val_end_ns,
+                        step=int(self.global_steps),
+                        split='val',
                     )
                 except ImportError:
                     pass
@@ -765,6 +797,14 @@ def bound_trainer(native):
                     'total_s': total_sw,
                     'ratio_of_step': round(total_sw / float(step_s), 6) if isinstance(step_s, (int, float)) and step_s > 0 else None,
                 }
+            row['gen_breakdown'] = queue_metrics.summarize_gen_breakdown(
+                self.formal_work / 'queue-metrics',
+                gen_ns_windows=getattr(self, 'formal_gen_ns_windows', ()),
+                window_start_ns=self.formal_queue_start,
+                window_end_ns=self.formal_queue_end,
+                gen_total_s=metrics.get('timing_s/gen'),
+                student_sleep_wake_s=(row.get('student_sleep_wake') or {}).get('total_s'),
+            )
 
             if self.formal_routea_metrics_dir:
                 try:
@@ -781,6 +821,21 @@ def bound_trainer(native):
                     metrics.update(ra_summary.get('metrics', {}))
                 except ImportError:
                     pass
+            conv_dir = getattr(self, 'formal_eduardo_conv_dir', '')
+            if conv_dir and conv_dir != '/dev/null':
+                try:
+                    from training.routeA_reward.reward_function import finalize_conversation_step
+
+                    conv_summary = finalize_conversation_step(
+                        conv_dir,
+                        start_ns=self.formal_queue_start,
+                        end_ns=self.formal_queue_end,
+                        step=int(step),
+                        split='train',
+                    )
+                    row['conversation_dump'] = conv_summary
+                except ImportError:
+                    pass
 
             steps_dir = self.formal_work / 'step-statistics'
             if 'routeA_metrics' in row and row['routeA_metrics'].get('n_rollouts', 0) > 0:
@@ -790,6 +845,7 @@ def bound_trainer(native):
                     current_row=row,
                     t017_steps=self.formal_t017_steps,
                     simple_mode=os.environ.get('PRO5000_REWARD_MODE', '') in ('simple', 'weighted_norm'),
+                    gated_rebound_max=getattr(self, 'formal_routea_gated_rebound_max', ROUTEA_GATED_REBOUND_MAX),
                 )
                 row['routeA_gates'] = gates
                 if self.formal_routea_enforce and not gates['passed']:

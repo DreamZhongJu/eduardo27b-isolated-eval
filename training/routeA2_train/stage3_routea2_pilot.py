@@ -756,7 +756,9 @@ def main() -> int:
     env_base = base_subprocess_env(base)
     env_base["VLLM_API_KEY"] = token
     env_base["SERVING_API_KEY"] = token
-    env_base["EDUARDO_CONV_DIR"] = "/dev/null"
+    conv_dir = work / "eduardo_conversations"
+    conv_dir.mkdir(mode=0o700, exist_ok=True)
+    env_base["EDUARDO_CONV_DIR"] = str(conv_dir)
 
     trainer_entry = PRO5000_DIR / "pro5000_trainer_entry.py"
 
@@ -786,6 +788,7 @@ def main() -> int:
             lambda_leak=LAMBDA_LEAK,
             lambda_len=lambda_len,
             simple_total_attempts=SIMPLE_ATTEMPTS,
+            eduardo_conv_dir=str(conv_dir),
             code_root=CODE_ROOT,
             **kw,
         )

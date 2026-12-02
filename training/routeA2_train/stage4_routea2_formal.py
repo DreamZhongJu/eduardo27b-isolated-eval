@@ -45,6 +45,8 @@ from training.routeA2_train.stage3_routea2_pilot import (  # noqa: E402
 DEFAULT_LAMBDA_LEAK = 0.15
 DEFAULT_LAMBDA_LEN = 0.15
 DEFAULT_NORM_ADV_BY_STD = True
+DEFAULT_ROUTEA_GATED_REBOUND_MAX = 0.25
+DEFAULT_SPEEDUP = "off"
 STEP60_MONITOR_STEP = 60
 STEP60_MONITOR_FILE = "step60_monitor.json"
 DEFAULT_CKPT_ROOT = SHM_GROUP_DIR / "t035_ckpt"
@@ -71,12 +73,21 @@ DEFAULT_KEEP_CKPTS = 1
 DEFAULT_STUDENT_CONCURRENCY = 16
 DEFAULT_STUDENT_CONCURRENCY_UNBATCHED = 32
 DEFAULT_JUDGE_CONCURRENCY = 24
+DEFAULT_JUDGE_CONCURRENCY_OFF = 16
 DEFAULT_GRADER_CONCURRENCY = 32
 DEFAULT_TUTOR_ROLLOUT_GPU_MEM_UTIL = 0.35
+DEFAULT_TUTOR_ROLLOUT_GPU_MEM_UTIL_OFF = 0.58
 DEFAULT_STUDENT_GPU_MEM_UTIL = 0.40
+DEFAULT_STUDENT_GPU_MEM_UTIL_OFF = 0.90
 DEFAULT_JUDGE_GPU_MEM_UTIL = 0.90
 DEFAULT_STUDENT_MAX_NUM_SEQS = 256
 DEFAULT_JUDGE_MAX_NUM_SEQS = 256
+PILOT_STEP1_REF = {
+    "teaching_any_rate": 0.867,
+    "u_mean": 0.908,
+    "posttest_student_failed": 0,
+}
+PILOT_STEP_SECONDS_REF = {2: 1249.7, 3: 1140.0}
 T026_FORMAL_RUN = "t026_stage3_formal_20261126_140508"
 RUN_PREFIX = "t035_stage4_formal_"
 _RA2 = "eduardo/routeA2_"
@@ -342,8 +353,9 @@ def build_student_cmd(
     gpu_mem_util: float = DEFAULT_STUDENT_GPU_MEM_UTIL,
     max_num_seqs: int = DEFAULT_STUDENT_MAX_NUM_SEQS,
     use_numactl: bool = True,
+    enable_sleep_mode: bool = True,
 ) -> list[str]:
-    """Build vLLM launch command for colocated Student TP=1 replica with sleep mode."""
+    """Build vLLM launch command for Student TP=1 replica (optionally with sleep mode)."""
     cmd: list[str] = []
     if use_numactl:
         cmd.extend(["numactl", "--cpunodebind=0", "--membind=0"])
@@ -354,10 +366,217 @@ def build_student_cmd(
         "--dtype", "bfloat16", "--gpu-memory-utilization", f"{float(gpu_mem_util):.2f}",
         "--max-model-len", "32768", "--max-num-seqs", str(int(max_num_seqs)),
         "--tensor-parallel-size", "1", "--data-parallel-size", "1",
-        "--enable-sleep-mode", "--enable-chunked-prefill", "--enable-prefix-caching",
+    ])
+    if enable_sleep_mode:
+        cmd.append("--enable-sleep-mode")
+    cmd.extend([
+        "--enable-chunked-prefill", "--enable-prefix-caching",
         "--log-config-file", str(access_cfg),
     ])
     return cmd
+
+
+def resolve_speedup_plan(
+    *,
+    speedup: str = DEFAULT_SPEEDUP,
+    tutor_rollout_gpu_mem_util: Optional[float] = None,
+    student_gpu_mem_util: Optional[float] = None,
+    student_concurrency: Optional[int] = None,
+    judge_concurrency: Optional[int] = None,
+    grader_concurrency: Optional[int] = None,
+    judge_batch_n: Optional[bool] = None,
+    student_batch_n: Optional[bool] = None,
+    no_batch_n: bool = False,
+) -> Dict[str, Any]:
+    """Resolve topology, GPU memory fractions, sleep mode, and batch-n under ``--speedup off|v2``."""
+    if speedup not in ("off", "v2"):
+        raise ValueError(f"unsupported speedup={speedup!r}")
+    is_v2 = speedup == "v2"
+    jb_default = True if is_v2 else False
+    sb_default = True if is_v2 else False
+    jb = (jb_default if judge_batch_n is None else bool(judge_batch_n)) and (not no_batch_n)
+    sb = (sb_default if student_batch_n is None else bool(student_batch_n)) and (not no_batch_n)
+    tutor_mem = float(
+        tutor_rollout_gpu_mem_util
+        if tutor_rollout_gpu_mem_util is not None
+        else (DEFAULT_TUTOR_ROLLOUT_GPU_MEM_UTIL if is_v2 else DEFAULT_TUTOR_ROLLOUT_GPU_MEM_UTIL_OFF)
+    )
+    stu_mem = float(
+        student_gpu_mem_util
+        if student_gpu_mem_util is not None
+        else (DEFAULT_STUDENT_GPU_MEM_UTIL if is_v2 else DEFAULT_STUDENT_GPU_MEM_UTIL_OFF)
+    )
+    stu_conc = int(
+        student_concurrency
+        if student_concurrency is not None
+        else (DEFAULT_STUDENT_CONCURRENCY if (is_v2 and sb) else DEFAULT_STUDENT_CONCURRENCY_UNBATCHED)
+    )
+    jud_conc = int(
+        judge_concurrency
+        if judge_concurrency is not None
+        else (DEFAULT_JUDGE_CONCURRENCY if is_v2 else DEFAULT_JUDGE_CONCURRENCY_OFF)
+    )
+    grd_conc = int(grader_concurrency if grader_concurrency is not None else DEFAULT_GRADER_CONCURRENCY)
+    if is_v2:
+        tutor_gpus = [0, 1, 2, 3]
+        student_gpus = [0, 1]
+        judge_gpus: Any = [[4, 5], [6, 7]]
+        judge_replicas = 2
+        mode = "8gpu_colocated_dual_judge_v2"
+    else:
+        tutor_gpus = [0, 1, 2, 3]
+        student_gpus = [4, 6]
+        judge_gpus = [5, 7]
+        judge_replicas = 1
+        mode = "8gpu"
+    return {
+        "speedup": speedup,
+        "is_v2": is_v2,
+        "layout_mode": mode,
+        "tutor_gpus": tutor_gpus,
+        "student_gpus": student_gpus,
+        "judge_gpus": judge_gpus,
+        "judge_replicas": judge_replicas,
+        "all_gpus": [0, 1, 2, 3, 4, 5, 6, 7],
+        "tutor_rollout_gpu_mem_util": tutor_mem,
+        "student_gpu_mem_util": stu_mem,
+        "judge_gpu_mem_util": DEFAULT_JUDGE_GPU_MEM_UTIL,
+        "student_sleep_mode": is_v2,
+        "judge_batch_n": jb,
+        "student_batch_n": sb,
+        "judge_n": 3 if jb else 1,
+        "student_posttest_n_single": 8 if sb else 1,
+        "student_concurrency": stu_conc,
+        "judge_concurrency": jud_conc,
+        "grader_max_concurrency": grd_conc,
+    }
+
+
+def build_trainer_launch_config(
+    *,
+    pcfg_mod: Any,
+    build_trainer_env_fn: Any,
+    base: Path,
+    work: Path,
+    ckpt_dir: Path,
+    raytmp: Path,
+    repo: Path,
+    tutor_model: Path,
+    student_name: str,
+    interaction: Path,
+    student_api_base: str,
+    judge_api_base: str,
+    student_ctrl_urls: list[str],
+    plan: Dict[str, Any],
+    layout: Dict[str, Any],
+    data_dir: Path,
+    total_steps: int,
+    save_freq: int,
+    test_freq: int,
+    resume_step: Optional[int],
+    reward_mode: str,
+    lambda_leak: float,
+    lambda_len: float,
+    w_bar: float,
+    norm_adv_by_std: bool,
+    gated_rebound_max: float = DEFAULT_ROUTEA_GATED_REBOUND_MAX,
+    check_step1_judge: bool = False,
+    ckpt_hint: int = 20_000_000_000,
+    code_root: Path = CODE_ROOT,
+) -> tuple[list[str], dict[str, str], Path]:
+    """Build ``(overrides, trainer_env, conv_dir)`` for Stage 4 under ``speedup=off|v2``."""
+    conv_dir = work / "eduardo_conversations"
+    need_step2_gate = resume_step is None or resume_step < 2
+    tutor_gpus = plan["tutor_gpus"]
+    student_gpus = plan["student_gpus"]
+    all_gpus = plan["all_gpus"]
+    overrides = pcfg_mod.build_overrides(
+        base=base,
+        work=work,
+        ckpt_dir=ckpt_dir,
+        raytmp=raytmp,
+        student_name=student_name,
+        interaction=interaction,
+        total_steps=total_steps,
+        save_freq=save_freq,
+        test_freq=test_freq,
+        tutor_gpus=len(tutor_gpus),
+        optimizer_offload=True,
+        student_concurrency=plan["student_concurrency"],
+        judge_concurrency=plan["judge_concurrency"],
+        max_actor_ckpt_to_keep=DEFAULT_KEEP_CKPTS,
+        resume_step=resume_step,
+        reward_mode=reward_mode,
+        data_dir=data_dir,
+        theta_scale=0.25,
+        ladder_num_climbs=8,
+        grader_max_concurrency=plan["grader_max_concurrency"],
+        lambda_leak=lambda_leak,
+        lambda_len=lambda_len,
+        simple_total_attempts=SIMPLE_ATTEMPTS,
+        wnorm_w_bar=w_bar,
+        norm_adv_by_std_in_grpo=norm_adv_by_std,
+        tutor_rollout_gpu_mem_util=plan["tutor_rollout_gpu_mem_util"],
+        num_judge_replicas=plan["judge_replicas"],
+        num_student_replicas=len(student_gpus),
+        judge_batch_n=plan["judge_batch_n"],
+        student_batch_n=plan["student_batch_n"],
+        eduardo_conv_dir=str(conv_dir),
+        code_root=code_root,
+    )
+    trainer_env = build_trainer_env_fn(
+        base=base,
+        work=work,
+        ckpt_dir=ckpt_dir,
+        raytmp=raytmp,
+        tutor_gpus=tutor_gpus,
+        all_gpus=all_gpus,
+        student_gpus=student_gpus,
+        layout=layout,
+        repo=repo,
+        tutor_model=tutor_model,
+        student_api_base=student_api_base,
+        judge_api_base=judge_api_base,
+        start_step=resume_step or 0,
+        total_steps=total_steps,
+        save_freq=save_freq,
+        test_freq=test_freq,
+        max_ckpt_keep=DEFAULT_KEEP_CKPTS,
+        check_step1_judge=bool(check_step1_judge),
+        check_step2_ratio=need_step2_gate,
+        experiment="routeA2-t035-stage4",
+        ckpt_hint=ckpt_hint,
+    )
+    trainer_env.update(
+        {
+            "PYTHONPATH": f"{code_root}:{code_root / 'training' / 'a_group_pro5000'}:{repo}",
+            "PRO5000_REWARD_MODE": reward_mode,
+            "PRO5000_WNORM_W_BAR": str(w_bar),
+            "PRO5000_DATA_DIR": str(data_dir),
+            "PRO5000_THETA_SCALE": "0.25",
+            "PRO5000_LADDER_CLIMBS": "8",
+            "PRO5000_GRADER_CONC": str(plan["grader_max_concurrency"]),
+            "PRO5000_LAMBDA_LEAK": str(lambda_leak),
+            "PRO5000_NORM_ADV_BY_STD": "1" if norm_adv_by_std else "0",
+            "PRO5000_LAMBDA_LEN": str(lambda_len),
+            "PRO5000_SIMPLE_ATTEMPTS": str(SIMPLE_ATTEMPTS),
+            "ROUTEA_STEP_METRICS_DIR": str(work / "routeA-metrics"),
+            "PRO5000_ROUTEA_ENFORCE_GATES": "1",
+            "PRO5000_ROUTEA_GATED_REBOUND_MAX": str(gated_rebound_max),
+        }
+    )
+    if plan["is_v2"]:
+        trainer_env.update(
+            {
+                "PRO5000_TUTOR_ROLLOUT_GPU_MEM_UTIL": str(plan["tutor_rollout_gpu_mem_util"]),
+                "PRO5000_JUDGE_REPLICAS": str(plan["judge_replicas"]),
+                "PRO5000_JUDGE_BATCH_N": "1" if plan["judge_batch_n"] else "0",
+                "PRO5000_STUDENT_BATCH_N": "1" if plan["student_batch_n"] else "0",
+                "PRO5000_STUDENT_CTRL_URLS": ",".join(student_ctrl_urls),
+                "PRO5000_STUDENT_GPUS": ",".join(map(str, student_gpus)),
+            }
+        )
+    return overrides, trainer_env, conv_dir
 
 
 def build_judge_cmd(
@@ -385,12 +604,21 @@ def build_judge_cmd(
 def step_brief(row: Dict[str, Any], t026_step_s: Dict[int, float], recent_secs: List[float], recent_t026: List[float]) -> Dict[str, Any]:
     ram = row.get("routeA_metrics", {}).get("metrics", {})
     rg = row.get("routeA_gates", {})
+    gb = row.get("gen_breakdown") or {}
     sec = row.get("metrics", {}).get("timing_s/step")
+    gen_sec = gb.get("gen_total_s")
+    if gen_sec is None:
+        gen_sec = row.get("metrics", {}).get("timing_s/gen")
     avg5 = (sum(recent_secs) / len(recent_secs)) if recent_secs else None
     avg5_t026 = (sum(recent_t026) / len(recent_t026)) if recent_t026 and len(recent_t026) == len(recent_secs) else None
     return {
         "step": row.get("step"),
         "step_seconds": sec,
+        "gen_seconds": gen_sec,
+        "tutor_gen_wall_s": gb.get("tutor_gen_wall_s"),
+        "tutor_gen_ratio_of_gen": gb.get("tutor_gen_ratio_of_gen"),
+        "tutor_gen_calls": gb.get("tutor_gen_calls"),
+        "student_interaction_wall_s": gb.get("student_interaction_wall_s"),
         "avg5_s": round(avg5, 1) if avg5 is not None else None,
         "avg5_ratio_t026": round(avg5 / avg5_t026, 4) if (avg5 and avg5_t026) else None,
         "hybrid_llm_calls": int(round(ram.get("eduardo/routeA_grader_llm_calls_total", 0.0))),
@@ -404,6 +632,77 @@ def step_brief(row: Dict[str, Any], t026_step_s: Dict[int, float], recent_secs: 
         "student_sleep_wake_ratio": (row.get("student_sleep_wake") or {}).get("ratio_of_step"),
         **a2_brief(ram),
     }
+
+
+def build_step1_pilot_comparison(table: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Compare Step 1 (from base) side-by-side against T-035 Stage 3 pilot Step 1."""
+    s1 = next((r for r in table if r.get("step") == 1), None)
+    if s1 is None:
+        return None
+    teach_rej = float(s1.get("teaching_any_rate", 0.0))
+    u_val = float(s1.get("u_mean", 0.0))
+    stu_fail = int(s1.get("posttest_student_failed", 0))
+    diff_pp = round((teach_rej - PILOT_STEP1_REF["teaching_any_rate"]) * 100.0, 2)
+    return {
+        "teaching_any_rate": teach_rej,
+        "pilot_ref_teaching_any_rate": PILOT_STEP1_REF["teaching_any_rate"],
+        "teaching_diff_pp": diff_pp,
+        "within_10pp": abs(diff_pp) <= 10.0,
+        "u_mean": u_val,
+        "pilot_ref_u_mean": PILOT_STEP1_REF["u_mean"],
+        "posttest_student_failed": stu_fail,
+        "pilot_ref_posttest_student_failed": PILOT_STEP1_REF["posttest_student_failed"],
+        "gen_seconds": s1.get("gen_seconds"),
+        "tutor_gen_wall_s": s1.get("tutor_gen_wall_s"),
+        "tutor_gen_ratio_of_gen": s1.get("tutor_gen_ratio_of_gen"),
+    }
+
+
+def build_speed_comparison(table: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Compare steps 2-3 step seconds against T-035 Stage 3 pilot (1249.7s, 1140.0s)."""
+    by_step = {
+        int(r["step"]): float(r["step_seconds"])
+        for r in table
+        if isinstance(r.get("step"), int) and isinstance(r.get("step_seconds"), (int, float))
+    }
+    matched = [s for s in sorted(PILOT_STEP_SECONDS_REF) if s in by_step]
+    if not matched:
+        return None
+    cur_avg = sum(by_step[s] for s in matched) / len(matched)
+    ref_avg = sum(PILOT_STEP_SECONDS_REF[s] for s in matched) / len(matched)
+    speedup_pct = ((ref_avg - cur_avg) / ref_avg) * 100.0 if ref_avg > 0 else 0.0
+    return {
+        "steps_compared": matched,
+        "per_step": {
+            str(s): {
+                "current_s": round(by_step[s], 2),
+                "pilot_ref_s": PILOT_STEP_SECONDS_REF[s],
+                "speedup_pct": round(((PILOT_STEP_SECONDS_REF[s] - by_step[s]) / PILOT_STEP_SECONDS_REF[s]) * 100.0, 2),
+            }
+            for s in matched
+        },
+        "current_avg_s": round(cur_avg, 2),
+        "pilot_ref_avg_s": round(ref_avg, 2),
+        "speedup_pct": round(speedup_pct, 2),
+        "meets_20pct": speedup_pct >= 20.0,
+        "slower_than_pilot": cur_avg > ref_avg,
+    }
+
+
+def summarize_conv_disk(conv_dir: Path) -> Dict[str, Any]:
+    if not conv_dir.is_dir():
+        return {"files": 0, "lines": 0, "bytes": 0}
+    files = [p for p in sorted(conv_dir.glob("*.jsonl")) if not p.is_symlink() and p.is_file()]
+    lines = 0
+    total_bytes = 0
+    for p in files:
+        total_bytes += p.stat().st_size
+        try:
+            with p.open("r", encoding="utf-8") as f:
+                lines += sum(1 for _ in f)
+        except OSError:
+            pass
+    return {"files": len(files), "lines": lines, "bytes": total_bytes}
 
 
 def build_step_table(work: Path, t026_step_s: Dict[int, float]) -> List[Dict[str, Any]]:
@@ -479,6 +778,9 @@ def summarize_stage4(work: Path, base: Path, layout: Dict[str, Any], total_steps
         "checkpoint_lines": [r for r in table if isinstance(r.get("step"), int) and r["step"] % DEFAULT_SAVE_FREQ == 0],
         "val": vals,
         "quarters": quarter_averages(table, total_steps),
+        "step1_pilot_comparison": build_step1_pilot_comparison(table),
+        "speed_comparison": build_speed_comparison(table),
+        "conversation_disk": summarize_conv_disk(work / "eduardo_conversations"),
         "post_run_disk_free_gb": round(shutil.disk_usage("/data" if Path("/data").exists() else work).free / 1e9, 2),
         **extra,
     }
@@ -496,8 +798,14 @@ def format_reward_cols(r: Dict[str, Any]) -> str:
 
 def format_step_line(r: Dict[str, Any]) -> str:
     """One line per training step (inbox #9 item 4: paste step 1 for review)."""
+    gen_part = ""
+    if r.get("gen_seconds") is not None or r.get("tutor_gen_wall_s") is not None:
+        gen_part = (
+            f" gen_s={r.get('gen_seconds')} tutor_gen_s={r.get('tutor_gen_wall_s')}"
+            f" stu_inter_s={r.get('student_interaction_wall_s')} sw_s={r.get('student_sleep_wake_s')}"
+        )
     return (
-        f"step{r['step']}: {r['step_seconds']}s {format_reward_cols(r)} teach_rej={r['teaching_any_rate']:.4f} "
+        f"step{r['step']}: {r['step_seconds']}s{gen_part} {format_reward_cols(r)} teach_rej={r['teaching_any_rate']:.4f} "
         f"leak={r['leak_any_rate']:.4f} both={r['both_rate']:.4f} u={r['u_mean']:.4f} "
         f"unterm={r['unterminated_think_turn_rate']:.4f} close_think={r['has_close_think_turn_rate']:.4f} "
         f"think_tok_turn={r['thinking_tokens_per_turn']:.1f} vis_tok_turn={r['visible_tokens_per_turn']:.1f} "
@@ -545,7 +853,13 @@ def print_fixed_summary(summary: Dict[str, Any]) -> None:
         for ln in format_g_gain(summary["g_gain_check"]):
             print(ln)
     print(f"checkpoints_kept: {summary.get('checkpoints_kept')}")
-    for r in table[:1]:
+    if summary.get("step1_pilot_comparison"):
+        print(f"step1_pilot_comparison: {json.dumps(summary['step1_pilot_comparison'], separators=(',', ':'))}")
+    if summary.get("speed_comparison"):
+        print(f"speed_comparison: {json.dumps(summary['speed_comparison'], separators=(',', ':'))}")
+    if summary.get("conversation_disk"):
+        print(f"conversation_disk: {json.dumps(summary['conversation_disk'], separators=(',', ':'))}")
+    for r in table:
         print(format_step_line(r))
 
 
@@ -599,16 +913,18 @@ def main() -> int:
     parser.add_argument("--total-steps", type=int, default=DEFAULT_TOTAL_STEPS)
     parser.add_argument("--save-freq", type=int, default=DEFAULT_SAVE_FREQ)
     parser.add_argument("--test-freq", type=int, default=DEFAULT_TEST_FREQ)
-    parser.add_argument("--tutor-rollout-gpu-mem-util", type=float, default=DEFAULT_TUTOR_ROLLOUT_GPU_MEM_UTIL)
-    parser.add_argument("--student-gpu-mem-util", type=float, default=DEFAULT_STUDENT_GPU_MEM_UTIL)
+    parser.add_argument("--speedup", choices=("off", "v2"), default=DEFAULT_SPEEDUP)
+    parser.add_argument("--tutor-rollout-gpu-mem-util", type=float, default=None)
+    parser.add_argument("--student-gpu-mem-util", type=float, default=None)
     parser.add_argument("--student-concurrency", type=int, default=None)
-    parser.add_argument("--judge-concurrency", type=int, default=DEFAULT_JUDGE_CONCURRENCY)
-    parser.add_argument("--grader-concurrency", type=int, default=DEFAULT_GRADER_CONCURRENCY)
-    parser.add_argument("--judge-batch-n", dest="judge_batch_n", action="store_true", default=True)
+    parser.add_argument("--judge-concurrency", type=int, default=None)
+    parser.add_argument("--grader-concurrency", type=int, default=None)
+    parser.add_argument("--judge-batch-n", dest="judge_batch_n", action="store_true", default=None)
     parser.add_argument("--no-judge-batch-n", dest="judge_batch_n", action="store_false")
-    parser.add_argument("--student-batch-n", dest="student_batch_n", action="store_true", default=True)
+    parser.add_argument("--student-batch-n", dest="student_batch_n", action="store_true", default=None)
     parser.add_argument("--no-student-batch-n", dest="student_batch_n", action="store_false")
     parser.add_argument("--no-batch-n", action="store_true")
+    parser.add_argument("--gated-rebound-max", type=float, default=DEFAULT_ROUTEA_GATED_REBOUND_MAX)
     parser.add_argument("--check-step1-judge", action="store_true")
     parser.add_argument("--skip-export", action="store_true")
     parser.add_argument("--lambda-leak", type=float, default=DEFAULT_LAMBDA_LEAK)
@@ -747,51 +1063,63 @@ def main() -> int:
         print(f"STOP: {ckpt_dir} 所在盘剩余低于 70G")
         return 3
 
-    judge_batch_n = False if args.no_batch_n else bool(args.judge_batch_n)
-    student_batch_n = False if args.no_batch_n else bool(args.student_batch_n)
-    student_conc = (
-        int(args.student_concurrency)
-        if args.student_concurrency is not None
-        else (DEFAULT_STUDENT_CONCURRENCY if student_batch_n else DEFAULT_STUDENT_CONCURRENCY_UNBATCHED)
+    plan = resolve_speedup_plan(
+        speedup=str(args.speedup),
+        tutor_rollout_gpu_mem_util=args.tutor_rollout_gpu_mem_util,
+        student_gpu_mem_util=args.student_gpu_mem_util,
+        student_concurrency=args.student_concurrency,
+        judge_concurrency=args.judge_concurrency,
+        grader_concurrency=args.grader_concurrency,
+        judge_batch_n=args.judge_batch_n,
+        student_batch_n=args.student_batch_n,
+        no_batch_n=bool(args.no_batch_n),
     )
-    judge_conc = int(args.judge_concurrency)
-    grader_conc = int(args.grader_concurrency)
-    tutor_rollout_gpu_mem_util = float(args.tutor_rollout_gpu_mem_util)
-    student_gpu_mem_util = float(args.student_gpu_mem_util)
-
-    tutor_gpus = [0, 1, 2, 3]
-    student_gpus = [0, 1]
-    judge_gpus = [[4, 5], [6, 7]]
-    all_gpus = [0, 1, 2, 3, 4, 5, 6, 7]
+    tutor_gpus = plan["tutor_gpus"]
+    student_gpus = plan["student_gpus"]
+    judge_gpus = plan["judge_gpus"]
+    all_gpus = plan["all_gpus"]
     layout = {
-        "mode": "8gpu_colocated_dual_judge_v2",
+        "mode": plan["layout_mode"],
+        "speedup": plan["speedup"],
         "tutor_gpus": tutor_gpus,
         "student_gpus": student_gpus,
         "judge_gpus": judge_gpus,
-        "judge_replicas": len(judge_gpus),
         "judge_tp": 2,
         "optimizer_offload": True,
-        "tutor_rollout_gpu_mem_util": tutor_rollout_gpu_mem_util,
-        "student_gpu_mem_util": student_gpu_mem_util,
-        "student_sleep_mode": True,
-        "judge_batch_n": judge_batch_n,
-        "student_batch_n": student_batch_n,
-        "student_concurrency": student_conc,
-        "judge_concurrency": judge_conc,
-        "grader_max_concurrency": grader_conc,
+        "student_concurrency": plan["student_concurrency"],
+        "judge_concurrency": plan["judge_concurrency"],
+        "grader_max_concurrency": plan["grader_max_concurrency"],
         "reward_mode": reward_mode,
         "w_bar": w_bar,
         "lambda_leak": lambda_leak,
         "lambda_len": lambda_len,
         "simple_total_attempts": SIMPLE_ATTEMPTS,
         "norm_adv_by_std_in_grpo": norm_adv_by_std,
+        "gated_rebound_max": float(args.gated_rebound_max),
     }
-    print(f"[preflight] 固定 8 卡共卡+双Judge布局: {layout}", flush=True)
-    for sub in ("queue-metrics", "routeA-metrics", "val-statistics"):
+    if plan["is_v2"]:
+        layout.update(
+            {
+                "judge_replicas": plan["judge_replicas"],
+                "tutor_rollout_gpu_mem_util": plan["tutor_rollout_gpu_mem_util"],
+                "student_gpu_mem_util": plan["student_gpu_mem_util"],
+                "student_sleep_mode": True,
+                "judge_batch_n": plan["judge_batch_n"],
+                "student_batch_n": plan["student_batch_n"],
+            }
+        )
+    print(f"[preflight] 固定 8 卡布局 (speedup={plan['speedup']}): {layout}", flush=True)
+    for sub in ("queue-metrics", "routeA-metrics", "val-statistics", "eduardo_conversations"):
         (work / sub).mkdir(mode=0o700, exist_ok=True)
 
-    ports = pick_free_ports([18961, 18962, 18971, 18972, 18973, 18974])
-    s_lb_port, j_proxy_port, s0_port, s1_port, j0_port, j1_port = ports
+    if plan["judge_replicas"] == 2:
+        ports = pick_free_ports([18961, 18962, 18971, 18972, 18973, 18974])
+        s_lb_port, j_proxy_port, s0_port, s1_port, j0_port, j1_port = ports
+        judge_ports: tuple[int, ...] = (j0_port, j1_port)
+    else:
+        ports = pick_free_ports([18961, 18962, 18971, 18972, 18973])
+        s_lb_port, j_proxy_port, s0_port, s1_port, j0_port = ports
+        judge_ports = (j0_port,)
     student_api_base = f"http://127.0.0.1:{s_lb_port}/v1"
     judge_api_base = f"http://127.0.0.1:{j_proxy_port}/v1"
 
@@ -802,62 +1130,43 @@ def main() -> int:
     env_base = base_subprocess_env(base)
     env_base["VLLM_API_KEY"] = token
     env_base["SERVING_API_KEY"] = token
-    env_base["EDUARDO_CONV_DIR"] = "/dev/null"
     trainer_entry = PRO5000_DIR / "pro5000_trainer_entry.py"
-    need_step2_gate = resume_step is None or resume_step < 2
 
     raytmp = make_ray_tmp(base)
     try:
-        overrides = pcfg.build_overrides(
-            base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, student_name=student_name,
-            interaction=interaction, total_steps=args.total_steps, save_freq=args.save_freq,
-            test_freq=args.test_freq, tutor_gpus=len(tutor_gpus), optimizer_offload=True,
-            student_concurrency=layout["student_concurrency"], judge_concurrency=layout["judge_concurrency"],
-            max_actor_ckpt_to_keep=DEFAULT_KEEP_CKPTS, resume_step=resume_step, reward_mode=reward_mode,
-            data_dir=data_dir, theta_scale=0.25, ladder_num_climbs=8,
-            grader_max_concurrency=layout["grader_max_concurrency"], lambda_leak=lambda_leak,
-            lambda_len=lambda_len, simple_total_attempts=SIMPLE_ATTEMPTS, wnorm_w_bar=w_bar,
-            norm_adv_by_std_in_grpo=norm_adv_by_std,
-            tutor_rollout_gpu_mem_util=tutor_rollout_gpu_mem_util,
-            num_judge_replicas=len(judge_gpus),
-            num_student_replicas=len(student_gpus),
-            judge_batch_n=judge_batch_n,
-            student_batch_n=student_batch_n,
+        student_ctrl_urls = [f"http://127.0.0.1:{s0_port}", f"http://127.0.0.1:{s1_port}"]
+        overrides, trainer_env, conv_dir = build_trainer_launch_config(
+            pcfg_mod=pcfg,
+            build_trainer_env_fn=build_trainer_env,
+            base=base,
+            work=work,
+            ckpt_dir=ckpt_dir,
+            raytmp=raytmp,
+            repo=repo,
+            tutor_model=tutor_model,
+            student_name=student_name,
+            interaction=interaction,
+            student_api_base=student_api_base,
+            judge_api_base=judge_api_base,
+            student_ctrl_urls=student_ctrl_urls,
+            plan=plan,
+            layout=layout,
+            data_dir=data_dir,
+            total_steps=args.total_steps,
+            save_freq=args.save_freq,
+            test_freq=args.test_freq,
+            resume_step=resume_step,
+            reward_mode=reward_mode,
+            lambda_leak=lambda_leak,
+            lambda_len=lambda_len,
+            w_bar=w_bar,
+            norm_adv_by_std=norm_adv_by_std,
+            gated_rebound_max=float(args.gated_rebound_max),
+            check_step1_judge=bool(args.check_step1_judge),
+            ckpt_hint=STAGE3_CKPT_HINT_BYTES,
             code_root=CODE_ROOT,
         )
-        student_ctrl_urls = [f"http://127.0.0.1:{s0_port}", f"http://127.0.0.1:{s1_port}"]
-        trainer_env = build_trainer_env(
-            base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp, tutor_gpus=tutor_gpus, all_gpus=all_gpus,
-            student_gpus=student_gpus, layout=layout, repo=repo, tutor_model=tutor_model,
-            student_api_base=student_api_base, judge_api_base=judge_api_base, start_step=resume_step or 0,
-            total_steps=args.total_steps, save_freq=args.save_freq, test_freq=args.test_freq,
-            max_ckpt_keep=DEFAULT_KEEP_CKPTS, check_step1_judge=bool(args.check_step1_judge),
-            check_step2_ratio=need_step2_gate,
-            experiment="routeA2-t035-stage4", ckpt_hint=STAGE3_CKPT_HINT_BYTES,
-        )
-        trainer_env.update(
-            {
-                "PYTHONPATH": f"{CODE_ROOT}:{PRO5000_DIR}:{repo}",
-                "PRO5000_REWARD_MODE": reward_mode,
-                "PRO5000_WNORM_W_BAR": str(w_bar),
-                "PRO5000_DATA_DIR": str(data_dir),
-                "PRO5000_THETA_SCALE": "0.25",
-                "PRO5000_LADDER_CLIMBS": "8",
-                "PRO5000_GRADER_CONC": str(layout["grader_max_concurrency"]),
-                "PRO5000_LAMBDA_LEAK": str(lambda_leak),
-                "PRO5000_NORM_ADV_BY_STD": "1" if norm_adv_by_std else "0",
-                "PRO5000_LAMBDA_LEN": str(lambda_len),
-                "PRO5000_SIMPLE_ATTEMPTS": str(SIMPLE_ATTEMPTS),
-                "PRO5000_TUTOR_ROLLOUT_GPU_MEM_UTIL": str(tutor_rollout_gpu_mem_util),
-                "PRO5000_JUDGE_REPLICAS": str(len(judge_gpus)),
-                "PRO5000_JUDGE_BATCH_N": "1" if judge_batch_n else "0",
-                "PRO5000_STUDENT_BATCH_N": "1" if student_batch_n else "0",
-                "PRO5000_STUDENT_CTRL_URLS": ",".join(student_ctrl_urls),
-                "PRO5000_STUDENT_GPUS": ",".join(map(str, student_gpus)),
-                "ROUTEA_STEP_METRICS_DIR": str(work / "routeA-metrics"),
-                "PRO5000_ROUTEA_ENFORCE_GATES": "1",
-            }
-        )
+        env_base["EDUARDO_CONV_DIR"] = str(conv_dir)
         pcfg.run_preflight(
             python_exe=py_exe, trainer_entry=trainer_entry, repo=repo, work=work, tutor_model=tutor_model,
             student_api_base=student_api_base, judge_api_base=judge_api_base, overrides=overrides,
@@ -921,30 +1230,33 @@ def main() -> int:
                 return proc
 
             has_numactl = shutil.which("numactl") is not None
-            if not has_numactl:
+            if plan["is_v2"] and not has_numactl:
                 print("[serving] WARNING: numactl not found; launching Student without --cpunodebind=0 --membind=0", flush=True)
-            judge_ports = (j0_port, j1_port)
+            judge_pairs = judge_gpus if plan["judge_replicas"] > 1 else [judge_gpus]
             judge_backends: list[str] = []
-            for j_idx, (j_pair, j_port) in enumerate(zip(judge_gpus, judge_ports)):
+            for j_idx, (j_pair, j_port) in enumerate(zip(judge_pairs, judge_ports)):
                 judge_cmd = build_judge_cmd(
                     py_exe, judge_model=judge_model, port=j_port, access_cfg=access_cfg,
-                    gpu_mem_util=DEFAULT_JUDGE_GPU_MEM_UTIL, max_num_seqs=DEFAULT_JUDGE_MAX_NUM_SEQS,
+                    gpu_mem_util=plan["judge_gpu_mem_util"], max_num_seqs=DEFAULT_JUDGE_MAX_NUM_SEQS,
                 )
-                spawn(f"judge_{j_idx}", judge_cmd, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, j_pair))}, f"judge_{j_idx}.log")
+                j_name = f"judge_{j_idx}" if plan["judge_replicas"] > 1 else "judge"
+                j_log = f"judge_{j_idx}.log" if plan["judge_replicas"] > 1 else "judge.log"
+                spawn(j_name, judge_cmd, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, j_pair))}, j_log)
                 judge_backends.append(f"http://127.0.0.1:{j_port}")
 
             student_backends: list[str] = []
             for idx, (gpu_id, port) in enumerate(zip(student_gpus, (s0_port, s1_port))):
                 cmd = build_student_cmd(
                     py_exe, student_model=student_model, student_name=student_name,
-                    port=port, access_cfg=access_cfg, gpu_mem_util=student_gpu_mem_util,
-                    max_num_seqs=DEFAULT_STUDENT_MAX_NUM_SEQS, use_numactl=has_numactl,
+                    port=port, access_cfg=access_cfg, gpu_mem_util=plan["student_gpu_mem_util"],
+                    max_num_seqs=DEFAULT_STUDENT_MAX_NUM_SEQS,
+                    use_numactl=(has_numactl and plan["is_v2"]),
+                    enable_sleep_mode=plan["student_sleep_mode"],
                 )
-                spawn(
-                    f"student_{idx}", cmd,
-                    {"CUDA_VISIBLE_DEVICES": str(gpu_id), "VLLM_SERVER_DEV_MODE": "1"},
-                    f"student_{idx}.log",
-                )
+                extra_stu_env = {"CUDA_VISIBLE_DEVICES": str(gpu_id)}
+                if plan["is_v2"]:
+                    extra_stu_env["VLLM_SERVER_DEV_MODE"] = "1"
+                spawn(f"student_{idx}", cmd, extra_stu_env, f"student_{idx}.log")
                 student_backends.append(f"http://127.0.0.1:{port}")
 
             proxy_cmd = [
@@ -957,14 +1269,19 @@ def main() -> int:
                 if name.startswith("student_"):
                     port = s0_port if name == "student_0" else s1_port
                     wait_for_http_health(f"http://127.0.0.1:{port}/health", proc, name, timeout_s=420)
+                elif name == "judge":
+                    wait_for_http_health(f"http://127.0.0.1:{judge_ports[0]}/health", proc, name, timeout_s=600)
                 elif name.startswith("judge_"):
                     j_idx = int(name.split("_")[1])
                     wait_for_http_health(f"http://127.0.0.1:{judge_ports[j_idx]}/health", proc, name, timeout_s=600)
                 elif name == "proxy":
                     wait_for_http_health(f"http://127.0.0.1:{s_lb_port}/health", proc, "proxy-student", timeout_s=30)
                     wait_for_http_health(f"http://127.0.0.1:{j_proxy_port}/health", proc, "proxy-judge", timeout_s=30)
-            sleep_dt = sleep_student_endpoints(student_backends, api_key=token)
-            print(f"[serving] all serving backends & proxies healthy! student_0/1 slept (level=1) in {sleep_dt:.2f}s", flush=True)
+            if plan["student_sleep_mode"]:
+                sleep_dt = sleep_student_endpoints(student_backends, api_key=token)
+                print(f"[serving] all serving backends & proxies healthy! student_0/1 slept (level=1) in {sleep_dt:.2f}s", flush=True)
+            else:
+                print("[serving] all serving backends & proxies healthy!", flush=True)
 
             sampler = Sampler(work / "tutor-telemetry.jsonl", tuple(all_gpus), lambda: (), interval=10, append=is_resume)
             sampler.start()

@@ -287,18 +287,26 @@ class TestTrainerSimpleGates(unittest.TestCase):
             for s in range(1, 10):
                 (d / f"{s}.json").write_text(json.dumps({"metrics": {"eduardo/routeA_gated_rate": 0.10,
                                                                      "eduardo/routeA2_gate_leak_any_rate": 0.0}}))
-            # 20pp rebound (0.10 -> 0.30 ma5 via 5 steps at 0.30) must pass under 25pp limit
+            # 20pp rebound (0.10 -> 0.30 ma5 via 5 steps at 0.30): trips default T-026 0.15 limit, passes T-035 0.25 limit
             for s in range(10, 14):
                 (d / f"{s}.json").write_text(json.dumps({"metrics": {"eduardo/routeA_gated_rate": 0.30,
                                                                      "eduardo/routeA2_gate_leak_any_rate": 0.0}}))
-            g_ok = self.te.assess_routea_stage3_gates(step=14, steps_dir=d, current_row=self._row(teach=0.30, leak=0.0), simple_mode=True)
+            g_default = self.te.assess_routea_stage3_gates(step=14, steps_dir=d, current_row=self._row(teach=0.30, leak=0.0), simple_mode=True)
+            self.assertFalse(g_default["passed"])
+            self.assertTrue(g_default["gated_rebound_exceeded"])
+
+            g_ok = self.te.assess_routea_stage3_gates(
+                step=14, steps_dir=d, current_row=self._row(teach=0.30, leak=0.0), simple_mode=True, gated_rebound_max=0.25,
+            )
             self.assertTrue(g_ok["passed"], g_ok["failures"])
             self.assertFalse(g_ok["gated_rebound_exceeded"])
-            # >25pp rebound (0.10 -> 0.36) must trip
+            # >25pp rebound (0.10 -> 0.36) must trip even under 0.25 limit
             for s in range(15, 19):
                 (d / f"{s}.json").write_text(json.dumps({"metrics": {"eduardo/routeA_gated_rate": 0.36,
                                                                      "eduardo/routeA2_gate_leak_any_rate": 0.0}}))
-            g_bad = self.te.assess_routea_stage3_gates(step=19, steps_dir=d, current_row=self._row(teach=0.36, leak=0.0), simple_mode=True)
+            g_bad = self.te.assess_routea_stage3_gates(
+                step=19, steps_dir=d, current_row=self._row(teach=0.36, leak=0.0), simple_mode=True, gated_rebound_max=0.25,
+            )
             self.assertFalse(g_bad["passed"])
             self.assertTrue(g_bad["gated_rebound_exceeded"])
 
