@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -256,7 +257,10 @@ def run_feasibility(
             single_results[k] = v
             single_rows[k] = rlist
     else:
-        with ProcessPoolExecutor(max_workers=min(workers, MAX_WORKERS)) as pool:
+        with ProcessPoolExecutor(
+            max_workers=min(workers, MAX_WORKERS),
+            mp_context=multiprocessing.get_context("spawn"),
+        ) as pool:
             g_futs = [pool.submit(_run_grouped_task, t) for t in grouped_tasks]
             s_futs = [pool.submit(_run_single_task, t) for t in single_tasks]
             for fut in g_futs:
