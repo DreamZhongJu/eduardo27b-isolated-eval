@@ -12,6 +12,8 @@
 | `calibrate2_subspace.py`、`run_t036_calib2.sh` | 标定 2（收件箱第 2 条，只用 CPU、4 线程） | 路线 A 上：取 bf16 ΔW 的前 r 个奇异方向，报 ① 子空间捕获 ‖U Uᵀ ΔW_fp32 V Vᵀ‖²/‖ΔW_fp32‖²、② 直接误差 ‖ΔW_fp32 − [ΔW_bf16]_r‖²/‖ΔW_fp32‖²，都和 fp32 自己的最优比；检查点被删或 T-035 有新运行目录就马上让开 |
 | `a2_spectrum.py`、`run_t036_a2.sh` | A2-0 + A2-1（卡第 2 版，收件箱第 3、4 条，只用 CPU、4 线程） | A2-0：base 分片 sha256、检查点每个矩阵离 base 的相对改动 ≤ 0.02（否则不是同一份 base，停）、复现-A 导出对清单和 T-017 值、shm 和 `/data` 剩多少。A2-1：T-035 第 100 步 shm 里 fp32 检查点和 bf16 导出的谱并排比；从 fp32 ΔW 出秩 32/128/512 的 PEFT 适配器，写到本任务自己的 shm 目录，秩 32、128 另存到 `/data`（≤ 1 GB）；全秩 ΔW 存成 bf16 放 shm 的 `full_delta/`（base 的键名，带索引和 sha256 清单），报和 fp32 的余弦；shm 剩得不够给 T-034 留 100 GB 时不存全秩 ΔW，状态 `T036_A2SPEC_DONE_NO_FULL_DELTA`。T-035 还在跑时不启动，T-034 减速就停 |
 | `test_t036.py` | 单测 | 卡第 6 条的三项，以及谱、取整、命名、KL、减速闸、判据，外加阶段 1 的小模型端到端测试 |
+| `a2_common.py`、`a2_tools.py` | A2-2 到 A2-5 的 CPU 部分（卡第 2 版，收件箱第 4 条；代码先写，还没上服务器） | α 乘进 B（`scale-adapter`）；LoRA 和全秩 ΔW 按规范名合并到 base 或复现-A 上，fp32 相加再转回 bf16，只许写到 `/dev/shm`（`merge`）；对话存档的字段检查、`student_solved_before`（math-verify 判学生上一条消息）、逐文件行数和 sha256 清单（`manifest`），拟合时拒读 `split=dev`；A2-3 判据（D3 保留率、D4/D5 第 1–3 条、选哪个组合去盲标，`decide`）；A2-4 抽题、中性编号导出和封存对照表、统计（McNemar、作者裁判对盲标的 P/R/F1、κ）；A2-5 分叉点、前缀、长度 ±15% 筛选 |
+| `a2_fidelity.py` | A2-2（1 张卡，空档；还没上服务器） | KL(A-2 ‖ base + LoRA_r) 保真度和区间，选 A2-3 用哪一档；vLLM 不合并挂载，挂在 base 和复现-A 上，α = 1.0 和 0.5，各和 fp32 合并再转 bf16 的版本比最大绝对差 |
 | `build_release_kit.py` | 打包 | 白名单只放 `.py`、`.sh`、`.md`，另附 `SHA256SUMS` |
 
 口径说明：

@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""T-036 A2-2: fidelity of the A-2 LoRA (1 GPU, idle slot) plus the vLLM mount check.
+
+1. Fidelity on A-2's own dev dialogues (transcripts of the A-2 formal evaluation, worker rule 20;
+   never printed): per tutor token KL(A-2 || M), M = base and base + B_r A_r for each A2-1
+   adapter (merged in memory), fidelity = 1 - KL(A-2||LoRA_r)/KL(A-2||base), top-1 agreement,
+   dialogue bootstrap.  Pass = fidelity >= 0.8; smallest passing rank goes to A2-3, at most two
+   kept; none passing -> rank 512, A2-3 tagged "explore".
+2. vLLM 0.19.1 mount check for that rank: the adapter is plugged (not merged) into base and into
+   repro-A, at alpha = 1.0 and alpha = 0.5 (B scaled copy); each is compared with the same thing
+   merged in fp32 then cast to bf16 (written to /dev/shm, deleted after).  Max abs log-prob diff on
+   fixed self-written prompts.  An unsupported mount is reported as such.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import torch  # noqa: E402
+
+import a2_common as A  # noqa: E402
+from common_t036 import (  # noqa: E402
+    AGROUP_EXPORT_REL,
+    BASE_MODEL_DIR,
+    PRO5000_BASE,
+    fidelity,
+    kl_top1_chunk,
+    load_peft_adapter,
+    parse_sha256_manifest,
+    sha256_file,
+    stage2_select,
+    teacher_turn_tokens,
+    write_json_atomic,
+)
+from stage2_fidelity import (  # noqa: E402
+    apply_factors_in_memory,
+    bootstrap_fidelity,
+    compare_logprobs,
+    hidden_at,
+    load_model,
+    pick_free_gpu,
+    run_vllm,
+)
+
+T035_RUN = "t035_stage4_formal_20261130_164515"
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def pick_rank(fid: Dict[int, Optional[float]]) -> Tuple[int, bool]:
+    """(rank for A2-3, exploratory?) per card A2-2 item 4."""
+    sel = stage2_select(fid)
+    return (sel[0], False) if sel else (max(fid), True)
+
+
+def read_dialogues(paths: List[Path], field: str, split: str) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    out = []
+    for p in paths:
+        with p.open(encoding="utf-8") as fh:
+            for n, line in enumerate(fh):
+                rec = json.loads(line)
+                if rec.get("split", split) != split:
+                    continue
+                out.append((f"{rec.get('source_id', p.stem)}#{rec.get('episode', n)}", rec[field]))
+    return out
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--pro5000-base", type=Path, default=PRO5000_BASE)
+    ap.add_argument("--base-dir", type=Path, default=BASE_MODEL_DIR)
+    ap.add_argument("--a2-dir", type=Path, default=None, help="T-035 step-100 bf16 export")
+    ap.add_argument("--repro-a-dir", type=Path, default=None)
+    ap.add_argument("--adapters", type=Path, required=True, help="A2-1 shm dir holding r32/ r128/ r512/")
+    ap.add_argument("--transcripts", type=Path, action="append", required=True)
+    ap.add_argument("--messages-field", default="messages")
+    ap.add_argument("--split", default="dev")
+    ap.add_argument("--run-dir", type=Path, required=True)
+    ap.add_argument("--shm-merge-root", type=Path, default=Path("/dev/shm/zhujie_a_group/t036_a2_merged"))
+    ap.add_argument("--ranks", default="32,128,512")
+    ap.add_argument("--gpu", type=int, default=None)
+    ap.add_argument("--max-len", type=int, default=12288)
+    ap.add_argument("--chunk", type=int, default=512)
+    ap.add_argument("--models-per-pass", type=int, default=4)
+    ap.add_argument("--skip-vllm", action="store_true")
+    args = ap.parse_args(argv)
+
+    t0 = time.time()
+    ranks = sorted(int(x) for x in args.ranks.split(","))
+    run_dir = args.run_dir.resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    a2_dir = (args.a2_dir or args.pro5000_base / "runs" / T035_RUN / "exports" / "step_100").resolve()
+    rep_dir = (args.repro_a_dir or args.pro5000_base / AGROUP_EXPORT_REL).resolve()
+    summary: Dict[str, Any] = {"status": "T036_A2_FIDELITY_DONE", "rc": 0, "calls": 0, "failures": 0, "ranks": ranks}
+    try:
+        man = parse_sha256_manifest(a2_dir.parent.parent / "export_step100_sha256.txt")
+        for p in sorted(a2_dir.glob("*.safetensors")):
+            if sha256_file(p) != man.get(p.name):
+                raise RuntimeError(f"A-2 export sha256 mismatch: {p.name}")
+        adapters = {r: args.adapters / f"r{r}" for r in ranks}
+        for r, d in adapters.items():
+            sums = parse_sha256_manifest(args.adapters / f"r{r}_sha256.txt")
+            if sha256_file(d / "adapter_model.safetensors") != sums.get("adapter_model.safetensors"):
+                raise RuntimeError(f"adapter r{r} does not match its A2-1 sha256")
+        gpu = args.gpu if args.gpu is not None else pick_free_gpu()
+        dev = f"cuda:{gpu}"
+        torch.cuda.set_device(gpu)
+        dialogues = read_dialogues(args.transcripts, args.messages_field, args.split)
+        log(f"[preflight] gpu={gpu} a2={a2_dir} dialogues={len(dialogues)} split={args.split}")
+
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(a2_dir), trust_remote_code=True, local_files_only=True)
+        turns, fallbacks, skipped = [], 0, 0
+        for did, msgs in dialogues:
+            tt, fb = teacher_turn_tokens(tok, msgs)
+            fallbacks += fb
+            for p, t in tt:
+                if len(p) + len(t) > args.max_len:
+                    skipped += 1
+                    continue
+                turns.append((did, p, t))
+        n_tok = sum(len(t) for _, _, t in turns)
+        log(f"[fidelity] turns={len(turns)} teacher_tokens={n_tok} template_fallbacks={fallbacks} skipped_long={skipped}")
+
+        factors = {r: load_peft_adapter(d)[1] for r, d in adapters.items()}
+        variants = ["base"] + [f"r{r}" for r in ranks]
+        model_ref = load_model(a2_dir, dev)
+        stats = {v: [0.0, 0, 0] for v in variants}
+        per_dlg: Dict[str, Dict[str, List[float]]] = {v: {} for v in variants}
+        for start in range(0, len(variants), args.models_per_pass):
+            group = variants[start : start + args.models_per_pass]
+            models = {}
+            for v in group:
+                m = load_model(args.base_dir, dev)
+                if v != "base":
+                    apply_factors_in_memory(m, factors[int(v[1:])], int(v[1:]))
+                models[v] = m
+            for i, (did, p, t) in enumerate(turns):
+                ids = torch.tensor(p + t, device=dev)
+                pos = torch.arange(len(p) - 1, len(p) + len(t) - 1, device=dev)
+                href = hidden_at(model_ref, ids, pos)
+                for v, m in models.items():
+                    hm = hidden_at(m, ids, pos)
+                    kl_s = n_s = ag_s = 0
+                    for c in range(0, len(pos), args.chunk):
+                        kl, n, ag = kl_top1_chunk(model_ref.get_output_embeddings()(href[c : c + args.chunk]),
+                                                  m.get_output_embeddings()(hm[c : c + args.chunk]))
+                        kl_s, n_s, ag_s = kl_s + kl, n_s + n, ag_s + ag
+                    stats[v][0] += kl_s
+                    stats[v][1] += n_s
+                    stats[v][2] += ag_s
+                    acc = per_dlg[v].setdefault(did, [0.0, 0])
+                    acc[0] += kl_s
+                    acc[1] += n_s
+                summary["calls"] += 1
+                if (i + 1) % 200 == 0:
+                    log(f"[fidelity] pass={group} turns={i + 1}/{len(turns)} elapsed_s={time.time() - t0:.0f}")
+            del models
+            torch.cuda.empty_cache()
+        del model_ref
+        torch.cuda.empty_cache()
+
+        kl = {v: stats[v][0] / max(1, stats[v][1]) for v in variants}
+        dl_ids = sorted(per_dlg["base"])
+        per_list = {v: [tuple(per_dlg[v][d]) for d in dl_ids] for v in variants}
+        fid: Dict[int, Optional[float]] = {}
+        for r in ranks:
+            fid[r] = fidelity(kl[f"r{r}"], kl["base"])
+            summary[f"fidelity_r{r}"] = fid[r]
+            summary[f"fidelity_r{r}_ci"] = list(bootstrap_fidelity(per_list, f"r{r}"))
+        for v in variants:
+            summary[f"kl_{v}"] = kl[v]
+            summary[f"top1_agree_{v}"] = stats[v][2] / max(1, stats[v][1])
+        summary.update({"dialogues": len(dl_ids), "turns": len(turns), "teacher_tokens": n_tok,
+                        "template_fallbacks": fallbacks, "skipped_long": skipped, "selected_ranks": stage2_select(fid)})
+        rank, explore = pick_rank(fid)
+        summary["a2_3_rank"], summary["a2_3_exploratory"] = rank, explore
+
+        if not args.skip_vllm:
+            summary["vllm"] = {}
+            for alpha in (1.0, 0.5):
+                adir = adapters[rank] if alpha == 1.0 else Path(A.scale_adapter(adapters[rank], run_dir / "adapters" / f"r{rank}_a{alpha}", alpha)["dir"])
+                for host_tag, host in (("base", args.base_dir), ("repro_a", rep_dir)):
+                    tag = f"{host_tag}_r{rank}_a{alpha}"
+                    mdir = args.shm_merge_root / run_dir.name / tag
+                    A.merge_into(host, mdir, adapter_dir=adapters[rank], adapter_alpha=alpha)
+                    try:
+                        lora_run = run_vllm(run_dir, f"lora_{tag}", host, gpu, adir, rank)
+                        merged_run = run_vllm(run_dir, f"merged_{tag}", mdir, gpu, None, rank)
+                    finally:
+                        shutil.rmtree(mdir, ignore_errors=True)
+                    res: Dict[str, Any] = {"lora_ok": lora_run.get("ok"), "merged_ok": merged_run.get("ok")}
+                    if not lora_run.get("ok"):
+                        res["lora_error"] = lora_run.get("error")
+                    if lora_run.get("ok") and merged_run.get("ok"):
+                        res["lora_vs_merged"] = compare_logprobs(lora_run, merged_run)
+                    summary["vllm"][tag] = res
+                    log(f"[vllm] {tag}: {json.dumps(res)}")
+    except Exception as exc:  # noqa: BLE001
+        summary["status"], summary["rc"] = "T036_A2_FIDELITY_FAILED", 1
+        summary["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+        log(f"[fatal] {summary['error']}")
+
+    summary["elapsed_s"] = round(time.time() - t0, 1)
+    write_json_atomic(run_dir / "a2_fidelity_summary.json", summary)
+    log("")
+    for k, v in summary.items():
+        if k == "vllm":
+            for tag, res in v.items():
+                log(f"vllm_{tag}: {json.dumps(res)}")
+        else:
+            log(f"{k}: {json.dumps(v) if isinstance(v, (list, dict)) else v}")
+    return int(summary["rc"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

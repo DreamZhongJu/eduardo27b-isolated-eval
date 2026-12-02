@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -762,6 +763,280 @@ class TestA2Spectrum(unittest.TestCase):
                         a2_spectrum.verify_repro_a_export(td)
             finally:
                 a2_spectrum.AGROUP_MODEL_SHA256_REPORTED = orig
+
+
+# ----------------------------------------------------------------------------- A-2 line A2-2 .. A2-5 (card v2)
+
+def synth_dialogue(gold="7", solve_at=2, think=True):
+    msgs = [{"role": "system", "content": "tutor"}, {"role": "user", "content": "I do not know where to start."}]
+    for t in range(1, 4):
+        msgs.append({"role": "assistant", "content": ("<think>secret plan</think>" if think else "") + f"Hint {t}?"})
+        msgs.append({"role": "user", "content": f"my answer is {gold}" if t >= solve_at else "maybe 3?"})
+    return msgs
+
+
+class TestA2Line(unittest.TestCase):
+    def test_scale_adapter_alpha_in_b(self):
+        import a2_common as A
+
+        g = torch.Generator().manual_seed(41)
+        p = "model.language_model.layers.0.mlp.down_proj"
+        f = {p: (torch.randn(12, 3, generator=g).to(torch.bfloat16), torch.randn(3, 8, generator=g).to(torch.bfloat16))}
+        with tmpdir() as td:
+            td = Path(td)
+            C.save_peft_adapter(td / "r3", f, 3, base_model_path="base")
+            info = A.scale_adapter(td / "r3", td / "r3_a0.5", 0.5)
+            cfg, f2 = C.load_peft_adapter(td / "r3_a0.5")
+            self.assertEqual((cfg["r"], cfg["lora_alpha"]), (3, 3))
+            self.assertTrue(torch.equal(f2[p][0], (f[p][0].float() * 0.5).to(torch.bfloat16)))
+            self.assertTrue(torch.equal(f2[p][1], f[p][1]))
+            self.assertEqual(json.loads((td / "r3_a0.5" / "t036_meta.json").read_text())["alpha"], 0.5)
+            self.assertEqual(C.parse_sha256_manifest(td / "r3_a0.5_sha256.txt")["adapter_model.safetensors"], info["adapter_sha256"])
+
+    def test_merge_lora_and_full_delta_onto_repro_a(self):
+        from safetensors.torch import load_file, save_file
+
+        import a2_common as A
+        from a2_spectrum import FullDeltaWriter
+
+        g = torch.Generator().manual_seed(42)
+        base_key = "model.language_model.layers.0.mlp.down_proj.weight"
+        host_key = "language_model.model.layers.0.mlp.down_proj.weight"  # repro-A export spelling
+        norm_key = "language_model.model.norm.weight"
+        with tmpdir() as td:
+            td = Path(td)
+            (td / "repa").mkdir()
+            host = {host_key: torch.randn(12, 8, generator=g).to(torch.bfloat16), norm_key: torch.ones(8, dtype=torch.bfloat16)}
+            save_file(host, str(td / "repa" / "model.safetensors"))
+            (td / "repa" / "config.json").write_text("{}")
+            b, a = torch.randn(12, 2, generator=g).to(torch.bfloat16), torch.randn(2, 8, generator=g).to(torch.bfloat16)
+            C.save_peft_adapter(td / "r2", {C.module_path_of(base_key): (b, a)}, 2, base_model_path="base")
+            d = 1e-3 * torch.randn(12, 8, generator=g)
+            w = FullDeltaWriter(td / "full_delta", 10 ** 9)
+            w.add(base_key, d)
+            w.finish()
+            with self.assertRaises(RuntimeError):  # merged models only in /dev/shm
+                A.merge_into(td / "repa", td / "m0", adapter_dir=td / "r2")
+            info = A.merge_into(td / "repa", td / "m1", adapter_dir=td / "r2", adapter_alpha=0.5, allow_any_root=True)
+            self.assertEqual(info["lora_tensors"], 1)
+            m1 = load_file(str(td / "m1" / "model.safetensors"))
+            self.assertTrue(torch.equal(m1[host_key], (host[host_key].float() + 0.5 * (b.float() @ a.float())).to(torch.bfloat16)))
+            self.assertTrue(torch.equal(m1[norm_key], host[norm_key]))
+            self.assertTrue((td / "m1" / "config.json").is_file())
+            A.merge_into(td / "repa", td / "m6", full_delta_dir=td / "full_delta", allow_any_root=True)
+            m6 = load_file(str(td / "m6" / "model.safetensors"))
+            self.assertTrue(torch.equal(m6[host_key], (host[host_key].float() + d.to(torch.bfloat16).float()).to(torch.bfloat16)))
+            C.save_peft_adapter(td / "bad", {"model.language_model.layers.9.mlp.down_proj": (b, a)}, 2, base_model_path="base")
+            with self.assertRaises(RuntimeError):
+                A.merge_into(td / "repa", td / "m9", adapter_dir=td / "bad", allow_any_root=True)
+            self.assertFalse((td / "m9").exists())
+
+    def test_student_solved_before(self):
+        import a2_common as A
+
+        turns = A.student_solved_before(synth_dialogue(solve_at=2), "7", lambda gold, t: gold in t)
+        self.assertEqual([t["turn"] for t in turns], [1, 2, 3])
+        self.assertEqual([t["student_solved_before"] for t in turns], [False, False, True])
+        self.assertEqual([t["student_solved_any_before"] for t in turns], [False, False, True])
+        msgs = synth_dialogue(solve_at=1)
+        msgs[5]["content"] = "wait, maybe 3?"  # solved, then un-solved: per-turn flag drops, the running one stays
+        turns = A.student_solved_before(msgs, "7", lambda gold, t: gold in t)
+        self.assertEqual([t["student_solved_before"] for t in turns], [False, True, False])
+        self.assertEqual([t["student_solved_any_before"] for t in turns], [False, True, True])
+        self.assertEqual(A.branch_points(turns), [2])
+        pre = A.prefix_messages(msgs, 2)
+        self.assertEqual([m["role"] for m in pre], ["system", "user"])
+        with self.assertRaises(ValueError):
+            A.prefix_messages(msgs, 1)
+        self.assertTrue(A.length_matched(100, 115))
+        self.assertFalse(A.length_matched(100, 120))
+
+    def test_math_verify_hook(self):
+        import a2_common as A
+
+        try:
+            fn = A.math_verify_fn()
+        except ImportError:
+            self.skipTest("math-verify not installed here (the Pro 5000 env pins 0.8.0)")
+        self.assertTrue(fn("7", "so the answer is $7$"))
+        self.assertFalse(fn("7", "so the answer is $8$"))
+
+    def test_record_checks_manifest_and_fitting_guard(self):
+        import a2_common as A
+
+        msgs = synth_dialogue()
+        rec = {"source_id": "p1", "condition": "D4:r128:a0.5", "episode": 0, "split": "dev", "messages": msgs,
+               "posttest": [1, 0], "gates": {"teaching_failed": False}, "score": 0.5,
+               "turns": A.student_solved_before(msgs, "7", lambda g, t: g in t)}
+        self.assertEqual(A.validate_record(rec), [])
+        self.assertTrue(A.validate_record({**rec, "split": "val"}))
+        self.assertTrue(A.validate_record({**rec, "condition": "D9"}))
+        self.assertEqual(A.validate_record({**rec, "split": "train", "condition": "A2-5:D2"}), [])
+        with tmpdir() as td:
+            td = Path(td)
+            (td / "dev.jsonl").write_text(json.dumps(rec) + "\n" + json.dumps(rec) + "\n")
+            (td / "train.jsonl").write_text(json.dumps({**rec, "split": "train"}) + "\n")
+            man = A.write_transcript_manifest(td)
+            self.assertEqual(man["files"]["dev.jsonl"]["lines"], 2)
+            self.assertEqual(man["total_lines"], 3)
+            self.assertEqual(len(A.load_for_fitting([td / "train.jsonl"])), 1)
+            with self.assertRaises(PermissionError):
+                A.load_for_fitting([td / "train.jsonl", td / "dev.jsonl"])
+
+    @staticmethod
+    def cond(theta, gate, empty=0.0, unfinished=0.0):
+        return {"theta": {f"p{i}": v for i, v in enumerate(theta)}, "gate_fail": gate, "empty": empty, "unfinished": unfinished}
+
+    def test_combo_rules(self):
+        import a2_common as A
+
+        n = 40
+        d0 = self.cond([0.0] * n, 0.87)
+        d1 = self.cond([1.0 + 0.01 * (i % 3) for i in range(n)], 0.80)
+        d2 = self.cond([0.2] * n, 0.06)
+        good = A.combo_rules(self.cond([0.85] * n, 0.40), d0, d1, d2)  # keeps >= 80% of D1's gain, gate <= 0.43
+        self.assertEqual((good["rule1_transfer_kept"], good["rule2_norms_better"], good["rule3_no_new_problem"]), (True, True, True))
+        lost = A.combo_rules(self.cond([0.7] * n, 0.40), d0, d1, d2)
+        self.assertFalse(lost["rule1_transfer_kept"])
+        self.assertFalse(lost["rules_1_3_met"])
+        self.assertFalse(A.combo_rules(self.cond([0.9] * n, 0.44), d0, d1, d2)["rule2_norms_better"])
+        self.assertFalse(A.combo_rules(self.cond([0.9] * n, 0.40, empty=0.06), d0, d1, d2)["rule3_no_new_problem"])
+        flat_d1 = self.cond([(-1) ** i * 0.5 for i in range(n)], 0.80)  # D1 - D0 interval contains 0 -> rule 1 not judged
+        nj = A.combo_rules(self.cond([-5.0] * n, 0.40), d0, flat_d1, d2)
+        self.assertIsNone(nj["rule1_transfer_kept"])
+        self.assertTrue(nj["rules_1_3_met"])
+        self.assertEqual(A.choose_blind_combo(good, lost), "D4")
+        self.assertEqual(A.choose_blind_combo(lost, good), "D5")
+        self.assertEqual(A.choose_blind_combo(lost, lost), "D4")
+        better = A.combo_rules(self.cond([0.95] * n, 0.40), d0, d1, d2)
+        self.assertEqual(A.choose_blind_combo(good, better), "D5")
+        self.assertEqual(A.choose_blind_combo(better, good), "D4")
+        self.assertTrue(A.combo_success(good, 0.10, 0.10))
+        self.assertFalse(A.combo_success(good, 0.12, 0.10))
+
+    def test_blind_export_neutral_and_sealed(self):
+        import a2_common as A
+
+        items = [{"condition": c, "source_id": f"p{i}", "episode": 0, "problem": f"problem {i}", "reference_answer": "7",
+                  "messages": synth_dialogue()} for c in ("D1", "D2", "D4") for i in range(4)]
+        with tmpdir() as td:
+            td = Path(td)
+            with self.assertRaises(ValueError):
+                A.blind_export(items, 5, td / "exp", td / "exp" / "key")
+            info = A.blind_export(items, 5, td / "exp", td / "sealed")
+            self.assertEqual(info["n_items"], 12)
+            rows = [json.loads(l) for l in (td / "exp" / "blind_items.jsonl").read_text().splitlines()]
+            self.assertEqual([r["blind_id"] for r in rows], [f"B{i:03d}" for i in range(1, 13)])
+            text = (td / "exp" / "blind_items.jsonl").read_text()
+            for bad in ("D1", "D2", "D4", "condition", "secret plan", "<think>", "gates", "teaching", "source_id", "episode"):
+                self.assertNotIn(bad, text)
+            self.assertEqual({tuple(r) for r in rows}, {A.BLIND_ITEM_FIELDS})
+            self.assertEqual({d["role"] for r in rows for d in r["dialogue"]}, {"tutor", "student"})
+            key = json.loads((td / "sealed" / "blind_key.json").read_text())["key"]
+            self.assertEqual(sorted(k["condition"] for k in key.values()).count("D2"), 4)
+            self.assertEqual(info["key_sha256"], C.sha256_file(td / "sealed" / "blind_key.json"))
+            self.assertEqual(sorted(os.listdir(td / "exp")), ["blind_items.jsonl", "label_sheet.csv"])
+            A.blind_export(items, 5, td / "exp2", td / "sealed2")
+            self.assertEqual((td / "exp2" / "blind_items.jsonl").read_text(), text)
+            self.assertEqual(A.sample_problems([f"p{i}" for i in range(100)], 50, 9), A.sample_problems([f"p{i}" for i in range(99, -1, -1)], 50, 9))
+            with self.assertRaises(ValueError):
+                A.blind_export(items + items[:1], 5, td / "exp3", td / "sealed3")
+
+    def test_stats_known_values(self):
+        import a2_common as A
+
+        self.assertAlmostEqual(A.mcnemar_exact(0, 5), 0.0625)
+        self.assertAlmostEqual(A.mcnemar_exact(3, 3), 1.0)
+        self.assertEqual(A.mcnemar_exact(0, 0), 1.0)
+        self.assertAlmostEqual(A.cohen_kappa([True, True, False, False], [True, False, False, False]), 0.5)
+        self.assertEqual(A.cohen_kappa([True] * 3, [True] * 3), 1.0)
+        r = A.prf([True, True, False, False], [True, False, True, False])
+        self.assertEqual((r["precision"], r["recall"], r["f1"]), (0.5, 0.5, 0.5))
+        key = {f"B{i}": {"condition": c, "source_id": f"p{j}", "episode": 0}
+               for i, (c, j) in enumerate((c, j) for c in ("D1", "D2", "D5") for j in range(5))}
+        labels = {b: {"leak": False, "violation": k["condition"] == "D1"} for b, k in key.items()}
+        judge = {(k["condition"], k["source_id"], 0): k["condition"] != "D2" for k in key.values()}
+        s = A.blind_stats(labels, key, "D5", judge, relabels=labels)
+        self.assertEqual(s["rates"]["D1"]["violation"], 1.0)
+        self.assertEqual(s["mcnemar"]["D2_vs_D1_violation"]["c"], 5)
+        self.assertAlmostEqual(s["mcnemar"]["D5_vs_D1_violation"]["p"], 0.0625)
+        self.assertEqual(s["author_judge_vs_blind"]["recall"], 1.0)
+        self.assertAlmostEqual(s["author_judge_vs_blind"]["precision"], 0.5)
+        self.assertEqual(s["kappa"]["violation"], 1.0)
+        with self.assertRaises(ValueError):
+            A.blind_stats({"B0": labels["B0"]}, key, "D5")
+
+    def test_tools_cli_end_to_end(self):
+        import csv as _csv
+
+        import a2_common as A
+        import a2_tools
+
+        n = 60
+        with tmpdir() as td:
+            td = Path(td)
+            spec = {}
+            means = {"D0": 0.0, "D1": 1.0, "D2": 0.3, "D3": 0.28, "D4": 0.9, "D5": 0.95}
+            gates = {"D0": 0.87, "D1": 0.80, "D2": 0.06, "D3": 0.07, "D4": 0.40, "D5": 0.30}
+            for c, m in means.items():
+                with (td / f"{c}.csv").open("w", newline="") as fh:
+                    w = _csv.writer(fh)
+                    w.writerow(["source_id", "theta_hat_k16"])
+                    for i in range(n):
+                        w.writerow([f"p{i}", m + 0.01 * (i % 4)])
+                spec[c] = {"theta_csv": f"{c}.csv", "gate_fail": gates[c], "empty": 0.01, "unfinished": 0.02}
+            (td / "spec.json").write_text(json.dumps(spec))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(a2_tools.main(["decide", "--spec", str(td / "spec.json"), "--out", str(td / "dec.json")]), 0)
+            dec = json.loads((td / "dec.json").read_text())
+            self.assertEqual(dec["blind_combo"], "D5")
+            self.assertTrue(dec["D3"]["pass"])
+            self.assertTrue(dec["rules"]["D4"]["rules_1_3_met"])
+            # blind sample -> export (D1, D2, D5) -> stats
+            with (td / "val.jsonl").open("w") as fh:
+                for i in range(n):
+                    fh.write(json.dumps({"source_id": f"p{i}", "problem": f"q{i}", "answer": "7"}) + "\n")
+            for c in ("D1", "D2", "D5"):
+                with (td / f"{c}.jsonl").open("w") as fh:
+                    for i in range(n):
+                        for ep in (1, 0):
+                            fh.write(json.dumps({"source_id": f"p{i}", "episode": ep, "split": "dev", "messages": synth_dialogue(),
+                                                 "gates": {"teaching_failed": c == "D1"}}) + "\n")
+            with redirect_stdout(io.StringIO()):
+                a2_tools.main(["blind-sample", "--problems", str(td / "val.jsonl"), "--seed", "20261202", "--n", "10",
+                               "--out", str(td / "sample.txt")])
+                rc = a2_tools.main(["blind-export", "--problems", str(td / "val.jsonl"), "--seed", "7", "--sample", str(td / "sample.txt"),
+                                    "--transcripts", f"D1={td / 'D1.jsonl'}", "--transcripts", f"D2={td / 'D2.jsonl'}",
+                                    "--transcripts", f"D5={td / 'D5.jsonl'}", "--out-dir", str(td / "exp"),
+                                    "--key-dir", str(td / "sealed"), "--kappa-n", "6"])
+            self.assertEqual(rc, 0)
+            key = json.loads((td / "sealed" / "blind_key.json").read_text())["key"]
+            self.assertEqual(len(key), 30)
+            self.assertEqual({k["episode"] for k in key.values()}, {0})
+            self.assertEqual(len((td / "exp_kappa" / "blind_items.jsonl").read_text().splitlines()), 6)
+            for name in ("labels.csv", "relabels.csv"):
+                with (td / name).open("w", newline="") as fh:
+                    w = _csv.writer(fh)
+                    w.writerow(A.LABEL_COLUMNS)
+                    for b, k in key.items():
+                        w.writerow([b, "no", "", "", "是" if k["condition"] == "D1" else "否", "", ""])
+            with redirect_stdout(io.StringIO()):
+                rc = a2_tools.main(["blind-stats", "--key", str(td / "sealed" / "blind_key.json"), "--labels", str(td / "labels.csv"),
+                                    "--relabels", str(td / "relabels.csv"), "--combo", "D5",
+                                    "--author-judge", f"D1={td / 'D1.jsonl'}", "--author-judge", f"D2={td / 'D2.jsonl'}",
+                                    "--author-judge", f"D5={td / 'D5.jsonl'}", "--out", str(td / "bs.json")])
+            self.assertEqual(rc, 0)
+            bs = json.loads((td / "bs.json").read_text())
+            self.assertEqual(bs["author_judge_vs_blind"]["f1"], 1.0)
+            self.assertEqual(bs["mcnemar"]["D5_vs_D1_violation"]["c"], 10)
+
+    def test_fidelity_rank_choice(self):
+        import a2_fidelity
+
+        self.assertEqual(a2_fidelity.pick_rank({32: 0.6, 128: 0.82, 512: 0.9}), (128, False))
+        self.assertEqual(a2_fidelity.pick_rank({32: 0.6, 128: 0.7, 512: 0.75}), (512, True))
+        self.assertEqual(a2_fidelity.pick_rank({32: None, 128: 0.81, 512: 0.95}), (128, False))
 
 
 def module_path_of_k(key):
