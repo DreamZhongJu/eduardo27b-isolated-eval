@@ -287,6 +287,7 @@ def bound_trainer(native):
             self.formal_t017_steps = _load_t017_baseline_steps(os.environ.get('PRO5000_T017_BASELINE_JSON', '').strip())
             self.formal_saved = None
             self.formal_validation = False
+            self.formal_step_state_write_failures = 0
             self.formal_ckpt_bytes_hint = int(os.environ.get('PRO5000_CKPT_HINT_BYTES', str(ESTIMATED_MODEL_EXTRA_CKPT_BYTES)))
 
             replicas = len(self.async_rollout_manager.rollout_replicas)
@@ -339,6 +340,28 @@ def bound_trainer(native):
                 })
             return result
 
+        def _write_current_step_state(self, *, split: str) -> None:
+            metrics_dir = getattr(self, 'formal_routea_metrics_dir', '').strip()
+            if not metrics_dir:
+                return
+            try:
+                mdir = Path(metrics_dir)
+                mdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                target = mdir / 'current_step.json'
+                tmp = mdir / f'.current_step.{os.getpid()}.tmp'
+                payload = json.dumps(
+                    {
+                        'step': int(self.global_steps),
+                        'split': split,
+                        'updated_at': time.time(),
+                    },
+                    separators=(',', ':'),
+                )
+                tmp.write_text(payload, encoding='utf-8')
+                os.replace(tmp, target)
+            except Exception:
+                self.formal_step_state_write_failures = int(getattr(self, 'formal_step_state_write_failures', 0)) + 1
+
         def _get_gen_batch(self, batch):
             # _validate() also builds gen batches via _get_gen_batch; never clobber training step state during validation.
             if not self.formal_validation:
@@ -346,6 +369,7 @@ def bound_trainer(native):
                 self.formal_step_wall = time.time()
                 self.formal_phase_windows = {phase: [] for phase in PHASES}
                 self.formal_vote_snap = self.formal_monitor.begin()
+                self._write_current_step_state(split='train')
             return super()._get_gen_batch(batch)
 
         def _update_actor(self, batch):
@@ -360,11 +384,13 @@ def bound_trainer(native):
 
         def _validate(self, merged=False):
             self.formal_validation = True
+            self._write_current_step_state(split='val')
             val_start_ns = time.monotonic_ns()
             try:
                 out = super()._validate(merged=merged)
             finally:
                 self.formal_validation = False
+                self._write_current_step_state(split='train')
             val_end_ns = time.monotonic_ns()
             routea_metrics_dir = getattr(self, 'formal_routea_metrics_dir', None)
             if routea_metrics_dir:
@@ -417,12 +443,15 @@ def bound_trainer(native):
             return out
 
         def _save_checkpoint(self):
-            free = shutil.disk_usage(self.formal_work).free
+            # Measure the filesystem the checkpoint is written to (T-034: /dev/shm), not the run dir.
+            ckpt_fs = Path(self.config.trainer.default_local_dir)
+            free = shutil.disk_usage(ckpt_fs if ckpt_fs.is_dir() else self.formal_work).free
             needed = self.formal_ckpt_bytes_hint + MIN_EXTRA_FREE_BYTES
             if free < needed:
                 gen_spans = self.formal_phase_windows.get('gen', [])
                 write_json(self.formal_work / f'save_blocked_step_{self.global_steps}.json', {
                     'step': self.global_steps,
+                    'ckpt_fs': str(ckpt_fs),
                     'disk_free_gb': round(free / 1e9, 2),
                     'needed_gb': round(needed / 1e9, 2),
                     'vote_log_counts': getattr(self, 'formal_vote', {}),
@@ -438,7 +467,7 @@ def bound_trainer(native):
                         self.formal_work / 'tutor-telemetry.jsonl', self.formal_phase_windows, self.formal_all_gpus
                     ),
                 })
-                raise RuntimeError(f'存盘前 /data 剩余 {free / 1e9:.2f} GB < 一份检查点+20G ({needed / 1e9:.2f} GB)')
+                raise RuntimeError(f'存盘前 {ckpt_fs} 剩余 {free / 1e9:.2f} GB < 一份检查点+20G ({needed / 1e9:.2f} GB)')
             result = super()._save_checkpoint()
             self.formal_saved = self.global_steps
             return result
@@ -477,6 +506,7 @@ def bound_trainer(native):
                 'judge_proxy': judge_proxy,
                 'telemetry': telemetry,
                 'disk_free_gb': round(shutil.disk_usage(self.formal_work).free / 1e9, 2),
+                'step_state_write_failures': int(getattr(self, 'formal_step_state_write_failures', 0)),
                 'wall_start': self.formal_step_wall,
                 'wall_end': time.time(),
             }

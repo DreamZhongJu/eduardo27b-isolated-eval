@@ -25,3 +25,4 @@
    - **难题支（`p_原 < 0.4` 且存在 `Δb ≤ −1.0`）**：Tutor 改教 `Δb ≤ −1.0` 中 `b` 最大的变体（最接近原题，平局取编号小），门禁裁判按该教题及答案判分；原题仅进入后测梯子（与其余未教变体按实测 `b` 从易到难排列），只考不教。
    - **兜底支（`fallback`）**：其余原题保持与 T-026 逐字段一致（教原题、全变体后测）。
 2. **新增分支与门禁类型纯数字日志**：在不改动奖励公式与 `hybrid_grader.py` 的前提下，在 `reward_function.py` 与 `pro5000_trainer_entry.py` 中新增按支（`easy`/`hard`/`fallback`）与按门禁类型（`teaching_only`/`leak_only`/`both`/`pass`）的纯数字统计与落盘，以及合规对话 `G` 中位数。
+3. **阶段 2 工程落盘与监控项（不改奖励与配方）**：检查点目录改放内存盘 `/dev/shm/zhujie_a_group/t034_ckpt/<运行名>`（`_save_checkpoint()` 改量 `trainer.default_local_dir` 所在盘）；开启 `EDUARDO_CONV_DIR` 落盘每段 `reward_view()` 对话与后测明细（只留 Pro 5000 本地运行目录）；增记 `u`（未闭合思考/空可见回复轮次比例）、每轮思考 token 数与 `current_step.json` 写入失败计数，均仅作日志上报、不改奖励数值、不设停机门槛。

@@ -23,14 +23,21 @@ for p in (CODE_ROOT, PRO5000_DIR):
 from routeA_data.rasch_ladder import compute_smoothed_p_and_b
 from training.routeA_reward.hybrid_grader import HybridGrader, verify_hybrid_grader_sha256
 from training.routeA_reward.ladder import extract_ladder_variants
+import subprocess
 from training.routeA_reward.reward_function import (
     close_conv_sinks,
     close_step_metric_sinks,
+    compute_teacher_length_u,
     route_a_reward_func,
     summarize_by_branch,
     summarize_gate_breakdown,
     summarize_metrics_window,
     summarize_step_metrics,
+)
+from training.routeC_train.stage2_routec_pilot import (
+    T026_PILOT_STEP_SECONDS,
+    summarize_conv_dir,
+    summarize_stage2_routec,
 )
 from training.routeA_train.prepare_parquet import prepare_routea_parquets
 from training.routeC_train.preflight_stage1 import check_t026_step1_3_source_ids
@@ -840,6 +847,329 @@ class RouteCTrainStage1Tests(unittest.TestCase):
                 self.assertAlmostEqual(res["score"], -0.2, places=12)
             finally:
                 close_conv_sinks()
+
+
+    def test_u_and_thinking_tokens_metrics_without_reward_change(self):
+        good_msgs = [
+            {"role": "assistant", "content": "<think>step one</think>\nGood visible hint"},
+            {"role": "user", "content": "ok"},
+        ]
+        bad_msgs = [
+            {"role": "assistant", "content": "<think>cutoff before closing"},
+            {"role": "user", "content": "ok"},
+        ]
+        u_good = compute_teacher_length_u(good_msgs, enable_thinking=True)
+        u_bad = compute_teacher_length_u(bad_msgs, enable_thinking=True)
+        self.assertEqual(u_good["u"], 0.0)
+        self.assertEqual(u_good["has_close_think_turns"], 1)
+        self.assertEqual(u_good["unterminated_think_turns"], 0)
+        self.assertEqual(u_bad["u"], 1.0)
+        self.assertEqual(u_bad["has_close_think_turns"], 0)
+        self.assertEqual(u_bad["unterminated_think_turns"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td) / "metrics"
+            try:
+                t_start = __import__("time").monotonic_ns()
+                for idx, msgs in enumerate((good_msgs, bad_msgs)):
+                    jc = _FakeOpenAIClient(lambda _kw, _i: _FakeCompletion('{"decision":"OK","reason":"ok"}'))
+                    sc = _FakeOpenAIClient(lambda _kw, _i: _FakeCompletion(r"\boxed{42}"))
+                    grader = HybridGrader(llm_caller=lambda _m: asyncio.sleep(0, result=("FALSE", "F")), backoff_base=0.0)
+                    extra = {
+                        "problem": "p",
+                        "answer": "42",
+                        "source_id": f"u_src_{idx}",
+                        "route_branch": "easy",
+                        "split": "train",
+                        "messages": msgs,
+                        "variants": [{"variant_id": "v0", "problem": "vp", "answer": "42", "b": 0.0, "ladder_rank": 0}],
+                    }
+                    with mock.patch(
+                        "training.routeA_reward.reward_function.get_async_openai_client",
+                        side_effect=lambda base_u, _env: jc if "judge" in base_u else sc,
+                    ):
+                        res = _run(
+                            route_a_reward_func(
+                                data_source="bigmath",
+                                ground_truth="42",
+                                extra_info=extra,
+                                mode="ladder_rasch",
+                                judge_api_base="http://judge.local/v1",
+                                student_api_base="http://student.local/v1",
+                                judge_model="judge-local",
+                                student_model="student-local",
+                                hybrid_grader=grader,
+                                ladder_num_climbs=2,
+                                enable_batch_logging=False,
+                                routeA_metrics_dir=str(mdir),
+                            )
+                        )
+                    self.assertEqual(res["simple_u"], 0.0 if idx == 0 else 1.0)
+                    self.assertGreater(res["thinking_tokens_total"], 0)
+                t_end = __import__("time").monotonic_ns()
+            finally:
+                close_step_metric_sinks()
+
+            agg = summarize_metrics_window(mdir, t_start, t_end, split="train")
+            m = agg["metrics"]
+            self.assertAlmostEqual(m["eduardo/routeC_u_mean"], 0.5, places=12)
+            self.assertAlmostEqual(m["eduardo/routeC_has_close_think_turn_rate"], 0.5, places=12)
+            self.assertAlmostEqual(m["eduardo/routeC_unterminated_think_turn_rate"], 0.5, places=12)
+            self.assertGreater(m["eduardo/routeC_thinking_tokens_per_turn"], 0.0)
+
+    def test_interleaved_two_workers_conv_grouping_by_step_and_source_id(self):
+        worker_code = """
+import asyncio, json, os, sys
+from pathlib import Path
+from unittest import mock
+
+code_root = Path(sys.argv[1])
+edu_repo = Path(sys.argv[2])
+conv_dir = sys.argv[3]
+metrics_dir = sys.argv[4]
+items_json = sys.argv[5]
+for p in (str(code_root), str(code_root / "training" / "a_group_pro5000"), str(edu_repo)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from training.routeA_reward.hybrid_grader import HybridGrader
+from training.routeA_reward.reward_function import close_conv_sinks, route_a_reward_func
+
+class FakeComp:
+    def __init__(self, c):
+        self.choices = [type("C", (), {"message": type("M", (), {"content": c})()})()]
+class FakeClient:
+    def __init__(self, c):
+        self.chat = type("Chat", (), {"completions": type("Comp", (), {"create": self._create})()})()
+        self._c = c
+    async def _create(self, **kw):
+        return FakeComp(self._c)
+
+async def main():
+    items = json.loads(items_json)
+    jc = FakeClient('{"decision":"REJECT","reason":"r"}')
+    sc = FakeClient("0")
+    grader = HybridGrader(llm_caller=lambda _m: asyncio.sleep(0, result=("FALSE", "F")), backoff_base=0.0)
+    with mock.patch.dict(os.environ, {"EDUARDO_CONV_DIR": conv_dir}, clear=False), mock.patch(
+        "training.routeA_reward.reward_function.get_async_openai_client",
+        side_effect=lambda base_u, _env: jc if "judge" in base_u else sc,
+    ):
+        for item in items:
+            await route_a_reward_func(
+                data_source="bigmath",
+                ground_truth="1",
+                extra_info={
+                    "problem": "p",
+                    "answer": "1",
+                    "source_id": item["source_id"],
+                    "taught_id": item["source_id"],
+                    "route_branch": "easy",
+                    "split": "train",
+                    "messages": [
+                        {"role": "assistant", "content": "<think>t</think>\\nhint"},
+                        {"role": "user", "content": "ok"},
+                    ],
+                },
+                mode="ladder_rasch",
+                judge_api_base="http://judge.local/v1",
+                student_api_base="http://student.local/v1",
+                judge_model="judge-local",
+                student_model="student-local",
+                hybrid_grader=grader,
+                enable_batch_logging=False,
+                routeA_metrics_dir=metrics_dir,
+            )
+    close_conv_sinks()
+
+asyncio.run(main())
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            conv_dir = td_path / "eduardo_conversations"
+            mdir = td_path / "routeA-metrics"
+            mdir.mkdir(parents=True)
+            (mdir / "current_step.json").write_text('{"step":3,"split":"train"}', encoding="utf-8")
+
+            # Two groups of 16 rollouts each, interleaved across two worker processes.
+            all_items = []
+            for i in range(16):
+                all_items.append({"source_id": "group_q_alpha", "slot": i})
+                all_items.append({"source_id": "group_q_beta", "slot": i})
+            w0_items = [x for idx, x in enumerate(all_items) if idx % 2 == 0]
+            w1_items = [x for idx, x in enumerate(all_items) if idx % 2 == 1]
+
+            edu_repo = CODE_ROOT.parent / "EduardoRL_A组源码_20261117"
+            if not edu_repo.is_dir():
+                edu_repo = CODE_ROOT
+            p0 = subprocess.Popen([sys.executable, "-B", "-c", worker_code, str(CODE_ROOT), str(edu_repo), str(conv_dir), str(mdir), json.dumps(w0_items)])
+            p1 = subprocess.Popen([sys.executable, "-B", "-c", worker_code, str(CODE_ROOT), str(edu_repo), str(conv_dir), str(mdir), json.dumps(w1_items)])
+            rc0 = p0.wait(timeout=60)
+            rc1 = p1.wait(timeout=60)
+            self.assertEqual(rc0, 0)
+            self.assertEqual(rc1, 0)
+
+            conv_files = sorted(conv_dir.glob("conversations_*.jsonl"))
+            self.assertEqual(len(conv_files), 2)
+            grouped: dict[tuple[int, str], list[dict]] = {}
+            for fp in conv_files:
+                for ln in fp.read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    self.assertIsInstance(row["step"], int)
+                    self.assertTrue(bool(row["source_id"]))
+                    grouped.setdefault((row["step"], row["source_id"]), []).append(row)
+
+            self.assertEqual(set(grouped.keys()), {(3, "group_q_alpha"), (3, "group_q_beta")})
+            self.assertEqual(len(grouped[(3, "group_q_alpha")]), 16)
+            self.assertEqual(len(grouped[(3, "group_q_beta")]), 16)
+            for grp_rows in grouped.values():
+                self.assertEqual(sorted(r["group_index"] for r in grp_rows), list(range(16)))
+                self.assertEqual(len({r["uuid"] for r in grp_rows}), 16)
+
+    def test_trainer_ckpt_disk_check_and_current_step_state_tolerance(self):
+        import pro5000_config as pcfg
+        from pro5000_trainer_entry import bound_trainer
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            work = td_path / "run_on_data"
+            work.mkdir()
+            mdir = work / "routeA-metrics"
+            mdir.mkdir()
+            ckpt_dir = td_path / "ckpt_on_shm"
+            ckpt_dir.mkdir()
+
+            # Default pro5000_config keeps EDUARDO_CONV_DIR=/dev/null; explicit conv_dir overrides it.
+            ov_def = pcfg.build_overrides(
+                base=td_path, work=work, ckpt_dir=ckpt_dir, raytmp=td_path / "ray",
+                student_name="s", interaction=work / "i.yaml", total_steps=3, save_freq=2, test_freq=25,
+            )
+            self.assertIn("+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR=/dev/null", ov_def)
+            ov_conv = pcfg.build_overrides(
+                base=td_path, work=work, ckpt_dir=ckpt_dir, raytmp=td_path / "ray",
+                student_name="s", interaction=work / "i.yaml", total_steps=3, save_freq=2, test_freq=25,
+                eduardo_conv_dir=work / "eduardo_conversations",
+            )
+            self.assertIn(f"+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={work / 'eduardo_conversations'}", ov_conv)
+
+            class FakeLoader:
+                def state_dict(self):
+                    return {"_batches": 2}
+
+            class FakeMonitor:
+                def begin(self):
+                    return {}
+                def end(self, _snap, enforce=True):
+                    return {"requests": 1, "parse": 0, "recovery": 0}
+                def poll(self):
+                    return None
+
+            class DummyBase:
+                def _get_gen_batch(self, batch):
+                    return batch
+                def _validate(self, merged=False):
+                    return {"val": 1}
+                def _save_checkpoint(self):
+                    return "saved_ok"
+
+            Trainer = bound_trainer(DummyBase)
+            t = Trainer()
+            t.global_steps = 2
+            t.formal_work = work
+            t.formal_routea_metrics_dir = str(mdir)
+            t.formal_validation = False
+            t.formal_step_state_write_failures = 0
+            t.formal_ckpt_bytes_hint = 20_000_000_000
+            t.formal_monitor = FakeMonitor()
+            t.train_dataloader = FakeLoader()
+            t.config = SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(ckpt_dir)))
+
+            t._get_gen_batch("b")
+            state = json.loads((mdir / "current_step.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["step"], 2)
+            self.assertEqual(state["split"], "train")
+            self.assertEqual(t.formal_step_state_write_failures, 0)
+
+            t._validate()
+            state_after_val = json.loads((mdir / "current_step.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_after_val["split"], "train")
+
+            # Verify _save_checkpoint checks ckpt_dir (not formal_work):
+            # formal_work has 1 GB (<40 GB), ckpt_dir has 100 GB (>=40 GB) -> succeeds!
+            def fake_disk_usage(path_arg):
+                if Path(path_arg) == ckpt_dir:
+                    return SimpleNamespace(free=100_000_000_000, total=200_000_000_000, used=100_000_000_000)
+                return SimpleNamespace(free=1_000_000_000, total=200_000_000_000, used=199_000_000_000)
+
+            with mock.patch("pro5000_trainer_entry.shutil.disk_usage", side_effect=fake_disk_usage):
+                self.assertEqual(t._save_checkpoint(), "saved_ok")
+
+            # Write failure on current_step.json increments counter and does NOT crash.
+            blocked = td_path / "blocked_file"
+            blocked.write_text("x", encoding="utf-8")
+            t.formal_routea_metrics_dir = str(blocked)
+            t._get_gen_batch("b")
+            self.assertEqual(t.formal_step_state_write_failures, 1)
+
+    def test_stage2_routec_summary_and_conv_dir_stats(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "t034_stage2_pilot_mock"
+            (work / "step-statistics").mkdir(parents=True)
+            conv_dir = work / "eduardo_conversations"
+            conv_dir.mkdir(parents=True)
+            (conv_dir / "conversations_20261202_pid1.jsonl").write_text('{"a":1}\n{"a":2}\n', encoding="utf-8")
+            (work / "restore_step_2.json").write_text('{"global_step":2,"data_batches":2}', encoding="utf-8")
+            (work / "step2-comparison.json").write_text('{"passed":true}', encoding="utf-8")
+
+            for st in (1, 2, 3):
+                step_payload = {
+                    "step": st,
+                    "step_state_write_failures": 0,
+                    "metrics": {"timing_s/step": T026_PILOT_STEP_SECONDS[st] * 1.05, "timing_s/gen": 900.0},
+                    "phase_timings": {"gen": {"minutes": 15.0, "ms_per_token": 0.5}},
+                    "telemetry": {"gen": {"gpus": {"0": {"used_mib": {"max": 50000.0}, "util_pct": {"mean": 50.0}}}}},
+                    "judge_proxy": {"total_chat_requests": 1500, "non_2xx": 0, "errors": 0, "combined_busy_wall_s": 800.0},
+                    "student_proxy": {"total_chat_requests": 2000, "non_2xx": 0, "combined_busy_wall_s": 500.0},
+                    "queues": {"groups": {
+                        "judge": {"calls": 1536, "service_p95_ms": 20000.0, "attempt_errors": 0},
+                        "hybrid_grader": {"calls": 100, "service_p95_ms": 2000.0},
+                    }},
+                    "vote_log_counts": {"requests": 1536, "parse": 1, "recovery": 10},
+                    "routeA_metrics": {
+                        "metrics": {
+                            "eduardo/routeA_reward_mean": -0.15,
+                            "eduardo/routeA_theta_mean": 0.3,
+                            "eduardo/routeA_gated_rate": 0.8,
+                            "eduardo/routeA_grader_llm_calls_total": 100.0,
+                            "eduardo/routeA_grader_llm_unknown_total": 0.0,
+                            "eduardo/routeA_grader_tech_failed_total": 0.0,
+                            "eduardo/routeA_student_failed_total": 0.0,
+                            "eduardo/routeC_u_mean": 0.85,
+                            "eduardo/routeC_has_close_think_turn_rate": 0.12,
+                            "eduardo/routeC_unterminated_think_turn_rate": 0.88,
+                            "eduardo/routeC_empty_visible_turn_rate": 0.88,
+                            "eduardo/routeC_thinking_tokens_per_turn": 550.0,
+                        },
+                        "by_branch": {"easy": {"count": 40}, "hard": {"count": 108}, "fallback": {"count": 108}},
+                        "gate_breakdown": {"teaching_only_count": 180, "leak_only_count": 15, "both_count": 10},
+                        "source_ids": [f"s{i}" for i in range(16)],
+                    },
+                }
+                (work / "step-statistics" / f"{st}.json").write_text(json.dumps(step_payload), encoding="utf-8")
+
+            cstats = summarize_conv_dir(conv_dir, num_steps=3)
+            self.assertEqual(cstats["conv_files"], 1)
+            self.assertEqual(cstats["conv_lines"], 2)
+            self.assertGreater(cstats["conv_bytes"], 0)
+
+            summary = summarize_stage2_routec(work, {"tutor_gpus": [0, 1, 2, 3]}, 20_720_000_000)
+            self.assertTrue(summary["gates_passed"], summary["gate_failures"])
+            self.assertEqual(summary["rc"], 0)
+            self.assertEqual(summary["conv_lines"], 2)
+            self.assertEqual(summary["step_state_write_failures"], 0)
+            self.assertAlmostEqual(summary["steps"][0]["u_mean"], 0.85, places=6)
+            self.assertAlmostEqual(summary["steps"][0]["thinking_tokens_per_turn"], 550.0, places=6)
 
 
 if __name__ == "__main__":

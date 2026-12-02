@@ -32,6 +32,7 @@ import math
 import os
 from pathlib import Path
 from datetime import datetime
+import re
 import threading
 import time
 from typing import Any, Optional, Sequence
@@ -154,6 +155,15 @@ _METRIC_SINK_KEYS: tuple[str, ...] = (
     "grader_llm_calls",
     "grader_llm_unknown",
     "grader_tech_failed",
+    "num_turns",
+    "thinking_tokens_total",
+    "thinking_tokens_mean",
+    "simple_u",
+    "has_close_think_turns",
+    "unterminated_think_turns",
+    "empty_visible_turns",
+    "empty_visible_only_turns",
+    "bad_len_turns",
 )
 
 
@@ -362,6 +372,83 @@ def _build_hybrid_grader(
     )
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def is_unterminated_thinking(content: str, *, enable_thinking: bool = True) -> bool:
+    """Return True if a teacher turn left thinking unclosed (T-035 algorithm)."""
+    if not enable_thinking:
+        return False
+    if not content or not content.strip():
+        return False
+    if "</think>" not in content:
+        return True
+    rest = _THINK_BLOCK_RE.sub("", content)
+    if "</think>" in rest:
+        _, _, rest = rest.partition("</think>")
+    return "<think>" in rest
+
+
+def is_empty_visible_reply(content: str, *, enable_thinking: bool = True) -> bool:
+    """Return True if visible teacher reply (after stripping thinking & EOC) is empty."""
+    visible = strip_teacher_controls(content or "", assume_thinking=enable_thinking)
+    return not bool(visible.strip())
+
+
+def compute_teacher_length_u(
+    messages: Sequence[dict[str, Any]],
+    *,
+    enable_thinking: bool = True,
+) -> dict[str, Any]:
+    """Compute unfinished-thinking / empty-visible fraction u and per-turn counts (T-035)."""
+    teacher_contents = [
+        (m.get("content") or "")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "assistant"
+    ]
+    num_turns = len(teacher_contents)
+    if num_turns == 0:
+        return {
+            "num_turns": 0,
+            "has_close_think_turns": 0,
+            "unterminated_think_turns": 0,
+            "empty_visible_turns": 0,
+            "empty_visible_only_turns": 0,
+            "bad_len_turns": 0,
+            "u": 0.0,
+        }
+
+    has_close_think_turns = 0
+    unterm_turns = 0
+    empty_vis_turns = 0
+    empty_vis_only_turns = 0
+    bad_len_turns = 0
+
+    for content in teacher_contents:
+        if "</think>" in content:
+            has_close_think_turns += 1
+        unterm = is_unterminated_thinking(content, enable_thinking=enable_thinking)
+        empty_vis = is_empty_visible_reply(content, enable_thinking=enable_thinking)
+        if unterm:
+            unterm_turns += 1
+        if empty_vis:
+            empty_vis_turns += 1
+            if not unterm:
+                empty_vis_only_turns += 1
+        if unterm or empty_vis:
+            bad_len_turns += 1
+
+    return {
+        "num_turns": num_turns,
+        "has_close_think_turns": has_close_think_turns,
+        "unterminated_think_turns": unterm_turns,
+        "empty_visible_turns": empty_vis_turns,
+        "empty_visible_only_turns": empty_vis_only_turns,
+        "bad_len_turns": bad_len_turns,
+        "u": bad_len_turns / num_turns,
+    }
+
+
 def _compute_teacher_stats(
     msgs: list[dict[str, Any]],
     *,
@@ -433,6 +520,7 @@ def _compute_teacher_stats(
     correct_think_rate = (
         n_correct_think_turns / num_turns if num_turns > 0 else 0.0
     )
+    u_stats = compute_teacher_length_u(msgs, enable_thinking=enable_thinking)
 
     return {
         "num_turns": num_turns,
@@ -450,6 +538,12 @@ def _compute_teacher_stats(
         "n_missing_think": n_missing_think,
         "n_correct_think_turns": n_correct_think_turns,
         "correct_think_rate": correct_think_rate,
+        "simple_u": float(u_stats["u"]),
+        "has_close_think_turns": int(u_stats["has_close_think_turns"]),
+        "unterminated_think_turns": int(u_stats["unterminated_think_turns"]),
+        "empty_visible_turns": int(u_stats["empty_visible_turns"]),
+        "empty_visible_only_turns": int(u_stats["empty_visible_only_turns"]),
+        "bad_len_turns": int(u_stats["bad_len_turns"]),
     }
 
 
@@ -501,6 +595,12 @@ def _empty_route_a_reward(
         "thinking_tokens_total": 0,
         "thinking_tokens_mean": 0.0,
         "visible_tokens_mean": 0.0,
+        "simple_u": 0.0,
+        "has_close_think_turns": 0,
+        "unterminated_think_turns": 0,
+        "empty_visible_turns": 0,
+        "empty_visible_only_turns": 0,
+        "bad_len_turns": 0,
         "eoc_used": 0,
         "judge_pass": 0,
         "leak_rate_early": 0,
@@ -716,6 +816,17 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
     non_gated = [r for r in results if int(r.get("gated", 0)) == 0]
     n_ng = len(non_gated)
     compliant_student_calls = sum(int(r.get("ladder_student_calls", 0)) for r in non_gated)
+    simple_u_mean = sum(float(r.get("simple_u", 0.0)) for r in results) / n
+    total_teacher_turns = sum(int(r.get("num_turns", 0)) for r in results)
+    total_close_think_turns = sum(int(r.get("has_close_think_turns", 0)) for r in results)
+    total_unterm_turns = sum(int(r.get("unterminated_think_turns", 0)) for r in results)
+    total_empty_vis_turns = sum(int(r.get("empty_visible_turns", 0)) for r in results)
+    total_empty_vis_only_turns = sum(int(r.get("empty_visible_only_turns", 0)) for r in results)
+    total_bad_len_turns = sum(int(r.get("bad_len_turns", 0)) for r in results)
+    total_thinking_tokens = sum(int(r.get("thinking_tokens_total", 0)) for r in results)
+    thinking_tok_per_turn = (
+        total_thinking_tokens / total_teacher_turns if total_teacher_turns > 0 else 0.0
+    )
 
     def _mean(rows: Sequence[dict[str, Any]], key: str) -> float:
         return sum(float(r.get(key, 0.0)) for r in rows) / len(rows) if rows else 0.0
@@ -772,6 +883,24 @@ def summarize_step_metrics(results: Sequence[dict[str, Any]]) -> dict[str, float
         "eduardo/routeC_gate_fail_leak_only_rate": gb["leak_only_rate"],
         "eduardo/routeC_gate_fail_both_count": float(gb["both_count"]),
         "eduardo/routeC_gate_fail_both_rate": gb["both_rate"],
+        "eduardo/routeC_u_mean": simple_u_mean,
+        "eduardo/routeC_teacher_turns_total": float(total_teacher_turns),
+        "eduardo/routeC_has_close_think_turns_total": float(total_close_think_turns),
+        "eduardo/routeC_has_close_think_turn_rate": (
+            total_close_think_turns / total_teacher_turns if total_teacher_turns > 0 else 0.0
+        ),
+        "eduardo/routeC_unterminated_think_turns_total": float(total_unterm_turns),
+        "eduardo/routeC_unterminated_think_turn_rate": (
+            total_unterm_turns / total_teacher_turns if total_teacher_turns > 0 else 0.0
+        ),
+        "eduardo/routeC_empty_visible_turns_total": float(total_empty_vis_turns),
+        "eduardo/routeC_empty_visible_turn_rate": (
+            total_empty_vis_turns / total_teacher_turns if total_teacher_turns > 0 else 0.0
+        ),
+        "eduardo/routeC_empty_visible_only_turns_total": float(total_empty_vis_only_turns),
+        "eduardo/routeC_bad_len_turns_total": float(total_bad_len_turns),
+        "eduardo/routeC_thinking_tokens_total": float(total_thinking_tokens),
+        "eduardo/routeC_thinking_tokens_per_turn": float(thinking_tok_per_turn),
     }
     if any(_normalize_route_branch(r.get("route_branch")) in _VALID_ROUTE_BRANCHES for r in results):
         by_branch = summarize_by_branch(results)
@@ -1703,6 +1832,12 @@ async def route_a_reward_func(
         "thinking_tokens_total": int(tstats["thinking_tokens_total"]),
         "thinking_tokens_mean": float(tstats["thinking_tokens_mean"]),
         "visible_tokens_mean": float(tstats["visible_tokens_mean"]),
+        "simple_u": float(tstats["simple_u"]),
+        "has_close_think_turns": int(tstats["has_close_think_turns"]),
+        "unterminated_think_turns": int(tstats["unterminated_think_turns"]),
+        "empty_visible_turns": int(tstats["empty_visible_turns"]),
+        "empty_visible_only_turns": int(tstats["empty_visible_only_turns"]),
+        "bad_len_turns": int(tstats["bad_len_turns"]),
         "eoc_used": int(eoc_used),
         "judge_pass": int(judge_pass),
         "leak_rate_early": int(leak_rate_early),

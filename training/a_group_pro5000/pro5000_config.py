@@ -37,6 +37,7 @@ def build_overrides(
     ladder_num_climbs: int = 8,
     grader_max_concurrency: int = 32,
     code_root: Path | None = None,
+    eduardo_conv_dir: Path | str | None = None,
 ) -> list[str]:
     resolved_data_dir = data_dir if data_dir is not None else (base / 'data' / 'author_prepared')
     overrides = [
@@ -84,7 +85,7 @@ def build_overrides(
         f'+ray_kwargs.ray_init._temp_dir={raytmp}',
         '+ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=queue_metrics.install',
         f'+ray_kwargs.ray_init.runtime_env.env_vars.EDU_QUEUE_METRICS_DIR={work}/queue-metrics',
-        '+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR=/dev/null',
+        f'+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={eduardo_conv_dir if eduardo_conv_dir is not None else "/dev/null"}',
     ]
     if reward_mode != 'author':
         total_27b_conc = REWARD_NUM_WORKERS * (judge_concurrency + grader_max_concurrency)
