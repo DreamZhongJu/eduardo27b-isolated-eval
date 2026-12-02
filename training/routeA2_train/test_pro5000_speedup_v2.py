@@ -1202,6 +1202,32 @@ class TestConfigAndCommandBuilders(unittest.TestCase):
             self.assertFalse(spd["slower_than_pilot"])
             self.assertGreater(spd["speedup_pct"], 20.0)
 
+    def test_instrument_tutor_generate_forwards_arbitrary_args(self):
+        import queue_metrics
+
+        class _FakeLoop:
+            async def _handle_generating_state(self, agent_data, sampling_params, extra_flag=False, *, mode="x"):
+                return (agent_data, sampling_params, extra_flag, mode)
+
+        fake_mod = types.ModuleType("eduardo.eduardo_agent_loop")
+        fake_mod.EduardoAgentLoop = _FakeLoop
+        ticks = iter([10_000_000_000, 12_500_000_000])
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            with mock.patch.dict(sys.modules, {"eduardo.eduardo_agent_loop": fake_mod}):
+                ok = queue_metrics.instrument_tutor_generate(d, clock=lambda: next(ticks))
+                self.assertTrue(ok)
+                # Idempotent second call must return True without double-wrapping
+                self.assertTrue(queue_metrics.instrument_tutor_generate(d, clock=lambda: next(ticks)))
+                loop = _FakeLoop()
+                out = asyncio.run(loop._handle_generating_state("ad", {"temp": 1.15}, True, mode="y"))
+                self.assertEqual(out, ("ad", {"temp": 1.15}, True, "y"))
+            files = list(d.glob("tutor-gen-*.jsonl"))
+            self.assertEqual(len(files), 1)
+            row = json.loads(files[0].read_text(encoding="ascii").strip())
+            self.assertEqual(row, [10_000_000_000, 12_500_000_000])
+            queue_metrics.close_tutor_gen_sinks()
+
 
 if __name__ == "__main__":
     unittest.main()

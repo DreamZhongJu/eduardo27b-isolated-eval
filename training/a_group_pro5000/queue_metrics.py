@@ -184,6 +184,18 @@ def _record_tutor_gen_span(directory: Path | str, start_ns: int, end_ns: int) ->
     sink.write(start_ns, end_ns)
 
 
+def close_tutor_gen_sinks() -> None:
+    """Close any open tutor-gen file handles (useful in tests on NFS)."""
+    with _TUTOR_GEN_LOCK:
+        for sink in _TUTOR_GEN_SINKS.values():
+            try:
+                if sink.file is not None and not sink.file.closed:
+                    sink.file.close()
+            except Exception:
+                pass
+        _TUTOR_GEN_SINKS.clear()
+
+
 def instrument_tutor_generate(directory: Path | str | None = None, *, clock=time.monotonic_ns) -> bool:
     """Wrap EduardoAgentLoop._handle_generating_state to log [start_ns, end_ns] spans without altering flow."""
     raw = str(directory) if directory is not None else os.environ.get(ENV, '').strip()
@@ -206,10 +218,10 @@ def instrument_tutor_generate(directory: Path | str | None = None, *, clock=time
         return True
 
     @wraps(orig)
-    async def timed_generate(self, agent_data, sampling_params, ignore_termination=False):
+    async def timed_generate(*args, **kwargs):
         start = clock()
         try:
-            return await orig(self, agent_data, sampling_params, ignore_termination=ignore_termination)
+            return await orig(*args, **kwargs)
         finally:
             _record_tutor_gen_span(dpath, start, clock())
 
