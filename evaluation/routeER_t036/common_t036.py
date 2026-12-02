@@ -560,8 +560,10 @@ class T035Guard:
     started is more than `threshold` x slower than the step before it.  "New" is decided by
     step number, not file mtime, so clock skew cannot hide or invent a step."""
 
-    def __init__(self, base: Path, threshold: float = 1.10, poll_s: float = 60.0, steps_dir: Optional[Path] = None):
+    def __init__(self, base: Path, threshold: float = 1.10, poll_s: float = 60.0, steps_dir: Optional[Path] = None,
+                 run_glob: str = "t035_*"):
         self.base = Path(base)
+        self.run_glob = run_glob  # e.g. "t034_*" to watch T-034 instead
         self.threshold = threshold
         self.poll_s = poll_s
         self._last_poll = 0.0
@@ -571,18 +573,18 @@ class T035Guard:
 
     def find_steps_dir(self) -> Optional[Path]:
         runs = self.base / "runs"
-        cands = [p for p in runs.glob("t035_*/**/step-statistics") if p.is_dir()] if runs.is_dir() else []
+        cands = [p for p in runs.glob(f"{self.run_glob}/**/step-statistics") if p.is_dir()] if runs.is_dir() else []
         if not cands:
             return None
         return max(cands, key=lambda p: max([q.stat().st_mtime for q in p.glob("*.json")] or [p.stat().st_mtime]))
 
     def describe(self) -> str:
         if self.steps_dir is None:
-            return "t035_steps_dir=none"
+            return f"watch={self.run_glob} steps_dir=none"
         rows = read_step_timings(self.steps_dir)
         last = max(rows) if rows else None
         age = (time.time() - rows[last][1]) / 60 if last is not None else None
-        return f"t035_steps_dir={self.steps_dir} last_step={last} last_step_age_min={age if age is None else round(age, 1)}"
+        return f"watch={self.run_glob} steps_dir={self.steps_dir} last_step={last} last_step_age_min={age if age is None else round(age, 1)}"
 
     def check(self, force: bool = False) -> Optional[str]:
         now = time.time()

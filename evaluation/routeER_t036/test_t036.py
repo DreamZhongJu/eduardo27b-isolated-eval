@@ -605,5 +605,76 @@ class TestCalibration2(unittest.TestCase):
             self.assertGreater(a["capture_r3_median_target"], 0.5)
 
 
+# ----------------------------------------------------------------------------- A-2 source (inbox #3)
+
+class TestA2Spectrum(unittest.TestCase):
+    def test_guard_watches_t034(self):
+        with tmpdir() as td:
+            sd = Path(td) / "runs" / "t034_stage3_formal_x" / "step-statistics"
+            sd.mkdir(parents=True)
+            (sd / "1.json").write_text(json.dumps({"metrics": {"timing_s/step": 100.0}}))
+            g = C.T035Guard(Path(td), poll_s=0, run_glob="t034_*")
+            self.assertEqual(g.steps_dir, sd)
+            (sd / "2.json").write_text(json.dumps({"metrics": {"timing_s/step": 115.0}}))
+            self.assertIn("step 2", g.check(force=True))
+            self.assertIsNone(C.T035Guard(Path(td), poll_s=0).steps_dir)
+
+    def test_end_to_end_adapters(self):
+        from safetensors.torch import save_file
+
+        import a2_spectrum
+
+        g = torch.Generator().manual_seed(31)
+        with tmpdir() as td:
+            td = Path(td)
+            (td / "base").mkdir()
+            k = "model.language_model.layers.0.mlp.down_proj.weight"
+            q = "model.language_model.layers.0.self_attn.q_proj.weight"
+            wb = {k: torch.randn(96, 64, generator=g).to(torch.bfloat16),
+                  q: torch.randn(40, 64, generator=g).to(torch.bfloat16),
+                  "model.language_model.layers.0.input_layernorm.weight": torch.ones(64, dtype=torch.bfloat16)}
+            wc = {kk: v.float() for kk, v in wb.items()}
+            wc[k] = wc[k] + 1e-2 * low_rank(96, 64, 3, seed=2)
+            wc[q] = wc[q] + 1e-2 * low_rank(40, 64, 2, seed=3) + 1e-4 * torch.randn(40, 64, generator=g)
+            work = td / "runs" / "t035_stage4_formal_x"
+            ckpt = td / "shm" / "t035_ckpt" / "t035_stage4_formal_x" / "global_step_100"
+            write_fsdp_shards(ckpt / "actor", wc, ws=2)
+            (work / "exports" / "step_100").mkdir(parents=True)
+            save_file({kk: v.to(torch.bfloat16) for kk, v in wc.items()}, str(work / "exports" / "step_100" / "model.safetensors"))
+            (work / "exports" / "step_100" / "config.json").write_text("{}")
+            save_file(wb, str(td / "base" / "model.safetensors-00001-of-00002.safetensors"))
+            save_file({}, str(td / "base" / "model.safetensors-00002-of-00002.safetensors"))
+            run = td / "runs" / "t036_a2spec_x"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = a2_spectrum.main(["--pro5000-base", str(td), "--base-dir", str(td / "base"), "--t035-work", str(work),
+                                       "--ckpt-step", str(ckpt), "--shm-out", str(td / "shm" / "t036_a2_lora" / "x"),
+                                       "--run-dir", str(run), "--threads", "1", "--ranks", "1,2,8",
+                                       "--lora-ranks", "2,4,8", "--data-copy-ranks", "2,4", "--skip-sha", "--no-guard"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out[-2500:])
+            self.assertIn("status: T036_A2SPEC_DONE", out)
+            s = json.loads((run / "a2_summary.json").read_text())
+            self.assertEqual(s["aggregate"]["n_matrix_target"], 2)
+            self.assertEqual(sorted(s["adapters"]), ["r2", "r4", "r8"])
+            self.assertTrue(s["adapters"]["r2"]["data_copy_sha256_ok"])
+            self.assertNotIn("data_dir", s["adapters"]["r8"])
+            self.assertTrue((run / "adapters" / "r4" / "adapter_config.json").is_file())
+            self.assertFalse((run / "adapters" / "r8").exists())
+            cfg, f = C.load_peft_adapter(td / "shm" / "t036_a2_lora" / "x" / "r2")
+            self.assertEqual(cfg["r"], 2)
+            b, a = f[module_path_of_k(q)]
+            d32 = wc[q] - wb[q].float()
+            u, sv, vh = torch.linalg.svd(d32, full_matrices=False)
+            best = (u[:, :2] * sv[:2]) @ vh[:2]
+            self.assertLess(float((b.float() @ a.float() - best).norm() / best.norm()), 2e-2)
+            b3, a3 = C.load_peft_adapter(td / "shm" / "t036_a2_lora" / "x" / "r4")[1][module_path_of_k(k)]
+            self.assertLess(float((b3.float() @ a3.float() - (wc[k] - wb[k].float())).norm() / (wc[k] - wb[k].float()).norm()), 2e-2)
+
+
+def module_path_of_k(key):
+    return C.module_path_of(key)
+
+
 if __name__ == "__main__":
     unittest.main()
