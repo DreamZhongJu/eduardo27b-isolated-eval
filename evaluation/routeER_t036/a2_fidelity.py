@@ -58,6 +58,20 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def pick_allowed_gpu(allowed: List[int]) -> int:
+    if not allowed:
+        return pick_free_gpu()
+    import subprocess
+
+    used = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+                          check=True, capture_output=True, text=True).stdout
+    for line in used.strip().splitlines():
+        idx, mem = (int(x.strip()) for x in line.split(","))
+        if idx in allowed and mem < 500:
+            return idx
+    raise RuntimeError(f"no idle GPU among {allowed}")
+
+
 def pick_rank(fid: Dict[int, Optional[float]]) -> Tuple[int, bool]:
     """(rank for A2-3, exploratory?) per card A2-2 item 4."""
     sel = stage2_select(fid)
@@ -90,10 +104,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--shm-merge-root", type=Path, default=Path("/dev/shm/zhujie_a_group/t036_a2_merged"))
     ap.add_argument("--ranks", default="32,128,512")
     ap.add_argument("--gpu", type=int, default=None)
+    ap.add_argument("--gpus", default="", help="allowed GPU indices; the first idle one is used")
     ap.add_argument("--max-len", type=int, default=12288)
     ap.add_argument("--chunk", type=int, default=512)
     ap.add_argument("--models-per-pass", type=int, default=4)
     ap.add_argument("--skip-vllm", action="store_true")
+    ap.add_argument("--max-dialogues", type=int, default=0, help="smoke runs only")
     args = ap.parse_args(argv)
 
     t0 = time.time()
@@ -113,10 +129,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             sums = parse_sha256_manifest(args.adapters / f"r{r}_sha256.txt")
             if sha256_file(d / "adapter_model.safetensors") != sums.get("adapter_model.safetensors"):
                 raise RuntimeError(f"adapter r{r} does not match its A2-1 sha256")
-        gpu = args.gpu if args.gpu is not None else pick_free_gpu()
+        gpu = args.gpu if args.gpu is not None else pick_allowed_gpu([int(x) for x in args.gpus.split(",") if x.strip()])
         dev = f"cuda:{gpu}"
         torch.cuda.set_device(gpu)
         dialogues = read_dialogues(args.transcripts, args.messages_field, args.split)
+        if args.max_dialogues:
+            dialogues = dialogues[: args.max_dialogues]
         log(f"[preflight] gpu={gpu} a2={a2_dir} dialogues={len(dialogues)} split={args.split}")
 
         from transformers import AutoTokenizer
@@ -216,6 +234,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary["elapsed_s"] = round(time.time() - t0, 1)
     write_json_atomic(run_dir / "a2_fidelity_summary.json", summary)
     log("")
+    log("==== T036 A2 FIDELITY SUMMARY ====")
     for k, v in summary.items():
         if k == "vllm":
             for tag, res in v.items():

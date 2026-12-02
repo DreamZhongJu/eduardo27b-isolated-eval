@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -1037,6 +1038,198 @@ class TestA2Line(unittest.TestCase):
         self.assertEqual(a2_fidelity.pick_rank({32: 0.6, 128: 0.82, 512: 0.9}), (128, False))
         self.assertEqual(a2_fidelity.pick_rank({32: 0.6, 128: 0.7, 512: 0.75}), (512, True))
         self.assertEqual(a2_fidelity.pick_rank({32: None, 128: 0.81, 512: 0.95}), (128, False))
+
+
+class TestA2DevSim(unittest.TestCase):
+    T038_RUNNER = Path.home() / "项目/数学迁移/代码与工作树/headroom-test-20261201/training/headroom_test/headroom_runner.py"
+
+    def test_labels_and_plan(self):
+        import a2_dev_sim as S
+
+        self.assertEqual([S.condition_label(c, 128) for c in S.ALL_CONDITIONS],
+                         ["D0", "D1", "D2", "D3:r128:a1.0", "D4:r128:a0.5", "D5:r128:a1.0", "D6:full:a1.0"])
+        self.assertEqual({c: S.PLAN[c]["runner"] for c in S.PLAN}, {"D0": "C1", **{c: "C2" for c in S.ALL_CONDITIONS[1:]}})
+        argv = S.runner_argv(Path("r.py"), Path("/b"), Path("/rd"), "C2", Path("/dev/shm/x"), Path("/dev/shm/x.txt"),
+                             "full", "http://s/v1", "http://j/v1", "K")
+        self.assertIn("--a2-tutor", argv)
+        self.assertEqual(argv[argv.index("--conditions") + 1], "C2")
+        self.assertNotIn("--a2-tutor", S.runner_argv(Path("r.py"), Path("/b"), Path("/rd"), "C1", None, None, "full", "s", "j", "K"))
+
+    def test_server_commands_match_t038_runner(self):
+        import re as _re
+
+        import a2_dev_sim as S
+
+        if not self.T038_RUNNER.is_file():
+            self.skipTest("T-038 worktree not on this machine")
+        src = self.T038_RUNNER.read_text(encoding="utf-8")
+        for cmd, served in ((S.student_cmd("py", Path("m"), 1), "student-local"), (S.judge_cmd("py", Path("m"), 1), "judge-local")):
+            flags = [x for x in cmd[3:] if x.startswith("--")]
+            idx = src.index(f'"--served-model-name", "{served}"')
+            block = src[src.rfind('"vllm.entrypoints.openai.api_server"', 0, idx) : src.index("]", idx)]
+            runner_flags = _re.findall(r'"(--[a-z-]+)"', block)
+            self.assertEqual(flags, runner_flags, served)
+            for a, b in zip(cmd[3:], cmd[4:]):
+                if a in ("--dtype", "--gpu-memory-utilization", "--max-model-len", "--max-num-seqs", "--tensor-parallel-size"):
+                    self.assertIn(f'"{a}", "{b}"', block, (served, a))
+
+    def test_archive_and_metrics(self):
+        import a2_common as A
+        import a2_dev_sim as S
+
+        with tmpdir() as td:
+            td = Path(td)
+            rd = td / "D5"
+            (rd / "transcripts").mkdir(parents=True)
+            recs, trs = [], []
+            for i in range(3):
+                for d in range(2):
+                    teach = "OK" if (i + d) % 2 == 0 else "REJECT"
+                    recs.append({"condition": "C2", "source_id": f"p{i}", "dialogue_idx": d, "no_leak": "OK", "teaching": teach,
+                                 "wnorm_valid": True, "wnorm_g_over_w": 0.1 * (i + 1), "wnorm_g": 0.1, "wnorm_w": 1.0,
+                                 "simple_valid": True, "simple_g": 0.2, "simple_per_variant_outcomes": [[1, 0]], "variant_p_pres": [0.5],
+                                 "num_turns": 4, "empty_visible_turns": 1 if d else 0, "unterminated_think_turns": 0,
+                                 "bad_len_turns": 0, "truncated_seq": 0})
+                    trs.append({"condition": "C2", "source_id": f"p{i}", "dialogue_idx": d, "messages": synth_dialogue()})
+            (rd / "t038_records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+            (rd / "transcripts" / "C2.jsonl").write_text("".join(json.dumps(t) + "\n" for t in trs[:-1]))
+            arch = S.archive_condition(rd, "C2", "D5", "D5:r128:a1.0", {f"p{i}": "7" for i in range(3)}, lambda g, t: g in t, td / "arch")
+            self.assertEqual((arch["lines"], arch["records_without_transcript"]), (5, 1))
+            rows = [json.loads(l) for l in (td / "arch" / "D5.jsonl").read_text().splitlines()]
+            self.assertEqual({r["condition"] for r in rows}, {"D5:r128:a1.0"})
+            self.assertEqual({r["split"] for r in rows}, {"dev"})
+            self.assertTrue(all(A.validate_record(r) == [] for r in rows))
+            self.assertEqual([t["student_solved_before"] for t in rows[0]["turns"]], [False, False, True])
+            met = S.condition_metrics(recs)
+            self.assertAlmostEqual(met["rates"]["gate_fail"], 0.5)
+            self.assertAlmostEqual(met["rates"]["empty"], 3 / 24)
+            self.assertAlmostEqual(met["per_problem"]["p1"]["gw_all"], 0.2)
+            self.assertAlmostEqual(met["per_problem"]["p0"]["gw_teach_ok"], 0.1)
+            S.write_metric_csv(met["per_problem"], td / "m.csv")
+            import a2_tools
+
+            self.assertAlmostEqual(a2_tools.read_theta(td / "m.csv", "gw_all")["p2"], 0.3)
+            self.assertEqual(len(a2_tools.read_theta(td / "m.csv", "gw_teach_ok")), 3)
+
+    def test_main_end_to_end_with_fake_runner(self):
+        """Drives a2_dev_sim.main with a fake T-038 runner: merges in /dev/shm, one runner call per condition,
+        merged tutors deleted, archive / CSV / spec written, an earlier D2 spec merged in."""
+        import types
+
+        from safetensors.torch import load_file, save_file
+
+        import a2_common as A
+        import a2_dev_sim as S
+        from a2_spectrum import FullDeltaWriter
+
+        if not Path("/dev/shm").is_dir():
+            self.skipTest("no /dev/shm here")
+        g = torch.Generator().manual_seed(51)
+        host_key = "language_model.model.layers.0.mlp.down_proj.weight"
+        base_key = "model.language_model.layers.0.mlp.down_proj.weight"
+        seen: dict = {}
+
+        def fake_main():
+            argv = sys.argv[1:]
+            val = {argv[i]: argv[i + 1] for i in range(0, len(argv) - 1) if argv[i].startswith("--")}
+            rd, cond = Path(val["--run-dir"]), val["--conditions"]
+            tutor = val.get("--a2-tutor")
+            if tutor:
+                C.parse_sha256_manifest(Path(val["--a2-sha-file"]))
+                seen[rd.name] = load_file(str(Path(tutor) / "model.safetensors"))[host_key].clone()
+            else:
+                seen[rd.name] = None
+            (rd / "transcripts").mkdir(parents=True, exist_ok=True)
+            with (rd / "t038_records.jsonl").open("w") as fr, (rd / "transcripts" / f"{cond}.jsonl").open("w") as ft:
+                for i in range(3):
+                    for d in range(2):
+                        fr.write(json.dumps({"condition": cond, "source_id": f"p{i}", "dialogue_idx": d, "no_leak": "OK",
+                                             "teaching": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.1, "wnorm_g": 0.1,
+                                             "wnorm_w": 1.0, "simple_valid": True, "simple_g": 0.2, "num_turns": 3}) + "\n")
+                        ft.write(json.dumps({"condition": cond, "source_id": f"p{i}", "dialogue_idx": d,
+                                             "messages": synth_dialogue()}) + "\n")
+            print("status: T038_FULL_DONE")
+            return 0
+
+        hr = types.SimpleNamespace(
+            snapshot_gpus=lambda: {i: {} for i in range(8)},
+            load_val_problems=lambda *a, **k: ([{"source_id": f"p{i}", "answer": "7"} for i in range(3)], {}),
+            DEFAULT_T026_VAL_PARQUET=Path("val.parquet"), EXPECTED_T026_VAL_PARQUET_SHA256="abc", main=fake_main)
+        s2 = types.SimpleNamespace(
+            select_free_gpus=lambda a, b: sorted(a), resolve_local_model=lambda base, pref, kw: pref,
+            build_clean_env=lambda base, token, eduardo_repo: dict(os.environ), pick_free_ports=lambda ps: ps,
+            wait_for_health=lambda *a, **k: None, terminate_procs=lambda ms: [p.wait() for _, p in ms])
+        mods = {"training": types.ModuleType("training"), "training.headroom_test": types.ModuleType("training.headroom_test"),
+                "training.headroom_test.headroom_runner": hr, "training.routeA_reward": types.ModuleType("training.routeA_reward"),
+                "training.routeA_reward.stage2_dev_sim": s2}
+        mods["training"].headroom_test, mods["training"].routeA_reward = mods["training.headroom_test"], mods["training.routeA_reward"]
+        mods["training.headroom_test"].headroom_runner, mods["training.routeA_reward"].stage2_dev_sim = hr, s2
+        saved = {k: sys.modules.get(k) for k in mods}
+        patches = {"student_cmd": S.student_cmd, "judge_cmd": S.judge_cmd, "SHM_MERGE_ROOT": S.SHM_MERGE_ROOT}
+        mv = A.math_verify_fn
+        shm_root = Path("/dev/shm") / f"t036_test_{os.getpid()}"
+        try:
+            sys.modules.update(mods)
+            S.student_cmd = S.judge_cmd = lambda py, m, port: [sys.executable, "-c", "pass"]
+            S.SHM_MERGE_ROOT = shm_root
+            A.math_verify_fn = lambda: (lambda gold, t: gold in t)
+            with tmpdir() as td:
+                td = Path(td)
+                ed = td / C.AGROUP_EXPORT_REL
+                ed.mkdir(parents=True)
+                host = {host_key: torch.randn(12, 8, generator=g).to(torch.bfloat16)}
+                save_file(host, str(ed / "model.safetensors"))
+                (ed / "config.json").write_text("{}")
+                (td / C.AGROUP_SHA_REL).write_text(f"{C.sha256_file(ed / 'model.safetensors')}  model.safetensors\n")
+                lora = td / "shm_lora"
+                b, a = torch.randn(12, 2, generator=g).to(torch.bfloat16), torch.randn(2, 8, generator=g).to(torch.bfloat16)
+                C.save_peft_adapter(lora / "r2", {C.module_path_of(base_key): (b, a)}, 2, base_model_path="base")
+                C.write_sha256_manifest(lora / "r2", lora / "r2_sha256.txt")
+                w = FullDeltaWriter(lora / "full_delta", 10 ** 9)
+                dW = 1e-3 * torch.randn(12, 8, generator=g)
+                w.add(base_key, dW)
+                w.finish()
+                old = td / "a22"
+                old.mkdir()
+                (old / "D2_per_problem.csv").write_text("source_id,gw_all,gw_teach_ok,g_simple\np0,0.2,0.2,0.3\n")
+                (old / "a2_conditions.json").write_text(json.dumps({"D2": {"theta_csv": "D2_per_problem.csv", "gate_fail": 0.06,
+                                                                           "empty": 0.0, "unfinished": 0.1}}))
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = S.main(["--pro5000-base", str(td), "--t038-kit", str(td), "--run-dir", str(td / "a23"),
+                                 "--conditions", "D0,D1,D4,D6", "--rank", "2", "--a2-lora-dir", str(lora), "--gpus", "0,1,2,3,4,5,6,7",
+                                 "--students", "2", "--shm-reserve-gb", "0", "--reuse-spec", str(old / "a2_conditions.json")])
+                out = buf.getvalue()
+                self.assertEqual(rc, 0, out[-2000:])
+                self.assertIn(S.SUMMARY_MARK, out)
+                self.assertIsNone(seen["D0"])
+                self.assertTrue(torch.equal(seen["D1"], host[host_key]))
+                self.assertTrue(torch.equal(seen["D4"], (host[host_key].float() + 0.5 * (b.float() @ a.float())).to(torch.bfloat16)))
+                self.assertTrue(torch.equal(seen["D6"], (host[host_key].float() + dW.to(torch.bfloat16).float()).to(torch.bfloat16)))
+                self.assertEqual(list(shm_root.glob("*/*")), [])  # merged tutors deleted
+                spec = json.loads((td / "a23" / "a2_conditions.json").read_text())
+                self.assertEqual(sorted(spec), ["D0", "D1", "D2", "D4", "D6"])
+                self.assertTrue(Path(spec["D2"]["theta_csv"]).is_file())
+                arch = td / "a23" / "t036_transcripts"
+                self.assertEqual(sorted(p.name for p in arch.glob("*.jsonl")), ["D0.jsonl", "D1.jsonl", "D4.jsonl", "D6.jsonl"])
+                labels = {json.loads(l)["condition"] for l in (arch / "D4.jsonl").read_text().splitlines()}
+                self.assertEqual(labels, {"D4:r2:a0.5"})
+                self.assertTrue((arch / "transcripts_manifest.json").is_file())
+                meta = json.loads((td / "a23" / "D4" / "t038_records.meta.json").read_text())
+                self.assertEqual((meta["runner_condition"], meta["omit_teacher_turns"]), ("C2", True))
+                s = json.loads((td / "a23" / "a2_devsim_summary.json").read_text())
+                self.assertEqual(s["gpu_layout"], {"judge": [0, 1], "students": [2, 3], "tutor_pool": [4, 5, 6, 7]})
+                self.assertEqual(s["reused"], ["D2"])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+            for k, v in patches.items():
+                setattr(S, k, v)
+            A.math_verify_fn = mv
+            shutil.rmtree(shm_root, ignore_errors=True)
 
 
 def module_path_of_k(key):
