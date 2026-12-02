@@ -1,0 +1,936 @@
+"""Route F feasibility core: student intermediate-result extraction, S1/S2 states,
+progress graph construction, V(s) / A_t credit assignment, and T-037 metrics 1-6.
+
+Privacy / Zone-Yellow guarantee:
+  No problem statement, answer, dialogue text, or extracted student expression
+  is ever stored in output dictionaries, JSON summaries, or printed logs.
+  Canonicalized math states use opaque integer IDs assigned per problem.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import re
+import signal
+import sys
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
+
+CODE_ROOT = Path(__file__).resolve().parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
+
+from training.routeA2_train.stage2_analysis import (  # noqa: E402
+    _demean_by_group,
+    _mean,
+    _percentile,
+    _pearson_r,
+    _std,
+)
+
+_TEACHER_ROLES = {"assistant", "teacher"}
+_STUDENT_ROLES = {"user", "student"}
+
+_ALLOWED_BARE_FUNCS = {
+    "sin", "cos", "tan", "csc", "sec", "cot",
+    "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
+    "log", "ln", "exp", "sqrt", "abs", "max", "min",
+    "mod", "gcd", "lcm", "inf", "infty", "pi", "det", "lim", "sup",
+}
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\n|;|,(?!\s*\d{3}(?:\D|$))|\.\s+|\.$|\s+(?:and|so|then|therefore|thus|because|since|which|giving|yielding|gives|means|implies)\b|->|=>)",
+    re.IGNORECASE,
+)
+_EQ_SPLIT_RE = re.compile(r"(?<![<>!:=\\])=(?!=)")
+_STANDALONE_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\^/])[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?(?![A-Za-z0-9_.])"
+)
+_STEP_PREFIX_RE = re.compile(r"(?:^|\n)\s*(?:step|turn|part|round)\s*$", re.IGNORECASE)
+
+
+class _ParseTimeout(Exception):
+    pass
+
+
+def _parse_with_timeout(expr_str: str, seconds: int = 5) -> list[Any]:
+    from math_verify import parse as mv_parse
+
+    return mv_parse(expr_str, parsing_timeout=seconds)
+
+
+def _verify_with_timeout(gold: list[Any], guess: list[Any], seconds: int = 5) -> bool:
+    from math_verify import verify as mv_verify
+
+    def _handler(signum, frame):
+        raise _ParseTimeout("verify timeout")
+
+    use_alarm = hasattr(signal, "SIGALRM")
+    old = None
+    if use_alarm:
+        old = signal.signal(signal.SIGALRM, _handler)
+        signal.alarm(seconds)
+    try:
+        return bool(mv_verify(gold, guess, timeout_seconds=seconds))
+    except Exception:
+        return False
+    finally:
+        if use_alarm:
+            signal.alarm(0)
+            if old is not None:
+                signal.signal(signal.SIGALRM, old)
+
+
+def _find_boxed_spans(text: str) -> List[Tuple[int, int, str]]:
+    """Return list of (start_idx, end_idx, inner_text) for all \\boxed{...} spans."""
+    spans: List[Tuple[int, int, str]] = []
+    idx = 0
+    n = len(text)
+    marker = "\\boxed"
+    while idx < n:
+        pos = text.find(marker, idx)
+        if pos < 0:
+            break
+        cur = pos + len(marker)
+        while cur < n and text[cur].isspace():
+            cur += 1
+        if cur >= n or text[cur] != "{":
+            idx = pos + len(marker)
+            continue
+        depth = 0
+        inner_start = cur + 1
+        end = -1
+        for j in range(cur, n):
+            ch = text[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j + 1
+                    break
+        if end < 0:
+            idx = pos + len(marker)
+            continue
+        spans.append((pos, end, text[inner_start : end - 1]))
+        idx = end
+    return spans
+
+
+def _find_math_delimiters(text: str) -> List[Tuple[int, int, str]]:
+    """Find non-overlapping $$...$$, \\[...\\], \\(...\\), and $...$ spans."""
+    spans: List[Tuple[int, int, str]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] == "\\":
+            if text.startswith("\\[", i):
+                end = text.find("\\]", i + 2)
+                if end != -1:
+                    spans.append((i, end + 2, text[i + 2 : end]))
+                    i = end + 2
+                    continue
+            elif text.startswith("\\(", i):
+                end = text.find("\\)", i + 2)
+                if end != -1:
+                    spans.append((i, end + 2, text[i + 2 : end]))
+                    i = end + 2
+                    continue
+            i += 2
+            continue
+        if text[i] == "$":
+            if i + 1 < n and text[i + 1] == "$":
+                end = text.find("$$", i + 2)
+                if end != -1:
+                    spans.append((i, end + 2, text[i + 2 : end]))
+                    i = end + 2
+                    continue
+            else:
+                j = i + 1
+                found = -1
+                while j < n:
+                    if text[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if text[j] == "\n":
+                        break
+                    if text[j] == "$":
+                        found = j
+                        break
+                    j += 1
+                if found != -1:
+                    spans.append((i, found + 1, text[i + 1 : found]))
+                    i = found + 1
+                    continue
+        i += 1
+    return spans
+
+
+def _mask_spans(text: str, spans: Sequence[Tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for k in range(max(0, start), min(len(chars), end)):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
+
+
+def _split_top_level_math_clauses(expr: str) -> List[str]:
+    """Split a math block on top-level commas, semicolons, newlines, or \\\\."""
+    clauses: List[str] = []
+    depth_brace = 0
+    depth_paren = 0
+    depth_bracket = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "\\" and i + 1 < n and expr[i + 1] == "\\":
+            if depth_brace == 0 and depth_paren == 0 and depth_bracket == 0:
+                clauses.append(expr[start:i])
+                start = i + 2
+            i += 2
+            continue
+        if ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif depth_brace == 0 and depth_paren == 0 and depth_bracket == 0:
+            if ch in (";", "\n") or (ch == "," and not re.match(r",\d{3}(?:\D|$)", expr[i:])):
+                clauses.append(expr[start:i])
+                start = i + 1
+        i += 1
+    clauses.append(expr[start:])
+    return [c.strip() for c in clauses if c.strip()]
+
+
+def _has_non_comparison_eq(s: str) -> bool:
+    for m in _EQ_SPLIT_RE.finditer(s):
+        pos = m.start()
+        prefix = s[max(0, pos - 7) : pos]
+        if any(prefix.endswith(cmd) for cmd in ("\\leq", "\\geq", "\\neq", "\\approx", "\\equiv")):
+            continue
+        return True
+    return False
+
+
+def _split_non_comparison_eq(s: str) -> List[str]:
+    parts: List[str] = []
+    last = 0
+    for m in _EQ_SPLIT_RE.finditer(s):
+        pos = m.start()
+        prefix = s[max(0, pos - 7) : pos]
+        if any(prefix.endswith(cmd) for cmd in ("\\leq", "\\geq", "\\neq", "\\approx", "\\equiv")):
+            continue
+        parts.append(s[last:pos])
+        last = m.end()
+    parts.append(s[last:])
+    return parts
+
+
+def _trim_unbalanced_right_parens(s: str) -> str:
+    s = s.strip()
+    while s.endswith(")") and s.count(")") > s.count("("):
+        s = s[:-1].rstrip()
+    return s
+
+
+def _clean_candidate(raw: str) -> str:
+    s = raw.strip()
+    s = s.strip("$")
+    for prefix in ("\\(", "\\["):
+        if s.startswith(prefix):
+            s = s[len(prefix) :].strip()
+    for suffix in ("\\)", "\\]"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)].strip()
+    s = s.rstrip(".,;:!?")
+    s = _trim_unbalanced_right_parens(s)
+    # Remove thousands separator commas like 1,000 -> 1000
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    return s.strip()
+
+
+def _is_plausible_math_candidate(s: str) -> bool:
+    """Reject obvious prose / empty placeholders before calling math_verify.parse."""
+    if not s:
+        return False
+    # Strip \command tokens and \text{...} markers? Wait: \text{...} inside math can be prose
+    no_cmds = re.sub(r"\\[A-Za-z]+", " ", s)
+    words = re.findall(r"[A-Za-z]+", no_cmds)
+    for w in words:
+        if len(w) >= 3 and w.lower() not in _ALLOWED_BARE_FUNCS:
+            return False
+    return True
+
+
+def extract_candidate_strings(text: str) -> List[Tuple[int, str]]:
+    """Extract ordered (char_offset, candidate_str) from one student utterance.
+
+    Three sources per T-037:
+      1. Contents of \\boxed{...}
+      2. RHS of equations containing '='
+      3. Standalone numeric results
+    """
+    if not text:
+        return []
+
+    candidates: List[Tuple[int, str]] = []
+    mask_intervals: List[Tuple[int, int]] = []
+
+    # 1. \boxed{...}
+    for start, end, inner in _find_boxed_spans(text):
+        # If boxed itself has '=', e.g. \boxed{x = 4}, keep inner (parse handles Eq/RHS,
+        # or if it has '=' we take RHS to match x=4 vs 4 normalization).
+        cleaned = _clean_candidate(inner)
+        if _has_non_comparison_eq(cleaned):
+            rhs = _clean_candidate(_split_non_comparison_eq(cleaned)[-1])
+            candidates.append((start, rhs))
+        else:
+            candidates.append((start, cleaned))
+        mask_intervals.append((start, end))
+
+    masked = _mask_spans(text, mask_intervals)
+
+    # 2a. Math delimiter spans ($...$, $$...$$, \(...\), \[...\])
+    math_spans = _find_math_delimiters(masked)
+    for start, end, inner in math_spans:
+        clauses = _split_top_level_math_clauses(inner)
+        for clause in clauses:
+            if _has_non_comparison_eq(clause):
+                rhs = _clean_candidate(_split_non_comparison_eq(clause)[-1])
+                candidates.append((start, rhs))
+            else:
+                cleaned = _clean_candidate(clause)
+                # Standalone numeric result inside $...$ (avoid bare variable mentions like $x$)
+                if re.search(r"\d|\\pi\b|\\infty\b", cleaned):
+                    candidates.append((start, cleaned))
+        mask_intervals.append((start, end))
+
+    masked = _mask_spans(text, mask_intervals)
+
+    # 2b. Plain-text equations LHS = RHS
+    eq_spans: List[Tuple[int, int]] = []
+    last_eq_end = -1
+    for m in _EQ_SPLIT_RE.finditer(masked):
+        pos = m.start()
+        if pos < last_eq_end:
+            continue
+        prefix = masked[max(0, pos - 7) : pos]
+        if any(prefix.endswith(cmd) for cmd in ("\\leq", "\\geq", "\\neq", "\\approx", "\\equiv")):
+            continue
+        # Left side: back to clause separator
+        left_slice = masked[:pos]
+        left_start = 0
+        for sep in _CLAUSE_SPLIT_RE.finditer(left_slice):
+            left_start = sep.end()
+        lhs = left_slice[left_start:].strip()
+        if not lhs:
+            continue
+        # Right side: forward to clause separator
+        right_slice = masked[m.end() :]
+        sep_m = _CLAUSE_SPLIT_RE.search(right_slice)
+        rel_end = sep_m.start() if sep_m else len(right_slice)
+        rhs_raw = right_slice[:rel_end]
+        if rhs_raw.strip():
+            rhs = _clean_candidate(rhs_raw)
+            candidates.append((pos, rhs))
+            last_eq_end = m.end() + rel_end
+            eq_spans.append((left_start, last_eq_end))
+
+    masked = _mask_spans(masked, eq_spans)
+
+    # 3. Standalone numeric results in remaining prose
+    for m in _STANDALONE_NUM_RE.finditer(masked):
+        before = masked[: m.start()]
+        after = masked[m.end() :]
+        if _STEP_PREFIX_RE.search(before):
+            continue
+        # Skip numbered list markers at start of line like "1. " or "1) "
+        line_prefix = before.rsplit("\n", 1)[-1]
+        if not line_prefix.strip() and re.match(r"^\s*[\.\)]\s+[A-Za-z]", after):
+            continue
+        num_str = _clean_candidate(m.group(0))
+        if num_str:
+            candidates.append((m.start(), num_str))
+
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates
+
+
+def _canonical_sympy_key(obj: Any) -> Optional[str]:
+    """Convert a math_verify-parsed object into a deterministic canonical key."""
+    import sympy
+
+    if obj is None or isinstance(obj, str):
+        return None
+    if isinstance(obj, sympy.Equality):
+        obj = obj.rhs
+    if isinstance(obj, (set, frozenset)):
+        sub = [_canonical_sympy_key(x) for x in obj]
+        if any(k is None for k in sub):
+            return None
+        return "Set(" + ",".join(sorted(sub)) + ")"  # type: ignore[arg-type]
+    if isinstance(obj, (list, tuple)):
+        sub = [_canonical_sympy_key(x) for x in obj]
+        if any(k is None for k in sub):
+            return None
+        return "Seq(" + ",".join(sub) + ")"  # type: ignore[arg-type]
+    if isinstance(obj, bool):
+        return None
+    if isinstance(obj, int):
+        return sympy.srepr(sympy.Integer(obj))
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            return None
+        return _canonical_sympy_key(sympy.Float(obj))
+    if isinstance(obj, sympy.Basic):
+        try:
+            cur = sympy.nsimplify(obj, rational=True)
+        except Exception:
+            cur = obj
+        try:
+            cur = sympy.simplify(cur)
+        except Exception:
+            pass
+        return sympy.srepr(cur)
+    return None
+
+
+class ProblemCanonicalizer:
+    """Assigns opaque integer IDs to mathematically equivalent results within ONE problem."""
+
+    def __init__(self, *, verify_fallback: bool = True, max_verify_pool: int = 64) -> None:
+        self._key_to_id: Dict[str, int] = {}
+        self._items: List[Tuple[int, list[Any]]] = []
+        self._verify_fallback = verify_fallback
+        self._max_verify_pool = max_verify_pool
+
+    def normalize(self, candidate: str) -> Optional[int]:
+        """Parse and canonicalize a candidate string with math-verify 0.8.0.
+
+        Returns opaque int ID, or None if normalization failed.
+        """
+        cleaned = _clean_candidate(candidate)
+        if not _is_plausible_math_candidate(cleaned):
+            return None
+        wrapped = f"${cleaned}$"
+        try:
+            parsed = _parse_with_timeout(wrapped, seconds=5)
+        except Exception:
+            return None
+        if not parsed:
+            return None
+        key = _canonical_sympy_key(parsed[0])
+        if key is None:
+            return None
+        if key in self._key_to_id:
+            return self._key_to_id[key]
+
+        if self._verify_fallback and len(self._items) <= self._max_verify_pool:
+            for cid, prev_parsed in self._items:
+                if _verify_with_timeout(prev_parsed, parsed, seconds=3):
+                    self._key_to_id[key] = cid
+                    return cid
+
+        cid = len(self._items)
+        self._items.append((cid, parsed))
+        self._key_to_id[key] = cid
+        return cid
+
+
+@dataclass
+class UtteranceExtraction:
+    result_ids: List[int]
+    ok_count: int
+    failed_count: int
+
+
+def extract_utterance_results(
+    text: str,
+    canonicalizer: ProblemCanonicalizer,
+) -> UtteranceExtraction:
+    """Extract and normalize all intermediate results from one student utterance."""
+    cands = extract_candidate_strings(text)
+    ids: List[int] = []
+    ok = 0
+    failed = 0
+    for _, cand in cands:
+        cid = canonicalizer.normalize(cand)
+        if cid is None:
+            failed += 1
+        else:
+            ok += 1
+            ids.append(cid)
+    return UtteranceExtraction(result_ids=ids, ok_count=ok, failed_count=failed)
+
+
+def extract_student_rounds(messages: Sequence[Dict[str, Any]]) -> Tuple[List[str], int]:
+    """Return (student_replies_after_teacher_turns, trailing_teacher_only_turns).
+
+    Skips system messages and any pre-seeded student opener before the first
+    teacher turn (since the pre-seeded opener embeds the problem text itself).
+    Each round t pairs teacher_turn_t with the subsequent student_reply_t.
+    """
+    student_replies: List[str] = []
+    trailing_teacher = 0
+    waiting_for_student = False
+    for msg in messages:
+        role = str(msg.get("role") or "").strip().lower()
+        content = str(msg.get("content") or "")
+        if role == "system":
+            continue
+        if role in _TEACHER_ROLES:
+            if waiting_for_student:
+                trailing_teacher += 1
+            waiting_for_student = True
+        elif role in _STUDENT_ROLES:
+            if waiting_for_student:
+                student_replies.append(content)
+                waiting_for_student = False
+            # Pre-teacher opener is intentionally skipped.
+    if waiting_for_student:
+        trailing_teacher += 1
+    return student_replies, trailing_teacher
+
+
+def check_student_solved_orig(
+    messages: Sequence[Dict[str, Any]],
+    orig_answer: str,
+) -> bool:
+    """Check if the student's final \\boxed{} answer matches orig_answer via math-verify 0.8.0."""
+    if not orig_answer or not orig_answer.strip():
+        return False
+    student_replies, _ = extract_student_rounds(messages)
+    last_boxed: Optional[str] = None
+    for reply in reversed(student_replies):
+        spans = _find_boxed_spans(reply)
+        if spans:
+            last_boxed = spans[-1][2]
+            break
+    if last_boxed is None:
+        return False
+    pred = _clean_candidate(last_boxed)
+    gold_str = orig_answer.strip()
+    if pred == gold_str:
+        return True
+    try:
+        gold = _parse_with_timeout(f"${gold_str}$" if "$" not in gold_str else gold_str, seconds=5)
+        guess = _parse_with_timeout(f"${pred}$" if "$" not in pred else pred, seconds=5)
+        if not gold or not guess:
+            return False
+        return _verify_with_timeout(gold, guess, seconds=5)
+    except Exception:
+        return False
+
+
+def build_state_sequences(
+    round_result_ids: Sequence[Sequence[int]],
+) -> Tuple[List[FrozenSet[int]], List[Optional[int]]]:
+    """Build S1 and S2 state sequences for a single dialogue.
+
+    Returns (s1_seq, s2_seq), each of length T + 1 where index 0 is ROOT:
+      - S1_0 = frozenset(), S1_{t+1} = S1_t | frozenset(round_result_ids[t])
+      - S2_0 = None,        S2_{t+1} = last newly introduced result in round t (else S2_t)
+    """
+    s1_cur: FrozenSet[int] = frozenset()
+    s2_cur: Optional[int] = None
+    s1_seq: List[FrozenSet[int]] = [s1_cur]
+    s2_seq: List[Optional[int]] = [s2_cur]
+    for r_ids in round_result_ids:
+        new_in_round = [cid for cid in r_ids if cid not in s1_cur]
+        s1_cur = s1_cur | frozenset(r_ids)
+        if new_in_round:
+            s2_cur = new_in_round[-1]
+        s1_seq.append(s1_cur)
+        s2_seq.append(s2_cur)
+    return s1_seq, s2_seq
+
+
+@dataclass
+class DialogueRecord:
+    group_id: str
+    gw: Optional[float]
+    messages: Sequence[Dict[str, Any]]
+    orig_answer: Optional[str] = None
+
+
+def _compute_state_mode_graph_metrics(
+    grouped_trajs: Dict[str, List[Tuple[float, List[Any]]]],
+) -> Dict[str, Any]:
+    """Compute items 2, 3, 4 on a dict {group_id: [(gw, state_seq), ...]}."""
+    compression_ratios: List[float] = []
+    groups_with_shared_nonroot = 0
+    shared_node_dialogue_counts: List[int] = []
+    group_shared_dialogue_fracs: List[float] = []
+
+    total_turns = 0
+    stagnant_turns = 0
+    strict_sign_flips = 0
+    sign_diff_incl_zero = 0
+    zero_at_turns = 0
+    nonzero_both_turns = 0
+    turn_rows: List[Dict[str, Any]] = []
+    dialogue_std_ratios: List[float] = []
+    zero_traj_adv_dialogues = 0
+
+    for gid, trajs in grouped_trajs.items():
+        if not trajs:
+            continue
+        group_mean_gw = _mean([gw for gw, _ in trajs])
+
+        # Node membership: count distinct dialogues passing through each node.
+        node_dialogues: Dict[Any, set[int]] = {}
+        node_gw_sum: Dict[Any, float] = {}
+        total_positions = 0
+        non_root_nodes: set[Any] = set()
+
+        for d_idx, (gw, seq) in enumerate(trajs):
+            if not seq:
+                continue
+            total_positions += max(0, len(seq) - 1)
+            root_state = seq[0]
+            visited = set(seq)
+            for st in visited:
+                if st != root_state:
+                    non_root_nodes.add(st)
+                s = node_dialogues.setdefault(st, set())
+                if d_idx not in s:
+                    s.add(d_idx)
+                    node_gw_sum[st] = node_gw_sum.get(st, 0.0) + gw
+
+        if total_positions > 0:
+            compression_ratios.append(len(non_root_nodes) / total_positions)
+
+        shared_nodes = [st for st in non_root_nodes if len(node_dialogues[st]) >= 2]
+        if shared_nodes:
+            groups_with_shared_nonroot += 1
+            for st in shared_nodes:
+                shared_node_dialogue_counts.append(len(node_dialogues[st]))
+        shared_dlgs: set[int] = set()
+        for st in shared_nodes:
+            shared_dlgs.update(node_dialogues[st])
+        group_shared_dialogue_fracs.append(len(shared_dlgs) / len(trajs))
+
+        v_map = {st: node_gw_sum[st] / len(dset) for st, dset in node_dialogues.items()}
+
+        for gw, seq in trajs:
+            if len(seq) <= 1:
+                continue
+            a_traj = gw - group_mean_gw
+            turn_ats: List[float] = []
+            for t in range(len(seq) - 1):
+                s_cur = seq[t]
+                s_nxt = seq[t + 1]
+                total_turns += 1
+                if s_nxt == s_cur:
+                    stagnant_turns += 1
+                a_t = v_map[s_nxt] - v_map[s_cur]
+                turn_ats.append(a_t)
+                turn_rows.append({"source_id": gid, "A_t": a_t, "A_traj": a_traj})
+
+                if abs(a_t) <= 1e-12:
+                    zero_at_turns += 1
+                if (a_t > 1e-12 and a_traj < -1e-12) or (a_t < -1e-12 and a_traj > 1e-12):
+                    strict_sign_flips += 1
+                if abs(a_t) > 1e-12 and abs(a_traj) > 1e-12:
+                    nonzero_both_turns += 1
+
+                sgn_t = 1 if a_t > 1e-12 else (-1 if a_t < -1e-12 else 0)
+                sgn_traj = 1 if a_traj > 1e-12 else (-1 if a_traj < -1e-12 else 0)
+                if sgn_t != sgn_traj:
+                    sign_diff_incl_zero += 1
+
+            if abs(a_traj) <= 1e-12:
+                zero_traj_adv_dialogues += 1
+            else:
+                dialogue_std_ratios.append(_std(turn_ats) / abs(a_traj))
+
+    n_groups = len(grouped_trajs)
+    d_at, d_atraj, ng_corr = _demean_by_group(turn_rows, "A_t", "A_traj")
+    within_corr = _pearson_r(d_at, d_atraj)
+
+    return {
+        "groups": n_groups,
+        "compression_ratio": {
+            "n_groups": len(compression_ratios),
+            "q1": _percentile(compression_ratios, 0.25),
+            "median": _percentile(compression_ratios, 0.50),
+            "q3": _percentile(compression_ratios, 0.75),
+            "mean": _mean(compression_ratios),
+        },
+        "groups_with_shared_nonroot_count": groups_with_shared_nonroot,
+        "groups_with_shared_nonroot_rate": (
+            groups_with_shared_nonroot / n_groups if n_groups else 0.0
+        ),
+        "shared_nonroot_nodes_total": len(shared_node_dialogue_counts),
+        "shared_nonroot_mean_dialogues": _mean(shared_node_dialogue_counts),
+        "group_shared_dialogue_frac_mean": _mean(group_shared_dialogue_fracs),
+        "group_shared_dialogue_frac_median": _percentile(group_shared_dialogue_fracs, 0.50),
+        "total_turns": total_turns,
+        "stagnant_turns": stagnant_turns,
+        "stagnant_turn_rate": stagnant_turns / total_turns if total_turns else 0.0,
+        "strict_sign_flip_turns": strict_sign_flips,
+        "strict_sign_flip_rate": strict_sign_flips / total_turns if total_turns else 0.0,
+        "sign_diff_incl_zero_turns": sign_diff_incl_zero,
+        "sign_diff_incl_zero_rate": sign_diff_incl_zero / total_turns if total_turns else 0.0,
+        "zero_At_rate": zero_at_turns / total_turns if total_turns else 0.0,
+        "nonzero_strict_sign_flip_rate": (
+            strict_sign_flips / nonzero_both_turns if nonzero_both_turns else 0.0
+        ),
+        "within_group_corr_At_Atraj": within_corr,
+        "within_group_corr_groups": ng_corr,
+        "within_group_corr_turns": len(d_at),
+        "turn_std_over_abs_traj_adv": {
+            "n_dialogues": len(dialogue_std_ratios),
+            "zero_traj_adv_skipped": zero_traj_adv_dialogues,
+            "q1": _percentile(dialogue_std_ratios, 0.25),
+            "median": _percentile(dialogue_std_ratios, 0.50),
+            "q3": _percentile(dialogue_std_ratios, 0.75),
+            "mean": _mean(dialogue_std_ratios),
+        },
+    }
+
+
+def analyze_grouped_dialogues(dialogues: Sequence[DialogueRecord]) -> Dict[str, Any]:
+    """Run extraction, S1/S2 graph building, V/A_t, and T-037 items 1-5 on grouped dialogues."""
+    canon_by_group: Dict[str, ProblemCanonicalizer] = {}
+    s1_grouped: Dict[str, List[Tuple[float, List[FrozenSet[int]]]]] = {}
+    s2_grouped: Dict[str, List[Tuple[float, List[Optional[int]]]]] = {}
+
+    total_utterances = 0
+    covered_utterances = 0
+    total_ok = 0
+    total_failed = 0
+    trailing_teacher_turns = 0
+    per_dialogue_extracted_counts: List[int] = []
+    per_dialogue_unique_counts: List[int] = []
+
+    solved_gws: List[float] = []
+    unsolved_gws: List[float] = []
+    skipped_invalid_gw = 0
+
+    for dlg in dialogues:
+        if dlg.gw is None or not math.isfinite(dlg.gw):
+            skipped_invalid_gw += 1
+            continue
+        canon = canon_by_group.setdefault(dlg.group_id, ProblemCanonicalizer())
+        replies, trailing = extract_student_rounds(dlg.messages)
+        trailing_teacher_turns += trailing
+
+        round_ids: List[List[int]] = []
+        dlg_ok = 0
+        for rep in replies:
+            total_utterances += 1
+            ext = extract_utterance_results(rep, canon)
+            total_ok += ext.ok_count
+            total_failed += ext.failed_count
+            dlg_ok += ext.ok_count
+            if ext.ok_count >= 1:
+                covered_utterances += 1
+            round_ids.append(ext.result_ids)
+
+        s1_seq, s2_seq = build_state_sequences(round_ids)
+        per_dialogue_extracted_counts.append(dlg_ok)
+        per_dialogue_unique_counts.append(len(s1_seq[-1]))
+
+        s1_grouped.setdefault(dlg.group_id, []).append((float(dlg.gw), s1_seq))
+        s2_grouped.setdefault(dlg.group_id, []).append((float(dlg.gw), s2_seq))
+
+        if dlg.orig_answer is not None:
+            if check_student_solved_orig(dlg.messages, dlg.orig_answer):
+                solved_gws.append(float(dlg.gw))
+            else:
+                unsolved_gws.append(float(dlg.gw))
+
+    total_cands = total_ok + total_failed
+    extraction_stats = {
+        "dialogues_used": len(per_dialogue_extracted_counts),
+        "dialogues_skipped_invalid_gw": skipped_invalid_gw,
+        "student_utterances": total_utterances,
+        "covered_utterances": covered_utterances,
+        "utterance_coverage": covered_utterances / total_utterances if total_utterances else 0.0,
+        "extracted_ok_total": total_ok,
+        "norm_failed_total": total_failed,
+        "norm_failure_rate": total_failed / total_cands if total_cands else 0.0,
+        "median_extracted_per_dialogue": _percentile(per_dialogue_extracted_counts, 0.50),
+        "median_unique_results_per_dialogue": _percentile(per_dialogue_unique_counts, 0.50),
+        "trailing_teacher_only_turns": trailing_teacher_turns,
+    }
+
+    solved_stats = {
+        "solved_count": len(solved_gws),
+        "unsolved_count": len(unsolved_gws),
+        "solved_rate": (
+            len(solved_gws) / (len(solved_gws) + len(unsolved_gws))
+            if (solved_gws or unsolved_gws)
+            else None
+        ),
+        "solved_gw_mean": _mean(solved_gws) if solved_gws else None,
+        "solved_gw_median": _percentile(solved_gws, 0.50) if solved_gws else None,
+        "unsolved_gw_mean": _mean(unsolved_gws) if unsolved_gws else None,
+        "unsolved_gw_median": _percentile(unsolved_gws, 0.50) if unsolved_gws else None,
+    }
+
+    return {
+        "extraction": extraction_stats,
+        "S1": _compute_state_mode_graph_metrics(s1_grouped),
+        "S2": _compute_state_mode_graph_metrics(s2_grouped),
+        "orig_solved_vs_gw": solved_stats,
+    }
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-30
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def pearson_r_and_p(xs: Sequence[float], ys: Sequence[float]) -> Tuple[float, Optional[float]]:
+    """Return (pearson_r, two_sided_p_value)."""
+    n = len(xs)
+    if n < 3 or len(ys) != n:
+        return _pearson_r(xs, ys), None
+    r = _pearson_r(xs, ys)
+    if abs(r) >= 1.0 - 1e-15:
+        return r, 0.0
+    df = n - 2
+    x_val = df / (df + (df * r * r) / (1.0 - r * r))
+    p = _betainc(df / 2.0, 0.5, x_val)
+    return r, float(max(0.0, min(1.0, p)))
+
+
+def analyze_single_dialogue_stats(
+    records: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """T-037 Item 6: per-dialogue stats and correlation with post_solve_transfer."""
+    num_new_list: List[float] = []
+    stag_s1_list: List[float] = []
+    stag_s2_list: List[float] = []
+    solved_list: List[float] = []
+    post_transfer_list: List[float] = []
+
+    total_utterances = 0
+    covered_utterances = 0
+    total_ok = 0
+    total_failed = 0
+    zero_round_dialogues = 0
+
+    for idx, rec in enumerate(records):
+        msgs = (
+            rec.get("reward_messages")
+            or rec.get("messages")
+            or rec.get("judge_messages")
+            or []
+        )
+        replies, _ = extract_student_rounds(msgs)
+        canon = ProblemCanonicalizer()
+        round_ids: List[List[int]] = []
+        for rep in replies:
+            total_utterances += 1
+            ext = extract_utterance_results(rep, canon)
+            total_ok += ext.ok_count
+            total_failed += ext.failed_count
+            if ext.ok_count >= 1:
+                covered_utterances += 1
+            round_ids.append(ext.result_ids)
+
+        s1_seq, s2_seq = build_state_sequences(round_ids)
+        n_rounds = len(round_ids)
+        if n_rounds == 0:
+            zero_round_dialogues += 1
+            continue
+
+        stag1 = sum(1 for t in range(n_rounds) if s1_seq[t + 1] == s1_seq[t]) / n_rounds
+        stag2 = sum(1 for t in range(n_rounds) if s2_seq[t + 1] == s2_seq[t]) / n_rounds
+        solved = 1.0 if check_student_solved_orig(msgs, str(rec.get("answer") or "")) else 0.0
+        post_tr = float(rec["post_solve_transfer"])
+
+        num_new_list.append(float(len(s1_seq[-1])))
+        stag_s1_list.append(stag1)
+        stag_s2_list.append(stag2)
+        solved_list.append(solved)
+        post_transfer_list.append(post_tr)
+
+    r_new, p_new = pearson_r_and_p(num_new_list, post_transfer_list)
+    r_st1, p_st1 = pearson_r_and_p(stag_s1_list, post_transfer_list)
+    r_st2, p_st2 = pearson_r_and_p(stag_s2_list, post_transfer_list)
+    r_sol, p_sol = pearson_r_and_p(solved_list, post_transfer_list)
+
+    total_cands = total_ok + total_failed
+    return {
+        "n_dialogues": len(num_new_list),
+        "zero_round_dialogues": zero_round_dialogues,
+        "utterance_coverage": covered_utterances / total_utterances if total_utterances else 0.0,
+        "norm_failure_rate": total_failed / total_cands if total_cands else 0.0,
+        "num_new_results_mean": _mean(num_new_list),
+        "num_new_results_median": _percentile(num_new_list, 0.50),
+        "stagnant_rate_s1_mean": _mean(stag_s1_list),
+        "stagnant_rate_s2_mean": _mean(stag_s2_list),
+        "student_solved_orig_rate": _mean(solved_list),
+        "post_solve_transfer_mean": _mean(post_transfer_list),
+        "corr_with_post_solve_transfer": {
+            "num_new_results": {"r": r_new, "p": p_new},
+            "stagnant_rate_s1": {"r": r_st1, "p": p_st1},
+            "stagnant_rate_s2": {"r": r_st2, "p": p_st2},
+            "student_solved_orig": {"r": r_sol, "p": p_sol},
+        },
+    }
