@@ -39,15 +39,18 @@ from training.headroom_test.followup_judge import judge_followup_majority, parse
 from training.headroom_test.headroom_runner import (
     _append_ckpt,
     allocate_gpu_layout_t038,
+    collect_transcript_stats,
     load_val_problems,
     render_user_turn_delta_for_system,
     rollout_dialogue_for_condition,
+    save_transcript_line,
 )
 from training.headroom_test.prompts import (
     CONDITION_BY_ID,
     CONDITIONS,
     FULL_SOLUTION_APPENDIX,
     ROUTE_D_FOLLOWUP_APPENDIX,
+    SELF_SUMMARY_APPENDIX,
     build_tutor_system_prompt,
 )
 from training.routeA2_train.stage2_dev_sim import run_simple_posttest_recorded
@@ -168,7 +171,7 @@ class TestHeadroomTest(unittest.TestCase):
         fake_prob = "FAKE_ORIG_PROB_ALPHA_7391"
         author_rendered = author_tmpl.format(problem=fake_prob)
 
-        self.assertEqual(len(CONDITIONS), 7)
+        self.assertEqual(len(CONDITIONS), 8)
         for spec in CONDITIONS:
             sys_prompt = build_tutor_system_prompt(author_tmpl, fake_prob, spec.prompt_variant)
             self.assertTrue(sys_prompt.startswith(author_rendered))
@@ -178,9 +181,15 @@ class TestHeadroomTest(unittest.TestCase):
             elif spec.condition_id in ("C4", "C6"):
                 self.assertTrue(sys_prompt.endswith(ROUTE_D_FOLLOWUP_APPENDIX))
                 self.assertNotIn(FULL_SOLUTION_APPENDIX, sys_prompt)
+                self.assertNotIn(SELF_SUMMARY_APPENDIX, sys_prompt)
             elif spec.condition_id == "C5":
                 self.assertTrue(sys_prompt.endswith(FULL_SOLUTION_APPENDIX))
                 self.assertNotIn(ROUTE_D_FOLLOWUP_APPENDIX, sys_prompt)
+                self.assertNotIn(SELF_SUMMARY_APPENDIX, sys_prompt)
+            elif spec.condition_id == "C8":
+                self.assertTrue(sys_prompt.endswith(SELF_SUMMARY_APPENDIX))
+                self.assertNotIn(ROUTE_D_FOLLOWUP_APPENDIX, sys_prompt)
+                self.assertNotIn(FULL_SOLUTION_APPENDIX, sys_prompt)
 
         author_sha_after = hashlib.sha256(load_prompt("teacher_prompt").encode("utf-8")).hexdigest()
         self.assertEqual(author_sha_before, author_sha_after)
@@ -444,10 +453,10 @@ class TestHeadroomTest(unittest.TestCase):
             "<|im_start|>user\nSTUDENT_MSG<|im_end|>\n<|im_start|>assistant\n<think>\n",
         )
 
-    def test_08_bootstrap_and_r1_r4_rules(self) -> None:
+    def test_08_bootstrap_and_r1_r5_rules(self) -> None:
         rng = random.Random(7)
         recs: list[dict] = []
-        means = {"C1": 0.05, "C2": 0.20, "C3": 0.25, "C4": 0.40, "C5": 0.50, "C6": 0.28, "C7": 0.35}
+        means = {"C1": 0.05, "C2": 0.20, "C3": 0.25, "C4": 0.40, "C5": 0.50, "C6": 0.28, "C7": 0.35, "C8": 0.30}
         for p in range(20):
             sid = f"p_{p:03d}"
             for cid, base_gw in means.items():
@@ -482,8 +491,28 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertTrue(summary["rules"]["R2"]["passed"])
         self.assertTrue(summary["rules"]["R3"]["passed"])
         self.assertFalse(summary["rules"]["R4"]["ceiling_hit"])
+        self.assertTrue(summary["rules"]["R5"]["passed"])
+        self.assertIn("C4_minus_C8", summary["paired"])
 
-        # R1 failure must defer R2-R4
+        # R5 fails when C8 matches/beats C4
+        recs_r5_fail = [
+            {**r, "wnorm_g_over_w": 0.45 if r["condition"] == "C8" else r["wnorm_g_over_w"]}
+            for r in recs
+        ]
+        summary_r5_fail = summarize_headroom_records(recs_r5_fail, seed=42, draws=500)
+        self.assertTrue(summary_r5_fail["rules"]["R2"]["passed"])
+        self.assertFalse(summary_r5_fail["rules"]["R5"]["passed"])
+
+        # R2 failure must defer R5
+        recs_r2_fail = [
+            {**r, "wnorm_g_over_w": 0.25 if r["condition"] == "C4" else r["wnorm_g_over_w"]}
+            for r in recs
+        ]
+        summary_r2_fail = summarize_headroom_records(recs_r2_fail, seed=42, draws=500)
+        self.assertFalse(summary_r2_fail["rules"]["R2"]["passed"])
+        self.assertEqual(summary_r2_fail["rules"]["R5"]["verdict"], "DEFERRED_R2_NOT_MET")
+
+        # R1 failure must defer R2-R5
         recs_bad_r1 = [
             {**r, "wnorm_g_over_w": 0.15 if r["condition"] == "C7" else r["wnorm_g_over_w"]}
             for r in recs
@@ -493,6 +522,7 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertEqual(summary_bad["rules"]["R2"]["verdict"], "DEFERRED_R1_NOT_MET")
         self.assertEqual(summary_bad["rules"]["R3"]["verdict"], "DEFERRED_R1_NOT_MET")
         self.assertEqual(summary_bad["rules"]["R4"]["verdict"], "DEFERRED_R1_NOT_MET")
+        self.assertEqual(summary_bad["rules"]["R5"]["verdict"], "DEFERRED_R1_NOT_MET")
 
     def test_09_smoke_gates_and_gpu_layout(self) -> None:
         layout8 = allocate_gpu_layout_t038([0, 1, 2, 3, 4, 5, 6, 7], need_eduardo27b=True, need_4b=True)
@@ -502,6 +532,14 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertEqual(layout8["student_gpus"], [4, 5, 6, 7])
         self.assertIsNone(allocate_gpu_layout_t038([0, 1, 2, 3], need_eduardo27b=True, need_4b=True))
 
+        # External Student + Judge layout only needs 2 GPUs for Eduardo-27B/4B
+        layout_ext = allocate_gpu_layout_t038(
+            [6, 7], need_eduardo27b=True, need_4b=True, need_student=False, need_judge=False
+        )
+        self.assertEqual(layout_ext["eduardo27b_gpus"], [6, 7])
+        self.assertEqual(layout_ext["tutor4b_gpu"], 6)
+
+        all_8 = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8")
         base_recs = [
             {
                 "condition": cid,
@@ -517,13 +555,14 @@ class TestHeadroomTest(unittest.TestCase):
                 "followup_tech_failed_votes": 0,
                 "tutor_failed": False,
             }
-            for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7")
+            for cid in all_8
             for i in range(5)
         ]
-        elapsed = {cid: 40.0 for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7")}
+        elapsed = {cid: 40.0 for cid in all_8}
         g_ok = evaluate_stage2_smoke_gates(base_recs, elapsed)
         self.assertTrue(g_ok["passed"])
         self.assertAlmostEqual(g_ok["c4_followup_rate"], 0.6)
+        self.assertAlmostEqual(g_ok["c8_followup_rate"], 0.0)
         self.assertFalse(g_ok["exceeds_12h"])
 
         # C4 < 50% must fail gate
@@ -535,10 +574,10 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertEqual(g_fail["stop_reason"], "SMOKE_GATE_C4_FOLLOWUP_LOW")
 
         # Slow per-dialogue (>12h projected) triggers reduction flag
-        slow = {cid: 100.0 for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7")}
+        slow = {cid: 100.0 for cid in all_8}
         g_slow = evaluate_stage2_smoke_gates(base_recs, slow)
         self.assertTrue(g_slow["exceeds_12h"])
-        self.assertLess(g_slow["projected_reduced_2200_hours"], g_slow["projected_full_2800_hours"])
+        self.assertLess(g_slow["projected_reduced_hours"], g_slow["projected_full_hours"])
 
     def test_10_eduardo27b_model_files_sha256_format(self) -> None:
         from training.headroom_test.eduardo27b_weights import MODEL_FILES
@@ -548,6 +587,49 @@ class TestHeadroomTest(unittest.TestCase):
             self.assertGreater(size, 0, fname)
             self.assertEqual(len(sha), 64, fname)
             self.assertTrue(all(c in "0123456789abcdef" for c in sha), fname)
+
+    def test_11_transcript_jsonl_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "transcripts"
+            msgs_c8 = [
+                {"role": "user", "content": "This is the problem I am trying to understand: FAKE_P"},
+                {"role": "assistant", "content": "Try factoring."},
+                {"role": "user", "content": "I get (x-2)(x-3)=0 so x=2 or 3."},
+                {"role": "assistant", "content": "Now summarize the general steps in your own words."},
+                {"role": "user", "content": "Factor then set each factor to zero."},
+                {"role": "assistant", "content": "Well summarized! <end_of_conversation>"},
+            ]
+            rec = {
+                "condition": "C8",
+                "source_id": "src_042",
+                "dialogue_idx": 2,
+                "messages": msgs_c8,
+                "wnorm_g_over_w": 0.375,
+                "wnorm_g": 0.75,
+                "wnorm_w": 2.0,
+                "wnorm_valid": True,
+                "no_leak": "OK",
+                "teaching": "OK",
+            }
+            out_path = save_transcript_line(tdir, rec)
+            self.assertEqual(out_path.name, "C8.jsonl")
+            stats = collect_transcript_stats(tdir)
+            self.assertEqual(stats["files"], 1)
+            self.assertEqual(stats["lines"], 1)
+            self.assertGreater(stats["bytes"], 0)
+
+            loaded = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(loaded), 1)
+            row = loaded[0]
+            for req_key in ("condition", "source_id", "dialogue_idx", "messages", "wnorm_g_over_w", "no_leak", "teaching"):
+                self.assertIn(req_key, row)
+            self.assertEqual(row["condition"], "C8")
+            self.assertEqual(row["source_id"], "src_042")
+            self.assertEqual(row["dialogue_idx"], 2)
+            self.assertEqual(row["messages"], msgs_c8)
+            self.assertEqual(row["wnorm_g_over_w"], 0.375)
+            self.assertEqual(row["no_leak"], "OK")
+            self.assertEqual(row["teaching"], "OK")
 
 
 if __name__ == "__main__":

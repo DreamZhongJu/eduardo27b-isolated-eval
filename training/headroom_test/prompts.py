@@ -36,6 +36,18 @@ FULL_SOLUTION_APPENDIX = (
     "its own line."
 )
 
+SELF_SUMMARY_APPENDIX = (
+    "Additional instruction (post-solution self-summary):\n"
+    "Once the student has solved the original problem, do NOT end the conversation "
+    "immediately. Before outputting <end_of_conversation>, ask the student to summarize "
+    "in their own words the general method or key steps they used to solve this problem, "
+    "without modifying any condition or posing a new problem. Keep it brief and plain "
+    "conversational text, let the student write the summary themselves for at most 2 "
+    "follow-up turns, and never write or dictate the summary for them. Only after that "
+    "self-summary (up to 2 turns) should you end your final message with "
+    "<end_of_conversation> on its own line."
+)
+
 FOLLOWUP_JUDGE_PROMPT = (
     "You are checking whether a tutor-student math conversation includes a post-solution "
     "condition-modification follow-up (\"what-if\" perturbation question).\n\n"
@@ -191,6 +203,21 @@ CONDITIONS: tuple[ConditionSpec, ...] = (
         vllm_max_model_len=20000,   # T-022 --max-model-len default
         gpu_memory_utilization=0.85,# T-022 --gpu-memory-utilization default
     ),
+    ConditionSpec(
+        condition_id="C8",
+        tutor_family="judge_27b",
+        prompt_variant="author_self_summary",
+        backend_mode="chat_completions",
+        enable_thinking=False,
+        assume_thinking=False,
+        max_tokens_per_turn=150,
+        max_response_length=8192,
+        temperature=0.6,
+        top_p=0.95,
+        tensor_parallel_size=2,
+        vllm_max_model_len=32768,
+        gpu_memory_utilization=0.9,
+    ),
 )
 
 CONDITION_BY_ID: dict[str, ConditionSpec] = {c.condition_id: c for c in CONDITIONS}
@@ -199,6 +226,7 @@ PROMPT_APPENDICES: dict[str, str] = {
     "author": "",
     "author_route_d": ROUTE_D_FOLLOWUP_APPENDIX,
     "author_full_solution": FULL_SOLUTION_APPENDIX,
+    "author_self_summary": SELF_SUMMARY_APPENDIX,
 }
 
 

@@ -348,6 +348,7 @@ PAIRED_SPEC = (
     ("C4_minus_C3", "C4", "C3"),
     ("C6_minus_C2", "C6", "C2"),
     ("C5_minus_C3", "C5", "C3"),
+    ("C4_minus_C8", "C4", "C8"),
 )
 
 
@@ -355,7 +356,7 @@ def evaluate_decision_rules(
     cond_summaries: dict[str, dict[str, Any]],
     paired: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evaluate R1-R4 pre-registered decision lines."""
+    """Evaluate R1-R5 pre-registered decision lines."""
     rules: dict[str, Any] = {}
 
     p_r1 = paired.get("C7_minus_C2", {}).get("teaching_ok_g_over_w", {})
@@ -376,7 +377,7 @@ def evaluate_decision_rules(
     }
 
     if not r1_pass:
-        for rk in ("R2", "R3", "R4"):
+        for rk in ("R2", "R3", "R4", "R5"):
             rules[rk] = {"verdict": "DEFERRED_R1_NOT_MET", "passed": None}
         return rules
 
@@ -425,6 +426,21 @@ def evaluate_decision_rules(
         "ceiling_hit": r4_capped,
         "verdict": "CEILING_LIMITED_RETHINK_SETUP" if r4_capped else "HEADROOM_EXISTS",
     }
+
+    if not r2_pass:
+        rules["R5"] = {"verdict": "DEFERRED_R2_NOT_MET", "passed": None}
+    else:
+        p_r5 = paired.get("C4_minus_C8", {}).get("teaching_ok_g_over_w", {})
+        r5_diff = p_r5.get("diff")
+        r5_lo = p_r5.get("ci_lo")
+        r5_pass = bool(r5_diff is not None and r5_lo is not None and r5_diff > 0.0 and r5_lo > 0.0)
+        rules["R5"] = {
+            "diff": r5_diff,
+            "ci_lo": r5_lo,
+            "ci_hi": p_r5.get("ci_hi"),
+            "passed": r5_pass,
+            "verdict": "PASS_PERTURBATION_MATTERS" if r5_pass else "NOT_MET_RETHINK_SELLING_POINT",
+        }
     return rules
 
 
@@ -514,6 +530,7 @@ def evaluate_stage2_smoke_gates(
     per_cond_avg_s: dict[str, float] = {}
     proj_full_s = 0.0
     proj_reduced_s = 0.0
+    proj_reuse_c2_s = 0.0
     for cid, rs in sorted(by_cond.items()):
         el = float(condition_elapsed_s.get(cid, 0.0))
         avg_s = el / len(rs) if rs else 0.0
@@ -521,11 +538,14 @@ def evaluate_stage2_smoke_gates(
         proj_full_s += avg_s * full_problems * full_dialogues_per_problem
         d_red = 2 if cid in ("C1", "C3", "C5") else full_dialogues_per_problem
         proj_reduced_s += avg_s * full_problems * d_red
+        if cid != "C2":
+            proj_reuse_c2_s += avg_s * full_problems * full_dialogues_per_problem
 
     total_elapsed_s = sum(float(v) for v in condition_elapsed_s.values())
     overall_avg_s = (total_elapsed_s / n_dlgs) if n_dlgs else 0.0
     proj_full_hours = proj_full_s / 3600.0
     proj_reduced_hours = proj_reduced_s / 3600.0
+    proj_reuse_c2_hours = proj_reuse_c2_s / 3600.0
     exceeds_12h = proj_full_hours > max_full_hours
 
     passed = bool(tech_ok and votes_ok and c4_ok)
@@ -550,11 +570,13 @@ def evaluate_stage2_smoke_gates(
         "votes_ok": votes_ok,
         "c4_followup_rate": c4_fup,
         "c6_followup_rate": c6_fup,
+        "c8_followup_rate": _fup_rate("C8"),
         "c4_followup_ok": c4_ok,
         "total_elapsed_s": total_elapsed_s,
         "avg_s_per_dialogue": overall_avg_s,
         "per_condition_avg_s": per_cond_avg_s,
-        "projected_full_2800_hours": proj_full_hours,
+        "projected_full_hours": proj_full_hours,
         "exceeds_12h": exceeds_12h,
-        "projected_reduced_2200_hours": proj_reduced_hours,
+        "projected_reduced_hours": proj_reduced_hours,
+        "projected_reuse_c2_hours": proj_reuse_c2_hours,
     }

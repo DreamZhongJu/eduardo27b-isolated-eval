@@ -161,41 +161,40 @@ def allocate_gpu_layout_t038(
     *,
     need_eduardo27b: bool = True,
     need_4b: bool = True,
+    need_student: bool = True,
+    need_judge: bool = True,
 ) -> Optional[dict[str, Any]]:
-    """Assign up to 8 GPUs: Student DP + 27B Judge/Tutor TP=2 + 4B/Eduardo-27B slot.
-
-    Keeping Student + Qwen3.6-27B warm across all conditions avoids restarts:
-      - With C7 (Eduardo-27B TP=2): needs >=5 GPUs (Student 1..4 + 27B 2 + slot 2).
-      - Without C7: needs >=4 GPUs when 4B is run, >=3 GPUs if only 27B conditions.
-    """
+    """Assign up to 8 GPUs: optional Student DP + 27B TP=2 + 4B/Eduardo-27B tutor slot."""
     usable = list(free_gpus)[:8]
-    if need_eduardo27b:
-        if len(usable) < 5:
+    idx = 0
+    grader_gpus: Optional[list[int]] = None
+    if need_judge:
+        if len(usable) - idx < 2:
             return None
-        grader_gpus = usable[0:2]
-        eduardo_gpus = usable[2:4]
-        tutor4b_gpu = eduardo_gpus[0] if need_4b else None
-        student_gpus = usable[4 : min(len(usable), 8)]
-        return {
-            "num_gpus": len(usable),
-            "grader_gpus": grader_gpus,
-            "eduardo27b_gpus": eduardo_gpus,
-            "tutor4b_gpu": tutor4b_gpu,
-            "student_gpus": student_gpus,
-        }
-    need_min = 4 if need_4b else 3
-    if len(usable) < need_min:
+        grader_gpus = usable[idx : idx + 2]
+        idx += 2
+
+    tutor_slot_need = 2 if need_eduardo27b else (1 if need_4b else 0)
+    if len(usable) - idx < tutor_slot_need + (1 if need_student else 0):
         return None
-    grader_gpus = usable[0:2]
-    idx = 2
-    tutor4b_gpu = usable[idx] if need_4b else None
-    if need_4b:
+
+    eduardo_gpus: Optional[list[int]] = None
+    tutor4b_gpu: Optional[int] = None
+    if need_eduardo27b:
+        eduardo_gpus = usable[idx : idx + 2]
+        tutor4b_gpu = eduardo_gpus[0] if need_4b else None
+        idx += 2
+    elif need_4b:
+        tutor4b_gpu = usable[idx]
         idx += 1
-    student_gpus = usable[idx : min(len(usable), 8)]
+
+    student_gpus = usable[idx : min(len(usable), idx + 4)] if need_student else []
+    if need_student and not student_gpus:
+        return None
     return {
-        "num_gpus": len(usable),
+        "num_gpus": len(grader_gpus or []) + tutor_slot_need + len(student_gpus),
         "grader_gpus": grader_gpus,
-        "eduardo27b_gpus": None,
+        "eduardo27b_gpus": eduardo_gpus,
         "tutor4b_gpu": tutor4b_gpu,
         "student_gpus": student_gpus,
     }
@@ -205,6 +204,8 @@ def wait_for_gpu_layout_t038(
     *,
     need_eduardo27b: bool = True,
     need_4b: bool = True,
+    need_student: bool = True,
+    need_judge: bool = True,
     poll_seconds: int = 60,
     max_wait_minutes: int = 0,
 ) -> dict[str, Any]:
@@ -217,7 +218,11 @@ def wait_for_gpu_layout_t038(
         second = snapshot_gpus()
         free = select_free_gpus(first, second)
         layout = allocate_gpu_layout_t038(
-            free, need_eduardo27b=need_eduardo27b, need_4b=need_4b
+            free,
+            need_eduardo27b=need_eduardo27b,
+            need_4b=need_4b,
+            need_student=need_student,
+            need_judge=need_judge,
         )
         if layout is not None:
             print(f"[t038_gpu] acquired layout={layout} (all_free={free})", flush=True)
@@ -650,6 +655,43 @@ def _append_ckpt(path: Path, rec: dict[str, Any]) -> None:
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
 
+def save_transcript_line(transcripts_dir: Path, rec: dict[str, Any]) -> Path:
+    """Persist one dialogue in author reward_view() format for T-037 on Pro 5000 only."""
+    transcripts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_path = transcripts_dir / f"{rec['condition']}.jsonl"
+    payload = {
+        "condition": str(rec["condition"]),
+        "source_id": str(rec["source_id"]),
+        "dialogue_idx": int(rec["dialogue_idx"]),
+        "messages": list(rec["messages"]),
+        "wnorm_g_over_w": float(rec["wnorm_g_over_w"]),
+        "wnorm_g": float(rec["wnorm_g"]),
+        "wnorm_w": float(rec["wnorm_w"]),
+        "wnorm_valid": bool(rec["wnorm_valid"]),
+        "no_leak": str(rec["no_leak"]),
+        "teaching": str(rec["teaching"]),
+    }
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(line)
+    return out_path
+
+
+def collect_transcript_stats(transcripts_dir: Path) -> dict[str, int]:
+    """Return numeric-only file/line/byte counts for transcripts/*.jsonl."""
+    if not transcripts_dir.is_dir():
+        return {"files": 0, "lines": 0, "bytes": 0}
+    files = sorted(p for p in transcripts_dir.glob("*.jsonl") if p.is_file())
+    total_lines = 0
+    total_bytes = 0
+    for p in files:
+        total_bytes += p.stat().st_size
+        with p.open("r", encoding="utf-8") as f:
+            total_lines += sum(1 for ln in f if ln.strip())
+    return {"files": len(files), "lines": total_lines, "bytes": total_bytes}
+
+
 def _parse_conditions(raw: str) -> list[ConditionSpec]:
     if not raw or raw.strip().upper() == "ALL":
         return list(CONDITIONS)
@@ -732,6 +774,11 @@ def main() -> int:
     ap.add_argument("--dialogues-per-problem", type=int, default=0)
     ap.add_argument("--dialogues-override", default="")
     ap.add_argument("--reuse-records", type=Path, default=None)
+    ap.add_argument("--external-student-urls", default="")
+    ap.add_argument("--external-student-model", default="student-local")
+    ap.add_argument("--external-judge-url", default="")
+    ap.add_argument("--external-judge-model", default="judge-local")
+    ap.add_argument("--external-api-key-env", default="SERVING_API_KEY")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--poll-seconds", type=int, default=60)
@@ -808,20 +855,34 @@ def main() -> int:
     )
 
     ckpt_path = run_dir / "t038_records.jsonl"
+    transcripts_dir = run_dir / "transcripts"
     existing_records = _load_ckpt(ckpt_path) if args.resume else {}
     condition_elapsed: dict[str, float] = {}
     all_records: list[dict[str, Any]] = []
     for cid, rs in reused.items():
         all_records.extend(rs)
 
+    ext_student_urls = [u.strip() for u in args.external_student_urls.split(",") if u.strip()]
+    ext_judge_url = args.external_judge_url.strip()
+    need_student = not bool(ext_student_urls)
+    need_judge = not bool(ext_judge_url)
+
     if active_specs:
-        layout = wait_for_gpu_layout_t038(
-            need_eduardo27b=need_eduardo,
-            need_4b=need_4b,
-            poll_seconds=args.poll_seconds,
-            max_wait_minutes=args.max_wait_minutes,
-        )
-        write_json_atomic(run_dir / "gpu_layout.json", layout)
+        if need_student or need_judge or need_4b or need_eduardo:
+            layout = wait_for_gpu_layout_t038(
+                need_eduardo27b=need_eduardo,
+                need_4b=need_4b,
+                need_student=need_student,
+                need_judge=need_judge,
+                poll_seconds=args.poll_seconds,
+                max_wait_minutes=args.max_wait_minutes,
+            )
+            write_json_atomic(run_dir / "gpu_layout.json", layout)
+        else:
+            layout = {
+                "num_gpus": 0, "grader_gpus": None, "eduardo27b_gpus": None,
+                "tutor4b_gpu": None, "student_gpus": [],
+            }
 
         import openai
         from transformers import AutoTokenizer
@@ -843,6 +904,7 @@ def main() -> int:
         )
 
         token = secrets.token_urlsafe(32)
+        ext_api_key = os.environ.get(args.external_api_key_env) or token
         env_base = build_clean_env(base, token=token, eduardo_repo=eduardo_repo)
         ports = pick_free_ports([19361, 19362, 19363, 19364, 19365, 19366])
         tutor_port, g_port, s_ports = ports[0], ports[1], ports[2 : 2 + len(layout["student_gpus"])]
@@ -867,30 +929,32 @@ def main() -> int:
             return proc
 
         try:
-            for idx, (gpu_id, port) in enumerate(zip(layout["student_gpus"], s_ports)):
-                cmd = [
+            if need_student:
+                for idx, (gpu_id, port) in enumerate(zip(layout["student_gpus"], s_ports)):
+                    cmd = [
+                        sys.executable, "-B", "-m", "vllm.entrypoints.openai.api_server",
+                        "--model", str(student_model),
+                        "--served-model-name", "student-local",
+                        "--host", "127.0.0.1", "--port", str(port),
+                        "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
+                        "--max-model-len", "32768", "--max-num-seqs", "256",
+                        "--tensor-parallel-size", "1",
+                        "--enable-chunked-prefill", "--enable-prefix-caching",
+                    ]
+                    spawn(f"student_{idx}", cmd, str(gpu_id), f"vllm_student_{idx}.log")
+
+            if need_judge:
+                g_cmd = [
                     sys.executable, "-B", "-m", "vllm.entrypoints.openai.api_server",
-                    "--model", str(student_model),
-                    "--served-model-name", "student-local",
-                    "--host", "127.0.0.1", "--port", str(port),
+                    "--model", str(grader_model),
+                    "--served-model-name", "judge-local",
+                    "--host", "127.0.0.1", "--port", str(g_port),
                     "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
                     "--max-model-len", "32768", "--max-num-seqs", "256",
-                    "--tensor-parallel-size", "1",
+                    "--tensor-parallel-size", "2",
                     "--enable-chunked-prefill", "--enable-prefix-caching",
                 ]
-                spawn(f"student_{idx}", cmd, str(gpu_id), f"vllm_student_{idx}.log")
-
-            g_cmd = [
-                sys.executable, "-B", "-m", "vllm.entrypoints.openai.api_server",
-                "--model", str(grader_model),
-                "--served-model-name", "judge-local",
-                "--host", "127.0.0.1", "--port", str(g_port),
-                "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
-                "--max-model-len", "32768", "--max-num-seqs", "256",
-                "--tensor-parallel-size", "2",
-                "--enable-chunked-prefill", "--enable-prefix-caching",
-            ]
-            spawn("judge_27b", g_cmd, ",".join(map(str, layout["grader_gpus"])), "vllm_judge_27b.log")
+                spawn("judge_27b", g_cmd, ",".join(map(str, layout["grader_gpus"])), "vllm_judge_27b.log")
 
             for name, proc in managed:
                 if name.startswith("student_"):
@@ -901,11 +965,19 @@ def main() -> int:
                 elif name == "judge_27b":
                     wait_for_health(f"http://127.0.0.1:{g_port}/health", proc, name, timeout_s=600)
 
+            student_urls = ext_student_urls if not need_student else [f"http://127.0.0.1:{p}/v1" for p in s_ports]
+            student_api_key = ext_api_key if not need_student else token
+            student_served = args.external_student_model if not need_student else "student-local"
+            judge_url = ext_judge_url if not need_judge else f"http://127.0.0.1:{g_port}/v1"
+            judge_api_key = ext_api_key if not need_judge else token
+            judge_served = args.external_judge_model if not need_judge else "judge-local"
+
             async def _run_family(family: str, fam_specs: list[ConditionSpec]) -> None:
                 t_proc: Optional[subprocess.Popen] = None
                 if family == "judge_27b":
-                    t_base_url = f"http://127.0.0.1:{g_port}/v1"
-                    t_model_name = "judge-local"
+                    t_base_url = judge_url
+                    t_api_key = judge_api_key
+                    t_model_name = judge_served
                     tok = tok_27b
                 else:
                     if family == "base_4b":
@@ -944,15 +1016,16 @@ def main() -> int:
                         f"http://127.0.0.1:{tutor_port}/health", t_proc, f"tutor_{family}", timeout_s=600
                     )
                     t_base_url = f"http://127.0.0.1:{tutor_port}/v1"
+                    t_api_key = token
                     tok = tok_ed if family == "eduardo_27b" else tok_4b
 
-                t_client = openai.AsyncClient(api_key=token, base_url=t_base_url, timeout=300.0, max_retries=0)
+                t_client = openai.AsyncClient(api_key=t_api_key, base_url=t_base_url, timeout=300.0, max_retries=0)
                 s_clients = [
-                    openai.AsyncClient(api_key=token, base_url=f"http://127.0.0.1:{p}/v1", timeout=300.0, max_retries=0)
-                    for p in s_ports
+                    openai.AsyncClient(api_key=student_api_key, base_url=u, timeout=300.0, max_retries=0)
+                    for u in student_urls
                 ]
                 g_client = openai.AsyncClient(
-                    api_key=token, base_url=f"http://127.0.0.1:{g_port}/v1", timeout=300.0, max_retries=0
+                    api_key=judge_api_key, base_url=judge_url, timeout=300.0, max_retries=0
                 )
                 tutor_sem = asyncio.Semaphore(32)
                 student_sem = asyncio.Semaphore(64 * len(s_clients))
@@ -960,7 +1033,7 @@ def main() -> int:
                 grader_sem = asyncio.Semaphore(64)
                 grader = HybridGrader(
                     client=g_client,
-                    model="judge-local",
+                    model=judge_served,
                     max_attempts=3,
                     temperature=0.0,
                     max_tokens=1024,
@@ -1003,7 +1076,7 @@ def main() -> int:
                                     tutor_client=t_client,
                                     tutor_model=t_model_name,
                                     student_client=s_cli,
-                                    student_model="student-local",
+                                    student_model=student_served,
                                     tutor_semaphore=tutor_sem,
                                     student_semaphore=student_sem,
                                     strip_teacher_controls_fn=strip_teacher_controls,
@@ -1037,7 +1110,7 @@ def main() -> int:
                                         problem=row["problem"],
                                         answer=row["answer"],
                                         client=g_client,
-                                        model="judge-local",
+                                        model=judge_served,
                                         num_votes=3,
                                         temperature=0.6,
                                         max_tokens=4096,
@@ -1049,7 +1122,7 @@ def main() -> int:
                                         problem=row["problem"],
                                         answer=row["answer"],
                                         client=g_client,
-                                        model="judge-local",
+                                        model=judge_served,
                                         num_votes=3,
                                         temperature=0.6,
                                         max_tokens=2048,
@@ -1060,7 +1133,7 @@ def main() -> int:
                                         problem=row["problem"],
                                         variants=simple_vars,
                                         student_client=s_cli,
-                                        student_model="student-local",
+                                        student_model=student_served,
                                         grader=grader,
                                         total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
                                         student_semaphore=student_sem,
@@ -1138,6 +1211,7 @@ def main() -> int:
                                     **t_metrics,
                                 }
                                 _append_ckpt(ckpt_path, rec)
+                                save_transcript_line(transcripts_dir, {**rec, "messages": transcript})
                                 if counters["done"] % 20 == 0 or counters["done"] == total_tasks:
                                     print(
                                         f"[t038:{spec.condition_id}] {counters['done']}/{total_tasks} "
@@ -1172,6 +1246,7 @@ def main() -> int:
         finally:
             terminate_procs(managed)
 
+    t_stats = collect_transcript_stats(transcripts_dir)
     elapsed_s = time.monotonic() - t0
     summary = summarize_headroom_records(
         all_records, seed=args.seed, draws=args.bootstrap_draws
@@ -1179,6 +1254,7 @@ def main() -> int:
     summary["mode"] = args.mode
     summary["elapsed_s"] = elapsed_s
     summary["condition_elapsed_s"] = condition_elapsed
+    summary["transcripts"] = t_stats
     if args.mode == "smoke":
         smoke_gate = evaluate_stage2_smoke_gates(all_records, condition_elapsed)
         summary["smoke_gate"] = smoke_gate
@@ -1206,6 +1282,7 @@ def main() -> int:
     c2_gw = (summary["conditions"].get("C2", {}).get("teaching_ok_g_over_w") or {}).get("mean")
     c4_gw = (summary["conditions"].get("C4", {}).get("teaching_ok_g_over_w") or {}).get("mean")
     c7_gw = (summary["conditions"].get("C7", {}).get("teaching_ok_g_over_w") or {}).get("mean")
+    c8_gw = (summary["conditions"].get("C8", {}).get("teaching_ok_g_over_w") or {}).get("mean")
     print(f"status: {status}")
     print(f"rc: {rc}")
     print(f"calls: {total_calls}")
@@ -1213,6 +1290,10 @@ def main() -> int:
     print(f"teaching_ok_g_over_w_c2: {c2_gw}")
     print(f"teaching_ok_g_over_w_c4: {c4_gw}")
     print(f"teaching_ok_g_over_w_c7: {c7_gw}")
+    print(f"teaching_ok_g_over_w_c8: {c8_gw}")
+    print(f"transcript_files: {t_stats['files']}")
+    print(f"transcript_lines: {t_stats['lines']}")
+    print(f"transcript_bytes: {t_stats['bytes']}")
     return rc
 
 
