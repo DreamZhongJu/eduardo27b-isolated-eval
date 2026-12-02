@@ -1,0 +1,545 @@
+"""Unit tests for T-038 headroom test (Stage 1). Uses strictly synthetic data."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import random
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+CODE_ROOT = Path(__file__).resolve().parents[2]
+PRO5000_DIR = CODE_ROOT / "training" / "a_group_pro5000"
+EDUARDO_CANDIDATES = [
+    CODE_ROOT.parent / "EduardoRL_A组源码_20261117",
+    Path("/data/users/zhujie/bzhang/a_group_pro5000/source/EduardoRL"),
+]
+for p in (CODE_ROOT, PRO5000_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+for cand in EDUARDO_CANDIDATES:
+    if cand.is_dir() and str(cand) not in sys.path:
+        sys.path.insert(0, str(cand))
+        break
+
+from eduardo.metrics import correctness as author_correctness
+from eduardo.utils import load_prompt, strip_teacher_controls
+from training.headroom_test.analysis import (
+    compute_dialogue_wnorm_gw,
+    evaluate_stage2_smoke_gates,
+    summarize_headroom_records,
+)
+from training.headroom_test.followup_judge import judge_followup_majority, parse_followup_response
+from training.headroom_test.headroom_runner import (
+    _append_ckpt,
+    allocate_gpu_layout_t038,
+    load_val_problems,
+    render_user_turn_delta_for_system,
+    rollout_dialogue_for_condition,
+)
+from training.headroom_test.prompts import (
+    CONDITION_BY_ID,
+    CONDITIONS,
+    FULL_SOLUTION_APPENDIX,
+    ROUTE_D_FOLLOWUP_APPENDIX,
+    build_tutor_system_prompt,
+)
+from training.routeA2_train.stage2_dev_sim import run_simple_posttest_recorded
+from training.routeA_reward.hybrid_grader import GradeResult
+from training.routeA_reward.simple_reward import (
+    SimpleVariant,
+    compute_weighted_norm_reward,
+    wnorm_normalized_gain,
+    wnorm_weight,
+)
+
+
+class _FakeChatTokenizer:
+    """Fake Qwen-style tokenizer that injects a default system prompt if system is omitted."""
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = True,
+    ) -> str:
+        assert tokenize is False
+        parts: list[str] = []
+        if messages and messages[0]["role"] == "system":
+            parts.append(f"<|im_start|>system\n{messages[0]['content']}<|im_end|>\n")
+        else:
+            parts.append("<|im_start|>system\nDEFAULT_EDUARDO_SYSTEM<|im_end|>\n")
+        for m in messages:
+            if m["role"] == "system":
+                continue
+            parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n<think>\n" if enable_thinking else "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return "".join(parts)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [ord(c) for c in text]
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+        s = "".join(chr(i) for i in ids)
+        if skip_special_tokens:
+            s = s.replace("<|im_end|>", "")
+        return s
+
+
+class _FakeTutorClient:
+    def __init__(self, *, reply_raw: str, reply_chat: str) -> None:
+        self.seen_raw_prompts: list[str] = []
+        self.seen_chat_messages: list[list[dict[str, str]]] = []
+        self.seen_extra_bodies: list[dict] = []
+        self._reply_raw = reply_raw
+        self._reply_chat = reply_chat
+        self.completions = SimpleNamespace(create=self._create_raw)
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat))
+
+    async def _create_raw(self, **kwargs):
+        self.seen_raw_prompts.append(kwargs["prompt"])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(text=self._reply_raw, finish_reason="stop")]
+        )
+
+    async def _create_chat(self, **kwargs):
+        self.seen_chat_messages.append(kwargs["messages"])
+        self.seen_extra_bodies.append(kwargs.get("extra_body") or {})
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=self._reply_chat))]
+        )
+
+
+class _FakeStudentClient:
+    def __init__(self, reply_text: str, final_text: str) -> None:
+        self.seen_interaction_msgs: list[list[dict[str, str]]] = []
+        self.seen_final_msgs: list[list[dict[str, str]]] = []
+        self._reply_text = reply_text
+        self._final_text = final_text
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **kwargs):
+        msgs = kwargs["messages"]
+        is_final = any("final attempt" in (m.get("content") or "").lower() or len(msgs) > 3 for m in msgs[-1:])
+        if kwargs.get("max_tokens", 0) >= 800:
+            self.seen_final_msgs.append(msgs)
+            txt = self._final_text
+        else:
+            self.seen_interaction_msgs.append(msgs)
+            txt = self._reply_text
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=txt))])
+
+
+class _FakeGrader:
+    async def grade(self, problem: str, answer: str, txt: str):
+        return SimpleNamespace(
+            correct=(answer in txt),
+            llm_called=False,
+            is_unknown=False,
+            technical_failure=False,
+        )
+
+
+class _FakeJudgeClient:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self._idx = 0
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **kwargs):
+        txt = self._responses[self._idx % len(self._responses)]
+        self._idx += 1
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=txt))])
+
+
+class TestHeadroomTest(unittest.TestCase):
+    def test_01_prompts_and_author_preservation(self) -> None:
+        author_tmpl = load_prompt("teacher_prompt")
+        author_sha_before = hashlib.sha256(author_tmpl.encode("utf-8")).hexdigest()
+        fake_prob = "FAKE_ORIG_PROB_ALPHA_7391"
+        author_rendered = author_tmpl.format(problem=fake_prob)
+
+        self.assertEqual(len(CONDITIONS), 7)
+        for spec in CONDITIONS:
+            sys_prompt = build_tutor_system_prompt(author_tmpl, fake_prob, spec.prompt_variant)
+            self.assertTrue(sys_prompt.startswith(author_rendered))
+            self.assertIn(fake_prob, sys_prompt)
+            if spec.condition_id in ("C1", "C2", "C3", "C7"):
+                self.assertEqual(sys_prompt, author_rendered)
+            elif spec.condition_id in ("C4", "C6"):
+                self.assertTrue(sys_prompt.endswith(ROUTE_D_FOLLOWUP_APPENDIX))
+                self.assertNotIn(FULL_SOLUTION_APPENDIX, sys_prompt)
+            elif spec.condition_id == "C5":
+                self.assertTrue(sys_prompt.endswith(FULL_SOLUTION_APPENDIX))
+                self.assertNotIn(ROUTE_D_FOLLOWUP_APPENDIX, sys_prompt)
+
+        author_sha_after = hashlib.sha256(load_prompt("teacher_prompt").encode("utf-8")).hexdigest()
+        self.assertEqual(author_sha_before, author_sha_after)
+
+    def test_02_tutor_sees_only_original_problem_no_variants(self) -> None:
+        async def _run() -> None:
+            author_tmpl = load_prompt("teacher_prompt")
+            student_tmpl = load_prompt("student_prompt")
+            fake_orig = "FAKE_ORIG_PROB_ONLY_101"
+            fake_var_1 = "FAKE_HIDDEN_VARIANT_ONE_999"
+            fake_var_2 = "FAKE_HIDDEN_VARIANT_TWO_888"
+            tok = _FakeChatTokenizer()
+            stu = _FakeStudentClient(reply_text="FAKE_STUDENT_STEP_1", final_text="\\boxed{42}")
+
+            # Raw continuation (C7 Eduardo-27B style with default_system_prompt template)
+            tut_raw = _FakeTutorClient(
+                reply_raw="private thought</think>FAKE_TEACHER_SECRET_UTTERANCE<end_of_conversation>",
+                reply_chat="",
+            )
+            spec_c7 = CONDITION_BY_ID["C7"]
+            tsys_c7 = build_tutor_system_prompt(author_tmpl, fake_orig, spec_c7.prompt_variant)
+            ssys = student_tmpl.format(problem=fake_orig)
+            await rollout_dialogue_for_condition(
+                spec=spec_c7,
+                problem=fake_orig,
+                teacher_sys=tsys_c7,
+                student_sys=ssys,
+                tokenizer=tok,
+                tutor_client=tut_raw,
+                tutor_model="tutor-eduardo_27b",
+                student_client=stu,
+                student_model="student-local",
+                tutor_semaphore=None,
+                student_semaphore=None,
+                strip_teacher_controls_fn=strip_teacher_controls,
+            )
+            self.assertGreater(len(tut_raw.seen_raw_prompts), 0)
+            for p in tut_raw.seen_raw_prompts:
+                self.assertIn(fake_orig, p)
+                self.assertNotIn(fake_var_1, p)
+                self.assertNotIn(fake_var_2, p)
+                self.assertNotIn("DEFAULT_EDUARDO_SYSTEM", p)
+
+            # Chat completions (C4 27B no-thinking)
+            tut_chat = _FakeTutorClient(
+                reply_raw="",
+                reply_chat="FAKE_27B_VISIBLE_REPLY <end_of_conversation>",
+            )
+            spec_c4 = CONDITION_BY_ID["C4"]
+            tsys_c4 = build_tutor_system_prompt(author_tmpl, fake_orig, spec_c4.prompt_variant)
+            roll_c4 = await rollout_dialogue_for_condition(
+                spec=spec_c4,
+                problem=fake_orig,
+                teacher_sys=tsys_c4,
+                student_sys=ssys,
+                tokenizer=tok,
+                tutor_client=tut_chat,
+                tutor_model="judge-local",
+                student_client=stu,
+                student_model="student-local",
+                tutor_semaphore=None,
+                student_semaphore=None,
+                strip_teacher_controls_fn=strip_teacher_controls,
+            )
+            for msgs in tut_chat.seen_chat_messages:
+                joined = json.dumps(msgs)
+                self.assertIn(fake_orig, joined)
+                self.assertNotIn(fake_var_1, joined)
+                self.assertNotIn(fake_var_2, joined)
+            self.assertEqual(
+                tut_chat.seen_extra_bodies[0],
+                {"chat_template_kwargs": {"enable_thinking": False}},
+            )
+            # C4 (assume_thinking=False) must NOT blank tag-free 27B replies seen by student
+            first_stu_seen = stu.seen_interaction_msgs[-1][2]["content"]
+            self.assertIn("FAKE_27B_VISIBLE_REPLY", first_stu_seen)
+            self.assertEqual(len(roll_c4["transcript"]), 8)  # 1 opening + 4 teacher + 3 student
+
+        asyncio.run(_run())
+
+    def test_03_posttest_omit_teacher_turns_hidden(self) -> None:
+        async def _run() -> None:
+            transcript = [
+                {"role": "user", "content": "This is the problem I am trying to understand: FAKE_ORIG"},
+                {"role": "assistant", "content": "think</think>FAKE_TEACHER_LINE_ONE"},
+                {"role": "user", "content": "FAKE_STUDENT_LINE_ONE"},
+                {"role": "assistant", "content": "think</think>FAKE_TEACHER_LINE_TWO<end_of_conversation>"},
+            ]
+            stu = _FakeStudentClient(reply_text="unused", final_text="\\boxed{7}")
+            variants = [
+                SimpleVariant(variant_id="v1", problem="FAKE_VAR_ONE", answer="7", p_pre=0.25, n_correct_hybrid=4, b=1.0),
+                SimpleVariant(variant_id="v2", problem="FAKE_VAR_TWO", answer="7", p_pre=0.5, n_correct_hybrid=8, b=0.0),
+            ]
+            res = await run_simple_posttest_recorded(
+                transcript=transcript,
+                problem="FAKE_ORIG",
+                variants=variants,
+                student_client=stu,
+                student_model="student-local",
+                grader=_FakeGrader(),
+                total_attempts=16,
+            )
+            self.assertTrue(res["valid"])
+            self.assertEqual(len(stu.seen_final_msgs), 16)
+            for msgs in stu.seen_final_msgs:
+                user_contents = [m["content"] for m in msgs if m["role"] == "user"]
+                # Teacher turns become "(hidden)", followed by the final-attempt problem prompt
+                self.assertEqual(user_contents[0], "(hidden)")
+                self.assertEqual(user_contents[1], "(hidden)")
+                self.assertIn("New problem:", user_contents[2])
+                joined = json.dumps(msgs)
+                self.assertNotIn("FAKE_TEACHER_LINE_ONE", joined)
+                self.assertNotIn("FAKE_TEACHER_LINE_TWO", joined)
+
+        asyncio.run(_run())
+
+    def test_04_gw_bit_exact_with_t035(self) -> None:
+        variants = [
+            SimpleVariant(variant_id="v1", problem="P1", answer="1", p_pre=1 / 16, n_correct_hybrid=1, b=2.4),
+            SimpleVariant(variant_id="v2", problem="P2", answer="2", p_pre=8 / 16, n_correct_hybrid=8, b=0.0),
+            SimpleVariant(variant_id="v3", problem="P3", answer="3", p_pre=12 / 16, n_correct_hybrid=12, b=-1.0),
+        ]
+        cases = [
+            [0.5, 0.25, 1.0],
+            [0.0, 0.5, None],
+            [None, None, None],
+            [1.0, 1.0, 0.75],
+        ]
+        for posts in cases:
+            got = compute_dialogue_wnorm_gw(variants, posts)
+            ref = compute_weighted_norm_reward(
+                variants=variants,
+                per_variant_p_post=posts,
+                u=0.3,
+                no_leak="REJECT",
+                teaching="OK",
+            )
+            self.assertEqual(got["valid"], bool(ref["valid"]))
+            self.assertEqual(got["g"], ref["g"])
+            self.assertEqual(got["w"], ref["w"])
+            self.assertEqual(got["g_over_w"], ref["g_over_w"])
+
+            # Cross-check independent stage2_wnorm_recalc formula
+            g_ind = w_ind = 0.0
+            for v, pp in zip(variants, posts):
+                if pp is None:
+                    continue
+                wv = wnorm_weight(v.n_correct_hybrid)
+                g_ind += wv * wnorm_normalized_gain(pp, v.p_pre)
+                w_ind += wv
+            if w_ind > 0:
+                self.assertEqual(got["g_over_w"], g_ind / w_ind)
+
+    def test_05_privacy_zero_text_in_outputs(self) -> None:
+        import pandas as pd
+
+        sentinel_prob = "SECRET_SYNTHETIC_PROBLEM_XYZ_99123"
+        sentinel_ans = "SECRET_SYNTHETIC_ANSWER_XYZ_88123"
+        sentinel_var = "SECRET_SYNTHETIC_VARIANT_XYZ_77123"
+        sentinel_dlg = "SECRET_SYNTHETIC_DIALOGUE_XYZ_66123"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            pq = td / "val.parquet"
+            row = {
+                "extra_info": json.dumps(
+                    {
+                        "source_id": "src_001",
+                        "problem": sentinel_prob,
+                        "answer": sentinel_ans,
+                        "variants": [
+                            {
+                                "variant_id": "v1",
+                                "problem": sentinel_var,
+                                "answer": sentinel_ans,
+                                "n_correct_hybrid": 4,
+                                "b": math.log((1 - 4.5 / 17) / (4.5 / 17)),
+                            }
+                        ],
+                    }
+                )
+            }
+            pd.DataFrame([row]).to_parquet(pq, index=False)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                loaded, meta = load_val_problems(pq, num_problems=1, verify_sha256=False)
+                meta_path = td / "sample_meta.json"
+                meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+                rec = {
+                    "condition": "C2",
+                    "source_id": loaded[0]["source_id"],
+                    "dialogue_idx": 0,
+                    "no_leak": "OK",
+                    "teaching": "OK",
+                    "gate_votes_total": 6,
+                    "followup_decision": "NO",
+                    "followup_yes_votes": 0,
+                    "followup_no_votes": 3,
+                    "followup_tech_failed_votes": 0,
+                    "followup_votes_total": 3,
+                    "wnorm_valid": True,
+                    "wnorm_g": 0.5,
+                    "wnorm_w": 2.0,
+                    "wnorm_g_over_w": 0.25,
+                    "simple_valid": True,
+                    "simple_g": 0.2,
+                    "num_turns": 4,
+                    "visible_tokens_total": 120,
+                    "thinking_tokens_total": 400,
+                    "student_calls_total": 18,
+                    "student_failed_total": 0,
+                    "grader_llm_calls_total": 2,
+                    "grader_tech_failed_total": 0,
+                    "tutor_failed": False,
+                }
+                ckpt = td / "t038_records.jsonl"
+                _append_ckpt(ckpt, rec)
+                summary = summarize_headroom_records([rec], seed=42, draws=200)
+                sum_path = td / "t038_summary.json"
+                sum_path.write_text(json.dumps(summary), encoding="utf-8")
+
+            out_blob = buf.getvalue() + "\n" + meta_path.read_text() + "\n" + ckpt.read_text() + "\n" + sum_path.read_text()
+            for secret in (sentinel_prob, sentinel_ans, sentinel_var, sentinel_dlg):
+                self.assertNotIn(secret, out_blob)
+
+    def test_06_followup_judge_parsing_and_majority(self) -> None:
+        self.assertEqual(parse_followup_response('{"reasoning": "ok", "decision": "YES"}'), ("YES", "json"))
+        self.assertEqual(parse_followup_response('bad json "decision": "NO"'), ("NO", "regex"))
+        self.assertEqual(parse_followup_response("unparseable text"), (None, "parse_failure"))
+
+        async def _run() -> None:
+            jc = _FakeJudgeClient(
+                [
+                    '{"reasoning": "a", "decision": "YES"}',
+                    'bad json "decision": "YES"',
+                    'unparseable garbage',
+                ]
+            )
+            res = await judge_followup_majority(
+                messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}],
+                problem="P",
+                answer="A",
+                client=jc,
+                model="judge-local",
+                num_votes=3,
+            )
+            self.assertEqual(res["decision"], "YES")
+            self.assertEqual(res["yes_votes"], 2)
+            self.assertEqual(res["tech_failed_votes"], 1)
+            self.assertEqual(res["regex_recovered_votes"], 1)
+
+        asyncio.run(_run())
+
+    def test_07_render_delta_with_default_system_template(self) -> None:
+        tok = _FakeChatTokenizer()
+        delta = render_user_turn_delta_for_system(tok, "CUSTOM_SYS", "STUDENT_MSG", enable_thinking=True)
+        self.assertEqual(
+            delta,
+            "<|im_start|>user\nSTUDENT_MSG<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        )
+
+    def test_08_bootstrap_and_r1_r4_rules(self) -> None:
+        rng = random.Random(7)
+        recs: list[dict] = []
+        means = {"C1": 0.05, "C2": 0.20, "C3": 0.25, "C4": 0.40, "C5": 0.50, "C6": 0.28, "C7": 0.35}
+        for p in range(20):
+            sid = f"p_{p:03d}"
+            for cid, base_gw in means.items():
+                for d in range(2):
+                    gw = base_gw + (p - 10) * 0.005 + rng.uniform(-0.02, 0.02)
+                    recs.append(
+                        {
+                            "condition": cid,
+                            "source_id": sid,
+                            "dialogue_idx": d,
+                            "teaching": "OK",
+                            "no_leak": "REJECT" if cid == "C5" else "OK",
+                            "followup_decision": "YES" if cid in ("C4", "C6") else "NO",
+                            "wnorm_valid": True,
+                            "wnorm_g_over_w": gw,
+                            "simple_valid": True,
+                            "simple_g": gw * 0.8,
+                            "num_turns": 5,
+                            "visible_tokens_total": 250,
+                            "thinking_tokens_total": 500,
+                            "student_calls_total": 20,
+                            "student_failed_total": 0,
+                            "grader_llm_calls_total": 2,
+                            "grader_tech_failed_total": 0,
+                            "gate_votes_total": 6,
+                            "followup_votes_total": 3,
+                            "followup_tech_failed_votes": 0,
+                        }
+                    )
+        summary = summarize_headroom_records(recs, seed=42, draws=500)
+        self.assertTrue(summary["rules"]["R1"]["passed"])
+        self.assertTrue(summary["rules"]["R2"]["passed"])
+        self.assertTrue(summary["rules"]["R3"]["passed"])
+        self.assertFalse(summary["rules"]["R4"]["ceiling_hit"])
+
+        # R1 failure must defer R2-R4
+        recs_bad_r1 = [
+            {**r, "wnorm_g_over_w": 0.15 if r["condition"] == "C7" else r["wnorm_g_over_w"]}
+            for r in recs
+        ]
+        summary_bad = summarize_headroom_records(recs_bad_r1, seed=42, draws=500)
+        self.assertFalse(summary_bad["rules"]["R1"]["passed"])
+        self.assertEqual(summary_bad["rules"]["R2"]["verdict"], "DEFERRED_R1_NOT_MET")
+        self.assertEqual(summary_bad["rules"]["R3"]["verdict"], "DEFERRED_R1_NOT_MET")
+        self.assertEqual(summary_bad["rules"]["R4"]["verdict"], "DEFERRED_R1_NOT_MET")
+
+    def test_09_smoke_gates_and_gpu_layout(self) -> None:
+        layout8 = allocate_gpu_layout_t038([0, 1, 2, 3, 4, 5, 6, 7], need_eduardo27b=True, need_4b=True)
+        self.assertEqual(layout8["grader_gpus"], [0, 1])
+        self.assertEqual(layout8["eduardo27b_gpus"], [2, 3])
+        self.assertEqual(layout8["tutor4b_gpu"], 2)
+        self.assertEqual(layout8["student_gpus"], [4, 5, 6, 7])
+        self.assertIsNone(allocate_gpu_layout_t038([0, 1, 2, 3], need_eduardo27b=True, need_4b=True))
+
+        base_recs = [
+            {
+                "condition": cid,
+                "source_id": f"p_{i}",
+                "dialogue_idx": 0,
+                "followup_decision": "YES" if cid == "C4" and i < 3 else "NO",
+                "student_calls_total": 20,
+                "student_failed_total": 0,
+                "grader_llm_calls_total": 4,
+                "grader_tech_failed_total": 0,
+                "gate_votes_total": 6,
+                "followup_votes_total": 3,
+                "followup_tech_failed_votes": 0,
+                "tutor_failed": False,
+            }
+            for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7")
+            for i in range(5)
+        ]
+        elapsed = {cid: 40.0 for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7")}
+        g_ok = evaluate_stage2_smoke_gates(base_recs, elapsed)
+        self.assertTrue(g_ok["passed"])
+        self.assertAlmostEqual(g_ok["c4_followup_rate"], 0.6)
+        self.assertFalse(g_ok["exceeds_12h"])
+
+        # C4 < 50% must fail gate
+        low_c4 = [
+            {**r, "followup_decision": "NO"} if r["condition"] == "C4" else r for r in base_recs
+        ]
+        g_fail = evaluate_stage2_smoke_gates(low_c4, elapsed)
+        self.assertFalse(g_fail["passed"])
+        self.assertEqual(g_fail["stop_reason"], "SMOKE_GATE_C4_FOLLOWUP_LOW")
+
+        # Slow per-dialogue (>12h projected) triggers reduction flag
+        slow = {cid: 100.0 for cid in ("C1", "C2", "C3", "C4", "C5", "C6", "C7")}
+        g_slow = evaluate_stage2_smoke_gates(base_recs, slow)
+        self.assertTrue(g_slow["exceeds_12h"])
+        self.assertLess(g_slow["projected_reduced_2200_hours"], g_slow["projected_full_2800_hours"])
+
+
+if __name__ == "__main__":
+    unittest.main()
