@@ -25,6 +25,10 @@ export PYTHONUNBUFFERED=1
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
 export TMPDIR="${BASE}/tmp"
 export HF_HOME="${BASE}/cache/hf"
+export HF_ENDPOINT="https://hf-mirror.com"
+export HF_HUB_DISABLE_XET=1
+export HF_HUB_DISABLE_TELEMETRY=1
+unset HF_TOKEN HUGGINGFACE_HUB_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_OFFLINE HF_DATASETS_OFFLINE || true
 mkdir -p "${TMPDIR}" "${HF_HOME}"
 
 set +e

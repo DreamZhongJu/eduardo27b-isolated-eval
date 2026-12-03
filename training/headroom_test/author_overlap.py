@@ -89,27 +89,100 @@ def _index_by_hash(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 def _load_hf_author_train(
     revision: str = AUTHOR_DATASET_REV,
     mirror_endpoint: str = "https://hf-mirror.com",
+    cache_dir: Optional[Path] = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Load train split of dmacjam/eduardoRL-transfer-dataset (offline cache or hf-mirror, no token)."""
-    import datasets
-
+    """Load train split of dmacjam/eduardoRL-transfer-dataset via cache or hf-mirror (no token)."""
     for k in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN",
+              "HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE",
               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         os.environ.pop(k, None)
-
-    try:
-        os.environ["HF_DATASETS_OFFLINE"] = "1"
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        ds = datasets.load_dataset(AUTHOR_DATASET_ID, split="train", revision=revision)
-        source = "offline_cache"
-    except Exception:
-        os.environ.pop("HF_DATASETS_OFFLINE", None)
-        os.environ.pop("HF_HUB_OFFLINE", None)
-        os.environ["HF_ENDPOINT"] = mirror_endpoint
-        ds = datasets.load_dataset(AUTHOR_DATASET_ID, split="train", revision=revision)
-        source = f"mirror:{mirror_endpoint}"
+    # Must be set BEFORE importing datasets / huggingface_hub (they bind ENDPOINT at import time).
+    os.environ["HF_ENDPOINT"] = mirror_endpoint
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
 
     rows: list[dict[str, Any]] = []
+    # 1) Offline HF datasets cache first (0 network)
+    try:
+        import datasets
+
+        dl_cfg = datasets.DownloadConfig(local_files_only=True)
+        ds = datasets.load_dataset(
+            AUTHOR_DATASET_ID, split="train", revision=revision, download_config=dl_cfg
+        )
+        for i, item in enumerate(ds):
+            prob = str(item.get("problem") or "")
+            tp = item.get("transfer_problem")
+            ta = item.get("transfer_answer")
+            pre_tr = item.get("pre_solve_rate_transfer_problem")
+            rows.append(
+                {
+                    "source_id": str(i),
+                    "hash": problem_text_hash(prob),
+                    "has_transfer_problem": bool(str(tp or "").strip()),
+                    "has_pre_solve_rate_transfer": pre_tr is not None,
+                    "transfer_problem": tp,
+                    "transfer_answer": ta,
+                    "pre_solve_rate_transfer_problem": pre_tr,
+                }
+            )
+        return rows, "offline_cache"
+    except Exception:
+        pass
+
+    # 2) Direct parquet download from hf-mirror.com (never touches huggingface.co)
+    try:
+        import pandas as pd
+        import subprocess
+
+        target_dir = cache_dir or Path(os.environ.get("HF_HOME", "/tmp")) / "author_transfer_mirror"
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pq_path = target_dir / f"train_{revision[:12]}.parquet"
+        if not pq_path.is_file() or pq_path.stat().st_size == 0:
+            url = (
+                f"{mirror_endpoint.rstrip('/')}/datasets/{AUTHOR_DATASET_ID}"
+                f"/resolve/{revision}/data/train-00000-of-00001.parquet"
+            )
+            tmp_pq = pq_path.with_suffix(".parquet.tmp")
+            try:
+                subprocess.run(
+                    ["curl", "--noproxy", "*", "-fsSL", "--connect-timeout", "20", "--max-time", "120", url, "-o", str(tmp_pq)],
+                    check=True,
+                )
+            except Exception:
+                subprocess.run(
+                    ["curl", "-fsSL", "--connect-timeout", "20", "--max-time", "120", url, "-o", str(tmp_pq)],
+                    check=True,
+                )
+            os.replace(tmp_pq, pq_path)
+        df = pd.read_parquet(pq_path)
+        for i in range(len(df)):
+            item = df.iloc[i]
+            prob = str(item.get("problem") or "")
+            tp = item.get("transfer_problem")
+            ta = item.get("transfer_answer")
+            pre_tr = item.get("pre_solve_rate_transfer_problem")
+            if pd.isna(pre_tr):
+                pre_tr = None
+            rows.append(
+                {
+                    "source_id": str(i),
+                    "hash": problem_text_hash(prob),
+                    "has_transfer_problem": bool(str("" if pd.isna(tp) else tp).strip()),
+                    "has_pre_solve_rate_transfer": pre_tr is not None,
+                    "transfer_problem": None if pd.isna(tp) else str(tp),
+                    "transfer_answer": None if pd.isna(ta) else str(ta),
+                    "pre_solve_rate_transfer_problem": None if pre_tr is None else float(pre_tr),
+                }
+            )
+        return rows, f"direct_curl:{mirror_endpoint}"
+    except Exception:
+        pass
+
+    # 3) Fallback: datasets via HF_ENDPOINT=https://hf-mirror.com
+    import datasets
+
+    ds = datasets.load_dataset(AUTHOR_DATASET_ID, split="train", revision=revision)
     for i, item in enumerate(ds):
         prob = str(item.get("problem") or "")
         tp = item.get("transfer_problem")
@@ -126,7 +199,7 @@ def _load_hf_author_train(
                 "pre_solve_rate_transfer_problem": pre_tr,
             }
         )
-    return rows, source
+    return rows, f"mirror:{mirror_endpoint}"
 
 
 def compute_overlap_stats(
