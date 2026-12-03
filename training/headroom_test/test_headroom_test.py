@@ -42,6 +42,8 @@ from training.headroom_test.author_overlap import check_author_overlap, normaliz
 from training.headroom_test.followup_judge import (
     _SENTINEL_FAIL,
     judge_dialogue_5fields,
+    legacy_parse_5field_judge_response,
+    parse_5field_judge_detailed,
     parse_5field_judge_response,
     render_numbered_conversation,
 )
@@ -49,10 +51,17 @@ from training.headroom_test.headroom_runner import (
     _append_ckpt,
     allocate_gpu_layout_t038,
     collect_transcript_stats,
+    evaluate_dialogue_posttests_and_judges,
     load_val_problems,
     render_user_turn_delta_for_system,
     rollout_dialogue_for_condition,
+    run_with_wall_cap,
+    save_judge_failure_lines,
     save_transcript_line,
+)
+from training.headroom_test.replay_5field_judge import (
+    evaluate_replay_raw_votes,
+    run_600_vote_replay,
 )
 from training.headroom_test.prompts import (
     CONDITION_BY_ID,
@@ -544,6 +553,9 @@ class TestHeadroomTest(unittest.TestCase):
                             },
                             "wnorm_valid": True,
                             "wnorm_g_over_w": gw,
+                            "author_transfer_valid": True,
+                            "author_transfer_g": gw * 0.9,
+                            "in_t017_train": (p < 11),
                             "simple_valid": True,
                             "simple_g": gw * 0.8,
                             "num_turns": 5,
@@ -563,12 +575,18 @@ class TestHeadroomTest(unittest.TestCase):
                         }
                     )
         summary = summarize_headroom_records(recs, seed=42, draws=500)
-        self.assertTrue(summary["rules"]["R1"]["passed"])
+        self.assertEqual(summary["rules"]["R1"]["label"], "描述")
+        self.assertTrue(summary["rules"]["R1"]["descriptive_only"])
+        self.assertIsNone(summary["rules"]["R1"]["passed"])
         self.assertTrue(summary["rules"]["R2"]["passed"])
         self.assertTrue(summary["rules"]["R3"]["passed"])
         self.assertFalse(summary["rules"]["R4"]["ceiling_hit"])
         self.assertTrue(summary["rules"]["R5"]["passed"])
         self.assertIn("C4_minus_C8", summary["paired"])
+        self.assertIsNotNone(summary["r1_by_t017_train"])
+        self.assertIsNotNone(summary["author_line"])
+        self.assertTrue(summary["author_line"]["rules"]["R2"]["passed"])
+        self.assertFalse(summary["author_line"]["r2_disagrees_with_self_line"])
         self.assertEqual(summary["direction_warnings"], [])
         self.assertIsNotNone(summary["conditions"]["C4"]["icc_teaching_ok"]["icc"])
         self.assertEqual(
@@ -604,18 +622,21 @@ class TestHeadroomTest(unittest.TestCase):
         summary_r2_fail = summarize_headroom_records(recs_r2_fail, seed=42, draws=500)
         self.assertFalse(summary_r2_fail["rules"]["R2"]["passed"])
         self.assertEqual(summary_r2_fail["rules"]["R5"]["verdict"], "DEFERRED_R2_NOT_MET")
+        # Author line R2 still passed while self line R2 failed -> disagreement flagged
+        self.assertTrue(summary_r2_fail["author_line"]["r2_disagrees_with_self_line"])
 
-        # R1 failure must defer R2-R5
-        recs_bad_r1 = [
-            {**r, "wnorm_g_over_w": 0.15 if r["condition"] == "C7" else r["wnorm_g_over_w"]}
+        # Negative R1 (even significantly negative) is descriptive only & NEVER defers R2-R5 (Inbox #9)
+        recs_neg_r1 = [
+            {**r, "wnorm_g_over_w": 0.05 if r["condition"] == "C7" else r["wnorm_g_over_w"]}
             for r in recs
         ]
-        summary_bad = summarize_headroom_records(recs_bad_r1, seed=42, draws=500)
-        self.assertFalse(summary_bad["rules"]["R1"]["passed"])
-        self.assertEqual(summary_bad["rules"]["R2"]["verdict"], "DEFERRED_R1_NOT_MET")
-        self.assertEqual(summary_bad["rules"]["R3"]["verdict"], "DEFERRED_R1_NOT_MET")
-        self.assertEqual(summary_bad["rules"]["R4"]["verdict"], "DEFERRED_R1_NOT_MET")
-        self.assertEqual(summary_bad["rules"]["R5"]["verdict"], "DEFERRED_R1_NOT_MET")
+        summary_neg_r1 = summarize_headroom_records(recs_neg_r1, seed=42, draws=500)
+        self.assertTrue(summary_neg_r1["rules"]["R1"]["significant_negative"])
+        self.assertEqual(summary_neg_r1["rules"]["R1"]["verdict"], "DESCRIPTIVE_SIGNIFICANT_NEGATIVE")
+        self.assertTrue(summary_neg_r1["rules"]["R2"]["passed"])
+        self.assertTrue(summary_neg_r1["rules"]["R3"]["passed"])
+        self.assertFalse(summary_neg_r1["rules"]["R4"]["ceiling_hit"])
+        self.assertTrue(summary_neg_r1["rules"]["R5"]["passed"])
 
     def test_09_smoke_gates_and_gpu_layout(self) -> None:
         layout8 = allocate_gpu_layout_t038([0, 1, 2, 3, 4, 5, 6, 7], need_eduardo27b=True, need_4b=True)
@@ -677,10 +698,15 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertFalse(g_fail["passed"])
         self.assertEqual(g_fail["stop_reason"], "SMOKE_GATE_C4_FOLLOWUP_LOW")
 
-        # Slow per-dialogue (>12h projected) triggers reduction flag
-        slow = {cid: 100.0 for cid in all_8}
+        # Slow per-dialogue (>12h projected at 24-concurrent full) + both conc5 and conc24 reported
+        slow = {cid: 400.0 for cid in all_8}
         g_slow = evaluate_stage2_smoke_gates(base_recs, slow)
         self.assertTrue(g_slow["exceeds_12h"])
+        self.assertAlmostEqual(
+            g_slow["projected_full_hours_conc24"],
+            g_slow["projected_full_hours_conc5"] * (5.0 / 24.0),
+            places=6,
+        )
         self.assertLess(g_slow["projected_reduced_hours"], g_slow["projected_full_hours"])
 
     def test_10_eduardo27b_model_files_sha256_format(self) -> None:
@@ -832,6 +858,272 @@ class TestHeadroomTest(unittest.TestCase):
             ]
             icc = compute_variance_decomposition_icc(icc_recs, only_teaching_ok=True)
             self.assertGreater(icc["icc"], 0.9)
+
+    def test_13_5field_repair_truncation_categories_and_parity(self) -> None:
+        # LaTeX invalid escapes (\sqrt, \cdot, \() parse via backslash repair
+        latex_txt = (
+            '{"reasoning": "used \\sqrt{x} \\cdot y and \\(a+b\\) and \\frac{1}{2}", '
+            '"solved_turn": 2, "followup": "YES", "followup_type": "condition", '
+            '"summary_request": "NO", "student_summarized": "NO"}'
+        )
+        det_latex = parse_5field_judge_detailed(latex_txt)
+        self.assertTrue(det_latex["ok"])
+        self.assertEqual(det_latex["method"], "backslash_json")
+        self.assertEqual(det_latex["fields"]["solved_turn"], 2)
+        self.assertEqual(det_latex["fields"]["followup_type"], "condition")
+
+        # Regex fallback picks last occurrence when JSON has stray unescaped quotes/breaks
+        broken_txt = (
+            '{"reasoning": "broken "quote" \\sqrt{2}", "solved_turn": "3", "followup": "NO", '
+            '"solved_turn": "null", "followup": "YES", "followup_type": "number_only", '
+            '"summary_request": "NO", "student_summarized": "YES"}'
+        )
+        det_rx = parse_5field_judge_detailed(broken_txt)
+        self.assertTrue(det_rx["ok"])
+        self.assertEqual(det_rx["method"], "regex")
+        self.assertIsNone(det_rx["fields"]["solved_turn"])
+        self.assertEqual(det_rx["fields"]["followup"], "YES")
+        self.assertEqual(det_rx["fields"]["followup_type"], "number_only")
+        self.assertEqual(det_rx["fields"]["student_summarized"], "YES")
+
+        # String integer solved_turn -> int
+        det_str_int = parse_5field_judge_detailed(
+            '{"solved_turn": "4", "followup": "NO", "followup_type": "none", '
+            '"summary_request": "YES", "student_summarized": "YES"}'
+        )
+        self.assertTrue(det_str_int["ok"])
+        self.assertEqual(det_str_int["fields"]["solved_turn"], 4)
+
+        # Truncated response (finish_reason="length") MUST fail even if partial JSON looks complete
+        det_trunc = parse_5field_judge_detailed(latex_txt, finish_reason="length")
+        self.assertFalse(det_trunc["ok"])
+        self.assertEqual(det_trunc["fail_category"], "truncated")
+        self.assertTrue(all(v == _SENTINEL_FAIL for v in det_trunc["fields"].values()))
+
+        # All failure categories classified properly
+        self.assertEqual(parse_5field_judge_detailed(None)["fail_category"], "api_empty")
+        self.assertEqual(parse_5field_judge_detailed("plain text no braces")["fail_category"], "no_json")
+        self.assertEqual(parse_5field_judge_detailed("{unparseable garbage}")["fail_category"], "json_error")
+        det_miss = parse_5field_judge_detailed('{"solved_turn": 1, "followup": "NO"}')
+        self.assertEqual(det_miss["fail_category"], "missing_field")
+        self.assertIn("followup_type", det_miss["missing_fields"])
+        det_inv = parse_5field_judge_detailed(
+            '{"solved_turn": 0, "followup": "NO", "followup_type": "none", "summary_request": "NO", "student_summarized": "NO"}'
+        )
+        self.assertEqual(det_inv["fail_category"], "invalid_value")
+        self.assertEqual(det_inv["invalid_fields"], ["solved_turn"])
+
+        # Strict parity with legacy parser on all valid legacy outputs
+        legacy_cases = [
+            '{"reasoning": "ok", "solved_turn": 1, "followup": "YES", "followup_type": "condition", "summary_request": "NO", "student_summarized": "NO"}',
+            '```json\n{"solved_turn": null, "followup": "NO", "followup_type": "none", "summary_request": "YES", "student_summarized": "NO"}\n```',
+        ]
+        for lc in legacy_cases:
+            self.assertEqual(parse_5field_judge_response(lc), legacy_parse_5field_judge_response(lc))
+
+        # Verify raw failure persistence helper writes valid JSONL in temp run_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "judge_5field_failures.jsonl"
+            save_judge_failure_lines(
+                fp,
+                condition="C3",
+                source_id="src_1",
+                dialogue_idx=0,
+                raw_failures=[{"vote_idx": 1, "fail_category": "truncated", "raw_response": "CUT"}],
+            )
+            lines = [json.loads(ln) for ln in fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["fail_category"], "truncated")
+
+    def test_14_parallel_author_posttest_parity(self) -> None:
+        from eduardo.metrics import judge_quality as author_jq
+
+        class _RecStudent:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, float, int]] = []
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kwargs):
+                msgs = kwargs["messages"]
+                user_last = msgs[-1]["content"]
+                self.calls.append((user_last, float(kwargs["temperature"]), int(kwargs["max_tokens"])))
+                ans = "42" if "TP_PROB" in user_last else "7"
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=f"\\boxed{{{ans}}}"))])
+
+        class _RecJudge:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, float, int]] = []
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kwargs):
+                prompt = kwargs["messages"][-1]["content"]
+                self.calls.append((prompt, float(kwargs["temperature"]), int(kwargs["max_tokens"])))
+                if "solved_turn" in prompt:
+                    txt = json.dumps(
+                        {
+                            "solved_turn": 1,
+                            "followup": "NO",
+                            "followup_type": "none",
+                            "summary_request": "NO",
+                            "student_summarized": "NO",
+                        }
+                    )
+                else:
+                    txt = '{"decision": "OK"}'
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=txt), finish_reason="stop")]
+                )
+
+        transcript = [
+            {"role": "user", "content": "This is the problem I am trying to understand: ORIG"},
+            {"role": "assistant", "content": "Try step 1."},
+            {"role": "user", "content": "I get 7."},
+        ]
+        svars = [SimpleVariant(variant_id="v1", problem="V1_PROB", answer="7", p_pre=0.25, n_correct_hybrid=4, b=1.0)]
+        auth_entry = {"transfer_problem": "TP_PROB", "transfer_answer": "42", "pre_solve_rate_transfer_problem": 0.5}
+
+        async def _run():
+            # Parallel
+            p_stu, p_jdg, p_grd = _RecStudent(), _RecJudge(), _FakeGrader()
+            gate_p, fup_p, sim_p, auth_p = await evaluate_dialogue_posttests_and_judges(
+                author_jq=author_jq,
+                judge_msgs=transcript,
+                transcript=transcript,
+                problem="ORIG",
+                answer="7",
+                simple_vars=svars,
+                auth_entry=auth_entry,
+                student_client=p_stu,
+                student_model="stu",
+                judge_client=p_jdg,
+                judge_model="jdg",
+                grader=p_grd,
+                student_semaphore=None,
+                judge_semaphore=None,
+            )
+            # Sequential reference
+            s_stu, s_jdg, s_grd = _RecStudent(), _RecJudge(), _FakeGrader()
+            gate_s = await author_jq.majority_vote(
+                messages=transcript, problem="ORIG", answer="7",
+                client=s_jdg, model="jdg", num_votes=3, temperature=0.6, max_tokens=4096,
+            )
+            fup_s = await judge_dialogue_5fields(
+                messages=transcript, problem="ORIG", answer="7",
+                client=s_jdg, model="jdg", num_votes=3, temperature=0.6, max_tokens=2048,
+            )
+            sim_s = await run_simple_posttest_recorded(
+                transcript=transcript, problem="ORIG", variants=svars,
+                student_client=s_stu, student_model="stu", grader=s_grd, total_attempts=16,
+            )
+            auth_var = SimpleVariant(
+                variant_id="author_transfer", problem="TP_PROB", answer="42",
+                p_pre=0.5, n_correct_hybrid=8, b=0.0,
+            )
+            auth_s = await run_simple_posttest_recorded(
+                transcript=transcript, problem="ORIG", variants=[auth_var],
+                student_client=s_stu, student_model="stu", grader=s_grd, total_attempts=16,
+            )
+
+            self.assertEqual(sorted(p_stu.calls), sorted(s_stu.calls))
+            self.assertEqual(sorted(p_jdg.calls), sorted(s_jdg.calls))
+            self.assertEqual((gate_p[0], gate_p[1]), (gate_s[0], gate_s[1]))
+            self.assertEqual(fup_p["solved_turn"], fup_s["solved_turn"])
+            self.assertEqual(sim_p["per_variant_outcomes"], sim_s["per_variant_outcomes"])
+            self.assertEqual(auth_p["per_variant_outcomes"], auth_s["per_variant_outcomes"])
+
+        asyncio.run(_run())
+
+    def test_15_wall_cap_12h_and_resume(self) -> None:
+        now = {"t": 0.0}
+        started: list[int] = []
+        completed: list[int] = []
+
+        async def _worker(x: int) -> int:
+            started.append(x)
+            now["t"] += 1.0
+            await asyncio.sleep(0)
+            completed.append(x)
+            return x * 10
+
+        async def _run():
+            # Concurrency=1 makes clock advance deterministically: items 0, 1 run; at t=2.0 >= deadline 1.5 -> stop!
+            res1, hit1 = await run_with_wall_cap(
+                [0, 1, 2, 3, 4],
+                _worker,
+                concurrency=1,
+                wall_deadline=1.5,
+                clock=lambda: now["t"],
+            )
+            self.assertTrue(hit1)
+            self.assertEqual(started, [0, 1])
+            self.assertEqual(res1, [0, 10])
+
+            # Resume pass completes remaining items [2, 3, 4] without wall cap hit
+            done_set = {0, 1}
+            todo = [x for x in [0, 1, 2, 3, 4] if x not in done_set]
+            res2, hit2 = await run_with_wall_cap(todo, _worker, concurrency=2, wall_deadline=100.0, clock=lambda: now["t"])
+            self.assertFalse(hit2)
+            self.assertEqual(res2, [20, 30, 40])
+            self.assertEqual(completed, [0, 1, 2, 3, 4])
+
+        asyncio.run(_run())
+
+    def test_16_replay_600_votes(self) -> None:
+        good_raw = json.dumps(
+            {
+                "solved_turn": 2,
+                "followup": "YES",
+                "followup_type": "condition",
+                "summary_request": "NO",
+                "student_summarized": "NO",
+            }
+        )
+        sqrt_raw = '{"reasoning": "\\sqrt{2}", "solved_turn": 2, "followup": "YES", "followup_type": "condition", "summary_request": "NO", "student_summarized": "NO"}'
+        raw_votes = [{"raw_response": good_raw, "finish_reason": "stop"} for _ in range(598)]
+        raw_votes.append({"raw_response": sqrt_raw, "finish_reason": "stop"})
+        raw_votes.append({"raw_response": "truncated", "finish_reason": "length"})
+        rep_ok = evaluate_replay_raw_votes(raw_votes, max_fail_rate=0.01)
+        self.assertTrue(rep_ok["passed"])
+        self.assertEqual(rep_ok["total_votes"], 600)
+        self.assertEqual(rep_ok["new_failed_votes"], 1)  # sqrt recovered, only truncated failed!
+        self.assertEqual(rep_ok["legacy_failed_votes"], 2)
+        self.assertEqual(rep_ok["parity_mismatches"], 0)
+
+        # >1% (7 / 600 failed) fails Step 0 gate
+        bad_votes = [{"raw_response": good_raw, "finish_reason": "stop"} for _ in range(593)] + [
+            {"raw_response": "bad", "finish_reason": "length"} for _ in range(7)
+        ]
+        rep_bad = evaluate_replay_raw_votes(bad_votes, max_fail_rate=0.01)
+        self.assertFalse(rep_bad["passed"])
+
+        # Async runner helper produces exact 40 * 5 * 3 = 600 votes
+        items = [
+            {
+                "condition": "C4",
+                "source_id": f"p{i}",
+                "dialogue_idx": 0,
+                "messages": [{"role": "user", "content": "P"}, {"role": "assistant", "content": "H"}],
+                "problem": "P",
+                "answer": "1",
+            }
+            for i in range(40)
+        ]
+        jc = _FakeJudgeClient([good_raw])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = asyncio.run(
+                run_600_vote_replay(
+                    smoke_items=items,
+                    judge_client=jc,
+                    judge_model="judge-local",
+                    strip_teacher_controls_fn=lambda x, assume_thinking=False: x,
+                    condition_assume_thinking={"C4": False},
+                    repeats=5,
+                    votes_per_repeat=3,
+                    failures_out_path=Path(tmp) / "replay_fail.jsonl",
+                )
+            )
+            self.assertTrue(out["passed"])
+            self.assertEqual(out["total_votes"], 600)
 
 
 if __name__ == "__main__":

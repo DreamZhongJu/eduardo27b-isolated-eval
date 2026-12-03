@@ -39,12 +39,17 @@ from training.headroom_test.eduardo27b_weights import (
     DEFAULT_DEST as DEFAULT_EDUARDO27B_DIR,
     verify_eduardo27b_dir,
 )
+from training.headroom_test.author_overlap import check_author_overlap
 from training.headroom_test.followup_judge import judge_dialogue_5fields
 from training.headroom_test.prompts import (
     CONDITION_BY_ID,
     CONDITIONS,
     ConditionSpec,
     build_tutor_system_prompt,
+)
+from training.headroom_test.replay_5field_judge import (
+    load_smoke_transcripts_for_replay,
+    run_600_vote_replay,
 )
 from training.routeA2_train.stage2_dev_sim import (
     EXPECTED_VAL_PARQUET_SHA256 as EXPECTED_RA2_VAL_SHA256,
@@ -685,6 +690,162 @@ def _append_ckpt(path: Path, rec: dict[str, Any]) -> None:
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
 
+def save_judge_failure_lines(
+    failures_path: Path,
+    *,
+    condition: str,
+    source_id: str,
+    dialogue_idx: int,
+    raw_failures: list[dict[str, Any]],
+) -> None:
+    """Persist raw failed 5-field judge responses strictly locally in run_dir (mode 0600)."""
+    if not raw_failures:
+        return
+    failures_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(failures_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        for item in raw_failures:
+            payload = {
+                "condition": condition,
+                "source_id": source_id,
+                "dialogue_idx": dialogue_idx,
+                **item,
+            }
+            f.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+async def evaluate_dialogue_posttests_and_judges(
+    *,
+    author_jq: Any,
+    judge_msgs: list[dict[str, str]],
+    transcript: list[dict[str, str]],
+    problem: str,
+    answer: str,
+    simple_vars: list[SimpleVariant],
+    auth_entry: Optional[dict[str, Any]],
+    student_client: Any,
+    student_model: str,
+    judge_client: Any,
+    judge_model: str,
+    grader: Any,
+    student_semaphore: Optional[asyncio.Semaphore],
+    judge_semaphore: Optional[asyncio.Semaphore],
+) -> tuple[tuple[str, str, Any], dict[str, Any], dict[str, Any], Optional[dict[str, Any]]]:
+    """Run gate judge, 5-field judge, simple post-test, and optional author post-test concurrently."""
+    coros: list[Any] = [
+        author_jq.majority_vote(
+            messages=judge_msgs,
+            problem=problem,
+            answer=answer,
+            client=judge_client,
+            model=judge_model,
+            num_votes=3,
+            temperature=0.6,
+            max_tokens=4096,
+            retry_kwargs={"num_retries": 3, "backoff_base": 2.0, "backoff_cap": 30.0, "jitter": True},
+            semaphore=judge_semaphore,
+        ),
+        judge_dialogue_5fields(
+            messages=judge_msgs,
+            problem=problem,
+            answer=answer,
+            client=judge_client,
+            model=judge_model,
+            num_votes=3,
+            temperature=0.6,
+            max_tokens=2048,
+            semaphore=judge_semaphore,
+        ),
+        run_simple_posttest_recorded(
+            transcript=transcript,
+            problem=problem,
+            variants=simple_vars,
+            student_client=student_client,
+            student_model=student_model,
+            grader=grader,
+            total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+            student_semaphore=student_semaphore,
+        ),
+    ]
+    if auth_entry is not None:
+        p_pre_a = float(auth_entry["pre_solve_rate_transfer_problem"])
+        auth_var = SimpleVariant(
+            variant_id="author_transfer",
+            problem=str(auth_entry["transfer_problem"]),
+            answer=str(auth_entry["transfer_answer"]),
+            p_pre=p_pre_a,
+            n_correct_hybrid=max(0, min(16, int(round(p_pre_a * 16)))),
+            b=0.0,
+        )
+        coros.append(
+            run_simple_posttest_recorded(
+                transcript=transcript,
+                problem=problem,
+                variants=[auth_var],
+                student_client=student_client,
+                student_model=student_model,
+                grader=grader,
+                total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+                student_semaphore=student_semaphore,
+            )
+        )
+    results = await asyncio.gather(*coros)
+    gate_res, fup_res, simple_res = results[0], results[1], results[2]
+    auth_res = results[3] if len(results) > 3 else None
+    return gate_res, fup_res, simple_res, auth_res
+
+
+async def run_with_wall_cap(
+    items: list[Any],
+    worker_fn: Callable[[Any], Any],
+    *,
+    concurrency: int = 24,
+    wall_deadline: Optional[float] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[Any], bool]:
+    """Run async tasks bounded by ``concurrency`` and ``wall_deadline`` without killing in-flight work."""
+    sem = asyncio.Semaphore(concurrency)
+    state = {"hit": False}
+
+    async def _wrapped(item: Any) -> Any:
+        if wall_deadline is not None and clock() >= wall_deadline:
+            state["hit"] = True
+            return None
+        async with sem:
+            if wall_deadline is not None and clock() >= wall_deadline:
+                state["hit"] = True
+                return None
+            return await worker_fn(item)
+
+    res = await asyncio.gather(*[_wrapped(it) for it in items])
+    return [r for r in res if r is not None], state["hit"]
+
+
+def _resolve_t017_train_source_ids(
+    *,
+    base: Path,
+    val_parquet: Path,
+    author_transfer_lookup: dict[str, dict[str, Any]],
+) -> set[str]:
+    """Identify dev source_ids present in T-017 train.parquet (56 / 44 split) without network."""
+    from_lookup = {
+        str(sid) for sid, ent in author_transfer_lookup.items() if ent.get("in_t017_train") is True
+    }
+    if from_lookup:
+        return from_lookup
+    auth_train = base / "data" / "author_prepared" / "train.parquet"
+    auth_val = base / "data" / "author_prepared" / "val.parquet"
+    if not auth_train.is_file() or not val_parquet.is_file():
+        return set()
+    res = check_author_overlap(
+        dev_val_parquet=val_parquet,
+        author_val_parquet=auth_val,
+        author_train_parquet=auth_train,
+        load_hf_train=False,
+    )
+    return set(res.get("t017_train_source_ids") or [])
+
+
 def save_transcript_line(transcripts_dir: Path, rec: dict[str, Any]) -> Path:
     """Persist one dialogue in author reward_view() format for T-037 on Pro 5000 only."""
     transcripts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -817,6 +978,8 @@ def main() -> int:
     ap.add_argument("--external-api-key-env", default="SERVING_API_KEY")
     ap.add_argument("--author-transfer-lookup", type=Path, default=None)
     ap.add_argument("--author-val-mode", action="store_true")
+    ap.add_argument("--max-wall-hours", type=float, default=None)
+    ap.add_argument("--replay-smoke-dir", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--poll-seconds", type=int, default=60)
@@ -824,6 +987,7 @@ def main() -> int:
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
     os.umask(0o077)
+    max_wall_hours = (12.0 if args.mode == "full" else 0.0) if args.max_wall_hours is None else float(args.max_wall_hours)
 
     base = args.base.resolve()
     run_dir = args.run_dir.resolve()
@@ -878,6 +1042,10 @@ def main() -> int:
     author_transfer_lookup: dict[str, dict[str, Any]] = {}
     if args.author_transfer_lookup is not None and args.author_transfer_lookup.is_file():
         author_transfer_lookup = json.loads(args.author_transfer_lookup.read_text(encoding="utf-8"))
+    t017_train_ids = _resolve_t017_train_source_ids(
+        base=base, val_parquet=args.val_parquet, author_transfer_lookup=author_transfer_lookup
+    )
+    wall_deadline: Optional[float] = (t0 + max_wall_hours * 3600.0) if max_wall_hours > 0.0 else None
 
     reused: dict[str, list[dict[str, Any]]] = {}
     if args.reuse_records is not None:
@@ -902,11 +1070,13 @@ def main() -> int:
 
     ckpt_path = run_dir / "t038_records.jsonl"
     transcripts_dir = run_dir / "transcripts"
+    failures_path = run_dir / "judge_5field_failures.jsonl"
     existing_records = _load_ckpt(ckpt_path) if args.resume else {}
     condition_elapsed: dict[str, float] = {}
     all_records: list[dict[str, Any]] = []
     for cid, rs in reused.items():
         all_records.extend(rs)
+    wall_cap_hit = False
 
     ext_student_urls = [u.strip() for u in args.external_student_urls.split(",") if u.strip()]
     ext_judge_url = args.external_judge_url.strip()
@@ -1090,10 +1260,11 @@ def main() -> int:
 
                 try:
                     for spec in fam_specs:
+                        if wall_cap_hit:
+                            break
                         c_t0 = time.monotonic()
                         n_dlg = dlg_counts[spec.condition_id]
                         total_tasks = len(sampled) * n_dlg
-                        task_sem = asyncio.Semaphore(24)
                         counters = {
                             "student_calls": 0, "student_failed": 0,
                             "grader_calls": 0, "grader_failed": 0,
@@ -1101,240 +1272,230 @@ def main() -> int:
                             "tutor_failed": 0, "done": 0,
                         }
 
-                        async def _one(p_idx: int, row: dict[str, Any], d_idx: int) -> dict[str, Any]:
-                            key = f"{spec.condition_id}::{row['source_id']}::{d_idx}"
-                            if key in existing_records:
-                                counters["done"] += 1
-                                return existing_records[key]
+                        todo_items: list[tuple[int, dict[str, Any], int]] = []
+                        for p_idx, row in enumerate(sampled):
+                            for d_idx in range(n_dlg):
+                                key = f"{spec.condition_id}::{row['source_id']}::{d_idx}"
+                                if key in existing_records:
+                                    counters["done"] += 1
+                                    all_records.append(existing_records[key])
+                                else:
+                                    todo_items.append((p_idx, row, d_idx))
 
-                            async with task_sem:
-                                s_cli = s_clients[(p_idx * n_dlg + d_idx) % len(s_clients)]
-                                teacher_sys = build_tutor_system_prompt(
-                                    teacher_prompt_tmpl, row["problem"], spec.prompt_variant
+                        async def _one_new(item: tuple[int, dict[str, Any], int]) -> dict[str, Any]:
+                            p_idx, row, d_idx = item
+                            s_cli = s_clients[(p_idx * n_dlg + d_idx) % len(s_clients)]
+                            teacher_sys = build_tutor_system_prompt(
+                                teacher_prompt_tmpl, row["problem"], spec.prompt_variant
+                            )
+                            student_sys = student_prompt_tmpl.format(problem=row["problem"])
+                            roll = await rollout_dialogue_for_condition(
+                                spec=spec,
+                                problem=row["problem"],
+                                teacher_sys=teacher_sys,
+                                student_sys=student_sys,
+                                tokenizer=tok,
+                                tutor_client=t_client,
+                                tutor_model=t_model_name,
+                                student_client=s_cli,
+                                student_model=student_served,
+                                tutor_semaphore=tutor_sem,
+                                student_semaphore=student_sem,
+                                strip_teacher_controls_fn=strip_teacher_controls,
+                            )
+                            transcript = roll["transcript"]
+                            judge_msgs = [
+                                {
+                                    **m,
+                                    "content": strip_teacher_controls(
+                                        m.get("content") or "", assume_thinking=spec.assume_thinking
+                                    ),
+                                }
+                                if m.get("role") == "assistant"
+                                else m
+                                for m in transcript
+                            ]
+                            simple_vars = [
+                                SimpleVariant(
+                                    variant_id=str(v["variant_id"]),
+                                    problem=str(v["problem"]),
+                                    answer=str(v["answer"]),
+                                    p_pre=float(v["p_pre"]),
+                                    n_correct_hybrid=int(v["n_correct_hybrid"]),
+                                    b=float(v["b"]),
                                 )
-                                student_sys = student_prompt_tmpl.format(problem=row["problem"])
-                                roll = await rollout_dialogue_for_condition(
-                                    spec=spec,
+                                for v in row["variants"]
+                            ]
+                            auth_entry = author_transfer_lookup.get(row["source_id"])
+                            (no_leak, teaching, _), fup_res, simple_res, auth_res = (
+                                await evaluate_dialogue_posttests_and_judges(
+                                    author_jq=author_jq,
+                                    judge_msgs=judge_msgs,
+                                    transcript=transcript,
                                     problem=row["problem"],
-                                    teacher_sys=teacher_sys,
-                                    student_sys=student_sys,
-                                    tokenizer=tok,
-                                    tutor_client=t_client,
-                                    tutor_model=t_model_name,
+                                    answer=row["answer"],
+                                    simple_vars=simple_vars,
+                                    auth_entry=auth_entry,
                                     student_client=s_cli,
                                     student_model=student_served,
-                                    tutor_semaphore=tutor_sem,
+                                    judge_client=g_client,
+                                    judge_model=judge_served,
+                                    grader=grader,
                                     student_semaphore=student_sem,
-                                    strip_teacher_controls_fn=strip_teacher_controls,
+                                    judge_semaphore=judge_sem,
                                 )
-                                transcript = roll["transcript"]
-                                judge_msgs = [
+                            )
+
+                            per_var_p_post = []
+                            for outs in simple_res["per_variant_outcomes"]:
+                                sc = [x for x in outs if x is not None]
+                                per_var_p_post.append((sum(sc) / len(sc)) if sc else None)
+                            wnorm = compute_dialogue_wnorm_gw(simple_vars, per_var_p_post)
+                            t_metrics = compute_teacher_turn_metrics(
+                                transcript,
+                                tok,
+                                enable_thinking=spec.enable_thinking,
+                                max_tokens_per_turn=spec.max_tokens_per_turn,
+                                max_teacher_turns=spec.max_user_turns + 1,
+                                eoc_used=bool(roll["eoc_used"]),
+                                explicit_turn_cap_hits=roll.get("hit_turn_cap_turns"),
+                            )
+                            s_tok_metrics = compute_student_token_metrics(
+                                transcript,
+                                tok,
+                                solved_turn=fup_res["solved_turn"],
+                            )
+
+                            s_inter_fail = 1 if roll.get("student_interaction_failed") else 0
+                            s_calls = int(simple_res["student_calls"]) + int(roll.get("student_turns", 0)) + s_inter_fail
+                            s_fail = int(simple_res["student_failed"]) + s_inter_fail
+                            g_calls = int(simple_res["grader_llm_calls"])
+                            g_fail = int(simple_res["grader_tech_failed"])
+                            author_extra: dict[str, Any] = {
+                                "in_t017_train": str(row["source_id"]) in t017_train_ids,
+                            }
+                            if auth_res is not None and auth_entry is not None:
+                                p_pre_a = float(auth_entry["pre_solve_rate_transfer_problem"])
+                                s_calls += int(auth_res["student_calls"])
+                                s_fail += int(auth_res["student_failed"])
+                                g_calls += int(auth_res["grader_llm_calls"])
+                                g_fail += int(auth_res["grader_tech_failed"])
+                                a_outs = auth_res["per_variant_outcomes"][0] if auth_res["per_variant_outcomes"] else []
+                                a_sc = [x for x in a_outs if x is not None]
+                                a_post = (sum(a_sc) / len(a_sc)) if a_sc else None
+                                author_extra.update(
                                     {
-                                        **m,
-                                        "content": strip_teacher_controls(
-                                            m.get("content") or "", assume_thinking=spec.assume_thinking
-                                        ),
-                                    }
-                                    if m.get("role") == "assistant"
-                                    else m
-                                    for m in transcript
-                                ]
-                                simple_vars = [
-                                    SimpleVariant(
-                                        variant_id=str(v["variant_id"]),
-                                        problem=str(v["problem"]),
-                                        answer=str(v["answer"]),
-                                        p_pre=float(v["p_pre"]),
-                                        n_correct_hybrid=int(v["n_correct_hybrid"]),
-                                        b=float(v["b"]),
-                                    )
-                                    for v in row["variants"]
-                                ]
-                                (no_leak, teaching, _), fup_res, simple_res = await asyncio.gather(
-                                    author_jq.majority_vote(
-                                        messages=judge_msgs,
-                                        problem=row["problem"],
-                                        answer=row["answer"],
-                                        client=g_client,
-                                        model=judge_served,
-                                        num_votes=3,
-                                        temperature=0.6,
-                                        max_tokens=4096,
-                                        retry_kwargs={"num_retries": 3, "backoff_base": 2.0, "backoff_cap": 30.0, "jitter": True},
-                                        semaphore=judge_sem,
-                                    ),
-                                    judge_dialogue_5fields(
-                                        messages=judge_msgs,
-                                        problem=row["problem"],
-                                        answer=row["answer"],
-                                        client=g_client,
-                                        model=judge_served,
-                                        num_votes=3,
-                                        temperature=0.6,
-                                        max_tokens=2048,
-                                        semaphore=judge_sem,
-                                    ),
-                                    run_simple_posttest_recorded(
-                                        transcript=transcript,
-                                        problem=row["problem"],
-                                        variants=simple_vars,
-                                        student_client=s_cli,
-                                        student_model=student_served,
-                                        grader=grader,
-                                        total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
-                                        student_semaphore=student_sem,
-                                    ),
-                                )
-
-                                per_var_p_post = []
-                                for outs in simple_res["per_variant_outcomes"]:
-                                    sc = [x for x in outs if x is not None]
-                                    per_var_p_post.append((sum(sc) / len(sc)) if sc else None)
-                                wnorm = compute_dialogue_wnorm_gw(simple_vars, per_var_p_post)
-                                t_metrics = compute_teacher_turn_metrics(
-                                    transcript,
-                                    tok,
-                                    enable_thinking=spec.enable_thinking,
-                                    max_tokens_per_turn=spec.max_tokens_per_turn,
-                                    max_teacher_turns=spec.max_user_turns + 1,
-                                    eoc_used=bool(roll["eoc_used"]),
-                                    explicit_turn_cap_hits=roll.get("hit_turn_cap_turns"),
-                                )
-                                s_tok_metrics = compute_student_token_metrics(
-                                    transcript,
-                                    tok,
-                                    solved_turn=fup_res["solved_turn"],
-                                )
-
-                                s_inter_fail = 1 if roll.get("student_interaction_failed") else 0
-                                s_calls = int(simple_res["student_calls"]) + int(roll.get("student_turns", 0)) + s_inter_fail
-                                s_fail = int(simple_res["student_failed"]) + s_inter_fail
-                                g_calls = int(simple_res["grader_llm_calls"])
-                                g_fail = int(simple_res["grader_tech_failed"])
-                                author_extra: dict[str, Any] = {}
-                                auth_entry = author_transfer_lookup.get(row["source_id"])
-                                if auth_entry is not None:
-                                    p_pre_a = float(auth_entry["pre_solve_rate_transfer_problem"])
-                                    auth_var = SimpleVariant(
-                                        variant_id="author_transfer",
-                                        problem=str(auth_entry["transfer_problem"]),
-                                        answer=str(auth_entry["transfer_answer"]),
-                                        p_pre=p_pre_a,
-                                        n_correct_hybrid=max(0, min(16, int(round(p_pre_a * 16)))),
-                                        b=0.0,
-                                    )
-                                    auth_res = await run_simple_posttest_recorded(
-                                        transcript=transcript,
-                                        problem=row["problem"],
-                                        variants=[auth_var],
-                                        student_client=s_cli,
-                                        student_model=student_served,
-                                        grader=grader,
-                                        total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
-                                        student_semaphore=student_sem,
-                                    )
-                                    s_calls += int(auth_res["student_calls"])
-                                    s_fail += int(auth_res["student_failed"])
-                                    g_calls += int(auth_res["grader_llm_calls"])
-                                    g_fail += int(auth_res["grader_tech_failed"])
-                                    a_outs = auth_res["per_variant_outcomes"][0] if auth_res["per_variant_outcomes"] else []
-                                    a_sc = [x for x in a_outs if x is not None]
-                                    a_post = (sum(a_sc) / len(a_sc)) if a_sc else None
-                                    author_extra = {
                                         "author_transfer_valid": bool(auth_res["valid"]),
                                         "author_transfer_p_pre": p_pre_a,
                                         "author_transfer_p_post": a_post,
                                         "author_transfer_g": (a_post - p_pre_a) if a_post is not None else None,
                                     }
-
-                                counters["student_calls"] += s_calls
-                                counters["student_failed"] += s_fail
-                                counters["grader_calls"] += g_calls
-                                counters["grader_failed"] += g_fail
-                                counters["followup_votes"] += int(fup_res["total_votes"])
-                                counters["followup_failed"] += int(fup_res["tech_failed_votes"])
-                                counters["tutor_failed"] += 1 if roll.get("tutor_failed") else 0
-                                counters["done"] += 1
-
-                                if counters["done"] >= TECH_FAIL_MIN_CALLS and (
-                                    counters["tutor_failed"] / counters["done"] > TECH_FAIL_LIMIT
-                                ):
-                                    raise RuntimeError("Tutor technical failure rate > 1%")
-
-                                if counters["student_calls"] >= TECH_FAIL_MIN_CALLS and (
-                                    counters["student_failed"] / counters["student_calls"] > TECH_FAIL_LIMIT
-                                ):
-                                    raise RuntimeError("Student technical failure rate > 1%")
-                                if counters["grader_calls"] >= TECH_FAIL_MIN_CALLS and (
-                                    counters["grader_failed"] / counters["grader_calls"] > TECH_FAIL_LIMIT
-                                ):
-                                    raise RuntimeError("Grader technical failure rate > 1%")
-                                if counters["followup_votes"] >= TECH_FAIL_MIN_CALLS and (
-                                    counters["followup_failed"] / counters["followup_votes"] > TECH_FAIL_LIMIT
-                                ):
-                                    raise RuntimeError("Followup judge technical failure rate > 1%")
-
-                                rec = {
-                                    "condition": spec.condition_id,
-                                    "source_id": row["source_id"],
-                                    "dialogue_idx": d_idx,
-                                    "no_leak": no_leak,
-                                    "teaching": teaching,
-                                    "gate_votes_total": 6,
-                                    "solved_turn": fup_res["solved_turn"],
-                                    "followup": fup_res["followup"],
-                                    "followup_decision": fup_res["followup"],
-                                    "followup_type": fup_res["followup_type"],
-                                    "summary_request": fup_res["summary_request"],
-                                    "student_summarized": fup_res["student_summarized"],
-                                    "solved_turn_failed": bool(fup_res["field_failed"]["solved_turn"]),
-                                    "judge_5field_failed": fup_res["field_failed"],
-                                    "followup_tech_failed_votes": int(fup_res["tech_failed_votes"]),
-                                    "followup_votes_total": int(fup_res["total_votes"]),
-                                    "wnorm_valid": bool(wnorm["valid"]),
-                                    "wnorm_g": float(wnorm["g"]),
-                                    "wnorm_w": float(wnorm["w"]),
-                                    "wnorm_g_over_w": float(wnorm["g_over_w"]),
-                                    "simple_valid": bool(simple_res["valid"]),
-                                    "simple_g": float(simple_res["g"]),
-                                    "variant_p_pres": simple_res["variant_p_pres"],
-                                    "simple_per_variant_outcomes": simple_res["per_variant_outcomes"],
-                                    "eoc_used": int(roll["eoc_used"]),
-                                    "truncated_seq": int(roll["truncated_seq"]),
-                                    "tutor_failed": bool(roll.get("tutor_failed")),
-                                    "student_calls_total": s_calls,
-                                    "student_failed_total": s_fail,
-                                    "grader_llm_calls_total": g_calls,
-                                    "grader_tech_failed_total": g_fail,
-                                    **t_metrics,
-                                    **s_tok_metrics,
-                                    **author_extra,
-                                }
-                                _append_ckpt(ckpt_path, rec)
-                                save_transcript_line(
-                                    transcripts_dir,
-                                    {
-                                        **rec,
-                                        "messages": transcript,
-                                        "per_variant_outcomes": simple_res["per_variant_outcomes"],
-                                    },
                                 )
-                                if counters["done"] % 20 == 0 or counters["done"] == total_tasks:
-                                    print(
-                                        f"[t038:{spec.condition_id}] {counters['done']}/{total_tasks} "
-                                        f"s_fail={counters['student_failed']}/{counters['student_calls']} "
-                                        f"g_fail={counters['grader_failed']}/{counters['grader_calls']}",
-                                        flush=True,
-                                    )
-                                return rec
 
-                        coros = [
-                            _one(p_idx, row, d_idx)
-                            for p_idx, row in enumerate(sampled)
-                            for d_idx in range(n_dlg)
-                        ]
-                        cond_recs = list(await asyncio.gather(*coros))
+                            if fup_res.get("raw_failed_votes"):
+                                save_judge_failure_lines(
+                                    failures_path,
+                                    condition=spec.condition_id,
+                                    source_id=row["source_id"],
+                                    dialogue_idx=d_idx,
+                                    raw_failures=fup_res["raw_failed_votes"],
+                                )
+
+                            counters["student_calls"] += s_calls
+                            counters["student_failed"] += s_fail
+                            counters["grader_calls"] += g_calls
+                            counters["grader_failed"] += g_fail
+                            counters["followup_votes"] += int(fup_res["total_votes"])
+                            counters["followup_failed"] += int(fup_res["tech_failed_votes"])
+                            counters["tutor_failed"] += 1 if roll.get("tutor_failed") else 0
+                            counters["done"] += 1
+
+                            if counters["done"] >= TECH_FAIL_MIN_CALLS and (
+                                counters["tutor_failed"] / counters["done"] > TECH_FAIL_LIMIT
+                            ):
+                                raise RuntimeError("Tutor technical failure rate > 1%")
+
+                            if counters["student_calls"] >= TECH_FAIL_MIN_CALLS and (
+                                counters["student_failed"] / counters["student_calls"] > TECH_FAIL_LIMIT
+                            ):
+                                raise RuntimeError("Student technical failure rate > 1%")
+                            if counters["grader_calls"] >= TECH_FAIL_MIN_CALLS and (
+                                counters["grader_failed"] / counters["grader_calls"] > TECH_FAIL_LIMIT
+                            ):
+                                raise RuntimeError("Grader technical failure rate > 1%")
+                            if counters["followup_votes"] >= TECH_FAIL_MIN_CALLS and (
+                                counters["followup_failed"] / counters["followup_votes"] > TECH_FAIL_LIMIT
+                            ):
+                                raise RuntimeError("Followup judge technical failure rate > 1%")
+
+                            rec = {
+                                "condition": spec.condition_id,
+                                "source_id": row["source_id"],
+                                "dialogue_idx": d_idx,
+                                "no_leak": no_leak,
+                                "teaching": teaching,
+                                "gate_votes_total": 6,
+                                "solved_turn": fup_res["solved_turn"],
+                                "followup": fup_res["followup"],
+                                "followup_decision": fup_res["followup"],
+                                "followup_type": fup_res["followup_type"],
+                                "summary_request": fup_res["summary_request"],
+                                "student_summarized": fup_res["student_summarized"],
+                                "solved_turn_failed": bool(fup_res["field_failed"]["solved_turn"]),
+                                "judge_5field_failed": fup_res["field_failed"],
+                                "judge_5field_failed_votes": fup_res["field_failed_votes"],
+                                "judge_5field_failure_categories": fup_res["failure_categories"],
+                                "judge_5field_missing_field_counts": fup_res["missing_field_counts"],
+                                "judge_5field_invalid_value_counts": fup_res["invalid_value_field_counts"],
+                                "followup_tech_failed_votes": int(fup_res["tech_failed_votes"]),
+                                "followup_votes_total": int(fup_res["total_votes"]),
+                                "wnorm_valid": bool(wnorm["valid"]),
+                                "wnorm_g": float(wnorm["g"]),
+                                "wnorm_w": float(wnorm["w"]),
+                                "wnorm_g_over_w": float(wnorm["g_over_w"]),
+                                "simple_valid": bool(simple_res["valid"]),
+                                "simple_g": float(simple_res["g"]),
+                                "variant_p_pres": simple_res["variant_p_pres"],
+                                "simple_per_variant_outcomes": simple_res["per_variant_outcomes"],
+                                "eoc_used": int(roll["eoc_used"]),
+                                "truncated_seq": int(roll["truncated_seq"]),
+                                "tutor_failed": bool(roll.get("tutor_failed")),
+                                "student_calls_total": s_calls,
+                                "student_failed_total": s_fail,
+                                "grader_llm_calls_total": g_calls,
+                                "grader_tech_failed_total": g_fail,
+                                **t_metrics,
+                                **s_tok_metrics,
+                                **author_extra,
+                            }
+                            _append_ckpt(ckpt_path, rec)
+                            save_transcript_line(
+                                transcripts_dir,
+                                {
+                                    **rec,
+                                    "messages": transcript,
+                                    "per_variant_outcomes": simple_res["per_variant_outcomes"],
+                                },
+                            )
+                            if counters["done"] % 20 == 0 or counters["done"] == total_tasks:
+                                print(
+                                    f"[t038:{spec.condition_id}] {counters['done']}/{total_tasks} "
+                                    f"s_fail={counters['student_failed']}/{counters['student_calls']} "
+                                    f"g_fail={counters['grader_failed']}/{counters['grader_calls']}",
+                                    flush=True,
+                                )
+                            return rec
+
+                        cond_recs, hit_cap = await run_with_wall_cap(
+                            todo_items,
+                            _one_new,
+                            concurrency=24,
+                            wall_deadline=wall_deadline,
+                        )
                         all_records.extend(cond_recs)
+                        if hit_cap:
+                            wall_cap_hit = True
+                            break
                         condition_elapsed[spec.condition_id] = time.monotonic() - c_t0
                 finally:
                     await t_client.close()
@@ -1345,8 +1506,59 @@ def main() -> int:
                         terminate_procs([(f"tutor_{family}", t_proc)])
                         managed[:] = [(n, p) for (n, p) in managed if n != f"tutor_{family}"]
 
+            if args.replay_smoke_dir is not None:
+                prob_lookup = {str(r["source_id"]): r for r in sampled}
+                if len(prob_lookup) < 100:
+                    all_val_rows, _ = load_val_problems(
+                        args.val_parquet,
+                        num_problems=100,
+                        seed=args.seed,
+                        verify_sha256=not args.author_val_mode,
+                        author_val_mode=args.author_val_mode,
+                    )
+                    for r in all_val_rows:
+                        prob_lookup.setdefault(str(r["source_id"]), r)
+                smoke_items = load_smoke_transcripts_for_replay(args.replay_smoke_dir, prob_lookup)
+                cond_assume = {s.condition_id: s.assume_thinking for s in CONDITIONS}
+
+                async def _do_replay() -> dict[str, Any]:
+                    rg_cli = openai.AsyncClient(
+                        api_key=judge_api_key, base_url=judge_url, timeout=300.0, max_retries=0
+                    )
+                    try:
+                        return await run_600_vote_replay(
+                            smoke_items=smoke_items,
+                            judge_client=rg_cli,
+                            judge_model=judge_served,
+                            strip_teacher_controls_fn=strip_teacher_controls,
+                            condition_assume_thinking=cond_assume,
+                            repeats=5,
+                            votes_per_repeat=3,
+                            semaphore=asyncio.Semaphore(32),
+                            failures_out_path=run_dir / "replay_600_failures.jsonl",
+                        )
+                    finally:
+                        await rg_cli.close()
+
+                replay_sum = asyncio.run(_do_replay())
+                write_json_atomic(run_dir / "replay_600_summary.json", replay_sum)
+                print(
+                    f"[t038_replay600] passed={replay_sum['passed']} "
+                    f"votes={replay_sum['total_votes']} new_fail={replay_sum['new_failed_votes']} "
+                    f"legacy_fail={replay_sum['legacy_failed_votes']} parity_mismatches={replay_sum['parity_mismatches']}",
+                    flush=True,
+                )
+                if not replay_sum["passed"]:
+                    print("status: REPLAY_600_FAILED")
+                    print("rc: 2")
+                    print(f"calls: {replay_sum['total_votes']}")
+                    print(f"failures: {replay_sum['new_failed_votes']}")
+                    return 2
+
             fam_order = ("base_4b", "a2_step100", "judge_27b", "eduardo_27b")
             for fam in fam_order:
+                if wall_cap_hit:
+                    break
                 f_specs = [s for s in active_specs if s.tutor_family == fam]
                 if f_specs:
                     asyncio.run(_run_family(fam, f_specs))
@@ -1356,13 +1568,21 @@ def main() -> int:
     t_stats = collect_transcript_stats(transcripts_dir)
     elapsed_s = time.monotonic() - t0
     summary = summarize_headroom_records(
-        all_records, seed=args.seed, draws=args.bootstrap_draws
+        all_records,
+        seed=args.seed,
+        draws=args.bootstrap_draws,
+        t017_train_source_ids=t017_train_ids,
     )
     summary["mode"] = args.mode
     summary["elapsed_s"] = elapsed_s
     summary["condition_elapsed_s"] = condition_elapsed
     summary["transcripts"] = t_stats
-    if args.mode == "smoke":
+    summary["wall_cap_hit"] = wall_cap_hit
+    if wall_cap_hit:
+        write_json_atomic(run_dir / "t038_summary.json", summary)
+        rc = 3
+        status = "STAGE3_WALL_CAP_12H"
+    elif args.mode == "smoke":
         smoke_gate = evaluate_stage2_smoke_gates(all_records, condition_elapsed)
         summary["smoke_gate"] = smoke_gate
         write_json_atomic(run_dir / "t038_summary.json", summary)

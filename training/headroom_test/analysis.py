@@ -308,6 +308,20 @@ def _gw_all(r: dict[str, Any]) -> Optional[tuple[float, float]]:
     return (float(r["wnorm_g_over_w"]), 1.0)
 
 
+def _author_gw_teaching_ok(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if not r.get("author_transfer_valid") or r.get("teaching") == "REJECT":
+        return None
+    val = r.get("author_transfer_g")
+    return (float(val), 1.0) if val is not None else None
+
+
+def _author_gw_all(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if not r.get("author_transfer_valid"):
+        return None
+    val = r.get("author_transfer_g")
+    return (float(val), 1.0) if val is not None else None
+
+
 def _gsimple_teaching_ok(r: dict[str, Any]) -> Optional[tuple[float, float]]:
     if not r.get("simple_valid") or r.get("teaching") == "REJECT":
         return None
@@ -448,11 +462,25 @@ def summarize_condition(
         f: sum(1 for r in records if (r.get("judge_5field_failed") or {}).get(f))
         for f in ("solved_turn", "followup", "followup_type", "summary_request", "student_summarized")
     }
+    field_failed_votes = {
+        f: sum(int((r.get("judge_5field_failed_votes") or {}).get(f, 0)) for r in records)
+        for f in ("solved_turn", "followup", "followup_type", "summary_request", "student_summarized")
+    }
+    failure_categories: dict[str, int] = {}
+    for r in records:
+        for cat, cnt in (r.get("judge_5field_failure_categories") or {}).items():
+            failure_categories[cat] = failure_categories.get(cat, 0) + int(cnt)
     return {
         "n_dialogues": n,
         "n_problems": len({str(r["source_id"]) for r in records}),
         "teaching_ok_g_over_w": cluster_bootstrap_metric(records, _gw_teaching_ok, seed=seed, draws=draws),
         "all_g_over_w": cluster_bootstrap_metric(records, _gw_all, seed=seed, draws=draws),
+        "author_transfer_teaching_ok_g": cluster_bootstrap_metric(
+            records, _author_gw_teaching_ok, seed=seed, draws=draws
+        ),
+        "author_transfer_all_g": cluster_bootstrap_metric(
+            records, _author_gw_all, seed=seed, draws=draws
+        ),
         "teaching_ok_g_simple": cluster_bootstrap_metric(records, _gsimple_teaching_ok, seed=seed, draws=draws),
         "all_g_simple": cluster_bootstrap_metric(records, _gsimple_all, seed=seed, draws=draws),
         "teaching_reject_rate": cluster_bootstrap_metric(records, _teach_reject, seed=seed, draws=draws),
@@ -471,6 +499,8 @@ def summarize_condition(
         "student_summarized_rate": cluster_bootstrap_metric(records, _student_sum_yes, seed=seed, draws=draws),
         "followup_type_breakdown": fup_types,
         "judge_5field_failures": field_failures,
+        "judge_5field_failed_votes": field_failed_votes,
+        "judge_5field_failure_categories": failure_categories,
         "icc_teaching_ok": compute_variance_decomposition_icc(records, only_teaching_ok=True),
         "icc_all": compute_variance_decomposition_icc(records, only_teaching_ok=False),
         "followup_yes_teaching_ok_g_over_w": cluster_bootstrap_metric(
@@ -512,33 +542,44 @@ PAIRED_SPEC = (
 def evaluate_decision_rules(
     cond_summaries: dict[str, dict[str, Any]],
     paired: dict[str, dict[str, Any]],
+    *,
+    ok_key: str = "teaching_ok_g_over_w",
+    all_key: str = "all_g_over_w",
 ) -> dict[str, Any]:
-    """Evaluate R1-R5 pre-registered decision lines."""
+    """Evaluate R1 (descriptive only, per Inbox #9) and R2-R5 decision lines."""
     rules: dict[str, Any] = {}
 
-    p_r1 = paired.get("C7_minus_C2", {}).get("teaching_ok_g_over_w", {})
-    r1_diff = p_r1.get("diff")
-    r1_lo = p_r1.get("ci_lo")
-    r1_positive = r1_diff is not None and r1_diff > 0.0
-    r1_ci_pos = r1_lo is not None and r1_lo > 0.0
-    r1_pass = bool(r1_positive and r1_ci_pos)
+    p_r1_tok = paired.get("C7_minus_C2", {}).get(ok_key, {})
+    p_r1_all = paired.get("C7_minus_C2", {}).get(all_key, {})
+    r1_diff = p_r1_tok.get("diff")
+    r1_lo = p_r1_tok.get("ci_lo")
+    r1_hi = p_r1_tok.get("ci_hi")
+    r1_neg_sig = bool(r1_hi is not None and r1_hi < 0.0)
+    r1_all_hi = p_r1_all.get("ci_hi")
+    r1_all_neg_sig = bool(r1_all_hi is not None and r1_all_hi < 0.0)
     rules["R1"] = {
+        "descriptive_only": True,
+        "label": "描述",
         "available": r1_diff is not None,
         "diff": r1_diff,
         "ci_lo": r1_lo,
-        "ci_hi": p_r1.get("ci_hi"),
-        "diff_gt_0": r1_positive,
-        "ci_lo_gt_0": r1_ci_pos,
-        "passed": r1_pass,
-        "verdict": "PASS" if r1_pass else ("MISSING" if r1_diff is None else "FAIL_STOP_CHECK_MEASUREMENT"),
+        "ci_hi": r1_hi,
+        "significant_negative": r1_neg_sig,
+        "all_dialogues": {
+            "diff": p_r1_all.get("diff"),
+            "ci_lo": p_r1_all.get("ci_lo"),
+            "ci_hi": r1_all_hi,
+            "significant_negative": r1_all_neg_sig,
+        },
+        "passed": None,
+        "verdict": (
+            "MISSING"
+            if r1_diff is None
+            else ("DESCRIPTIVE_SIGNIFICANT_NEGATIVE" if r1_neg_sig else "DESCRIPTIVE")
+        ),
     }
 
-    if not r1_pass:
-        for rk in ("R2", "R3", "R4", "R5"):
-            rules[rk] = {"verdict": "DEFERRED_R1_NOT_MET", "passed": None}
-        return rules
-
-    p_r2 = paired.get("C4_minus_C3", {}).get("teaching_ok_g_over_w", {})
+    p_r2 = paired.get("C4_minus_C3", {}).get(ok_key, {})
     r2_diff = p_r2.get("diff")
     r2_lo = p_r2.get("ci_lo")
     c4_leak = (cond_summaries.get("C4", {}).get("no_leak_reject_rate") or {}).get("mean")
@@ -561,7 +602,7 @@ def evaluate_decision_rules(
         "verdict": "PASS_ROUTE_D_HAS_HEADROOM" if r2_pass else "NOT_MET",
     }
 
-    p_r3 = paired.get("C6_minus_C2", {}).get("teaching_ok_g_over_w", {})
+    p_r3 = paired.get("C6_minus_C2", {}).get(ok_key, {})
     r3_diff = p_r3.get("diff")
     r3_lo = p_r3.get("ci_lo")
     r3_pass = bool(r3_diff is not None and r3_lo is not None and r3_diff > 0.0 and r3_lo > 0.0)
@@ -573,7 +614,7 @@ def evaluate_decision_rules(
         "verdict": "PASS_PROMPT_COLD_START_WORKS" if r3_pass else "NEED_SMALL_SFT_COLD_START",
     }
 
-    p_r4 = paired.get("C5_minus_C3", {}).get("teaching_ok_g_over_w", {})
+    p_r4 = paired.get("C5_minus_C3", {}).get(ok_key, {})
     r4_diff = p_r4.get("diff")
     r4_capped = bool(r4_diff is not None and r4_diff < 0.10)
     rules["R4"] = {
@@ -587,7 +628,7 @@ def evaluate_decision_rules(
     if not r2_pass:
         rules["R5"] = {"verdict": "DEFERRED_R2_NOT_MET", "passed": None}
     else:
-        p_r5 = paired.get("C4_minus_C8", {}).get("teaching_ok_g_over_w", {})
+        p_r5 = paired.get("C4_minus_C8", {}).get(ok_key, {})
         r5_diff = p_r5.get("diff")
         r5_lo = p_r5.get("ci_lo")
         r5_pass = bool(r5_diff is not None and r5_lo is not None and r5_diff > 0.0 and r5_lo > 0.0)
@@ -601,13 +642,82 @@ def evaluate_decision_rules(
     return rules
 
 
+def _compute_r1_by_t017_train(
+    c7_recs: Sequence[dict[str, Any]],
+    c2_recs: Sequence[dict[str, Any]],
+    metric_ok_fn: Callable[[dict[str, Any]], Optional[tuple[float, float]]],
+    metric_all_fn: Callable[[dict[str, Any]], Optional[tuple[float, float]]],
+    *,
+    t017_train_source_ids: Optional[set[str]] = None,
+    seed: int = 42,
+    draws: int = 10000,
+) -> Optional[dict[str, Any]]:
+    """Split descriptive C7 - C2 by whether source problem was in T-017 train (56 / 44)."""
+    def _is_seen(r: dict[str, Any]) -> Optional[bool]:
+        if "in_t017_train" in r and r["in_t017_train"] is not None:
+            return bool(r["in_t017_train"])
+        if t017_train_source_ids is not None:
+            return str(r.get("source_id")) in t017_train_source_ids
+        return None
+
+    c7_in, c7_out = [], []
+    c2_in, c2_out = [], []
+    for r in c7_recs:
+        s = _is_seen(r)
+        if s is True:
+            c7_in.append(r)
+        elif s is False:
+            c7_out.append(r)
+    for r in c2_recs:
+        s = _is_seen(r)
+        if s is True:
+            c2_in.append(r)
+        elif s is False:
+            c2_out.append(r)
+    if not (c7_in and c2_in and c7_out and c2_out):
+        return None
+
+    in_tok = cluster_bootstrap_paired_diff(c7_in, c2_in, metric_ok_fn, seed=seed, draws=draws)
+    in_all = cluster_bootstrap_paired_diff(c7_in, c2_in, metric_all_fn, seed=seed, draws=draws)
+    out_tok = cluster_bootstrap_paired_diff(c7_out, c2_out, metric_ok_fn, seed=seed, draws=draws)
+    out_all = cluster_bootstrap_paired_diff(c7_out, c2_out, metric_all_fn, seed=seed, draws=draws)
+    seen_only_pos = bool(
+        (in_tok.get("diff") is not None and in_tok["diff"] > 0.0)
+        and (out_tok.get("diff") is not None and out_tok["diff"] <= 0.0)
+    )
+    return {
+        "in_t017_train": {"teaching_ok": in_tok, "all_dialogues": in_all},
+        "not_in_t017_train": {"teaching_ok": out_tok, "all_dialogues": out_all},
+        "positive_only_on_seen": seen_only_pos,
+    }
+
+
+def _collect_direction_warnings(
+    paired: dict[str, dict[str, Any]],
+    *,
+    ok_key: str,
+    all_key: str,
+) -> list[str]:
+    warnings: list[str] = []
+    for pname in ("C4_minus_C3", "C4_minus_C8"):
+        p = paired.get(pname)
+        if not p:
+            continue
+        d_tok = (p.get(ok_key) or {}).get("diff")
+        d_all = (p.get(all_key) or {}).get("diff")
+        if d_tok is not None and d_all is not None and d_tok * d_all < 0:
+            warnings.append(f"{pname}: teaching_ok ({d_tok:+.4f}) vs all ({d_all:+.4f})")
+    return warnings
+
+
 def summarize_headroom_records(
     records: Sequence[dict[str, Any]],
     *,
     seed: int = 42,
     draws: int = 10000,
+    t017_train_source_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """Summarize all conditions, 5 paired differences, R1-R5 rules, and direction checks."""
+    """Summarize all conditions, paired differences, R1-R5 (self + author lines), and checks."""
     by_cond: dict[str, list[dict[str, Any]]] = {}
     for r in records:
         by_cond.setdefault(str(r["condition"]), []).append(r)
@@ -628,15 +738,69 @@ def summarize_headroom_records(
                 ),
             }
     rules = evaluate_decision_rules(cond_summaries, paired)
-    direction_warnings: list[str] = []
-    for pname in ("C4_minus_C3", "C4_minus_C8"):
-        p = paired.get(pname)
-        if not p:
-            continue
-        d_tok = (p.get("teaching_ok_g_over_w") or {}).get("diff")
-        d_all = (p.get("all_g_over_w") or {}).get("diff")
-        if d_tok is not None and d_all is not None and d_tok * d_all < 0:
-            direction_warnings.append(f"{pname}: teaching_ok ({d_tok:+.4f}) vs all ({d_all:+.4f})")
+    direction_warnings = _collect_direction_warnings(
+        paired, ok_key="teaching_ok_g_over_w", all_key="all_g_over_w"
+    )
+    r1_split = (
+        _compute_r1_by_t017_train(
+            by_cond["C7"],
+            by_cond["C2"],
+            _gw_teaching_ok,
+            _gw_all,
+            t017_train_source_ids=t017_train_source_ids,
+            seed=seed,
+            draws=draws,
+        )
+        if ("C7" in by_cond and "C2" in by_cond)
+        else None
+    )
+
+    has_author = any(r.get("author_transfer_valid") and r.get("author_transfer_g") is not None for r in records)
+    author_line: Optional[dict[str, Any]] = None
+    if has_author:
+        auth_paired: dict[str, dict[str, Any]] = {}
+        for name, ca, cb in PAIRED_SPEC:
+            if ca in by_cond and cb in by_cond:
+                auth_paired[name] = {
+                    "teaching_ok_g": cluster_bootstrap_paired_diff(
+                        by_cond[ca], by_cond[cb], _author_gw_teaching_ok, seed=seed, draws=draws
+                    ),
+                    "all_g": cluster_bootstrap_paired_diff(
+                        by_cond[ca], by_cond[cb], _author_gw_all, seed=seed, draws=draws
+                    ),
+                }
+        auth_rules = evaluate_decision_rules(
+            cond_summaries,
+            auth_paired,
+            ok_key="teaching_ok_g",
+            all_key="all_g",
+        )
+        auth_r1_split = (
+            _compute_r1_by_t017_train(
+                by_cond["C7"],
+                by_cond["C2"],
+                _author_gw_teaching_ok,
+                _author_gw_all,
+                t017_train_source_ids=t017_train_source_ids,
+                seed=seed,
+                draws=draws,
+            )
+            if ("C7" in by_cond and "C2" in by_cond)
+            else None
+        )
+        auth_dir_warn = _collect_direction_warnings(
+            auth_paired, ok_key="teaching_ok_g", all_key="all_g"
+        )
+        r2_self = rules.get("R2", {}).get("passed")
+        r2_auth = auth_rules.get("R2", {}).get("passed")
+        r2_disagree = bool(r2_self is not None and r2_auth is not None and r2_self != r2_auth)
+        author_line = {
+            "paired": auth_paired,
+            "rules": auth_rules,
+            "r1_by_t017_train": auth_r1_split,
+            "direction_warnings": auth_dir_warn,
+            "r2_disagrees_with_self_line": r2_disagree,
+        }
 
     return {
         "bootstrap_seed": seed,
@@ -644,7 +808,9 @@ def summarize_headroom_records(
         "conditions": cond_summaries,
         "paired": paired,
         "rules": rules,
+        "r1_by_t017_train": r1_split,
         "direction_warnings": direction_warnings,
+        "author_line": author_line,
     }
 
 
@@ -654,6 +820,8 @@ def evaluate_stage2_smoke_gates(
     *,
     full_problems: int = 100,
     full_dialogues_per_problem: int = 4,
+    smoke_concurrent: int = 5,
+    full_concurrent: int = 24,
     tech_fail_limit: float = 0.01,
     c4_followup_min: float = 0.50,
     c8_summary_min: float = 0.50,
@@ -721,10 +889,14 @@ def evaluate_stage2_smoke_gates(
 
     total_elapsed_s = sum(float(v) for v in condition_elapsed_s.values())
     overall_avg_s = (total_elapsed_s / n_dlgs) if n_dlgs else 0.0
-    proj_full_hours = proj_full_s / 3600.0
-    proj_reduced_hours = proj_reduced_s / 3600.0
-    proj_reuse_c2_hours = proj_reuse_c2_s / 3600.0
-    exceeds_12h = proj_full_hours > max_full_hours
+    proj_full_hours_conc5 = proj_full_s / 3600.0
+    proj_reduced_hours_conc5 = proj_reduced_s / 3600.0
+    proj_reuse_c2_hours_conc5 = proj_reuse_c2_s / 3600.0
+    scale = (float(smoke_concurrent) / float(full_concurrent)) if full_concurrent > 0 else 1.0
+    proj_full_hours_conc24 = proj_full_hours_conc5 * scale
+    proj_reduced_hours_conc24 = proj_reduced_hours_conc5 * scale
+    proj_reuse_c2_hours_conc24 = proj_reuse_c2_hours_conc5 * scale
+    exceeds_12h = proj_full_hours_conc24 > max_full_hours
 
     passed = bool(tech_ok and votes_ok and c4_ok and c8_ok)
     stop_reason = None
@@ -757,8 +929,16 @@ def evaluate_stage2_smoke_gates(
         "total_elapsed_s": total_elapsed_s,
         "avg_s_per_dialogue": overall_avg_s,
         "per_condition_avg_s": per_cond_avg_s,
-        "projected_full_hours": proj_full_hours,
+        "smoke_concurrent": smoke_concurrent,
+        "full_concurrent": full_concurrent,
+        "projected_full_hours": proj_full_hours_conc24,
+        "projected_full_hours_conc5": proj_full_hours_conc5,
+        "projected_full_hours_conc24": proj_full_hours_conc24,
         "exceeds_12h": exceeds_12h,
-        "projected_reduced_hours": proj_reduced_hours,
-        "projected_reuse_c2_hours": proj_reuse_c2_hours,
+        "projected_reduced_hours": proj_reduced_hours_conc24,
+        "projected_reduced_hours_conc5": proj_reduced_hours_conc5,
+        "projected_reduced_hours_conc24": proj_reduced_hours_conc24,
+        "projected_reuse_c2_hours": proj_reuse_c2_hours_conc24,
+        "projected_reuse_c2_hours_conc5": proj_reuse_c2_hours_conc5,
+        "projected_reuse_c2_hours_conc24": proj_reuse_c2_hours_conc24,
     }

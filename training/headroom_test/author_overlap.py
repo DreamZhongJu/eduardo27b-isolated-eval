@@ -324,6 +324,11 @@ def check_author_overlap(
             hf_info["error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
 
     # Combined train+val pool (excluding test split!)
+    t017_train_idx = _index_by_hash(t017_train_rows)
+    t017_train_source_ids = sorted(
+        d["source_id"] for d in dev_rows if d["hash"] in t017_train_idx
+    )
+    t017_train_set = set(t017_train_source_ids)
     combined_idx = _index_by_hash(t017_val_rows + t017_train_rows + hf_rows)
     combined_stats = compute_overlap_stats(dev_rows, combined_idx)
     author_line_mode = (
@@ -341,6 +346,7 @@ def check_author_overlap(
                     "transfer_problem": str(hit["transfer_problem"]),
                     "transfer_answer": str(hit["transfer_answer"]),
                     "pre_solve_rate_transfer_problem": float(hit["pre_solve_rate_transfer_problem"]),
+                    "in_t017_train": d["source_id"] in t017_train_set,
                 }
         lookup_out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lookup_out.write_text(json.dumps(lookup, ensure_ascii=False), encoding="utf-8")
@@ -351,6 +357,7 @@ def check_author_overlap(
         "dev_rows": len(dev_rows),
         "t017_val": t017_val_info,
         "t017_train": t017_train_info,
+        "t017_train_source_ids": t017_train_source_ids,
         "hf_author_train": hf_info,
         "combined_train_val": combined_stats,
         "author_line_mode": author_line_mode,
