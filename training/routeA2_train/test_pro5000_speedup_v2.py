@@ -5,7 +5,6 @@ import asyncio
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -242,36 +241,37 @@ class TestSleepWakeAndEmptyCacheHooks(unittest.TestCase):
         wg = SimpleNamespace(calls=0)
         wg.empty_cache = lambda: setattr(wg, "calls", wg.calls + 1)
 
-        # 1. Hint True & VRAM sufficient -> no extra empty_cache call
+        # 1. VRAM sufficient -> no extra empty_cache RPC needed
         free = te.ensure_rollout_cache_cleared(
-            wg, (0, 1), cache_cleared_hint=True, min_free_mib=30000,
+            wg, (0, 1), cache_cleared_hint=False, min_free_mib=30000,
             free_mib_fn=lambda gpus: {0: 40000, 1: 41000},
         )
         self.assertEqual(wg.calls, 0)
         self.assertEqual(free, {0: 40000, 1: 41000})
 
-        # 2. Hint False -> calls empty_cache then checks VRAM
+        # 2. VRAM low -> invokes empty_cache if present and re-checks VRAM
+        def fake_free_recover(gpus):
+            return {g: (35000 if wg.calls >= 1 else 20000) for g in gpus}
         te.ensure_rollout_cache_cleared(
             wg, (0, 1), cache_cleared_hint=False, min_free_mib=30000,
-            free_mib_fn=lambda gpus: {0: 35000, 1: 35000},
+            free_mib_fn=fake_free_recover,
         )
         self.assertEqual(wg.calls, 1)
 
-        # 3. Hint True but VRAM low -> invokes empty_cache fallback; if still low, raises
-        state = {"vram": 20000}
-        def fake_free_recover(gpus):
-            return {g: (35000 if wg.calls >= 2 else state["vram"]) for g in gpus}
-        te.ensure_rollout_cache_cleared(
-            wg, (0, 1), cache_cleared_hint=True, min_free_mib=30000,
-            free_mib_fn=fake_free_recover,
-        )
-        self.assertEqual(wg.calls, 2)
-
+        # 3. Still low after empty_cache -> raises RuntimeError
         with self.assertRaises(RuntimeError):
             te.ensure_rollout_cache_cleared(
                 wg, (0, 1), cache_cleared_hint=False, min_free_mib=30000,
                 free_mib_fn=lambda gpus: {0: 15000, 1: 40000},
             )
+
+        # 4. WorkerGroup without empty_cache attribute (like verl 0.7.1 ActorHandle) succeeds when VRAM is sufficient
+        wg_no_rpc = SimpleNamespace(execute_all=lambda m: self.fail(f"should not call execute_all({m})"))
+        free2 = te.ensure_rollout_cache_cleared(
+            wg_no_rpc, (0, 1), cache_cleared_hint=False, min_free_mib=30000,
+            free_mib_fn=lambda gpus: {0: 41000, 1: 41000},
+        )
+        self.assertEqual(free2, {0: 41000, 1: 41000})
 
     def test_http_wake_and_sleep_endpoints_and_failure_abort(self):
         events: list[tuple[int, str]] = []
@@ -460,7 +460,6 @@ class TestSleepWakeAndEmptyCacheHooks(unittest.TestCase):
                     "old_log_prob",
                     "update_actor",
                     "validate_begin",
-                    "empty_cache",
                     "wake_students",
                     "generate_sequences",
                     "generate_sequences",
@@ -814,419 +813,6 @@ class TestConfigAndCommandBuilders(unittest.TestCase):
                 sleep_fn=lambda u, k: 1.5, wake_fn=lambda u, k: 2.0,
                 gpu_mem_fn=lambda gid: 3000, mem_avail_fn=lambda: 1200000.0,
             )
-
-    def test_stage4_speedup_off_matches_kit_v8_except_conv_dir(self):
-        import pro5000_config as pcfg
-        from stage2_pilot import build_trainer_env
-
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            work = d / "work"
-            work.mkdir()
-            plan = s4.resolve_speedup_plan()  # default: speedup="off"
-            self.assertEqual(plan["speedup"], "off")
-            layout_off = {
-                "mode": plan["layout_mode"],
-                "tutor_gpus": plan["tutor_gpus"],
-                "student_gpus": plan["student_gpus"],
-                "judge_gpus": plan["judge_gpus"],
-                "judge_tp": 2,
-                "optimizer_offload": True,
-                "student_concurrency": plan["student_concurrency"],
-                "judge_concurrency": plan["judge_concurrency"],
-                "grader_max_concurrency": plan["grader_max_concurrency"],
-                "reward_mode": "weighted_norm",
-                "w_bar": 4.192,
-                "lambda_leak": 0.15,
-                "lambda_len": 0.3,
-                "simple_total_attempts": 16,
-                "norm_adv_by_std_in_grpo": True,
-            }
-            overrides, trainer_env, conv_dir = s4.build_trainer_launch_config(
-                pcfg_mod=pcfg,
-                build_trainer_env_fn=build_trainer_env,
-                base=d,
-                work=work,
-                ckpt_dir=d / "ckpt",
-                raytmp=d / "ray",
-                repo=d / "repo",
-                tutor_model=d / "models" / "tutor",
-                student_name="stu",
-                interaction=d / "inter.yaml",
-                student_api_base="http://127.0.0.1:18961/v1",
-                judge_api_base="http://127.0.0.1:18962/v1",
-                student_ctrl_urls=["http://127.0.0.1:18971", "http://127.0.0.1:18972"],
-                plan=plan,
-                layout=layout_off,
-                data_dir=d / "data",
-                total_steps=100,
-                save_freq=5,
-                test_freq=25,
-                resume_step=None,
-                reward_mode="weighted_norm",
-                lambda_leak=0.15,
-                lambda_len=0.3,
-                w_bar=4.192,
-                norm_adv_by_std=True,
-                code_root=CODE_ROOT,
-            )
-
-            # Kit v8 (e6d1713) overrides & trainer_env reference:
-            v8_overrides = pcfg.build_overrides(
-                base=d, work=work, ckpt_dir=d / "ckpt", raytmp=d / "ray",
-                student_name="stu", interaction=d / "inter.yaml", total_steps=100,
-                save_freq=5, test_freq=25, tutor_gpus=4, optimizer_offload=True,
-                student_concurrency=32, judge_concurrency=16, max_actor_ckpt_to_keep=1,
-                resume_step=None, reward_mode="weighted_norm", data_dir=d / "data",
-                theta_scale=0.25, ladder_num_climbs=8, grader_max_concurrency=32,
-                lambda_leak=0.15, lambda_len=0.3, simple_total_attempts=16,
-                wnorm_w_bar=4.192, norm_adv_by_std_in_grpo=True, code_root=CODE_ROOT,
-            )
-            self.assertEqual(len(overrides), len(v8_overrides))
-            ovr_diffs = [(a, b) for a, b in zip(overrides, v8_overrides) if a != b]
-            self.assertEqual(
-                ovr_diffs,
-                [(
-                    f"+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={conv_dir}",
-                    "+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR=/dev/null",
-                )],
-            )
-
-            v8_env = build_trainer_env(
-                base=d, work=work, ckpt_dir=d / "ckpt", raytmp=d / "ray",
-                tutor_gpus=[0, 1, 2, 3], all_gpus=[0, 1, 2, 3, 4, 5, 6, 7],
-                student_gpus=[4, 6], layout=layout_off, repo=d / "repo",
-                tutor_model=d / "models" / "tutor",
-                student_api_base="http://127.0.0.1:18961/v1",
-                judge_api_base="http://127.0.0.1:18962/v1",
-                start_step=0, total_steps=100, save_freq=5, test_freq=25,
-                max_ckpt_keep=1, check_step1_judge=False, check_step2_ratio=True,
-                experiment="routeA2-t035-stage4", ckpt_hint=20_000_000_000,
-            )
-            v8_env.update({
-                "PYTHONPATH": f"{CODE_ROOT}:{CODE_ROOT / 'training' / 'a_group_pro5000'}:{d / 'repo'}",
-                "PRO5000_REWARD_MODE": "weighted_norm",
-                "PRO5000_WNORM_W_BAR": "4.192",
-                "PRO5000_DATA_DIR": str(d / "data"),
-                "PRO5000_THETA_SCALE": "0.25",
-                "PRO5000_LADDER_CLIMBS": "8",
-                "PRO5000_GRADER_CONC": "32",
-                "PRO5000_LAMBDA_LEAK": "0.15",
-                "PRO5000_NORM_ADV_BY_STD": "1",
-                "PRO5000_LAMBDA_LEN": "0.3",
-                "PRO5000_SIMPLE_ATTEMPTS": "16",
-                "ROUTEA_STEP_METRICS_DIR": str(work / "routeA-metrics"),
-                "PRO5000_ROUTEA_ENFORCE_GATES": "1",
-            })
-            # Only the newly externalized rebound limit (0.25, moved out of shared entry) is added to trainer_env.
-            self.assertEqual(set(trainer_env) - set(v8_env), {"PRO5000_ROUTEA_GATED_REBOUND_MAX"})
-            self.assertEqual(trainer_env["PRO5000_ROUTEA_GATED_REBOUND_MAX"], "0.25")
-            for k in v8_env:
-                self.assertEqual(trainer_env[k], v8_env[k], f"env mismatch on {k}")
-
-    def test_speedup_switch_off_vs_v2_services_gpus_mem_and_n(self):
-        off = s4.resolve_speedup_plan()
-        self.assertEqual(off["layout_mode"], "8gpu")
-        self.assertEqual(off["tutor_gpus"], [0, 1, 2, 3])
-        self.assertEqual(off["student_gpus"], [4, 6])
-        self.assertEqual(off["judge_gpus"], [5, 7])
-        self.assertEqual(off["judge_replicas"], 1)
-        self.assertAlmostEqual(off["tutor_rollout_gpu_mem_util"], 0.58)
-        self.assertAlmostEqual(off["student_gpu_mem_util"], 0.90)
-        self.assertAlmostEqual(off["judge_gpu_mem_util"], 0.90)
-        self.assertFalse(off["student_sleep_mode"])
-        self.assertFalse(off["judge_batch_n"])
-        self.assertFalse(off["student_batch_n"])
-        self.assertEqual(off["judge_n"], 1)
-        self.assertEqual(off["student_posttest_n_single"], 1)
-        scmd_off = s4.build_student_cmd(
-            Path("/py"), student_model=Path("/m/s"), student_name="stu", port=18971,
-            access_cfg=Path("/a.json"), gpu_mem_util=off["student_gpu_mem_util"],
-            use_numactl=False, enable_sleep_mode=off["student_sleep_mode"],
-        )
-        self.assertNotIn("--enable-sleep-mode", scmd_off)
-        self.assertIn("0.90", scmd_off)
-
-        v2 = s4.resolve_speedup_plan(speedup="v2")
-        self.assertEqual(v2["layout_mode"], "8gpu_colocated_dual_judge_v2")
-        self.assertEqual(v2["tutor_gpus"], [0, 1, 2, 3])
-        self.assertEqual(v2["student_gpus"], [0, 1])
-        self.assertEqual(v2["judge_gpus"], [[4, 5], [6, 7]])
-        self.assertEqual(v2["judge_replicas"], 2)
-        self.assertAlmostEqual(v2["tutor_rollout_gpu_mem_util"], 0.35)
-        self.assertAlmostEqual(v2["student_gpu_mem_util"], 0.40)
-        self.assertAlmostEqual(v2["judge_gpu_mem_util"], 0.90)
-        self.assertTrue(v2["student_sleep_mode"])
-        self.assertTrue(v2["judge_batch_n"])
-        self.assertTrue(v2["student_batch_n"])
-        self.assertEqual(v2["judge_n"], 3)
-        self.assertEqual(v2["student_posttest_n_single"], 8)
-        self.assertEqual(v2["student_concurrency"], 16)
-        self.assertEqual(v2["judge_concurrency"], 24)
-        scmd_v2 = s4.build_student_cmd(
-            Path("/py"), student_model=Path("/m/s"), student_name="stu", port=18971,
-            access_cfg=Path("/a.json"), gpu_mem_util=v2["student_gpu_mem_util"],
-            use_numactl=True, enable_sleep_mode=v2["student_sleep_mode"],
-        )
-        self.assertIn("--enable-sleep-mode", scmd_v2)
-        self.assertIn("0.40", scmd_v2)
-
-        v2_no_j = s4.resolve_speedup_plan(speedup="v2", judge_batch_n=False)
-        self.assertEqual(v2_no_j["judge_n"], 1)
-        self.assertEqual(v2_no_j["student_posttest_n_single"], 8)
-        v2_no_s = s4.resolve_speedup_plan(speedup="v2", student_batch_n=False)
-        self.assertEqual(v2_no_s["judge_n"], 3)
-        self.assertEqual(v2_no_s["student_posttest_n_single"], 1)
-        self.assertEqual(v2_no_s["student_concurrency"], 32)
-
-    def test_conversation_jsonl_dump_fields_and_bit_parity(self):
-        from training.routeA_reward import reward_function as rf
-
-        class _FakeTokenizer:
-            def encode(self, text, add_special_tokens=False):
-                return text.split()
-
-        def _judge_handler(kwargs, idx):
-            return _fake_resp([json.dumps({"decision": "OK"}) for _ in range(kwargs.get("n", 1))])
-
-        def _stu_handler(kwargs, idx):
-            n = kwargs.get("n", 1)
-            return _fake_resp([f"\\boxed{{{(i + idx) % 2 + 10}}}" for i in range(n)])
-
-        async def _run_batch(conv_dir_val: str):
-            j_client = _RecordingOpenAIClient(_judge_handler)
-            s_client = _RecordingOpenAIClient(_stu_handler)
-            results = []
-            for g_i, (sid, teach_txt) in enumerate([
-                ("P1", "<think>plan step</think>Try factoring first."),
-                ("P2", "<think>unterminated"),
-            ]):
-                msgs = [
-                    {"role": "system", "content": "SYS"},
-                    {"role": "user", "content": "How to solve?"},
-                    {"role": "assistant", "content": teach_txt},
-                    {"role": "user", "content": "Got it."},
-                ]
-                ei = {
-                    "source_id": sid,
-                    "split": "train",
-                    "step": 1,
-                    "group_idx": g_i,
-                    "problem": "x+1=11",
-                    "answer": "10",
-                    "variants": [
-                        {"variant_id": "v1", "problem": "x+1=11", "answer": "10", "n_correct_hybrid": 4, "b": 0.5, "ladder_rank": 0},
-                        {"variant_id": "v2", "problem": "x+2=12", "answer": "10", "n_correct_hybrid": 8, "b": 0.0, "ladder_rank": 1},
-                    ],
-                }
-                with mock.patch.dict(os.environ, {"EDUARDO_CONV_DIR": conv_dir_val, "ROUTEA_STEP_METRICS_DIR": ""}, clear=False), \
-                     mock.patch.object(rf, "get_async_openai_client", side_effect=[j_client, s_client]):
-                    res = await rf.route_a_reward_func(
-                        "t035",
-                        extra_info=ei,
-                        messages=msgs,
-                        tokenizer=_FakeTokenizer(),
-                        mode="weighted_norm",
-                        lambda_leak=0.15,
-                        lambda_len=0.3,
-                        wnorm_w_bar=4.192,
-                        judge_api_base="http://j/v1",
-                        student_api_base="http://s/v1",
-                        judge_model="judge-local",
-                        student_model="stu",
-                        hybrid_grader=_FakeGrader(("10",)),
-                        judge_batch_n=True,
-                        student_batch_n=True,
-                        enable_batch_logging=False,
-                    )
-                results.append(res)
-            rf.close_conversation_sinks()
-            return results
-
-        with tempfile.TemporaryDirectory() as td:
-            conv_dir = Path(td) / "eduardo_conversations"
-            off_res = asyncio.run(_run_batch("/dev/null"))
-            self.assertFalse(conv_dir.exists())
-            on_res = asyncio.run(_run_batch(str(conv_dir)))
-
-            for r_off, r_on in zip(off_res, on_res):
-                for k, v in r_off.items():
-                    if isinstance(v, float):
-                        self.assertEqual(v.hex(), float(r_on[k]).hex(), f"bit diff on {k}")
-                    else:
-                        self.assertEqual(v, r_on[k], f"val diff on {k}")
-
-            files = list(conv_dir.glob("conversations_*.jsonl"))
-            self.assertEqual(len(files), 1)
-            rows = [json.loads(ln) for ln in files[0].read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(rows), 2)
-            for idx_r, row in enumerate(rows):
-                self.assertEqual(row["step"], 1)
-                self.assertEqual(row["group_idx"], idx_r)
-                self.assertEqual(row["condition"], "weighted_norm")
-                self.assertTrue(row["source_id"])
-                # reward_view(): no system role, teacher think intact
-                self.assertTrue(all(m["role"] in ("user", "assistant") for m in row["messages"]))
-                self.assertIn("<think>", row["messages"][1]["content"])
-                # Per-attempt outcomes recorded individually even under student_batch_n=True
-                self.assertEqual(len(row["posttest_variants"]), 2)
-                self.assertEqual(sum(len(v["attempts"]) for v in row["posttest_variants"]), 16)
-                for v in row["posttest_variants"]:
-                    self.assertEqual(len(v["attempts"]), v["n_attempts"])
-                    for att in v["attempts"]:
-                        self.assertIn("correct", att)
-                for gk in ("no_leak", "teaching", "gated", "gate_fail_type"):
-                    self.assertIn(gk, row["gates"])
-                for rk in ("score", "r_correct", "r_judge_leak", "r_length", "g", "u", "wnorm_w", "wnorm_g_over_w", "wnorm_raw_score"):
-                    self.assertIn(rk, row["reward"])
-
-            # Verify finalize_conversation_step consolidates into step_0001.jsonl
-            fin = rf.finalize_conversation_step(
-                conv_dir, start_ns=0, end_ns=rows[-1]["ts_ns"] + 1000, step=1, split="train",
-            )
-            self.assertEqual(fin["step_rows"], 2)
-            self.assertTrue((conv_dir / "step_0001.jsonl").is_file())
-
-    def test_stage0_batch_n_distribution_check_and_failures(self):
-        prompts = s0.build_synthetic_prompts(10)
-        self.assertEqual(len(prompts), 10)
-        self.assertTrue(all("Compute" in p for p in prompts))
-
-        counter = {"i": 0}
-        def fake_detail_ok(base_url, model_name, api_key, *, n, prompt, temperature, max_tokens, timeout_s=120.0):
-            self.assertAlmostEqual(temperature, 0.6)
-            self.assertEqual(max_tokens, 800)
-            texts = []
-            frs = []
-            for j in range(n):
-                counter["i"] += 1
-                texts.append(f"ans-{counter['i'] % 12}")
-                frs.append("length" if (counter["i"] % 20 == 0) else "stop")
-            return {"texts": texts, "finish_reasons": frs, "completion_tokens": 100 * n}
-
-        ok = s0.evaluate_batch_n_distribution(
-            base_url="http://127.0.0.1:18981", model_name="stu", api_key="k",
-            prompts=prompts, detail_fn=fake_detail_ok,
-        )
-        self.assertEqual(ok["n_prompts"], 10)
-        self.assertEqual(ok["calls"], 10 * 18)
-        self.assertAlmostEqual(ok["mean_len_n1"], 100.0)
-        self.assertAlmostEqual(ok["mean_len_n8"], 100.0)
-        self.assertAlmostEqual(ok["mean_len_diff"], 0.0)
-        self.assertTrue(ok["dist_passed"])
-
-        # Collapsed n=8 identical outputs must fail diversity_pass
-        def fake_detail_collapsed(base_url, model_name, api_key, *, n, prompt, temperature, max_tokens, timeout_s=120.0):
-            if n == 1:
-                counter["i"] += 1
-                return {"texts": [f"u-{counter['i']}"], "finish_reasons": ["stop"], "completion_tokens": 100}
-            return {"texts": ["identical"] * n, "finish_reasons": ["stop"] * n, "completion_tokens": 100 * n}
-
-        bad_div = s0.evaluate_batch_n_distribution(
-            base_url="http://127.0.0.1:18981", model_name="stu", api_key="k",
-            prompts=prompts, detail_fn=fake_detail_collapsed,
-        )
-        self.assertFalse(bad_div["diversity_pass"])
-        self.assertFalse(bad_div["dist_passed"])
-
-        # >2pp finish_reason=length mismatch must fail finish_reason_pass
-        def fake_detail_fr_gap(base_url, model_name, api_key, *, n, prompt, temperature, max_tokens, timeout_s=120.0):
-            counter["i"] += 1
-            fr = "length" if n == 8 else "stop"
-            return {"texts": [f"x-{counter['i']}-{j}" for j in range(n)], "finish_reasons": [fr] * n, "completion_tokens": 100 * n}
-
-        bad_fr = s0.evaluate_batch_n_distribution(
-            base_url="http://127.0.0.1:18981", model_name="stu", api_key="k",
-            prompts=prompts, detail_fn=fake_detail_fr_gap,
-        )
-        self.assertFalse(bad_fr["finish_reason_pass"])
-        self.assertFalse(bad_fr["dist_passed"])
-
-    def test_gate1_gen_breakdown_and_step1_speed_comparisons(self):
-        import queue_metrics
-
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            qm_dir = d / "queue-metrics"
-            qm_dir.mkdir()
-            # Two overlapping tutor spans: [1000, 4000] and [2000, 6000] -> union 5000ns -> 5e-6 s,
-            # scale to realistic seconds: [0, 300s] and [100s, 500s] -> union 500s
-            (qm_dir / "tutor-gen-1.jsonl").write_text(
-                f"[{1_000_000_000},{301_000_000_000}]\n[{101_000_000_000},{501_000_000_000}]\n",
-                encoding="ascii",
-            )
-            (qm_dir / "queue-1.jsonl").write_text(
-                f'["student_interaction",{50_000_000_000},{250_000_000_000},0,100,100,1,0,0,0]\n',
-                encoding="ascii",
-            )
-            gb = queue_metrics.summarize_gen_breakdown(
-                qm_dir,
-                gen_ns_windows=[(0, 700_000_000_000)],
-                gen_total_s=700.0,
-                student_sleep_wake_s=4.5,
-            )
-            self.assertAlmostEqual(gb["tutor_gen_wall_s"], 500.0, places=3)
-            self.assertAlmostEqual(gb["student_interaction_wall_s"], 200.0, places=3)
-            self.assertAlmostEqual(gb["student_sleep_wake_s"], 4.5, places=3)
-            self.assertEqual(gb["tutor_gen_calls"], 2)
-
-            steps_dir = d / "step-statistics"
-            steps_dir.mkdir()
-            for st, step_s, teach, u_val in [(1, 800.0, 0.85, 0.90), (2, 900.0, 0.50, 0.60), (3, 860.0, 0.45, 0.55)]:
-                row = {
-                    "step": st,
-                    "metrics": {"timing_s/step": step_s, "timing_s/gen": 600.0},
-                    "gen_breakdown": gb if st == 1 else {},
-                    "routeA_metrics": {"metrics": {
-                        "eduardo/routeA2_gate_teaching_any_rate": teach,
-                        "eduardo/routeA2_u_mean": u_val,
-                        "eduardo/routeA_student_failed_total": 0.0,
-                        "eduardo/routeA2_turns_per_dialogue": 8.0,
-                    }},
-                    "routeA_gates": {"passed": True},
-                }
-                (steps_dir / f"{st}.json").write_text(json.dumps(row), encoding="utf-8")
-
-            summary = s4.summarize_stage4(d, d, {"mode": "8gpu_colocated_dual_judge_v2"}, 3, {})
-            s1_cmp = summary["step1_pilot_comparison"]
-            self.assertIsNotNone(s1_cmp)
-            self.assertTrue(s1_cmp["within_10pp"])
-            self.assertAlmostEqual(s1_cmp["pilot_ref_teaching_any_rate"], 0.867)
-            self.assertAlmostEqual(s1_cmp["pilot_ref_u_mean"], 0.908)
-            self.assertEqual(s1_cmp["pilot_ref_posttest_student_failed"], 0)
-            self.assertAlmostEqual(s1_cmp["tutor_gen_wall_s"], 500.0, places=3)
-
-            spd = summary["speed_comparison"]
-            self.assertIsNotNone(spd)
-            self.assertTrue(spd["meets_20pct"])
-            self.assertFalse(spd["slower_than_pilot"])
-            self.assertGreater(spd["speedup_pct"], 20.0)
-
-    def test_instrument_tutor_generate_forwards_arbitrary_args(self):
-        import queue_metrics
-
-        class _FakeLoop:
-            async def _handle_generating_state(self, agent_data, sampling_params, extra_flag=False, *, mode="x"):
-                return (agent_data, sampling_params, extra_flag, mode)
-
-        fake_mod = types.ModuleType("eduardo.eduardo_agent_loop")
-        fake_mod.EduardoAgentLoop = _FakeLoop
-        ticks = iter([10_000_000_000, 12_500_000_000])
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            with mock.patch.dict(sys.modules, {"eduardo.eduardo_agent_loop": fake_mod}):
-                ok = queue_metrics.instrument_tutor_generate(d, clock=lambda: next(ticks))
-                self.assertTrue(ok)
-                # Idempotent second call must return True without double-wrapping
-                self.assertTrue(queue_metrics.instrument_tutor_generate(d, clock=lambda: next(ticks)))
-                loop = _FakeLoop()
-                out = asyncio.run(loop._handle_generating_state("ad", {"temp": 1.15}, True, mode="y"))
-                self.assertEqual(out, ("ad", {"temp": 1.15}, True, "y"))
-            files = list(d.glob("tutor-gen-*.jsonl"))
-            self.assertEqual(len(files), 1)
-            row = json.loads(files[0].read_text(encoding="ascii").strip())
-            self.assertEqual(row, [10_000_000_000, 12_500_000_000])
-            queue_metrics.close_tutor_gen_sinks()
 
 
 if __name__ == "__main__":

@@ -359,10 +359,6 @@ def _invoke_worker_empty_cache(actor_rollout_wg) -> bool:
     if callable(fn):
         fn()
         return True
-    exec_all = getattr(actor_rollout_wg, 'execute_all', None)
-    if callable(exec_all):
-        exec_all('empty_cache')
-        return True
     return False
 
 
@@ -374,17 +370,17 @@ def ensure_rollout_cache_cleared(
     min_free_mib: int = DEFAULT_STUDENT_MIN_FREE_MIB,
     free_mib_fn=None,
 ) -> dict[int, int]:
-    """Verify caching allocator is flushed and colocated GPUs have enough free VRAM before waking Students."""
+    """Verify colocated GPUs have enough free VRAM before waking Students; flush cache only if needed and supported."""
     if free_mib_fn is None:
         free_mib_fn = query_gpu_free_mib
-    if not cache_cleared_hint:
-        _invoke_worker_empty_cache(actor_rollout_wg)
     gpu_list = [int(g) for g in student_gpus]
     if not gpu_list:
+        if not cache_cleared_hint:
+            _invoke_worker_empty_cache(actor_rollout_wg)
         return {}
     free_map = free_mib_fn(gpu_list)
     low = {g: mib for g, mib in free_map.items() if mib < int(min_free_mib)}
-    if low and cache_cleared_hint:
+    if low:
         if _invoke_worker_empty_cache(actor_rollout_wg):
             free_map = free_mib_fn(gpu_list)
             low = {g: mib for g, mib in free_map.items() if mib < int(min_free_mib)}
