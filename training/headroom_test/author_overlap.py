@@ -86,12 +86,68 @@ def _index_by_hash(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return idx
 
 
+def _find_local_raw_author_train(search_roots: list[Path]) -> Optional[Path]:
+    """Locate cached/raw 10,000-row eduardoRL train parquet locally without touching test splits."""
+    for root in search_roots:
+        if not root or not root.is_dir():
+            continue
+        for cand in sorted(root.rglob("*.parquet")):
+            lname = cand.name.lower()
+            if "test" in lname or "val" in lname or "all_test" in lname:
+                continue
+            if not any(k in lname for k in ("train", "eduardo")):
+                continue
+            try:
+                sha = file_sha256(cand)
+                if sha.startswith("5171c989"):
+                    return cand
+                # Also accept train_<rev12>.parquet cached previously from hf-mirror
+                if cand.name.startswith(f"train_{AUTHOR_DATASET_REV[:12]}") and cand.stat().st_size > 1_000_000:
+                    return cand
+            except Exception:
+                continue
+    return None
+
+
+def _df_to_author_rows(df: Any) -> list[dict[str, Any]]:
+    import pandas as pd
+
+    rows: list[dict[str, Any]] = []
+    for i in range(len(df)):
+        item = df.iloc[i]
+        prob = str(item.get("problem") or "")
+        tp = item.get("transfer_problem")
+        ta = item.get("transfer_answer")
+        pre_tr = item.get("pre_solve_rate_transfer_problem")
+        if pd.isna(pre_tr):
+            pre_tr = None
+        rows.append(
+            {
+                "source_id": str(i),
+                "hash": problem_text_hash(prob),
+                "has_transfer_problem": bool(str("" if pd.isna(tp) else tp).strip()),
+                "has_pre_solve_rate_transfer": pre_tr is not None,
+                "transfer_problem": None if pd.isna(tp) else str(tp),
+                "transfer_answer": None if pd.isna(ta) else str(ta),
+                "pre_solve_rate_transfer_problem": None if pre_tr is None else float(pre_tr),
+            }
+        )
+    return rows
+
+
 def _load_hf_author_train(
     revision: str = AUTHOR_DATASET_REV,
     mirror_endpoint: str = "https://hf-mirror.com",
     cache_dir: Optional[Path] = None,
+    local_search_roots: Optional[list[Path]] = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Load train split of dmacjam/eduardoRL-transfer-dataset via cache or hf-mirror (no token)."""
+    """Load train split of dmacjam/eduardoRL-transfer-dataset via local raw file, cache, or hf-mirror."""
+    import pandas as pd
+
+    local_raw = _find_local_raw_author_train(local_search_roots or [])
+    if local_raw is not None:
+        return _df_to_author_rows(pd.read_parquet(local_raw)), f"local_raw:{local_raw}"
+
     for k in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN",
               "HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE",
               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
@@ -130,76 +186,41 @@ def _load_hf_author_train(
     except Exception:
         pass
 
-    # 2) Direct parquet download from hf-mirror.com (never touches huggingface.co)
-    try:
-        import pandas as pd
-        import subprocess
+    # 2) Direct parquet download from hf-mirror.com via /usr/bin/curl (avoid conda curl:4) or urllib
+    import subprocess
+    import urllib.request
 
-        target_dir = cache_dir or Path(os.environ.get("HF_HOME", "/tmp")) / "author_transfer_mirror"
-        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        pq_path = target_dir / f"train_{revision[:12]}.parquet"
-        if not pq_path.is_file() or pq_path.stat().st_size == 0:
-            url = (
-                f"{mirror_endpoint.rstrip('/')}/datasets/{AUTHOR_DATASET_ID}"
-                f"/resolve/{revision}/data/train-00000-of-00001.parquet"
-            )
-            tmp_pq = pq_path.with_suffix(".parquet.tmp")
+    target_dir = cache_dir or Path(os.environ.get("HF_HOME", "/tmp")) / "author_transfer_mirror"
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pq_path = target_dir / f"train_{revision[:12]}.parquet"
+    url = (
+        f"{mirror_endpoint.rstrip('/')}/datasets/{AUTHOR_DATASET_ID}"
+        f"/resolve/{revision}/data/train-00000-of-00001.parquet"
+    )
+    if not pq_path.is_file() or pq_path.stat().st_size == 0:
+        tmp_pq = pq_path.with_suffix(".parquet.tmp")
+        sys_curl = "/usr/bin/curl" if os.path.exists("/usr/bin/curl") else "curl"
+        downloaded = False
+        for cmd in (
+            [sys_curl, "--noproxy", "*", "-fsSL", "--connect-timeout", "20", "--max-time", "120", url, "-o", str(tmp_pq)],
+            [sys_curl, "-fsSL", "--connect-timeout", "20", "--max-time", "120", url, "-o", str(tmp_pq)],
+        ):
             try:
-                subprocess.run(
-                    ["curl", "--noproxy", "*", "-fsSL", "--connect-timeout", "20", "--max-time", "120", url, "-o", str(tmp_pq)],
-                    check=True,
-                )
+                subprocess.run(cmd, check=True)
+                if tmp_pq.is_file() and tmp_pq.stat().st_size > 0:
+                    os.replace(tmp_pq, pq_path)
+                    downloaded = True
+                    break
             except Exception:
-                subprocess.run(
-                    ["curl", "-fsSL", "--connect-timeout", "20", "--max-time", "120", url, "-o", str(tmp_pq)],
-                    check=True,
-                )
+                continue
+        if not downloaded:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with opener.open(req, timeout=90) as resp, tmp_pq.open("wb") as out:
+                out.write(resp.read())
             os.replace(tmp_pq, pq_path)
-        df = pd.read_parquet(pq_path)
-        for i in range(len(df)):
-            item = df.iloc[i]
-            prob = str(item.get("problem") or "")
-            tp = item.get("transfer_problem")
-            ta = item.get("transfer_answer")
-            pre_tr = item.get("pre_solve_rate_transfer_problem")
-            if pd.isna(pre_tr):
-                pre_tr = None
-            rows.append(
-                {
-                    "source_id": str(i),
-                    "hash": problem_text_hash(prob),
-                    "has_transfer_problem": bool(str("" if pd.isna(tp) else tp).strip()),
-                    "has_pre_solve_rate_transfer": pre_tr is not None,
-                    "transfer_problem": None if pd.isna(tp) else str(tp),
-                    "transfer_answer": None if pd.isna(ta) else str(ta),
-                    "pre_solve_rate_transfer_problem": None if pre_tr is None else float(pre_tr),
-                }
-            )
-        return rows, f"direct_curl:{mirror_endpoint}"
-    except Exception:
-        pass
 
-    # 3) Fallback: datasets via HF_ENDPOINT=https://hf-mirror.com
-    import datasets
-
-    ds = datasets.load_dataset(AUTHOR_DATASET_ID, split="train", revision=revision)
-    for i, item in enumerate(ds):
-        prob = str(item.get("problem") or "")
-        tp = item.get("transfer_problem")
-        ta = item.get("transfer_answer")
-        pre_tr = item.get("pre_solve_rate_transfer_problem")
-        rows.append(
-            {
-                "source_id": str(i),
-                "hash": problem_text_hash(prob),
-                "has_transfer_problem": bool(str(tp or "").strip()),
-                "has_pre_solve_rate_transfer": pre_tr is not None,
-                "transfer_problem": tp,
-                "transfer_answer": ta,
-                "pre_solve_rate_transfer_problem": pre_tr,
-            }
-        )
-    return rows, f"mirror:{mirror_endpoint}"
+    return _df_to_author_rows(pd.read_parquet(pq_path)), f"direct_mirror:{mirror_endpoint}"
 
 
 def compute_overlap_stats(
@@ -286,7 +307,11 @@ def check_author_overlap(
         )
     elif load_hf_train:
         try:
-            hf_rows, src = _load_hf_author_train()
+            search_roots = [
+                author_val_parquet.parent.parent,
+                Path(os.environ.get("HF_HOME", "/tmp")),
+            ]
+            hf_rows, src = _load_hf_author_train(local_search_roots=search_roots)
             hf_info.update(
                 {
                     "checked": True,
