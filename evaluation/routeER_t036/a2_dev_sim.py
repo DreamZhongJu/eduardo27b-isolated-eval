@@ -187,6 +187,18 @@ def runner_argv(runner_py: Path, base: Path, rd: Path, cond: str, tutor: Optiona
     return argv
 
 
+def smoke_gate_only_c4(rd: Path, rc: int, mode: str) -> bool:
+    """T-038's smoke gate also needs a C4 follow-up rate; T-036 never runs C4, so rc 2 for that reason alone is a pass."""
+    if mode != "smoke" or rc != 2:
+        return False
+    try:
+        g = json.loads((rd / "t038_summary.json").read_text(encoding="utf-8"))["smoke_gate"]
+    except (OSError, ValueError, KeyError):
+        return False
+    return (g.get("stop_reason") == "SMOKE_GATE_C4_FOLLOWUP_LOW" and g.get("c4_followup_rate") is None
+            and bool(g.get("tech_ok")) and bool(g.get("votes_ok")))
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument("--pro5000-base", type=Path, default=PRO5000_BASE)
@@ -334,6 +346,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                           **met["rates"]}
             summary["calls"] += met["rates"]["dialogues"]
             log(f"[condition] {cid}: {json.dumps(summary['conditions'][cid])}")
+            if rc != 0 and smoke_gate_only_c4(rd, rc, args.mode):
+                log(f"[smoke_gate] {cid}: runner rc=2 only for the missing C4 follow-up rate (no C4 in T-036); tech and vote checks passed")
+                summary["conditions"][cid]["runner_rc"] = 0
+                rc = 0
             if rc != 0:
                 raise RuntimeError(f"runner rc={rc} on {cid}")
         if args.reuse_spec is not None:

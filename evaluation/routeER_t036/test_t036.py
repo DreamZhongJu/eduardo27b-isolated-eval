@@ -1055,6 +1055,22 @@ class TestA2DevSim(unittest.TestCase):
         self.assertEqual(argv[argv.index("--conditions") + 1], "C2")
         self.assertNotIn("--a2-tutor", S.runner_argv(Path("r.py"), Path("/b"), Path("/rd"), "C1", None, None, "full", "s", "j", "K"))
 
+    def test_smoke_gate_only_c4(self):
+        import a2_dev_sim as S
+
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td)
+            self.assertFalse(S.smoke_gate_only_c4(rd, 2, "smoke"))
+            gate = {"stop_reason": "SMOKE_GATE_C4_FOLLOWUP_LOW", "c4_followup_rate": None, "tech_ok": True, "votes_ok": True}
+            (rd / "t038_summary.json").write_text(json.dumps({"smoke_gate": gate}), encoding="utf-8")
+            self.assertTrue(S.smoke_gate_only_c4(rd, 2, "smoke"))
+            self.assertFalse(S.smoke_gate_only_c4(rd, 2, "full"))
+            self.assertFalse(S.smoke_gate_only_c4(rd, 1, "smoke"))
+            for bad in ({"tech_ok": False}, {"votes_ok": False}, {"c4_followup_rate": 0.2},
+                        {"stop_reason": "SMOKE_GATE_TECH_FAIL_OVER_1PCT"}):
+                (rd / "t038_summary.json").write_text(json.dumps({"smoke_gate": {**gate, **bad}}), encoding="utf-8")
+                self.assertFalse(S.smoke_gate_only_c4(rd, 2, "smoke"), bad)
+
     def test_server_commands_match_t038_runner(self):
         import re as _re
 
