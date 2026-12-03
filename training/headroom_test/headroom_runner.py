@@ -1189,6 +1189,7 @@ def main() -> int:
             judge_served = args.external_judge_model if not need_judge else "judge-local"
 
             async def _run_family(family: str, fam_specs: list[ConditionSpec]) -> None:
+                nonlocal wall_cap_hit
                 t_proc: Optional[subprocess.Popen] = None
                 if family == "judge_27b":
                     t_base_url = judge_url

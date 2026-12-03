@@ -1125,6 +1125,189 @@ class TestHeadroomTest(unittest.TestCase):
             self.assertTrue(out["passed"])
             self.assertEqual(out["total_votes"], 600)
 
+    def test_17_main_run_family_wall_cap_and_resume(self) -> None:
+        from unittest.mock import patch
+        import training.headroom_test.headroom_runner as hr
+
+        sample_rows = [
+            {
+                "source_id": f"src_{i}",
+                "problem": f"Problem {i}",
+                "answer": "1",
+                "variants": [
+                    {
+                        "variant_id": f"src_{i}__v0",
+                        "problem": f"Variant {i}",
+                        "answer": "1",
+                        "p_pre": 0.25,
+                        "n_correct_hybrid": 4,
+                        "b": 1.0,
+                    }
+                ],
+            }
+            for i in range(2)
+        ]
+        sample_meta = {
+            "total_val_rows": 100,
+            "val_parquet_sha256": "deadbeef",
+            "selected_source_ids": [r["source_id"] for r in sample_rows],
+        }
+        fake_tok = SimpleNamespace(encode=lambda text, add_special_tokens=False: list(range(max(1, len(str(text).split())))))
+
+        async def _fake_rollout(**kwargs):
+            return {
+                "transcript": [
+                    {"role": "user", "content": "Problem"},
+                    {"role": "assistant", "content": "Think carefully about step 1."},
+                    {"role": "user", "content": "Oh I get 1 now."},
+                    {"role": "assistant", "content": "Good job!"},
+                ],
+                "eoc_used": 0,
+                "truncated_seq": 0,
+                "hit_turn_cap_turns": 0,
+                "student_turns": 1,
+                "tutor_failed": False,
+                "student_interaction_failed": False,
+            }
+
+        async def _fake_eval(**kwargs):
+            return (
+                ("YES", "YES", {}),
+                {
+                    "solved_turn": 2,
+                    "followup": "NO",
+                    "followup_type": "none",
+                    "summary_request": "NO",
+                    "student_summarized": "NO",
+                    "field_failed": {
+                        "solved_turn": False,
+                        "followup": False,
+                        "followup_type": False,
+                        "summary_request": False,
+                        "student_summarized": False,
+                    },
+                    "field_failed_votes": {
+                        "solved_turn": 0,
+                        "followup": 0,
+                        "followup_type": 0,
+                        "summary_request": 0,
+                        "student_summarized": 0,
+                    },
+                    "failure_categories": {},
+                    "missing_field_counts": {},
+                    "invalid_value_field_counts": {},
+                    "tech_failed_votes": 0,
+                    "total_votes": 3,
+                    "raw_failed_votes": [],
+                },
+                {
+                    "valid": True,
+                    "g": 0.5,
+                    "variant_p_pres": [0.25],
+                    "per_variant_outcomes": [[1, 1, 1, 0]],
+                    "student_calls": 4,
+                    "student_failed": 0,
+                    "grader_llm_calls": 1,
+                    "grader_tech_failed": 0,
+                },
+                None,
+            )
+
+        class _FakeTokAuto:
+            @staticmethod
+            def from_pretrained(*args, **kwargs):
+                return fake_tok
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            base_dir = tmp_p / "base"
+            base_dir.mkdir()
+            (tmp_p / "val.parquet").write_text("x", encoding="utf-8")
+            (tmp_p / "base_tutor").mkdir()
+            (tmp_p / "grader").mkdir()
+            (tmp_p / "student").mkdir()
+            rd_full = tmp_p / "run_full"
+            rd_cap = tmp_p / "run_cap"
+
+            common_patches = [
+                patch.object(hr, "verify_packages", return_value={"math-verify": "0.8.0"}),
+                patch.object(hr, "verify_hybrid_grader_sha256", return_value="7d2a5f46" * 8),
+                patch.object(hr, "verify_model_dir", return_value=None),
+                patch.object(
+                    hr,
+                    "resolve_local_model",
+                    side_effect=lambda _b, _p, keys: tmp_p / ("student" if "llama" in keys else "grader"),
+                ),
+                patch.object(hr, "load_val_problems", return_value=(sample_rows, sample_meta)),
+                patch.object(hr, "pick_free_ports", side_effect=lambda ports: list(ports)),
+                patch.object(hr, "rollout_dialogue_for_condition", side_effect=_fake_rollout),
+                patch.object(hr, "evaluate_dialogue_posttests_and_judges", side_effect=_fake_eval),
+                patch("transformers.AutoTokenizer", _FakeTokAuto),
+            ]
+
+            with contextlib.ExitStack() as stack:
+                for p in common_patches:
+                    stack.enter_context(p)
+                argv_ok = [
+                    "headroom_runner.py",
+                    "--base", str(base_dir),
+                    "--run-dir", str(rd_full),
+                    "--val-parquet", str(tmp_p / "val.parquet"),
+                    "--mode", "full",
+                    "--conditions", "C3,C4",
+                    "--num-problems", "2",
+                    "--dialogues-per-problem", "1",
+                    "--max-wall-hours", "12.0",
+                    "--external-student-urls", "http://127.0.0.1:1/v1",
+                    "--external-judge-url", "http://127.0.0.1:2/v1",
+                    "--bootstrap-draws", "20",
+                ]
+                with patch.object(sys, "argv", argv_ok):
+                    rc = hr.main()
+                self.assertEqual(rc, 0)
+                s_ok = json.loads((rd_full / "t038_summary.json").read_text(encoding="utf-8"))
+                self.assertFalse(s_ok["wall_cap_hit"])
+                self.assertEqual(s_ok["conditions"]["C3"]["n_dialogues"], 2)
+                self.assertEqual(s_ok["conditions"]["C4"]["n_dialogues"], 2)
+
+                # Wall-cap hit path inside _run_family -> sets outer wall_cap_hit = True via nonlocal
+                import time as _time
+                def _slow_load(*_a, **_kw):
+                    _time.sleep(0.05)
+                    return (sample_rows, sample_meta)
+
+                argv_cap = [
+                    "headroom_runner.py",
+                    "--base", str(base_dir),
+                    "--run-dir", str(rd_cap),
+                    "--val-parquet", str(tmp_p / "val.parquet"),
+                    "--mode", "full",
+                    "--conditions", "C3,C4",
+                    "--num-problems", "2",
+                    "--dialogues-per-problem", "1",
+                    "--max-wall-hours", "0.00001",
+                    "--external-student-urls", "http://127.0.0.1:1/v1",
+                    "--external-judge-url", "http://127.0.0.1:2/v1",
+                    "--bootstrap-draws", "20",
+                ]
+                with patch.object(hr, "load_val_problems", side_effect=_slow_load):
+                    with patch.object(sys, "argv", argv_cap):
+                        rc_cap = hr.main()
+                self.assertEqual(rc_cap, 3)
+                s_cap = json.loads((rd_cap / "t038_summary.json").read_text(encoding="utf-8"))
+                self.assertTrue(s_cap["wall_cap_hit"])
+
+                # Resume finishes cleanly with rc=0
+                argv_res = argv_cap + ["--resume"]
+                argv_res[argv_res.index("0.00001")] = "12.0"
+                with patch.object(sys, "argv", argv_res):
+                    rc_res = hr.main()
+                self.assertEqual(rc_res, 0)
+                s_res = json.loads((rd_cap / "t038_summary.json").read_text(encoding="utf-8"))
+                self.assertFalse(s_res["wall_cap_hit"])
+                self.assertEqual(s_res["conditions"]["C3"]["n_dialogues"], 2)
+                self.assertEqual(s_res["conditions"]["C4"]["n_dialogues"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
