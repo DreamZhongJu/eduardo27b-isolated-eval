@@ -212,7 +212,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 adir = adapters[rank] if alpha == 1.0 else Path(A.scale_adapter(adapters[rank], run_dir / "adapters" / f"r{rank}_a{alpha}", alpha)["dir"])
                 for host_tag, host in (("base", args.base_dir), ("repro_a", rep_dir)):
                     tag = f"{host_tag}_r{rank}_a{alpha}"
-                    mdir = args.shm_merge_root / run_dir.name / tag
+                    mdir = args.shm_merge_root / f"{run_dir.parent.name}_{run_dir.name}" / tag
                     A.merge_into(host, mdir, adapter_dir=adapters[rank], adapter_alpha=alpha)
                     try:
                         lora_run = run_vllm(run_dir, f"lora_{tag}", host, gpu, adir, rank)

@@ -311,7 +311,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 need = sum(f.stat().st_size for f in host_dir.glob("*.safetensors")) / 1e9
                 if shm_free - need < args.shm_reserve_gb:
                     raise RuntimeError(f"/dev/shm free {shm_free:.0f} GB - merged {need:.0f} GB < reserve {args.shm_reserve_gb:.0f} GB")
-                merged = SHM_MERGE_ROOT / run_dir.name / cid
+                merged = SHM_MERGE_ROOT / f"{run_dir.parent.name}_{run_dir.name}" / cid
                 info = A.merge_into(host_dir, merged,
                                     adapter_dir=(args.a2_lora_dir / f"r{args.rank}") if p["lora"] is not None else None,
                                     adapter_alpha=p["lora"] or 1.0,

@@ -92,37 +92,40 @@ def merge_into(host_dir: Path, out_dir: Path, *, adapter_dir: Optional[Path] = N
         lora = {canonical_name(p + ".weight"): bf for p, bf in factors.items()}
     delta = load_full_delta(full_delta_dir) if full_delta_dir is not None else {}
     out_dir.mkdir(parents=True)
-    for p in sorted(host_dir.iterdir()):
-        if p.is_file() and p.suffix != ".safetensors" and not p.name.startswith("."):  # skip hub metadata such as .msc
-            shutil.copy2(p, out_dir / p.name)
-    seen_l, seen_d, n_changed = set(), set(), 0
-    for shard in sorted(host_dir.glob("*.safetensors")):
-        tensors = load_file(str(shard))
-        for k in list(tensors):
-            c = canonical_name(k)
-            if c not in lora and c not in delta:
-                continue
-            w = tensors[k].float()
-            if c in lora:
-                b, a = lora[c]
-                w = w + scale * (b.float() @ a.float())
-                seen_l.add(c)
-            if c in delta:
-                f, dk = delta[c]
-                with safe_open(str(f), "pt") as fh:
-                    d = fh.get_tensor(dk)
-                if list(d.shape) != list(w.shape):
-                    raise RuntimeError(f"delta shape {list(d.shape)} != host {list(w.shape)} for {k}")
-                w = w + delta_alpha * d.float()
-                seen_d.add(c)
-            tensors[k] = w.to(tensors[k].dtype)
-            n_changed += 1
-        save_file(tensors, str(out_dir / shard.name), metadata={"format": "pt"})
-        del tensors
-    miss = sorted((set(lora) - seen_l) | (set(delta) - seen_d))
-    if miss:
-        shutil.rmtree(out_dir)
-        raise RuntimeError(f"{len(miss)} adapter/delta tensors not found in host, e.g. {miss[:3]}")
+    try:
+        for p in sorted(host_dir.iterdir()):
+            if p.is_file() and p.suffix != ".safetensors" and not p.name.startswith("."):  # skip hub metadata such as .msc
+                shutil.copy2(p, out_dir / p.name)
+        seen_l, seen_d, n_changed = set(), set(), 0
+        for shard in sorted(host_dir.glob("*.safetensors")):
+            tensors = load_file(str(shard))
+            for k in list(tensors):
+                c = canonical_name(k)
+                if c not in lora and c not in delta:
+                    continue
+                w = tensors[k].float()
+                if c in lora:
+                    b, a = lora[c]
+                    w = w + scale * (b.float() @ a.float())
+                    seen_l.add(c)
+                if c in delta:
+                    f, dk = delta[c]
+                    with safe_open(str(f), "pt") as fh:
+                        d = fh.get_tensor(dk)
+                    if list(d.shape) != list(w.shape):
+                        raise RuntimeError(f"delta shape {list(d.shape)} != host {list(w.shape)} for {k}")
+                    w = w + delta_alpha * d.float()
+                    seen_d.add(c)
+                tensors[k] = w.to(tensors[k].dtype)
+                n_changed += 1
+            save_file(tensors, str(out_dir / shard.name), metadata={"format": "pt"})
+            del tensors
+        miss = sorted((set(lora) - seen_l) | (set(delta) - seen_d))
+        if miss:
+            raise RuntimeError(f"{len(miss)} adapter/delta tensors not found in host, e.g. {miss[:3]}")
+    except BaseException:  # never leave a half-written model behind
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
     return {"changed_tensors": n_changed, "lora_tensors": len(seen_l), "delta_tensors": len(seen_d),
             "adapter_alpha": adapter_alpha if adapter_dir else None, "delta_alpha": delta_alpha if full_delta_dir else None}
 
