@@ -454,7 +454,7 @@ def materialize_merged_model(
         raise RuntimeError(f"refusing to overwrite {out_dir}")
     out_dir.mkdir(parents=True)
     for p in sorted(base_dir.iterdir()):
-        if p.is_file() and p.suffix != ".safetensors":
+        if p.is_file() and p.suffix != ".safetensors" and not p.name.startswith("."):  # skip hub metadata such as .msc
             shutil.copy2(p, out_dir / p.name)
     merged, seen = 0, set()
     for shard in sorted(base_dir.glob("*.safetensors")):

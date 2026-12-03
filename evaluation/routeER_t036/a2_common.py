@@ -93,7 +93,7 @@ def merge_into(host_dir: Path, out_dir: Path, *, adapter_dir: Optional[Path] = N
     delta = load_full_delta(full_delta_dir) if full_delta_dir is not None else {}
     out_dir.mkdir(parents=True)
     for p in sorted(host_dir.iterdir()):
-        if p.is_file() and p.suffix != ".safetensors":
+        if p.is_file() and p.suffix != ".safetensors" and not p.name.startswith("."):  # skip hub metadata such as .msc
             shutil.copy2(p, out_dir / p.name)
     seen_l, seen_d, n_changed = set(), set(), 0
     for shard in sorted(host_dir.glob("*.safetensors")):

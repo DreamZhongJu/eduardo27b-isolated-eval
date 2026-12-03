@@ -810,6 +810,8 @@ class TestA2Line(unittest.TestCase):
             host = {host_key: torch.randn(12, 8, generator=g).to(torch.bfloat16), norm_key: torch.ones(8, dtype=torch.bfloat16)}
             save_file(host, str(td / "repa" / "model.safetensors"))
             (td / "repa" / "config.json").write_text("{}")
+            (td / "repa" / ".msc").write_text("x")
+            os.chmod(td / "repa" / ".msc", 0)  # unreadable hub metadata, as in /data/models/Qwen3.5-4B
             b, a = torch.randn(12, 2, generator=g).to(torch.bfloat16), torch.randn(2, 8, generator=g).to(torch.bfloat16)
             C.save_peft_adapter(td / "r2", {C.module_path_of(base_key): (b, a)}, 2, base_model_path="base")
             d = 1e-3 * torch.randn(12, 8, generator=g)
@@ -824,6 +826,7 @@ class TestA2Line(unittest.TestCase):
             self.assertTrue(torch.equal(m1[host_key], (host[host_key].float() + 0.5 * (b.float() @ a.float())).to(torch.bfloat16)))
             self.assertTrue(torch.equal(m1[norm_key], host[norm_key]))
             self.assertTrue((td / "m1" / "config.json").is_file())
+            self.assertFalse((td / "m1" / ".msc").exists())
             A.merge_into(td / "repa", td / "m6", full_delta_dir=td / "full_delta", allow_any_root=True)
             m6 = load_file(str(td / "m6" / "model.safetensors"))
             self.assertTrue(torch.equal(m6[host_key], (host[host_key].float() + d.to(torch.bfloat16).float()).to(torch.bfloat16)))
