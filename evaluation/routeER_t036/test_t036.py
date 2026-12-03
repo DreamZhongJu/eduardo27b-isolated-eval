@@ -1335,6 +1335,89 @@ class TestA2MountDiag(unittest.TestCase):
             self.assertEqual(compare_logprobs({"prompts": [r]}, {"prompts": [r]})["max_abs"], 0.0)
 
 
+class TestRASpectrum(unittest.TestCase):
+    """RA-0 / RA-1: route A (T-026) as the source, checkpoint reached through the run dir's symlink."""
+
+    @staticmethod
+    def make_ra_fixture(td):
+        k, q, wb, wc, work, ckpt = TestA2Spectrum.make_a2_fixture(td)
+        ra = td / "runs" / "t026_stage3_formal_x"
+        arch = td / "shm" / "t026_archive"
+        (ra / "checkpoints").mkdir(parents=True)
+        arch.mkdir(parents=True)
+        shutil.move(str(ckpt), str(arch / "global_step_100"))
+        (arch / "global_step_100" / "data.pt").write_bytes(b"x" * 7)
+        (ra / "checkpoints" / "global_step_100").symlink_to(arch / "global_step_100")
+        shutil.move(str(work / "exports"), str(ra / "exports"))
+        (ra / "run_meta.json").write_text(json.dumps({"model": "/data/models/Qwen3.5-4B"}))
+        nbytes = sum(f.stat().st_size for f in (arch / "global_step_100").rglob("*") if f.is_file())
+        return ra, arch, nbytes
+
+    def test_end_to_end_through_symlink(self):
+        with tmpdir() as td:
+            td = Path(td)
+            ra, arch, nbytes = self.make_ra_fixture(td)
+            rc, out, run = self.run_ra_default_ckpt(td, ra, arch, nbytes)
+            self.assertEqual(rc, 0, out[-2500:])
+            self.assertIn("status: T036_RASPEC_DONE", out)
+            s = json.loads((run / "a2_summary.json").read_text())
+            self.assertEqual(s["source"], "routea")
+            self.assertTrue(s["ckpt_in_archive"])
+            self.assertEqual(s["ckpt_resolved"], str((arch / "global_step_100").resolve()))
+            self.assertEqual((s["ckpt_bytes"], s["ckpt_model_shards"]), (nbytes, 2))
+            self.assertIn(["data.pt", 7], s["ckpt_files"])
+            self.assertEqual(s["t026_model_path_refs"], ["/data/models/Qwen3.5-4B"])
+            self.assertEqual(sorted(s["adapters"]), ["r2", "r4", "r8"])
+            self.assertGreater(s["full_delta"]["cos_global"], 0.999)
+
+    def run_ra_default_ckpt(self, td, ra, arch, nbytes, *more):
+        import a2_spectrum
+
+        run = td / "runs" / "t036_raspec_x"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = a2_spectrum.main(["--source", "routea", "--pro5000-base", str(td), "--base-dir", str(td / "base"),
+                                   "--t035-work", str(ra), "--archive-root", str(arch), "--expect-ckpt-bytes", str(nbytes),
+                                   "--shm-out", str(td / "shm" / "t036_ra_lora" / "x"), "--run-dir", str(run), "--threads", "1",
+                                   "--ranks", "1,2,8", "--lora-ranks", "2,4,8", "--data-copy-ranks", "2,4", "--skip-sha",
+                                   "--no-guard", "--skip-repro-a-check", "--shm-reserve-gb", "0",
+                                   "--full-delta-shard-gb", "0.00001", *more])
+        return rc, buf.getvalue(), run
+
+    def assert_stopped(self, td, rc, out, why):
+        self.assertEqual(rc, 7, out[-1500:])
+        self.assertIn("status: T036_RASPEC_CKPT_MISSING_OR_INCOMPLETE", out)
+        self.assertIn(why, out)
+        self.assertFalse((td / "shm" / "t036_ra_lora" / "x").exists())
+
+    def test_wrong_bytes_stops_before_writing(self):
+        with tmpdir() as td:
+            td = Path(td)
+            ra, arch, nbytes = self.make_ra_fixture(td)
+            rc, out, _ = self.run_ra_default_ckpt(td, ra, arch, nbytes + 1)
+            self.assert_stopped(td, rc, out, "!= recorded")
+
+    def test_missing_shard_stops(self):
+        with tmpdir() as td:
+            td = Path(td)
+            ra, arch, nbytes = self.make_ra_fixture(td)
+            shard = next((arch / "global_step_100" / "actor").glob("model_world_size_2_rank_1.pt"))
+            nbytes -= shard.stat().st_size
+            shard.unlink()
+            rc, out, _ = self.run_ra_default_ckpt(td, ra, arch, nbytes)
+            self.assert_stopped(td, rc, out, "incomplete FSDP shard set")
+
+    def test_outside_archive_or_missing_stops(self):
+        with tmpdir() as td:
+            td = Path(td)
+            ra, arch, nbytes = self.make_ra_fixture(td)
+            rc, out, _ = self.run_ra_default_ckpt(td, ra, td / "elsewhere", nbytes)
+            self.assert_stopped(td, rc, out, "is not under")
+            shutil.rmtree(arch / "global_step_100")
+            rc, out, _ = self.run_ra_default_ckpt(td, ra, arch, nbytes)
+            self.assert_stopped(td, rc, out, "fp32 checkpoint missing")
+
+
 def module_path_of_k(key):
     return C.module_path_of(key)
 

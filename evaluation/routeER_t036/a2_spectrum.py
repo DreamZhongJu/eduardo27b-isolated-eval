@@ -17,6 +17,13 @@ A2-1:
    failed) when /dev/shm would drop below --shm-reserve-gb, which is kept for T-034.
 CPU only, read-only on the checkpoint.  Stops if T-034 slows down >10% step over step, or if the
 checkpoint files disappear.
+
+--source routea (card v3, RA-0 + RA-1, inbox #13): the same steps with route A (T-026) step 100 as the
+source.  RA-0 first: the fp32 checkpoint must resolve into /dev/shm/zhujie_a_group/t026_archive/
+(T-026's run dir keeps symlinks), hold a complete FSDP shard set and total exactly the bytes
+recorded at the T-036 calibration; otherwise stop (rc 7) before anything is written, never falling
+back to the bf16 export.  The route A export must match its manifest and the T-026 / T-033 sha256.
+Adapters go to /dev/shm/zhujie_a_group/t036_ra_lora/<run name>/.
 """
 
 from __future__ import annotations
@@ -37,7 +44,7 @@ sys.path.insert(0, str(HERE))
 import torch  # noqa: E402
 
 from calibrate2_subspace import gram_top  # noqa: E402
-from calibrate_fp32 import calib_pair, summarize  # noqa: E402
+from calibrate_fp32 import ROUTEA_CKPT_BYTES, ROUTEA_MODEL_SHA256, ROUTEA_RUN_REL, calib_pair, summarize  # noqa: E402
 from common_t036 import (  # noqa: E402
     AGROUP_EXPORT_REL,
     AGROUP_MODEL_SHA256_REPORTED,
@@ -65,6 +72,7 @@ from stage1_spectrum import TYPE_ORDER, fmt  # noqa: E402
 
 T035_RUN = "t035_stage4_formal_20261130_164515"
 SHM_GROUP = Path("/dev/shm/zhujie_a_group")
+T026_ARCHIVE = SHM_GROUP / "t026_archive"
 LORA_RANKS = (32, 128, 512)
 DATA_COPY_RANKS = (32, 128)
 DATA_COPY_MAX_BYTES = 1_000_000_000
@@ -82,6 +90,17 @@ def dir_bytes(p: Path) -> int:
 
 class BaseMismatch(RuntimeError):
     pass
+
+
+class CkptProblem(RuntimeError):
+    pass
+
+
+def ckpt_inventory(ckpt_step: Path) -> Dict[str, Any]:
+    """RA-0.1: every file under the checkpoint step dir (relative name, bytes) and the FSDP model shards."""
+    files = sorted((str(f.relative_to(ckpt_step)), f.stat().st_size) for f in ckpt_step.rglob("*") if f.is_file())
+    shards = [n for n, _ in files if re.search(r"(^|/)model_world_size_\d+_rank_\d+\.pt$", n)]
+    return {"files": [list(x) for x in files], "bytes": sum(b for _, b in files), "model_shards": len(shards)}
 
 
 def free_gb(p: Path) -> float:
@@ -121,8 +140,8 @@ def verify_repro_a_export(pro5000_base: Path) -> Dict[str, Any]:
 class FullDeltaWriter:
     """Streams bf16(dW_fp32) into sharded safetensors with an index, and accumulates the cosine to fp32."""
 
-    def __init__(self, out_dir: Path, shard_bytes: int):
-        self.out_dir, self.shard_bytes = out_dir, shard_bytes
+    def __init__(self, out_dir: Path, shard_bytes: int, content: str = "T-036 A2 dW=fp32(T-035 step100)-base, stored bf16"):
+        self.out_dir, self.shard_bytes, self.content = out_dir, shard_bytes, content
         out_dir.mkdir(parents=True, exist_ok=False)
         self.buf: Dict[str, torch.Tensor] = {}
         self.buf_bytes, self.files, self.weight_map = 0, [], {}
@@ -155,7 +174,7 @@ class FullDeltaWriter:
         from safetensors.torch import save_file
 
         name = f"delta-{len(self.files) + 1:05d}.safetensors"
-        save_file(self.buf, str(self.out_dir / name), metadata={"format": "pt", "content": "T-036 A2 dW=fp32(T-035 step100)-base, stored bf16"})
+        save_file(self.buf, str(self.out_dir / name), metadata={"format": "pt", "content": self.content})
         self.files.append(name)
         self.weight_map.update({k: name for k in self.buf})
         self.buf, self.buf_bytes = {}, 0
@@ -179,8 +198,11 @@ class FullDeltaWriter:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--pro5000-base", type=Path, default=PRO5000_BASE)
+    ap.add_argument("--source", choices=("a2", "routea"), default="a2", help="a2 = T-035 step 100 (A2-0/A2-1); routea = T-026 step 100 (RA-0/RA-1)")
+    ap.add_argument("--archive-root", type=Path, default=T026_ARCHIVE, help="routea: the fp32 checkpoint must resolve under this dir")
+    ap.add_argument("--expect-ckpt-bytes", type=int, default=ROUTEA_CKPT_BYTES, help="routea: total bytes of global_step_100")
     ap.add_argument("--base-dir", type=Path, default=BASE_MODEL_DIR)
-    ap.add_argument("--t035-work", type=Path, default=None, help="T-035 stage 4 run dir (export + manifest)")
+    ap.add_argument("--t035-work", type=Path, default=None, help="source run dir (export + manifest): T-035 stage 4, or T-026 stage 3 with --source routea")
     ap.add_argument("--ckpt-step", type=Path, default=None, help="global_step_100 dir of the fp32 checkpoint")
     ap.add_argument("--shm-out", type=Path, default=None, help="this task's own shm dir for adapters")
     ap.add_argument("--run-dir", type=Path, required=True)
@@ -207,26 +229,58 @@ def main(argv: Optional[List[str]] = None) -> int:
     torch.set_num_threads(args.threads)
     run_dir = args.run_dir.resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
-    work = (args.t035_work or args.pro5000_base / "runs" / T035_RUN).resolve()
-    ckpt_step = (args.ckpt_step or SHM_GROUP / "t035_ckpt" / T035_RUN / "global_step_100").resolve()
-    export_dir = work / "exports" / "step_100"
-    shm_out = (args.shm_out or SHM_GROUP / "t036_a2_lora" / run_dir.name).resolve()
+    routea = args.source == "routea"
+    P = "T036_RASPEC" if routea else "T036_A2SPEC"
+    if routea:
+        work = (args.t035_work or args.pro5000_base / ROUTEA_RUN_REL).resolve()
+        ckpt_step = (args.ckpt_step or work / "checkpoints" / "global_step_100").resolve()
+        shm_default = SHM_GROUP / "t036_ra_lora" / run_dir.name
+    else:
+        work = (args.t035_work or args.pro5000_base / "runs" / T035_RUN).resolve()
+        ckpt_step = (args.ckpt_step or SHM_GROUP / "t035_ckpt" / T035_RUN / "global_step_100").resolve()
+        shm_default = SHM_GROUP / "t036_a2_lora" / run_dir.name
+    export_dir = (work / "exports" / "step_100").resolve()
+    shm_out = (args.shm_out or shm_default).resolve()
+    refs_key = "t026_model_path_refs" if routea else "t035_model_path_refs"
+    log(f"[preflight] source={args.source}")
     log(f"[preflight] torch={torch.__version__} threads={torch.get_num_threads()} nice={os.nice(0)} ranks={list(ranks)} lora_ranks={list(lranks)}")
     log(f"[preflight] t035_work={work}")
     log(f"[preflight] ckpt_step={ckpt_step}")
+    log(f"[preflight] export_dir={export_dir}")
     log(f"[preflight] shm_out={shm_out}")
 
-    status, rc, failures, calls = "T036_A2SPEC_DONE", 0, 0, 0
+    status, rc, failures, calls = f"{P}_DONE", 0, 0, 0
     rows: List[Dict[str, Any]] = []
     extra: Dict[str, Any] = {}
     factors: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
     try:
-        if not ckpt_step.is_dir():
+        if routea:
+            if not ckpt_step.is_dir():
+                raise CkptProblem(f"fp32 checkpoint missing: {ckpt_step}")
+            arch = args.archive_root.resolve()
+            extra["ckpt_resolved"], extra["ckpt_in_archive"] = str(ckpt_step), ckpt_step.is_relative_to(arch)
+            inv = ckpt_inventory(ckpt_step)
+            extra["ckpt_files"], extra["ckpt_bytes"], extra["ckpt_model_shards"] = inv["files"], inv["bytes"], inv["model_shards"]
+            extra["ckpt_bytes_expected"] = args.expect_ckpt_bytes
+            for name, nb in inv["files"]:
+                log(f"[a2-0] ckpt file {name} bytes={nb}")
+            log(f"[a2-0] ckpt in_archive={extra['ckpt_in_archive']} files={len(inv['files'])} model_shards={inv['model_shards']} "
+                f"bytes={inv['bytes']} expected={args.expect_ckpt_bytes} match={inv['bytes'] == args.expect_ckpt_bytes}")
+            if not extra["ckpt_in_archive"]:
+                raise CkptProblem(f"fp32 checkpoint is not under {arch}: {ckpt_step}")
+            if inv["bytes"] != args.expect_ckpt_bytes:
+                raise CkptProblem(f"fp32 checkpoint bytes {inv['bytes']} != recorded {args.expect_ckpt_bytes}")
+            try:
+                FSDPShardReader.check_shard_set(ckpt_step / "actor")
+            except RuntimeError as exc:
+                raise CkptProblem(str(exc)) from exc
+        elif not ckpt_step.is_dir():
             raise RuntimeError(f"fp32 checkpoint missing: {ckpt_step}")
         if not (export_dir / "config.json").is_file() or not list(export_dir.glob("*.safetensors")):
-            raise RuntimeError(f"T-035 export not written yet: {export_dir}")
-        extra["ckpt_bytes"] = dir_bytes(ckpt_step)
-        log(f"[preflight] ckpt_bytes={extra['ckpt_bytes']}")
+            raise RuntimeError(f"source export not written yet: {export_dir}")
+        if not routea:
+            extra["ckpt_bytes"] = dir_bytes(ckpt_step)
+            log(f"[preflight] ckpt_bytes={extra['ckpt_bytes']}")
         if not args.skip_sha:
             for name, exp in BASE_SHARD_SHA256.items():
                 ok = sha256_file(args.base_dir / name) == exp
@@ -238,12 +292,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 act = sha256_file(p)
                 extra[f"export_sha256_{p.name}"] = act
                 ok = act == man.get(p.name)
-                log(f"[preflight] a2 export {p.name} sha256_ok={ok} sha256={act}")
+                log(f"[preflight] {args.source} export {p.name} sha256_ok={ok} sha256={act}")
                 if not ok:
-                    raise RuntimeError(f"A-2 export sha256 mismatch: {p.name}")
+                    raise RuntimeError(f"{args.source} export sha256 mismatch: {p.name}")
+            if routea:
+                eq = extra.get("export_sha256_model.safetensors") == ROUTEA_MODEL_SHA256
+                extra["routea_export_equals_T026_T033"] = eq
+                log(f"[a2-0] route A export model.safetensors equals T-026 report / T-033 = {eq}")
+                if not eq:
+                    raise RuntimeError("route A export model.safetensors != the sha256 T-033 used")
             extra["base_sha256_ok"] = True
-        extra["t035_model_path_refs"] = model_path_refs(work)
-        log(f"[a2-0] t035 model paths named in its run dir: {json.dumps(extra['t035_model_path_refs'])}")
+        extra[refs_key] = model_path_refs(work)
+        log(f"[a2-0] {args.source} model paths named in its run dir: {json.dumps(extra[refs_key])}")
         if not args.skip_repro_a_check:
             extra.update(verify_repro_a_export(args.pro5000_base))
         shm_free, data_free = free_gb(shm_out), free_gb(run_dir)
@@ -272,16 +332,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "ckpt_not_in_base": len(set(cc) - set(bc))}
         log(f"[preflight] ckpt_shards={len(cr.files)} tensors base={len(bc)} ckpt={len(cc)} export={len(ec)} paired={len(common)} missing={json.dumps(extra['missing'])}")
         shm_out.mkdir(parents=True, exist_ok=False)
-        fdw = FullDeltaWriter(shm_out / "full_delta", int(args.full_delta_shard_gb * 1e9)) if do_full else None
+        content = "T-036 RA dW=fp32(T-026 step100)-base, stored bf16" if routea else "T-036 A2 dW=fp32(T-035 step100)-base, stored bf16"
+        fdw = FullDeltaWriter(shm_out / "full_delta", int(args.full_delta_shard_gb * 1e9), content) if do_full else None
         relf_max, n_unchanged = 0.0, 0
         jl = (run_dir / "a2_layers.jsonl").open("w", encoding="utf-8")
         for i, c in enumerate(common, 1):
             if not all(p.exists() for p in cr.files):
-                status, rc = "T036_A2SPEC_ABORTED_CKPT_GONE", 4
+                status, rc = f"{P}_ABORTED_CKPT_GONE", 4
                 log("[yield] checkpoint files are gone; stopping")
                 break
             if guard is not None and guard.check():
-                status, rc = "T036_A2SPEC_STOPPED_SLOWDOWN", 3
+                status, rc = f"{P}_STOPPED_SLOWDOWN", 3
                 log(f"[guard] {guard.reason}")
                 break
             try:
@@ -321,9 +382,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         extra["base_check"] = {"matrix_relf_max": relf_max, "threshold": args.base_max_relf, "unchanged_tensors": n_unchanged}
         log(f"[a2-0] same base: matrix_relf_max={relf_max:.4g} (<= {args.base_max_relf}) unchanged_tensors={n_unchanged}")
 
-        if status == "T036_A2SPEC_DONE" and failures:
-            status, rc = "T036_A2SPEC_PARTIAL", 1
-        if status == "T036_A2SPEC_DONE":
+        if status == f"{P}_DONE" and failures:
+            status, rc = f"{P}_PARTIAL", 1
+        if status == f"{P}_DONE":
             n_target = sum(1 for r in rows if is_lora_target(r.get("type", "")))
             if len(factors) != n_target or n_target == 0:
                 raise RuntimeError(f"factors {len(factors)} != target matrices {n_target}")
@@ -354,15 +415,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             extra["adapters"] = adapters
             extra["data_adapter_bytes"] = copy_bytes
             if fdw is None:
-                status, rc = "T036_A2SPEC_DONE_NO_FULL_DELTA", 5
+                status, rc = f"{P}_DONE_NO_FULL_DELTA", 5
+    except CkptProblem as exc:
+        status, rc = f"{P}_CKPT_MISSING_OR_INCOMPLETE", 7
+        log(f"[fatal] RA-0 fp32 checkpoint check failed, stopping (no bf16 fallback): {str(exc)[:300]}")
     except BaseMismatch as exc:
-        status, rc = "T036_A2SPEC_BASE_MISMATCH", 6
+        status, rc = f"{P}_BASE_MISMATCH", 6
         log(f"[fatal] A2-0 base mismatch, stopping: {str(exc)[:300]}")
     except Exception as exc:  # noqa: BLE001
-        status, rc = "T036_A2SPEC_FAILED", 1
+        status, rc = f"{P}_FAILED", 1
         log(f"[fatal] {type(exc).__name__}: {str(exc)[:300]}")
     partial = shm_out / "full_delta"
-    if not status.startswith("T036_A2SPEC_DONE") and "full_delta" not in extra and partial.is_dir():
+    if not status.startswith(f"{P}_DONE") and "full_delta" not in extra and partial.is_dir():
         shutil.rmtree(partial, ignore_errors=True)  # our own unfinished output only; leave shm to T-034
         log(f"[cleanup] removed unfinished {partial}")
     extra["shm_free_gb_end"], extra["data_free_gb_end"] = round(free_gb(shm_out), 1), round(free_gb(run_dir), 1)
@@ -370,7 +434,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     good = [r for r in rows if r.get("type") != "error"]
     summ = summarize(good, ranks) if good else {"types": {}, "aggregate": {}}
     summary = {"status": status, "rc": rc, "calls": calls, "failures": failures, "elapsed_s": round(time.time() - t0, 1),
-               "threads": args.threads, "ranks": list(ranks), "lora_ranks": list(lranks), **extra, **summ}
+               "source": args.source, "threads": args.threads, "ranks": list(ranks), "lora_ranks": list(lranks), **extra, **summ}
     write_json_atomic(run_dir / "a2_summary.json", summary)
     log("")
     log("[type] name n | " + " ".join(f"r{k}:fp32/bf16/diff" for k in ranks) + " | rank90 fp32/bf16 | lt_half_ulp e_lt_half err_rel cos export_eq_min")
@@ -386,7 +450,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     log("")
     for k in ("status", "rc", "calls", "failures"):
         log(f"{k}: {summary[k]}")
-    for k in ("base_sha256_ok", "repro_a_files_ok", "t035_model_path_refs", "base_check", "ckpt_bytes", "ckpt_shards", "missing",
+    for k in ("base_sha256_ok", "repro_a_files_ok", refs_key, "routea_export_equals_T026_T033", "ckpt_resolved", "ckpt_in_archive",
+              "ckpt_model_shards", "ckpt_bytes_expected", "base_check", "ckpt_bytes", "ckpt_shards", "missing",
               "shm_free_gb_start", "data_free_gb_start", "shm_free_gb_end", "data_free_gb_end", "full_delta_planned",
               "full_delta", "data_adapter_bytes"):
         if k in summary:

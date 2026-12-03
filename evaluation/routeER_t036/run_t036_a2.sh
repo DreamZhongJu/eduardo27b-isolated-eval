@@ -3,7 +3,9 @@
 # unit tests, A2-0 checks (same base, repro-A export, free space), then A-2 (T-035 step 100) fp32-vs-bf16 spectrum,
 # LoRA r32/128/512 from the fp32 delta, and the full-rank delta stored as bf16 in /dev/shm.
 # Refuses to start while T-035 stage 4 is still running.
-#   run_t036_a2.sh --run-dir <dir>      run (put it under nohup)
+# Card v3 RA-0 + RA-1: add --source routea (route A = T-026 step 100; stops with rc 7 if its fp32 checkpoint
+# in /dev/shm/zhujie_a_group/t026_archive/ is missing or incomplete).
+#   run_t036_a2.sh --run-dir <dir> [--source routea]      run (put it under nohup)
 #   run_t036_a2.sh --status <dir>       progress and the final summary block
 set -euo pipefail
 

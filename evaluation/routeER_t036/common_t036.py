@@ -216,15 +216,22 @@ class FSDPShardReader:
     """Reassembles full fp32 tensors from veRL FSDP `model_world_size_W_rank_R.pt` files without
     casting (veRL's model_merger casts to bf16 on merge; this is the fp32 counterpart)."""
 
-    def __init__(self, actor_dir: Path):
+    @staticmethod
+    def check_shard_set(actor_dir: Path) -> List[Path]:
+        """The model shard files, ranks 0..W-1 of one world size W; raises if any is missing."""
         actor_dir = Path(actor_dir)
         files = sorted(actor_dir.glob("model_world_size_*_rank_*.pt"),
                        key=lambda p: int(re.search(r"_rank_(\d+)\.pt$", p.name).group(1)))
         if not files:
             raise RuntimeError(f"no FSDP model shards in {actor_dir}")
         ws = {int(re.search(r"model_world_size_(\d+)_rank_", p.name).group(1)) for p in files}
-        if len(ws) != 1 or len(files) != ws.pop():
+        ranks = [int(re.search(r"_rank_(\d+)\.pt$", p.name).group(1)) for p in files]
+        if len(ws) != 1 or ranks != list(range(ws.pop())):
             raise RuntimeError(f"incomplete FSDP shard set in {actor_dir}: {[p.name for p in files]}")
+        return files
+
+    def __init__(self, actor_dir: Path):
+        files = self.check_shard_set(actor_dir)
         self.files = files
         self.states = []
         for p in files:
