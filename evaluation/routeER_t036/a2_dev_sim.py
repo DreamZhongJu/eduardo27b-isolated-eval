@@ -150,6 +150,35 @@ def condition_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return {"rates": rates, "per_problem": per_problem}
 
 
+RULE_RATES = ("gate_fail", "leak_fail", "empty", "unfinished", "token_cap")
+
+
+def rule_rates(rates: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: rates[k] for k in RULE_RATES}
+
+
+def reused_entry(reuse_spec: Path, cid: str, d: Dict[str, Any]) -> Dict[str, Any]:
+    """One entry of an earlier a2_conditions.json with its CSV path made absolute.  Rates that older
+    specs lack (leak_fail, token_cap) are recomputed from that run's own records."""
+    out = {**d, "theta_csv": str((reuse_spec.parent / d["theta_csv"]).resolve())}
+    if any(k not in out for k in RULE_RATES):
+        runner = PLAN[cid]["runner"]
+        recs = [r for r in _read_jsonl(reuse_spec.parent / cid / "t038_records.jsonl") if r.get("condition") == runner]
+        if not recs:
+            raise RuntimeError(f"reused {cid}: no {runner} records next to {reuse_spec}")
+        out.update({k: v for k, v in rule_rates(condition_metrics(recs)["rates"]).items() if k not in out})
+    return out
+
+
+def blind_sample(ids: Sequence[str], n: int, seed: int, out: Path) -> Dict[str, Any]:
+    """Card A2-4 item 1: the 50 problems are fixed before any condition runs.  A rerun must give the same list."""
+    text = "\n".join(A.sample_problems(ids, n, seed)) + "\n"
+    if out.exists() and out.read_text(encoding="utf-8") != text:
+        raise RuntimeError(f"{out} exists with a different sample")
+    out.write_text(text, encoding="utf-8")
+    return {"seed": seed, "n": n, "of": len(set(ids)), "file": str(out), "ids_sha256": sha256_file(out)}
+
+
 def write_metric_csv(per_problem: Dict[str, Dict[str, Optional[float]]], path: Path) -> None:
     with path.open("w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
@@ -213,6 +242,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--shm-reserve-gb", type=float, default=100.0)
     ap.add_argument("--reuse-spec", type=Path, default=None,
                     help="a2_conditions.json of an earlier run (e.g. D2 from A2-2); its entries are merged in")
+    ap.add_argument("--blind-seed", type=int, default=None, help="A2-4 sample seed; the sample is written before any condition runs")
+    ap.add_argument("--blind-n", type=int, default=50)
     args = ap.parse_args(argv)
 
     t0 = time.time()
@@ -266,6 +297,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"[preflight] gpus allowed={gpus} idle={free} judge={judge_gpus} students={stu_gpus} tutor_from={free[2 + n_stu:]}")
         summary["gpu_layout"] = {"judge": judge_gpus, "students": stu_gpus, "tutor_pool": free[2 + n_stu :]}
 
+        val_rows, _ = hr.load_val_problems(hr.DEFAULT_T026_VAL_PARQUET, num_problems=100, seed=42, verify_sha256=True)
+        answers = {str(r["source_id"]): str(r["answer"]) for r in val_rows}
+        if args.blind_seed is not None:
+            summary["blind_sample"] = blind_sample(list(answers), args.blind_n, args.blind_seed, run_dir / "a2_4_sample.txt")
+            log(f"[blind_sample] {json.dumps(summary['blind_sample'])}")
+
         student_model = s2.resolve_local_model(base, Path("/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct"), ("llama", "3.1", "8b"))
         judge_model = s2.resolve_local_model(base, Path("/dev/shm/zhujie_a_group/Qwen3.6-27B"), ("qwen3.6", "27b"))
         token = secrets.token_urlsafe(32)
@@ -294,8 +331,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         judge_url = f"http://127.0.0.1:{ports[0]}/v1"
         log(f"[servers] judge + {len(sps)} students healthy elapsed_s={time.time() - t0:.0f}")
 
-        val_rows, _ = hr.load_val_problems(hr.DEFAULT_T026_VAL_PARQUET, num_problems=100, seed=42, verify_sha256=True)
-        answers = {str(r["source_id"]): str(r["answer"]) for r in val_rows}
         verify = A.math_verify_fn()
         runner_py = kit / "training" / "headroom_test" / "headroom_runner.py"
         arch_dir = run_dir / "t036_transcripts"
@@ -337,8 +372,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             arch = archive_condition(rd, p["runner"], cid, label, answers, verify, arch_dir)
             met = condition_metrics(recs)
             write_metric_csv(met["per_problem"], run_dir / f"{cid}_per_problem.csv")
-            spec[cid] = {"theta_csv": f"{cid}_per_problem.csv", "gate_fail": met["rates"]["gate_fail"],
-                         "empty": met["rates"]["empty"], "unfinished": met["rates"]["unfinished"]}
+            spec[cid] = {"theta_csv": f"{cid}_per_problem.csv", **rule_rates(met["rates"])}
             gw = [d["gw_all"] for d in met["per_problem"].values() if d["gw_all"] is not None]
             summary["conditions"][cid] = {"label": label, "runner_rc": rc, "elapsed_s": round(time.time() - c_t0, 1),
                                           "archive_lines": arch["lines"], "records_without_transcript": arch["records_without_transcript"],
@@ -356,7 +390,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             old = json.loads(args.reuse_spec.read_text(encoding="utf-8"))
             for c, d in old.items():
                 if c not in spec:
-                    spec[c] = {**d, "theta_csv": str((args.reuse_spec.parent / d["theta_csv"]).resolve())}
+                    spec[c] = reused_entry(args.reuse_spec, c, d)
                     summary.setdefault("reused", []).append(c)
         write_json_atomic(run_dir / "a2_conditions.json", spec)
         man = A.write_transcript_manifest(arch_dir)
@@ -377,7 +411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     log(SUMMARY_MARK)
     for k in ("status", "rc", "calls", "failures"):
         log(f"{k}: {summary[k]}")
-    for k in ("gpu_layout", "transcripts", "reused", "error"):
+    for k in ("gpu_layout", "blind_sample", "transcripts", "reused", "error"):
         if k in summary:
             log(f"{k}: {json.dumps(summary[k]) if isinstance(summary[k], (dict, list)) else summary[k]}")
     for cid, d in summary["conditions"].items():

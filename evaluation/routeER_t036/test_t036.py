@@ -997,6 +997,9 @@ class TestA2Line(unittest.TestCase):
             self.assertEqual(dec["blind_combo"], "D5")
             self.assertTrue(dec["D3"]["pass"])
             self.assertTrue(dec["rules"]["D4"]["rules_1_3_met"])
+            self.assertEqual(dec["rates"]["D4"]["gate_fail"], 0.40)
+            self.assertIsNone(dec["rates"]["D4"]["leak_fail"])
+            self.assertAlmostEqual(dec["theta_mean"]["D1"], 1.015)
             # blind sample -> export (D1, D2, D5) -> stats
             with (td / "val.jsonl").open("w") as fh:
                 for i in range(n):
@@ -1213,11 +1216,16 @@ class TestA2DevSim(unittest.TestCase):
                 (old / "D2_per_problem.csv").write_text("source_id,gw_all,gw_teach_ok,g_simple\np0,0.2,0.2,0.3\n")
                 (old / "a2_conditions.json").write_text(json.dumps({"D2": {"theta_csv": "D2_per_problem.csv", "gate_fail": 0.06,
                                                                            "empty": 0.0, "unfinished": 0.1}}))
+                (old / "D2").mkdir()
+                (old / "D2" / "t038_records.jsonl").write_text("".join(json.dumps(
+                    {"condition": "C2", "source_id": f"p{i}", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK" if i else "LEAK",
+                     "num_turns": 2, "bad_len_turns": 1}) + "\n" for i in range(4)))
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = S.main(["--pro5000-base", str(td), "--t038-kit", str(td), "--run-dir", str(td / "a23"),
                                  "--conditions", "D0,D1,D4,D6", "--rank", "2", "--a2-lora-dir", str(lora), "--gpus", "0,1,2,3,4,5,6,7",
-                                 "--students", "2", "--shm-reserve-gb", "0", "--reuse-spec", str(old / "a2_conditions.json")])
+                                 "--students", "2", "--shm-reserve-gb", "0", "--reuse-spec", str(old / "a2_conditions.json"),
+                                 "--blind-seed", "7", "--blind-n", "2"])
                 out = buf.getvalue()
                 self.assertEqual(rc, 0, out[-2000:])
                 self.assertIn(S.SUMMARY_MARK, out)
@@ -1229,6 +1237,9 @@ class TestA2DevSim(unittest.TestCase):
                 spec = json.loads((td / "a23" / "a2_conditions.json").read_text())
                 self.assertEqual(sorted(spec), ["D0", "D1", "D2", "D4", "D6"])
                 self.assertTrue(Path(spec["D2"]["theta_csv"]).is_file())
+                self.assertEqual((spec["D2"]["gate_fail"], spec["D2"]["leak_fail"], spec["D2"]["token_cap"]), (0.06, 0.25, 0.5))
+                self.assertEqual(set(spec["D4"]), {"theta_csv", "gate_fail", "leak_fail", "empty", "unfinished", "token_cap"})
+                self.assertEqual((td / "a23" / "a2_4_sample.txt").read_text().split(), A.sample_problems(["p0", "p1", "p2"], 2, 7))
                 arch = td / "a23" / "t036_transcripts"
                 self.assertEqual(sorted(p.name for p in arch.glob("*.jsonl")), ["D0.jsonl", "D1.jsonl", "D4.jsonl", "D6.jsonl"])
                 labels = {json.loads(l)["condition"] for l in (arch / "D4.jsonl").read_text().splitlines()}
@@ -1239,6 +1250,9 @@ class TestA2DevSim(unittest.TestCase):
                 s = json.loads((td / "a23" / "a2_devsim_summary.json").read_text())
                 self.assertEqual(s["gpu_layout"], {"judge": [0, 1], "students": [2, 3], "tutor_pool": [4, 5, 6, 7]})
                 self.assertEqual(s["reused"], ["D2"])
+                self.assertEqual((s["blind_sample"]["seed"], s["blind_sample"]["n"], s["blind_sample"]["of"]), (7, 2, 3))
+                with self.assertRaises(RuntimeError):  # a different sample must not overwrite the one fixed before the run
+                    S.blind_sample(["p0", "p1", "p2"], 1, 7, td / "a23" / "a2_4_sample.txt")
         finally:
             for k, v in saved.items():
                 if v is None:
@@ -1249,6 +1263,76 @@ class TestA2DevSim(unittest.TestCase):
                 setattr(S, k, v)
             A.math_verify_fn = mv
             shutil.rmtree(shm_root, ignore_errors=True)
+
+
+class TestA2MountDiag(unittest.TestCase):
+    def test_mount_table_splits_packed_modules(self):
+        import a2_mount_diag as M
+
+        adapter = [f"model.language_model.layers.{i}.linear_attn.{leaf}" for i in (0, 1) for leaf in M.LINEAR_ATTN_LEAVES]
+        adapter += ["model.language_model.layers.3.self_attn.q_proj", "model.visual.blocks.0.attn.qkv"]
+        inv = {"packed_modules_mapping": {"in_proj_qkvz": ["in_proj_qkv", "in_proj_z"], "in_proj_ba": ["in_proj_b", "in_proj_a"],
+                                          "qkv_proj": ["q_proj", "k_proj", "v_proj"]},
+               "modules": [
+                   {"name": "language_model.model.layers.0.linear_attn.in_proj_qkvz", "a_norm": [1.0, 1.0], "b_norm": [2.0, 0.0]},
+                   {"name": "language_model.model.layers.0.linear_attn.in_proj_ba", "a_norm": [1.0, 1.0], "b_norm": [1.0, 1.0]},
+                   {"name": "language_model.model.layers.0.linear_attn.out_proj", "a_norm": [1.0], "b_norm": [1.0]},
+                   {"name": "language_model.model.layers.1.linear_attn.out_proj", "a_norm": [0.0], "b_norm": [0.0]},
+                   {"name": "language_model.model.layers.3.self_attn.qkv_proj", "a_norm": [1.0, 0.0, 0.0], "b_norm": [1.0, 0.0, 0.0]},
+                   {"name": "language_model.model.layers.3.mlp.gate_up_proj", "a_norm": [0.0], "b_norm": [0.0]}]}
+        t = M.mount_table(adapter, inv)
+        pl = t["per_leaf"]
+        self.assertEqual(pl["lm:in_proj_qkv"], {"adapter": 2, "wrapped": 1, "a_loaded": 1, "b_loaded": 1})
+        self.assertEqual(pl["lm:in_proj_z"], {"adapter": 2, "wrapped": 1, "a_loaded": 1, "b_loaded": 0})
+        self.assertEqual(pl["lm:in_proj_a"]["b_loaded"], 1)
+        self.assertEqual(pl["lm:out_proj"], {"adapter": 2, "wrapped": 2, "a_loaded": 1, "b_loaded": 1})
+        self.assertEqual(pl["lm:q_proj"], {"adapter": 1, "wrapped": 1, "a_loaded": 1, "b_loaded": 1})
+        self.assertEqual(pl["visual:qkv"]["wrapped"], 0)
+        self.assertEqual(t["adapter_modules_not_wrapped"], 1 + 4)  # visual + layer 1's four in_proj leaves
+        self.assertIn("lm:gate_up_proj", t["vllm_wrapped_leaves_not_in_adapter"])
+
+    def test_lora_log_lines(self):
+        import a2_mount_diag as M
+
+        text = ("INFO loading model\nWARNING [lora] Module in_proj_z not supported, ignoring\n"
+                "WARNING something else\nINFO LoRA enabled\nWARNING [lora] Module in_proj_z not supported, ignoring\n")
+        self.assertEqual(M.lora_log_lines(text), ["WARNING [lora] Module in_proj_z not supported, ignoring"])
+
+    def test_zero_b_reference_and_logprobs(self):
+        import a2_mount_diag as M
+        from stage2_fidelity import compare_logprobs
+
+        g = torch.Generator().manual_seed(3)
+        key = "model.language_model.layers.0.mlp.down_proj"
+        b, a = torch.randn(5, 2, generator=g).to(torch.bfloat16), torch.randn(2, 4, generator=g).to(torch.bfloat16)
+
+        class Tiny(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = torch.nn.Module()
+                self.model.language_model = torch.nn.Module()
+                self.model.language_model.layers = torch.nn.ModuleList([torch.nn.Module()])
+                self.model.language_model.layers[0].mlp = torch.nn.Module()
+                self.model.language_model.layers[0].mlp.down_proj = torch.nn.Linear(4, 5, bias=False)
+                self.emb = torch.nn.Embedding(5, 4)
+
+            def forward(self, input_ids, use_cache=False):
+                return type("Out", (), {"logits": self.model.language_model.layers[0].mlp.down_proj(self.emb(input_ids))})()
+
+        with tmpdir() as td:
+            td = Path(td)
+            C.save_peft_adapter(td / "r2", {key: (b, a)}, 2, base_model_path="base")
+            _, f = C.load_peft_adapter(M.zero_b_adapter(td / "r2", td / "z"))
+            self.assertTrue(torch.equal(f[key][0], torch.zeros_like(b)) and torch.equal(f[key][1], a))
+            m = Tiny().float()
+            w0 = m.model.language_model.layers[0].mlp.down_proj.weight.detach().clone()
+            self.assertEqual(M.add_lora_fp32(m, td / "r2"), 1)
+            self.assertTrue(torch.allclose(m.model.language_model.layers[0].mlp.down_proj.weight, w0 + b.float() @ a.float()))
+            with self.assertRaises(RuntimeError):
+                M.add_lora_fp32(Tiny().to(torch.bfloat16), td / "r2")
+            r = M.hf_logprobs(m, [[1, 2, 3]], "cpu")["prompts"][0]
+            self.assertEqual((r["actual"][0], r["top1"][0], len(r["actual"])), (None, None, 3))
+            self.assertEqual(compare_logprobs({"prompts": [r]}, {"prompts": [r]})["max_abs"], 0.0)
 
 
 def module_path_of_k(key):

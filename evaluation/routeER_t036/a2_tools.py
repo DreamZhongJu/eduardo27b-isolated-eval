@@ -45,7 +45,8 @@ def load_conditions(spec_path: Path, metric: str) -> Dict[str, Dict[str, Any]]:
     for c, d in spec.items():
         p = Path(d["theta_csv"])
         p = p if p.is_absolute() else Path(spec_path).parent / p
-        out[c] = {"theta": read_theta(p, metric), **{k: float(d[k]) for k in ("gate_fail", "empty", "unfinished")}}
+        out[c] = {"theta": read_theta(p, metric), **{k: float(d[k]) for k in ("gate_fail", "empty", "unfinished")},
+                  **{k: float(d[k]) for k in ("leak_fail", "token_cap") if d.get(k) is not None}}
     return out
 
 
@@ -65,10 +66,14 @@ def cmd_decide(args) -> int:
         out["blind_combo"] = A.choose_blind_combo(rules["D4"], rules["D5"])
     for c in sorted(cs):
         out.setdefault("vs", {})[c] = {ref: A.paired_mean_diff(cs[c]["theta"], cs[ref]["theta"]) for ref in ("D0", "D1", "D2") if ref != c}
+        out.setdefault("rates", {})[c] = {k: cs[c].get(k) for k in ("gate_fail", "leak_fail", "empty", "unfinished", "token_cap")}
+        out.setdefault("theta_mean", {})[c] = A.mean(list(cs[c]["theta"].values()))
     write_json_atomic(args.out, out)
     for k in ("status", "rc", "metric", "blind_combo"):
         if k in out:
             log(f"{k}: {out[k]}")
+    for c in sorted(cs):
+        log(f"cond_{c}: theta_mean={out['theta_mean'][c]} rates={json.dumps(out['rates'][c])} vs={json.dumps(out['vs'][c])}")
     if "D3" in out:
         log(f"D3: {json.dumps(out['D3'])}")
     for c, r in rules.items():
