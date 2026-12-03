@@ -298,7 +298,7 @@ async def judge_dialogue_5fields(
     model: str,
     num_votes: int = 3,
     temperature: float = 0.6,
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     retry_kwargs: Optional[dict[str, Any]] = None,
     semaphore: Optional[asyncio.Semaphore] = None,
     return_raw_votes: bool = False,

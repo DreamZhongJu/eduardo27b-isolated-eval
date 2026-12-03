@@ -1009,7 +1009,7 @@ class TestHeadroomTest(unittest.TestCase):
             )
             fup_s = await judge_dialogue_5fields(
                 messages=transcript, problem="ORIG", answer="7",
-                client=s_jdg, model="jdg", num_votes=3, temperature=0.6, max_tokens=2048,
+                client=s_jdg, model="jdg", num_votes=3, temperature=0.6, max_tokens=4096,
             )
             sim_s = await run_simple_posttest_recorded(
                 transcript=transcript, problem="ORIG", variants=svars,
@@ -1307,6 +1307,88 @@ class TestHeadroomTest(unittest.TestCase):
                 self.assertFalse(s_res["wall_cap_hit"])
                 self.assertEqual(s_res["conditions"]["C3"]["n_dialogues"], 2)
                 self.assertEqual(s_res["conditions"]["C4"]["n_dialogues"], 2)
+
+    def test_18_5field_judge_max_tokens_4096(self) -> None:
+        class _CapJudge:
+            def __init__(self) -> None:
+                self.max_tokens_seen: list[tuple[str, int]] = []
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kwargs):
+                prompt = kwargs["messages"][-1]["content"]
+                kind = "5field" if "solved_turn" in prompt else "gate"
+                self.max_tokens_seen.append((kind, int(kwargs["max_tokens"])))
+                txt = (
+                    json.dumps(
+                        {
+                            "solved_turn": 1,
+                            "followup": "NO",
+                            "followup_type": "none",
+                            "summary_request": "NO",
+                            "student_summarized": "NO",
+                        }
+                    )
+                    if kind == "5field"
+                    else '{"decision": "OK"}'
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=txt), finish_reason="stop")]
+                )
+
+        class _OkStudent:
+            def __init__(self) -> None:
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kwargs):
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="\\boxed{1}"))])
+
+        from training.routeA2_train.stage2_dev_sim import SimpleVariant
+        from eduardo.metrics import judge_quality as author_jq
+
+        msgs = [{"role": "user", "content": "P"}, {"role": "assistant", "content": "H"}]
+        jc_direct = _CapJudge()
+        asyncio.run(
+            judge_dialogue_5fields(
+                messages=msgs, problem="P", answer="1", client=jc_direct, model="jdg", num_votes=3
+            )
+        )
+        self.assertEqual(jc_direct.max_tokens_seen, [("5field", 4096)] * 3)
+
+        jc_eval = _CapJudge()
+        asyncio.run(
+            evaluate_dialogue_posttests_and_judges(
+                author_jq=author_jq,
+                judge_msgs=msgs,
+                transcript=msgs,
+                problem="P",
+                answer="1",
+                simple_vars=[SimpleVariant(variant_id="v1", problem="V", answer="1", p_pre=0.5, n_correct_hybrid=8, b=0.0)],
+                auth_entry=None,
+                student_client=_OkStudent(),
+                student_model="stu",
+                judge_client=jc_eval,
+                judge_model="jdg",
+                grader=_FakeGrader(),
+                student_semaphore=None,
+                judge_semaphore=None,
+            )
+        )
+        fup_mt = [mt for k, mt in jc_eval.max_tokens_seen if k == "5field"]
+        self.assertEqual(fup_mt, [4096, 4096, 4096])
+
+        jc_replay = _CapJudge()
+        asyncio.run(
+            run_600_vote_replay(
+                smoke_items=[{"condition": "C1", "source_id": "p0", "dialogue_idx": 0, "messages": msgs, "problem": "P", "answer": "1"}],
+                judge_client=jc_replay,
+                judge_model="jdg",
+                strip_teacher_controls_fn=lambda x, assume_thinking=True: x,
+                condition_assume_thinking={"C1": True},
+                repeats=2,
+                votes_per_repeat=3,
+            )
+        )
+        self.assertEqual(jc_replay.max_tokens_seen, [("5field", 4096)] * 6)
 
 
 if __name__ == "__main__":

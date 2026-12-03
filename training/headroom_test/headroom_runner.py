@@ -753,7 +753,7 @@ async def evaluate_dialogue_posttests_and_judges(
             model=judge_model,
             num_votes=3,
             temperature=0.6,
-            max_tokens=2048,
+            max_tokens=4096,
             semaphore=judge_semaphore,
         ),
         run_simple_posttest_recorded(

@@ -165,7 +165,7 @@ async def run_600_vote_replay(
             model=judge_model,
             num_votes=votes_per_repeat,
             temperature=0.6,
-            max_tokens=2048,
+            max_tokens=4096,
             semaphore=sem,
             return_raw_votes=True,
         )
