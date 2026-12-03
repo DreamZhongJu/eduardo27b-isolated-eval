@@ -59,8 +59,12 @@ def compute_teacher_turn_metrics(
     tokenizer: Any,
     *,
     enable_thinking: bool,
+    max_tokens_per_turn: Optional[int] = None,
+    max_teacher_turns: int = 11,
+    eoc_used: bool = False,
+    explicit_turn_cap_hits: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Compute teacher turn counts, visible/thinking tokens, and u via T-035/author helpers."""
+    """Compute teacher turn counts, visible/thinking tokens, u, and cap-hit metrics."""
     from eduardo import reward_function as author_rf
 
     u_stats = compute_teacher_length_u(list(transcript), enable_thinking=enable_thinking)
@@ -68,14 +72,33 @@ def compute_teacher_turn_metrics(
         (m.get("content") or "") for m in transcript if m.get("role") == "assistant"
     ]
     analyses = [author_rf._analyze_teacher_turn(c, enable_thinking) for c in teacher_contents]
-    thinking_toks = sum(
-        author_rf._count_tokens_per_turn([th for th, _, _ in analyses], tokenizer)
-    )
-    visible_toks = sum(
-        author_rf._count_tokens_per_turn([vis for _, vis, _ in analyses], tokenizer)
-    )
+    think_counts = author_rf._count_tokens_per_turn([th for th, _, _ in analyses], tokenizer)
+    vis_counts = author_rf._count_tokens_per_turn([vis for _, vis, _ in analyses], tokenizer)
+    thinking_toks = sum(think_counts)
+    visible_toks = sum(vis_counts)
+    num_turns = int(u_stats["num_turns"])
+
+    if explicit_turn_cap_hits is not None:
+        hit_turn_cap_turns = int(explicit_turn_cap_hits)
+    elif enable_thinking:
+        # In raw continuation with thinking enabled, hitting max_tokens_per_turn leaves
+        # thinking unterminated or reaches the per-turn token cap.
+        hit_turn_cap_turns = sum(
+            1
+            for c, th_t, vis_t in zip(teacher_contents, think_counts, vis_counts)
+            if ("</think>" not in c)
+            or (max_tokens_per_turn is not None and (th_t + vis_t) >= max_tokens_per_turn - 1)
+        )
+    else:
+        hit_turn_cap_turns = (
+            sum(1 for vt in vis_counts if vt >= max_tokens_per_turn - 1)
+            if max_tokens_per_turn is not None
+            else 0
+        )
+
+    hit_max_turns = bool(num_turns >= max_teacher_turns and not eoc_used)
     return {
-        "num_turns": int(u_stats["num_turns"]),
+        "num_turns": num_turns,
         "has_close_think_turns": int(u_stats["has_close_think_turns"]),
         "unterminated_think_turns": int(u_stats["unterminated_think_turns"]),
         "empty_visible_turns": int(u_stats["empty_visible_turns"]),
@@ -84,6 +107,71 @@ def compute_teacher_turn_metrics(
         "u": float(u_stats["u"]),
         "thinking_tokens_total": int(thinking_toks),
         "visible_tokens_total": int(visible_toks),
+        "hit_max_turns": hit_max_turns,
+        "hit_turn_cap_turns": int(hit_turn_cap_turns),
+    }
+
+
+def compute_student_token_metrics(
+    transcript: Sequence[dict[str, str]],
+    tokenizer: Any,
+    *,
+    solved_turn: Optional[int],
+) -> dict[str, Any]:
+    """Count student visible tokens overall (excluding opening) and strictly after solved_turn."""
+    from eduardo import reward_function as author_rf
+
+    user_msgs = [(m.get("content") or "") for m in transcript if m.get("role") == "user"]
+    counts = author_rf._count_tokens_per_turn(user_msgs, tokenizer)
+    # Student Turn 1 is the fixed opening prompt; generated replies start at index 1 (Turn 2).
+    total_student_tokens = sum(counts[1:]) if len(counts) > 1 else 0
+    if isinstance(solved_turn, int) and not isinstance(solved_turn, bool) and solved_turn >= 1:
+        after_solved: Optional[int] = sum(counts[solved_turn:])
+    else:
+        after_solved = None
+    return {
+        "student_visible_tokens_total": int(total_student_tokens),
+        "student_visible_tokens_after_solved": after_solved,
+    }
+
+
+def compute_variance_decomposition_icc(
+    records: Sequence[dict[str, Any]],
+    *,
+    only_teaching_ok: bool = True,
+) -> dict[str, Any]:
+    """One-way random-effects ANOVA decomposition of G/W into between-problem & within-problem variance."""
+    grouped: dict[str, list[float]] = {}
+    for r in records:
+        if not r.get("wnorm_valid"):
+            continue
+        if only_teaching_ok and r.get("teaching") == "REJECT":
+            continue
+        grouped.setdefault(str(r["source_id"]), []).append(float(r["wnorm_g_over_w"]))
+
+    groups = [vs for vs in grouped.values() if vs]
+    k = len(groups)
+    n_tot = sum(len(vs) for vs in groups)
+    if k < 2 or n_tot <= k:
+        return {"n_problems": k, "n_dialogues": n_tot, "var_between": None, "var_within": None, "icc": None}
+
+    grand_mean = sum(v for vs in groups for v in vs) / n_tot
+    ss_between = sum(len(vs) * ((sum(vs) / len(vs)) - grand_mean) ** 2 for vs in groups)
+    ss_within = sum(sum((v - (sum(vs) / len(vs))) ** 2 for v in vs) for vs in groups)
+    ms_between = ss_between / (k - 1)
+    ms_within = ss_within / (n_tot - k)
+    sum_n2 = sum(len(vs) ** 2 for vs in groups)
+    k0 = (n_tot - (sum_n2 / n_tot)) / (k - 1)
+    var_within = float(ms_within)
+    var_between = float(max(0.0, (ms_between - ms_within) / k0)) if k0 > 0 else 0.0
+    denom = var_between + var_within
+    icc = float(var_between / denom) if denom > 0 else 0.0
+    return {
+        "n_problems": k,
+        "n_dialogues": n_tot,
+        "var_between": var_between,
+        "var_within": var_within,
+        "icc": icc,
     }
 
 
@@ -263,35 +351,81 @@ def _think_tok_per_turn(r: dict[str, Any]) -> Optional[tuple[float, float]]:
     return (float(r.get("thinking_tokens_total", 0)), float(nt))
 
 
+def _get_followup_val(r: dict[str, Any]) -> Any:
+    return r["followup"] if "followup" in r else r.get("followup_decision")
+
+
 def _followup_yes(r: dict[str, Any]) -> Optional[tuple[float, float]]:
-    dec = r.get("followup_decision")
+    dec = _get_followup_val(r)
     if dec not in ("YES", "NO"):
         return None
     return (1.0 if dec == "YES" else 0.0, 1.0)
 
 
 def _gw_followup_yes_teach_ok(r: dict[str, Any]) -> Optional[tuple[float, float]]:
-    if r.get("followup_decision") != "YES":
+    if _get_followup_val(r) != "YES":
         return None
     return _gw_teaching_ok(r)
 
 
 def _gw_followup_no_teach_ok(r: dict[str, Any]) -> Optional[tuple[float, float]]:
-    if r.get("followup_decision") != "NO":
+    if _get_followup_val(r) != "NO":
         return None
     return _gw_teaching_ok(r)
 
 
 def _gw_followup_yes_all(r: dict[str, Any]) -> Optional[tuple[float, float]]:
-    if r.get("followup_decision") != "YES":
+    if _get_followup_val(r) != "YES":
         return None
     return _gw_all(r)
 
 
 def _gw_followup_no_all(r: dict[str, Any]) -> Optional[tuple[float, float]]:
-    if r.get("followup_decision") != "NO":
+    if _get_followup_val(r) != "NO":
         return None
     return _gw_all(r)
+
+
+def _summary_req_yes(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    val = r.get("summary_request")
+    if val not in ("YES", "NO"):
+        return None
+    return (1.0 if val == "YES" else 0.0, 1.0)
+
+
+def _student_sum_yes(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    val = r.get("student_summarized")
+    if val not in ("YES", "NO"):
+        return None
+    return (1.0 if val == "YES" else 0.0, 1.0)
+
+
+def _stu_tok_total(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    v = r.get("student_visible_tokens_total")
+    return (float(v), 1.0) if v is not None else None
+
+
+def _stu_tok_after_solved(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    v = r.get("student_visible_tokens_after_solved")
+    return (float(v), 1.0) if v is not None else None
+
+
+def _hit_max_turns(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    return (1.0 if r.get("hit_max_turns") else 0.0, 1.0)
+
+
+def _hit_turn_cap_rate(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    nt = int(r.get("num_turns", 0))
+    if nt <= 0:
+        return None
+    return (float(r.get("hit_turn_cap_turns", 0)), float(nt))
+
+
+def _solved_yes(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if r.get("solved_turn_failed"):
+        return None
+    st = r.get("solved_turn")
+    return (1.0 if (isinstance(st, int) and st >= 1) else 0.0, 1.0)
 
 
 def summarize_condition(
@@ -302,6 +436,18 @@ def summarize_condition(
 ) -> dict[str, Any]:
     """Summarize one condition with 10k-rep cluster bootstrap CIs."""
     n = len(records)
+    fup_types: dict[str, dict[str, Any]] = {}
+    for ft in ("number_only", "condition", "none"):
+        sub = [r for r in records if r.get("followup_type") == ft]
+        fup_types[ft] = {
+            "n_dialogues": len(sub),
+            "teaching_ok_g_over_w": cluster_bootstrap_metric(sub, _gw_teaching_ok, seed=seed, draws=draws) if sub else None,
+            "all_g_over_w": cluster_bootstrap_metric(sub, _gw_all, seed=seed, draws=draws) if sub else None,
+        }
+    field_failures = {
+        f: sum(1 for r in records if (r.get("judge_5field_failed") or {}).get(f))
+        for f in ("solved_turn", "followup", "followup_type", "summary_request", "student_summarized")
+    }
     return {
         "n_dialogues": n,
         "n_problems": len({str(r["source_id"]) for r in records}),
@@ -315,7 +461,18 @@ def summarize_condition(
         "turns_per_dialogue": cluster_bootstrap_metric(records, _turns, seed=seed, draws=draws),
         "visible_tokens_per_turn": cluster_bootstrap_metric(records, _vis_tok_per_turn, seed=seed, draws=draws),
         "thinking_tokens_per_turn": cluster_bootstrap_metric(records, _think_tok_per_turn, seed=seed, draws=draws),
+        "student_visible_tokens_total": cluster_bootstrap_metric(records, _stu_tok_total, seed=seed, draws=draws),
+        "student_visible_tokens_after_solved": cluster_bootstrap_metric(records, _stu_tok_after_solved, seed=seed, draws=draws),
+        "solved_rate": cluster_bootstrap_metric(records, _solved_yes, seed=seed, draws=draws),
+        "hit_max_turns_rate": cluster_bootstrap_metric(records, _hit_max_turns, seed=seed, draws=draws),
+        "hit_turn_cap_rate": cluster_bootstrap_metric(records, _hit_turn_cap_rate, seed=seed, draws=draws),
         "followup_rate": cluster_bootstrap_metric(records, _followup_yes, seed=seed, draws=draws),
+        "summary_request_rate": cluster_bootstrap_metric(records, _summary_req_yes, seed=seed, draws=draws),
+        "student_summarized_rate": cluster_bootstrap_metric(records, _student_sum_yes, seed=seed, draws=draws),
+        "followup_type_breakdown": fup_types,
+        "judge_5field_failures": field_failures,
+        "icc_teaching_ok": compute_variance_decomposition_icc(records, only_teaching_ok=True),
+        "icc_all": compute_variance_decomposition_icc(records, only_teaching_ok=False),
         "followup_yes_teaching_ok_g_over_w": cluster_bootstrap_metric(
             records, _gw_followup_yes_teach_ok, seed=seed, draws=draws
         ),
@@ -450,7 +607,7 @@ def summarize_headroom_records(
     seed: int = 42,
     draws: int = 10000,
 ) -> dict[str, Any]:
-    """Summarize all conditions, 4 paired differences, and R1-R4 rules."""
+    """Summarize all conditions, 5 paired differences, R1-R5 rules, and direction checks."""
     by_cond: dict[str, list[dict[str, Any]]] = {}
     for r in records:
         by_cond.setdefault(str(r["condition"]), []).append(r)
@@ -471,12 +628,23 @@ def summarize_headroom_records(
                 ),
             }
     rules = evaluate_decision_rules(cond_summaries, paired)
+    direction_warnings: list[str] = []
+    for pname in ("C4_minus_C3", "C4_minus_C8"):
+        p = paired.get(pname)
+        if not p:
+            continue
+        d_tok = (p.get("teaching_ok_g_over_w") or {}).get("diff")
+        d_all = (p.get("all_g_over_w") or {}).get("diff")
+        if d_tok is not None and d_all is not None and d_tok * d_all < 0:
+            direction_warnings.append(f"{pname}: teaching_ok ({d_tok:+.4f}) vs all ({d_all:+.4f})")
+
     return {
         "bootstrap_seed": seed,
         "bootstrap_draws": draws,
         "conditions": cond_summaries,
         "paired": paired,
         "rules": rules,
+        "direction_warnings": direction_warnings,
     }
 
 
@@ -488,9 +656,10 @@ def evaluate_stage2_smoke_gates(
     full_dialogues_per_problem: int = 4,
     tech_fail_limit: float = 0.01,
     c4_followup_min: float = 0.50,
+    c8_summary_min: float = 0.50,
     max_full_hours: float = 12.0,
 ) -> dict[str, Any]:
-    """Check Stage 2 smoke gates and project full-run duration."""
+    """Check Stage 2 smoke gates (incl. C4 followup & C8 student_summarized >= 50%) and project runtime."""
     by_cond: dict[str, list[dict[str, Any]]] = {}
     for r in records:
         by_cond.setdefault(str(r["condition"]), []).append(r)
@@ -518,14 +687,23 @@ def evaluate_stage2_smoke_gates(
 
     def _fup_rate(cid: str) -> Optional[float]:
         rs = by_cond.get(cid, [])
-        valid = [r for r in rs if r.get("followup_decision") in ("YES", "NO")]
+        valid = [r for r in rs if _get_followup_val(r) in ("YES", "NO")]
         if not valid:
             return None
-        return sum(1 for r in valid if r["followup_decision"] == "YES") / len(valid)
+        return sum(1 for r in valid if _get_followup_val(r) == "YES") / len(valid)
+
+    def _sum_rate(cid: str) -> Optional[float]:
+        rs = by_cond.get(cid, [])
+        valid = [r for r in rs if r.get("student_summarized") in ("YES", "NO")]
+        if not valid:
+            return None
+        return sum(1 for r in valid if r["student_summarized"] == "YES") / len(valid)
 
     c4_fup = _fup_rate("C4")
     c6_fup = _fup_rate("C6")
+    c8_sum = _sum_rate("C8")
     c4_ok = c4_fup is not None and c4_fup >= c4_followup_min
+    c8_ok = ("C8" not in by_cond) or (c8_sum is not None and c8_sum >= c8_summary_min)
 
     per_cond_avg_s: dict[str, float] = {}
     proj_full_s = 0.0
@@ -548,7 +726,7 @@ def evaluate_stage2_smoke_gates(
     proj_reuse_c2_hours = proj_reuse_c2_s / 3600.0
     exceeds_12h = proj_full_hours > max_full_hours
 
-    passed = bool(tech_ok and votes_ok and c4_ok)
+    passed = bool(tech_ok and votes_ok and c4_ok and c8_ok)
     stop_reason = None
     if not tech_ok:
         stop_reason = "SMOKE_GATE_TECH_FAIL_OVER_1PCT"
@@ -556,6 +734,8 @@ def evaluate_stage2_smoke_gates(
         stop_reason = "SMOKE_GATE_VOTE_COUNT_MISMATCH"
     elif not c4_ok:
         stop_reason = "SMOKE_GATE_C4_FOLLOWUP_LOW"
+    elif not c8_ok:
+        stop_reason = "SMOKE_GATE_C8_SUMMARY_LOW"
 
     return {
         "passed": passed,
@@ -571,7 +751,9 @@ def evaluate_stage2_smoke_gates(
         "c4_followup_rate": c4_fup,
         "c6_followup_rate": c6_fup,
         "c8_followup_rate": _fup_rate("C8"),
+        "c8_student_summarized_rate": c8_sum,
         "c4_followup_ok": c4_ok,
+        "c8_summary_ok": c8_ok,
         "total_elapsed_s": total_elapsed_s,
         "avg_s_per_dialogue": overall_avg_s,
         "per_condition_avg_s": per_cond_avg_s,

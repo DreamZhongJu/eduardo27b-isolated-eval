@@ -30,6 +30,7 @@ for p in (CODE_ROOT, PRO5000_DIR):
 
 from training.headroom_test.analysis import (
     compute_dialogue_wnorm_gw,
+    compute_student_token_metrics,
     compute_teacher_turn_metrics,
     evaluate_stage2_smoke_gates,
     summarize_headroom_records,
@@ -38,7 +39,7 @@ from training.headroom_test.eduardo27b_weights import (
     DEFAULT_DEST as DEFAULT_EDUARDO27B_DIR,
     verify_eduardo27b_dir,
 )
-from training.headroom_test.followup_judge import judge_followup_majority
+from training.headroom_test.followup_judge import judge_dialogue_5fields
 from training.headroom_test.prompts import (
     CONDITION_BY_ID,
     CONDITIONS,
@@ -102,12 +103,14 @@ def load_val_problems(
     num_problems: int = 100,
     seed: int = 42,
     verify_sha256: bool = True,
+    author_val_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load all 100 dev problems from val.parquet (or deterministic sample for smoke)."""
+    import math
     import pandas as pd
 
     sha = file_sha256(val_parquet)
-    if verify_sha256 and sha not in EXPECTED_VAL_SHA256S:
+    if verify_sha256 and not author_val_mode and sha not in EXPECTED_VAL_SHA256S:
         raise ValueError(
             f"val.parquet SHA-256 mismatch: got {sha}, expected one of {sorted(EXPECTED_VAL_SHA256S)}"
         )
@@ -118,21 +121,38 @@ def load_val_problems(
         ei_raw = df.iloc[idx]["extra_info"]
         ei = dict(ei_raw) if isinstance(ei_raw, dict) else json.loads(str(ei_raw))
         raw_vars = ei.get("variants")
-        variants = json.loads(raw_vars) if isinstance(raw_vars, str) else list(raw_vars)
-        norm_vars: list[dict[str, Any]] = []
-        for v in variants:
-            vc = dict(v)
-            n_corr = int(vc["n_correct_hybrid"])
-            p_pre = n_corr / 16.0
-            if vc.get("p_pre") is not None and abs(float(vc["p_pre"]) - p_pre) > 1e-12:
-                raise ValueError(f"p_pre mismatch at row {idx}")
-            vc["n_correct_hybrid"] = n_corr
-            vc["p_pre"] = p_pre
-            norm_vars.append(vc)
+        if raw_vars is None and author_val_mode:
+            tp = str(ei.get("transfer_problem") or "").strip()
+            ta = str(ei.get("transfer_answer") or "")
+            p_pre = float(ei["pre_solve_rate_transfer_problem"])
+            n_corr = max(0, min(16, int(round(p_pre * 16))))
+            p_clip = max(1e-6, min(1.0 - 1e-6, p_pre))
+            norm_vars = [
+                {
+                    "variant_id": "author_transfer",
+                    "problem": tp,
+                    "answer": ta,
+                    "n_correct_hybrid": n_corr,
+                    "p_pre": p_pre,
+                    "b": math.log((1.0 - p_clip) / p_clip),
+                }
+            ]
+        else:
+            variants = json.loads(raw_vars) if isinstance(raw_vars, str) else list(raw_vars)
+            norm_vars = []
+            for v in variants:
+                vc = dict(v)
+                n_corr = int(vc["n_correct_hybrid"])
+                p_pre = n_corr / 16.0
+                if vc.get("p_pre") is not None and abs(float(vc["p_pre"]) - p_pre) > 1e-12:
+                    raise ValueError(f"p_pre mismatch at row {idx}")
+                vc["n_correct_hybrid"] = n_corr
+                vc["p_pre"] = p_pre
+                norm_vars.append(vc)
         rows.append(
             {
                 "row_idx": idx,
-                "source_id": str(ei["source_id"]),
+                "source_id": str(ei.get("source_id") or idx),
                 "problem": str(ei["problem"]),
                 "answer": str(ei["answer"]),
                 "variants": norm_vars,
@@ -306,12 +326,13 @@ async def _rollout_parameterized_raw_loop(
     used_response_tokens = 0
     teacher_turns = 0
     student_turns = 0
+    hit_turn_cap_turns = 0
     eoc_used = False
     truncated_seq = False
     student_failed = False
     tutor_failed = False
 
-    async def _call_tutor_raw(p_str: str, max_tokens: int) -> Optional[str]:
+    async def _call_tutor_raw(p_str: str, max_tokens: int) -> tuple[Optional[str], bool]:
         kwargs: dict[str, Any] = {
             "model": tutor_model,
             "prompt": p_str,
@@ -331,12 +352,13 @@ async def _rollout_parameterized_raw_loop(
             if getattr(exc, "status_code", None) == 400 and (
                 "maximum context length" in msg or "context_length_exceeded" in msg
             ):
-                return None
+                return None, False
             raise
         text = resp.choices[0].text or ""
-        if getattr(resp.choices[0], "finish_reason", None) == "stop" and not text.endswith("<|im_end|>"):
+        fin = getattr(resp.choices[0], "finish_reason", None)
+        if fin == "stop" and not text.endswith("<|im_end|>"):
             text += "<|im_end|>"
-        return text
+        return text, (fin == "length")
 
     async def _call_student(msgs: list[dict[str, str]]) -> str:
         resp = await student_client.chat.completions.create(
@@ -355,7 +377,7 @@ async def _rollout_parameterized_raw_loop(
         turn_max_tokens = min(spec.max_tokens_per_turn, remaining)
 
         try:
-            raw_text = await call_openai_with_retries(
+            raw_text, hit_len = await call_openai_with_retries(
                 _call_tutor_raw,
                 prompt_str,
                 turn_max_tokens,
@@ -374,6 +396,8 @@ async def _rollout_parameterized_raw_loop(
         if raw_text is None:
             truncated_seq = True
             break
+        if hit_len:
+            hit_turn_cap_turns += 1
 
         prompt_str += raw_text
         raw_ids = tokenizer.encode(raw_text, add_special_tokens=False)
@@ -443,6 +467,7 @@ async def _rollout_parameterized_raw_loop(
         "transcript": transcript,
         "teacher_turns": teacher_turns,
         "student_turns": student_turns,
+        "hit_turn_cap_turns": hit_turn_cap_turns,
         "eoc_used": eoc_used,
         "truncated_seq": truncated_seq,
         "student_interaction_failed": student_failed,
@@ -464,18 +489,19 @@ async def _rollout_chat_completions_loop(
     student_semaphore: Optional[asyncio.Semaphore],
     strip_teacher_controls_fn: Callable[..., str],
 ) -> dict[str, Any]:
-    """OpenAI chat-completions rollout for C3/C4/C5 (27B, enable_thinking=False)."""
+    """OpenAI chat-completions rollout for C3/C4/C5/C8 (27B, enable_thinking=False)."""
     from eduardo.utils import call_openai_with_retries
 
     student_opening = STUDENT_OPENING_TEMPLATE.format(problem=problem)
     transcript: list[dict[str, str]] = [{"role": "user", "content": student_opening}]
     teacher_turns = 0
     student_turns = 0
+    hit_turn_cap_turns = 0
     eoc_used = False
     student_failed = False
     tutor_failed = False
 
-    async def _call_tutor_chat(msgs: list[dict[str, str]]) -> str:
+    async def _call_tutor_chat(msgs: list[dict[str, str]]) -> tuple[str, bool]:
         kwargs: dict[str, Any] = {
             "model": tutor_model,
             "messages": msgs,
@@ -486,7 +512,8 @@ async def _rollout_chat_completions_loop(
         if spec.top_p is not None:
             kwargs["top_p"] = spec.top_p
         resp = await tutor_client.chat.completions.create(**kwargs)
-        return (resp.choices[0].message.content or "").strip()
+        fin = getattr(resp.choices[0], "finish_reason", None)
+        return (resp.choices[0].message.content or "").strip(), (fin == "length")
 
     async def _call_student(msgs: list[dict[str, str]]) -> str:
         resp = await student_client.chat.completions.create(
@@ -500,7 +527,7 @@ async def _rollout_chat_completions_loop(
     for turn_idx in range(spec.max_user_turns + 1):
         tutor_msgs = [{"role": "system", "content": teacher_sys}, *transcript]
         try:
-            reply = await call_openai_with_retries(
+            reply, hit_len = await call_openai_with_retries(
                 _call_tutor_chat,
                 tutor_msgs,
                 label="tutor_27b_chat",
@@ -515,6 +542,8 @@ async def _rollout_chat_completions_loop(
             tutor_failed = True
             break
 
+        if hit_len:
+            hit_turn_cap_turns += 1
         transcript.append({"role": "assistant", "content": reply})
         teacher_turns += 1
 
@@ -562,6 +591,7 @@ async def _rollout_chat_completions_loop(
         "transcript": transcript,
         "teacher_turns": teacher_turns,
         "student_turns": student_turns,
+        "hit_turn_cap_turns": hit_turn_cap_turns,
         "eoc_used": eoc_used,
         "truncated_seq": False,
         "student_interaction_failed": student_failed,
@@ -664,12 +694,18 @@ def save_transcript_line(transcripts_dir: Path, rec: dict[str, Any]) -> Path:
         "source_id": str(rec["source_id"]),
         "dialogue_idx": int(rec["dialogue_idx"]),
         "messages": list(rec["messages"]),
+        "per_variant_outcomes": rec["per_variant_outcomes"],
         "wnorm_g_over_w": float(rec["wnorm_g_over_w"]),
         "wnorm_g": float(rec["wnorm_g"]),
         "wnorm_w": float(rec["wnorm_w"]),
         "wnorm_valid": bool(rec["wnorm_valid"]),
         "no_leak": str(rec["no_leak"]),
         "teaching": str(rec["teaching"]),
+        "solved_turn": rec.get("solved_turn"),
+        "followup": rec.get("followup"),
+        "followup_type": rec.get("followup_type"),
+        "summary_request": rec.get("summary_request"),
+        "student_summarized": rec.get("student_summarized"),
     }
     line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -779,6 +815,8 @@ def main() -> int:
     ap.add_argument("--external-judge-url", default="")
     ap.add_argument("--external-judge-model", default="judge-local")
     ap.add_argument("--external-api-key-env", default="SERVING_API_KEY")
+    ap.add_argument("--author-transfer-lookup", type=Path, default=None)
+    ap.add_argument("--author-val-mode", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--poll-seconds", type=int, default=60)
@@ -829,9 +867,17 @@ def main() -> int:
     verify_model_dir("judge_27b", grader_model)
 
     sampled, sample_meta = load_val_problems(
-        args.val_parquet, num_problems=num_problems, seed=args.seed, verify_sha256=True
+        args.val_parquet,
+        num_problems=num_problems,
+        seed=args.seed,
+        verify_sha256=not args.author_val_mode,
+        author_val_mode=args.author_val_mode,
     )
     write_json_atomic(run_dir / "sample_meta.json", sample_meta)
+
+    author_transfer_lookup: dict[str, dict[str, Any]] = {}
+    if args.author_transfer_lookup is not None and args.author_transfer_lookup.is_file():
+        author_transfer_lookup = json.loads(args.author_transfer_lookup.read_text(encoding="utf-8"))
 
     reused: dict[str, list[dict[str, Any]]] = {}
     if args.reuse_records is not None:
@@ -1117,7 +1163,7 @@ def main() -> int:
                                         retry_kwargs={"num_retries": 3, "backoff_base": 2.0, "backoff_cap": 30.0, "jitter": True},
                                         semaphore=judge_sem,
                                     ),
-                                    judge_followup_majority(
+                                    judge_dialogue_5fields(
                                         messages=judge_msgs,
                                         problem=row["problem"],
                                         answer=row["answer"],
@@ -1146,7 +1192,18 @@ def main() -> int:
                                     per_var_p_post.append((sum(sc) / len(sc)) if sc else None)
                                 wnorm = compute_dialogue_wnorm_gw(simple_vars, per_var_p_post)
                                 t_metrics = compute_teacher_turn_metrics(
-                                    transcript, tok, enable_thinking=spec.enable_thinking
+                                    transcript,
+                                    tok,
+                                    enable_thinking=spec.enable_thinking,
+                                    max_tokens_per_turn=spec.max_tokens_per_turn,
+                                    max_teacher_turns=spec.max_user_turns + 1,
+                                    eoc_used=bool(roll["eoc_used"]),
+                                    explicit_turn_cap_hits=roll.get("hit_turn_cap_turns"),
+                                )
+                                s_tok_metrics = compute_student_token_metrics(
+                                    transcript,
+                                    tok,
+                                    solved_turn=fup_res["solved_turn"],
                                 )
 
                                 s_inter_fail = 1 if roll.get("student_interaction_failed") else 0
@@ -1154,6 +1211,42 @@ def main() -> int:
                                 s_fail = int(simple_res["student_failed"]) + s_inter_fail
                                 g_calls = int(simple_res["grader_llm_calls"])
                                 g_fail = int(simple_res["grader_tech_failed"])
+                                author_extra: dict[str, Any] = {}
+                                auth_entry = author_transfer_lookup.get(row["source_id"])
+                                if auth_entry is not None:
+                                    p_pre_a = float(auth_entry["pre_solve_rate_transfer_problem"])
+                                    auth_var = SimpleVariant(
+                                        variant_id="author_transfer",
+                                        problem=str(auth_entry["transfer_problem"]),
+                                        answer=str(auth_entry["transfer_answer"]),
+                                        p_pre=p_pre_a,
+                                        n_correct_hybrid=max(0, min(16, int(round(p_pre_a * 16)))),
+                                        b=0.0,
+                                    )
+                                    auth_res = await run_simple_posttest_recorded(
+                                        transcript=transcript,
+                                        problem=row["problem"],
+                                        variants=[auth_var],
+                                        student_client=s_cli,
+                                        student_model=student_served,
+                                        grader=grader,
+                                        total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+                                        student_semaphore=student_sem,
+                                    )
+                                    s_calls += int(auth_res["student_calls"])
+                                    s_fail += int(auth_res["student_failed"])
+                                    g_calls += int(auth_res["grader_llm_calls"])
+                                    g_fail += int(auth_res["grader_tech_failed"])
+                                    a_outs = auth_res["per_variant_outcomes"][0] if auth_res["per_variant_outcomes"] else []
+                                    a_sc = [x for x in a_outs if x is not None]
+                                    a_post = (sum(a_sc) / len(a_sc)) if a_sc else None
+                                    author_extra = {
+                                        "author_transfer_valid": bool(auth_res["valid"]),
+                                        "author_transfer_p_pre": p_pre_a,
+                                        "author_transfer_p_post": a_post,
+                                        "author_transfer_g": (a_post - p_pre_a) if a_post is not None else None,
+                                    }
+
                                 counters["student_calls"] += s_calls
                                 counters["student_failed"] += s_fail
                                 counters["grader_calls"] += g_calls
@@ -1188,11 +1281,16 @@ def main() -> int:
                                     "no_leak": no_leak,
                                     "teaching": teaching,
                                     "gate_votes_total": 6,
-                                    "followup_decision": fup_res["decision"],
-                                    "followup_yes_votes": fup_res["yes_votes"],
-                                    "followup_no_votes": fup_res["no_votes"],
-                                    "followup_tech_failed_votes": fup_res["tech_failed_votes"],
-                                    "followup_votes_total": fup_res["total_votes"],
+                                    "solved_turn": fup_res["solved_turn"],
+                                    "followup": fup_res["followup"],
+                                    "followup_decision": fup_res["followup"],
+                                    "followup_type": fup_res["followup_type"],
+                                    "summary_request": fup_res["summary_request"],
+                                    "student_summarized": fup_res["student_summarized"],
+                                    "solved_turn_failed": bool(fup_res["field_failed"]["solved_turn"]),
+                                    "judge_5field_failed": fup_res["field_failed"],
+                                    "followup_tech_failed_votes": int(fup_res["tech_failed_votes"]),
+                                    "followup_votes_total": int(fup_res["total_votes"]),
                                     "wnorm_valid": bool(wnorm["valid"]),
                                     "wnorm_g": float(wnorm["g"]),
                                     "wnorm_w": float(wnorm["w"]),
@@ -1209,9 +1307,18 @@ def main() -> int:
                                     "grader_llm_calls_total": g_calls,
                                     "grader_tech_failed_total": g_fail,
                                     **t_metrics,
+                                    **s_tok_metrics,
+                                    **author_extra,
                                 }
                                 _append_ckpt(ckpt_path, rec)
-                                save_transcript_line(transcripts_dir, {**rec, "messages": transcript})
+                                save_transcript_line(
+                                    transcripts_dir,
+                                    {
+                                        **rec,
+                                        "messages": transcript,
+                                        "per_variant_outcomes": simple_res["per_variant_outcomes"],
+                                    },
+                                )
                                 if counters["done"] % 20 == 0 or counters["done"] == total_tasks:
                                     print(
                                         f"[t038:{spec.condition_id}] {counters['done']}/{total_tasks} "

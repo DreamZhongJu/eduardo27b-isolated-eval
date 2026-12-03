@@ -25,6 +25,7 @@ for p in (CODE_ROOT, PRO5000_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+from training.headroom_test.author_overlap import check_author_overlap
 from training.headroom_test.eduardo27b_weights import (
     DEFAULT_DEST as DEFAULT_EDUARDO27B_DIR,
     verify_eduardo27b_dir,
@@ -101,6 +102,18 @@ def main() -> int:
     _, val_meta = load_val_problems(args.val_parquet, num_problems=100, verify_sha256=True)
     ed_status = verify_eduardo27b_dir(args.eduardo27b_dir)
     a2_status = check_a2_step100(args.a2_run_dir)
+    run_dir = args.run_dir.resolve()
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    overlap_res = check_author_overlap(
+        dev_val_parquet=args.val_parquet,
+        author_val_parquet=base / "data" / "author_prepared" / "val.parquet",
+        author_train_parquet=base / "data" / "author_prepared" / "train.parquet",
+        load_hf_train=True,
+        lookup_out=run_dir / "author_transfer_lookup.json",
+    )
+    overlap_path = run_dir / "author_overlap_summary.json"
+    import json as _json
+    overlap_path.write_text(_json.dumps(overlap_res, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(
         f"[t038_preflight] pkgs={pkgs} hg={hg_sha[:8]} "
@@ -110,6 +123,7 @@ def main() -> int:
     )
     print(f"[t038_preflight] eduardo27b={ed_status}", flush=True)
     print(f"[t038_preflight] a2_step100={a2_status}", flush=True)
+    print(f"[t038_preflight] author_overlap={_json.dumps(overlap_res, ensure_ascii=False)}", flush=True)
 
     ut_env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1")
     ut_env["PYTHONPATH"] = f"{CODE_ROOT}:{PRO5000_DIR}:{eduardo_repo}"
@@ -134,6 +148,7 @@ def main() -> int:
         rc = 0
         status = "STAGE1_PREFLIGHT_DONE"
 
+    comb = overlap_res["combined_train_val"]
     print(f"status: {status}")
     print(f"rc: {rc}")
     print(f"calls: 1")
@@ -142,6 +157,9 @@ def main() -> int:
     print(f"latex2sympy2_extended_version: {pkgs.get('latex2sympy2-extended')}")
     print(f"eduardo27b_status: {ed_status['status']}")
     print(f"a2_step100_status: {a2_status['status']}")
+    print(f"author_overlap_matched: {comb['matched']}/{comb['dev_total']}")
+    print(f"author_overlap_with_transfer: {comb['matched_with_both']}/{comb['dev_total']}")
+    print(f"author_line_mode: {overlap_res['author_line_mode']}")
     print(f"unittest_passed: {ut_ok}")
     return rc
 

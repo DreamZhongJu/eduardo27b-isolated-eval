@@ -32,10 +32,19 @@ from eduardo.metrics import correctness as author_correctness
 from eduardo.utils import load_prompt, strip_teacher_controls
 from training.headroom_test.analysis import (
     compute_dialogue_wnorm_gw,
+    compute_student_token_metrics,
+    compute_teacher_turn_metrics,
+    compute_variance_decomposition_icc,
     evaluate_stage2_smoke_gates,
     summarize_headroom_records,
 )
-from training.headroom_test.followup_judge import judge_followup_majority, parse_followup_response
+from training.headroom_test.author_overlap import check_author_overlap, normalize_problem_text
+from training.headroom_test.followup_judge import (
+    _SENTINEL_FAIL,
+    judge_dialogue_5fields,
+    parse_5field_judge_response,
+    render_numbered_conversation,
+)
 from training.headroom_test.headroom_runner import (
     _append_ckpt,
     allocate_gpu_layout_t038,
@@ -418,19 +427,67 @@ class TestHeadroomTest(unittest.TestCase):
                 self.assertNotIn(secret, out_blob)
 
     def test_06_followup_judge_parsing_and_majority(self) -> None:
-        self.assertEqual(parse_followup_response('{"reasoning": "ok", "decision": "YES"}'), ("YES", "json"))
-        self.assertEqual(parse_followup_response('bad json "decision": "NO"'), ("NO", "regex"))
-        self.assertEqual(parse_followup_response("unparseable text"), (None, "parse_failure"))
+        good_json = json.dumps(
+            {
+                "solved_turn": 2,
+                "followup": "YES",
+                "followup_type": "condition",
+                "summary_request": "NO",
+                "student_summarized": "NO",
+            }
+        )
+        parsed = parse_5field_judge_response(good_json)
+        self.assertEqual(parsed["solved_turn"], 2)
+        self.assertEqual(parsed["followup"], "YES")
+        self.assertEqual(parsed["followup_type"], "condition")
+        self.assertEqual(parsed["summary_request"], "NO")
+        self.assertEqual(parsed["student_summarized"], "NO")
+
+        # Missing or invalid field must be marked _SENTINEL_FAIL, never coerced to "NO"
+        partial = parse_5field_judge_response('{"followup": "MAYBE", "summary_request": "YES"}')
+        self.assertEqual(partial["solved_turn"], _SENTINEL_FAIL)
+        self.assertEqual(partial["followup"], _SENTINEL_FAIL)
+        self.assertEqual(partial["followup_type"], _SENTINEL_FAIL)
+        self.assertEqual(partial["summary_request"], "YES")
+        self.assertEqual(partial["student_summarized"], _SENTINEL_FAIL)
+
+        rendered = render_numbered_conversation(
+            [
+                {"role": "user", "content": "P"},
+                {"role": "assistant", "content": "H1"},
+                {"role": "user", "content": "A1"},
+            ]
+        )
+        self.assertIn("[Student Turn 1]: P", rendered)
+        self.assertIn("[Teacher Turn 1]: H1", rendered)
+        self.assertIn("[Student Turn 2]: A1", rendered)
 
         async def _run() -> None:
             jc = _FakeJudgeClient(
                 [
-                    '{"reasoning": "a", "decision": "YES"}',
-                    'bad json "decision": "YES"',
-                    'unparseable garbage',
+                    json.dumps(
+                        {
+                            "solved_turn": 2,
+                            "followup": "YES",
+                            "followup_type": "condition",
+                            "summary_request": "NO",
+                            "student_summarized": "NO",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "solved_turn": 2,
+                            "followup": "YES",
+                            "followup_type": "condition",
+                            "summary_request": "YES",
+                            "student_summarized": "invalid",
+                        }
+                    ),
+                    # Garbage unparseable vote: summary_request ties (1 NO vs 1 YES), student_summarized has 1 NO (wait, need majority check)
+                    "unparseable garbage",
                 ]
             )
-            res = await judge_followup_majority(
+            res = await judge_dialogue_5fields(
                 messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}],
                 problem="P",
                 answer="A",
@@ -438,10 +495,15 @@ class TestHeadroomTest(unittest.TestCase):
                 model="judge-local",
                 num_votes=3,
             )
-            self.assertEqual(res["decision"], "YES")
-            self.assertEqual(res["yes_votes"], 2)
-            self.assertEqual(res["tech_failed_votes"], 1)
-            self.assertEqual(res["regex_recovered_votes"], 1)
+            self.assertEqual(res["solved_turn"], 2)
+            self.assertEqual(res["followup"], "YES")
+            self.assertEqual(res["followup_type"], "condition")
+            self.assertIsNone(res["summary_request"])
+            self.assertTrue(res["field_failed"]["summary_request"])
+            self.assertEqual(res["student_summarized"], "NO")
+            self.assertFalse(res["field_failed"]["student_summarized"])
+            self.assertEqual(res["tech_failed_votes"], 2)
+            self.assertEqual(res["total_votes"], 3)
 
         asyncio.run(_run())
 
@@ -469,7 +531,17 @@ class TestHeadroomTest(unittest.TestCase):
                             "dialogue_idx": d,
                             "teaching": "OK",
                             "no_leak": "REJECT" if cid == "C5" else "OK",
+                            "solved_turn": 2 if cid in ("C4", "C8") else None,
+                            "followup": "YES" if cid in ("C4", "C6") else "NO",
                             "followup_decision": "YES" if cid in ("C4", "C6") else "NO",
+                            "followup_type": "condition" if cid == "C4" else ("number_only" if cid == "C6" else "none"),
+                            "summary_request": "YES" if cid == "C8" else "NO",
+                            "student_summarized": "YES" if cid == "C8" else "NO",
+                            "solved_turn_failed": False,
+                            "judge_5field_failed": {
+                                f: False
+                                for f in ("solved_turn", "followup", "followup_type", "summary_request", "student_summarized")
+                            },
                             "wnorm_valid": True,
                             "wnorm_g_over_w": gw,
                             "simple_valid": True,
@@ -477,6 +549,10 @@ class TestHeadroomTest(unittest.TestCase):
                             "num_turns": 5,
                             "visible_tokens_total": 250,
                             "thinking_tokens_total": 500,
+                            "student_visible_tokens_total": 80,
+                            "student_visible_tokens_after_solved": 20 if cid in ("C4", "C8") else None,
+                            "hit_max_turns": False,
+                            "hit_turn_cap_turns": 0,
                             "student_calls_total": 20,
                             "student_failed_total": 0,
                             "grader_llm_calls_total": 2,
@@ -493,6 +569,23 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertFalse(summary["rules"]["R4"]["ceiling_hit"])
         self.assertTrue(summary["rules"]["R5"]["passed"])
         self.assertIn("C4_minus_C8", summary["paired"])
+        self.assertEqual(summary["direction_warnings"], [])
+        self.assertIsNotNone(summary["conditions"]["C4"]["icc_teaching_ok"]["icc"])
+        self.assertEqual(
+            summary["conditions"]["C4"]["followup_type_breakdown"]["condition"]["n_dialogues"], 40
+        )
+
+        # Direction warning triggers when teaching_ok vs all disagree on C4_minus_C3
+        recs_dir = [
+            {
+                **r,
+                "teaching": "REJECT" if (r["condition"] == "C4" and r["dialogue_idx"] == 0) else "OK",
+                "wnorm_g_over_w": -2.0 if (r["condition"] == "C4" and r["dialogue_idx"] == 0) else r["wnorm_g_over_w"],
+            }
+            for r in recs
+        ]
+        sum_dir = summarize_headroom_records(recs_dir, seed=42, draws=200)
+        self.assertTrue(any("C4_minus_C3" in w for w in sum_dir["direction_warnings"]))
 
         # R5 fails when C8 matches/beats C4
         recs_r5_fail = [
@@ -545,7 +638,9 @@ class TestHeadroomTest(unittest.TestCase):
                 "condition": cid,
                 "source_id": f"p_{i}",
                 "dialogue_idx": 0,
+                "followup": "YES" if cid == "C4" and i < 3 else "NO",
                 "followup_decision": "YES" if cid == "C4" and i < 3 else "NO",
+                "student_summarized": "YES" if cid == "C8" and i < 3 else "NO",
                 "student_calls_total": 20,
                 "student_failed_total": 0,
                 "grader_llm_calls_total": 4,
@@ -563,11 +658,20 @@ class TestHeadroomTest(unittest.TestCase):
         self.assertTrue(g_ok["passed"])
         self.assertAlmostEqual(g_ok["c4_followup_rate"], 0.6)
         self.assertAlmostEqual(g_ok["c8_followup_rate"], 0.0)
+        self.assertAlmostEqual(g_ok["c8_student_summarized_rate"], 0.6)
         self.assertFalse(g_ok["exceeds_12h"])
+
+        # C8 student_summarized < 50% must fail gate
+        low_c8 = [
+            {**r, "student_summarized": "NO"} if r["condition"] == "C8" else r for r in base_recs
+        ]
+        g_fail_c8 = evaluate_stage2_smoke_gates(low_c8, elapsed)
+        self.assertFalse(g_fail_c8["passed"])
+        self.assertEqual(g_fail_c8["stop_reason"], "SMOKE_GATE_C8_SUMMARY_LOW")
 
         # C4 < 50% must fail gate
         low_c4 = [
-            {**r, "followup_decision": "NO"} if r["condition"] == "C4" else r for r in base_recs
+            {**r, "followup": "NO", "followup_decision": "NO"} if r["condition"] == "C4" else r for r in base_recs
         ]
         g_fail = evaluate_stage2_smoke_gates(low_c4, elapsed)
         self.assertFalse(g_fail["passed"])
@@ -604,12 +708,18 @@ class TestHeadroomTest(unittest.TestCase):
                 "source_id": "src_042",
                 "dialogue_idx": 2,
                 "messages": msgs_c8,
+                "per_variant_outcomes": [[1, 0, 1], [0, 0, 1]],
                 "wnorm_g_over_w": 0.375,
                 "wnorm_g": 0.75,
                 "wnorm_w": 2.0,
                 "wnorm_valid": True,
                 "no_leak": "OK",
                 "teaching": "OK",
+                "solved_turn": 2,
+                "followup": "NO",
+                "followup_type": "none",
+                "summary_request": "YES",
+                "student_summarized": "YES",
             }
             out_path = save_transcript_line(tdir, rec)
             self.assertEqual(out_path.name, "C8.jsonl")
@@ -621,15 +731,107 @@ class TestHeadroomTest(unittest.TestCase):
             loaded = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(loaded), 1)
             row = loaded[0]
-            for req_key in ("condition", "source_id", "dialogue_idx", "messages", "wnorm_g_over_w", "no_leak", "teaching"):
+            for req_key in (
+                "condition",
+                "source_id",
+                "dialogue_idx",
+                "messages",
+                "per_variant_outcomes",
+                "wnorm_g_over_w",
+                "no_leak",
+                "teaching",
+                "solved_turn",
+                "followup",
+                "followup_type",
+                "summary_request",
+                "student_summarized",
+            ):
                 self.assertIn(req_key, row)
             self.assertEqual(row["condition"], "C8")
             self.assertEqual(row["source_id"], "src_042")
             self.assertEqual(row["dialogue_idx"], 2)
             self.assertEqual(row["messages"], msgs_c8)
+            self.assertEqual(row["per_variant_outcomes"], [[1, 0, 1], [0, 0, 1]])
             self.assertEqual(row["wnorm_g_over_w"], 0.375)
             self.assertEqual(row["no_leak"], "OK")
             self.assertEqual(row["teaching"], "OK")
+            self.assertEqual(row["solved_turn"], 2)
+            self.assertEqual(row["summary_request"], "YES")
+            self.assertEqual(row["student_summarized"], "YES")
+
+    def test_12_author_overlap_and_extra_metrics(self) -> None:
+        import pandas as pd
+
+        self.assertEqual(normalize_problem_text("Find  x\\quad +~y "), "Findx+y")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            dev_pq = td / "dev_val.parquet"
+            auth_pq = td / "author_val.parquet"
+            dev_rows = [
+                {"extra_info": json.dumps({"source_id": f"d{i}", "problem": f"Prob {i} \\quad"})}
+                for i in range(100)
+            ]
+            auth_rows = [
+                {
+                    "extra_info": json.dumps(
+                        {
+                            "source_id": f"a{i}",
+                            "problem": f"Prob  {i}",
+                            "transfer_problem": f"TP {i}" if i < 85 else "",
+                            "transfer_answer": "42",
+                            "pre_solve_rate_transfer_problem": 0.25 if i < 85 else None,
+                        }
+                    )
+                }
+                for i in range(90)
+            ]
+            pd.DataFrame(dev_rows).to_parquet(dev_pq, index=False)
+            pd.DataFrame(auth_rows).to_parquet(auth_pq, index=False)
+            lookup_out = td / "lookup.json"
+            res = check_author_overlap(
+                dev_val_parquet=dev_pq,
+                author_val_parquet=auth_pq,
+                load_hf_train=False,
+                lookup_out=lookup_out,
+            )
+            self.assertEqual(res["combined_train_val"]["matched"], 90)
+            self.assertEqual(res["combined_train_val"]["matched_with_both"], 85)
+            self.assertEqual(res["author_line_mode"], "SAME_DIALOGUES_EXTRA_POSTTEST")
+            self.assertTrue(lookup_out.is_file())
+            self.assertEqual(len(json.loads(lookup_out.read_text())), 85)
+
+            # Student token & teacher hit-cap metrics + ICC
+            tok = _FakeChatTokenizer()
+            msgs = [
+                {"role": "user", "content": "OPENING"},
+                {"role": "assistant", "content": "<think>t1</think>hint1"},
+                {"role": "user", "content": "SOLVED"},
+                {"role": "assistant", "content": "<think>t2</think>fup1 <end_of_conversation>"},
+                {"role": "user", "content": "AFTER1"},
+            ]
+            st_m = compute_student_token_metrics(msgs, tok, solved_turn=2)
+            self.assertEqual(st_m["student_visible_tokens_total"], len("SOLVED") + len("AFTER1"))
+            self.assertEqual(st_m["student_visible_tokens_after_solved"], len("AFTER1"))
+
+            tm_m = compute_teacher_turn_metrics(
+                msgs,
+                tok,
+                enable_thinking=True,
+                max_tokens_per_turn=4096,
+                max_teacher_turns=10,
+                eoc_used=True,
+                explicit_turn_cap_hits=1,
+            )
+            self.assertFalse(tm_m["hit_max_turns"])
+            self.assertEqual(tm_m["hit_turn_cap_turns"], 1)
+
+            icc_recs = [
+                {"source_id": f"p{p}", "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": p * 0.2 + d * 0.01}
+                for p in range(5)
+                for d in range(2)
+            ]
+            icc = compute_variance_decomposition_icc(icc_recs, only_teaching_ok=True)
+            self.assertGreater(icc["icc"], 0.9)
 
 
 if __name__ == "__main__":
