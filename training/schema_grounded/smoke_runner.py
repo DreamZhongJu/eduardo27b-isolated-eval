@@ -32,6 +32,13 @@ for _p in (CODE_ROOT, PRO5000_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from training.headroom_test.analysis import (
+    _author_gw_all,
+    _author_gw_teaching_ok,
+    _gw_all,
+    _gw_teaching_ok,
+    cluster_bootstrap_metric,
+)
 from training.headroom_test.author_overlap import check_author_overlap
 from training.headroom_test.headroom_runner import collect_transcript_stats, load_val_problems
 from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
@@ -78,6 +85,48 @@ from training.schema_grounded.shard_worker import (
 )
 
 
+def compute_c3_94_vs_100_comparison(
+    t038_c3_records: list[dict[str, Any]],
+    *,
+    verified_source_ids: set[str],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Compare T-038 C3 G/W on verified subset (94) vs full dev (100) and excluded (6)."""
+    recs_100 = list(t038_c3_records)
+    recs_94 = [r for r in recs_100 if str(r.get("source_id")) in verified_source_ids]
+    recs_6 = [r for r in recs_100 if str(r.get("source_id")) not in verified_source_ids]
+
+    def _stats(rs: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "n_records": len(rs),
+            "n_problems": len({str(r.get("source_id")) for r in rs}),
+            "self_all_gw": cluster_bootstrap_metric(rs, _gw_all, seed=seed, draws=draws),
+            "self_teaching_ok_gw": cluster_bootstrap_metric(rs, _gw_teaching_ok, seed=seed, draws=draws),
+            "author_all_g": cluster_bootstrap_metric(rs, _author_gw_all, seed=seed, draws=draws),
+            "author_teaching_ok_g": cluster_bootstrap_metric(rs, _author_gw_teaching_ok, seed=seed, draws=draws),
+        }
+
+    s100 = _stats(recs_100)
+    s94 = _stats(recs_94)
+    s6 = _stats(recs_6)
+    m100_self = s100["self_all_gw"]["mean"]
+    m94_self = s94["self_all_gw"]["mean"]
+    m100_auth = s100["author_all_g"]["mean"]
+    m94_auth = s94["author_all_g"]["mean"]
+    return {
+        "all_100": s100,
+        "verified_subset": s94,
+        "excluded_subset": s6,
+        "delta_verified_minus_100_self_all_gw": (
+            (m94_self - m100_self) if (m94_self is not None and m100_self is not None) else None
+        ),
+        "delta_verified_minus_100_author_all_g": (
+            (m94_auth - m100_auth) if (m94_auth is not None and m100_auth is not None) else None
+        ),
+    }
+
+
 def _check_8_free_gpus() -> list[int]:
     first = snapshot_gpus()
     time.sleep(2)
@@ -92,13 +141,32 @@ def main() -> int:
     ap.add_argument("--val-parquet", type=Path, default=DEFAULT_T026_VAL_PARQUET)
     ap.add_argument("--t038-records-jsonl", type=Path, default=DEFAULT_T038_RECORDS_JSONL)
     ap.add_argument("--seed-selfsolve-dir", type=Path, default=None)
+    ap.add_argument("--skip-selfsolve-rerun", action="store_true")
     ap.add_argument("--selfsolve-max-tokens", type=int, default=DEFAULT_SELFSOLVE_MAX_TOKENS)
     ap.add_argument("--min-dev-verified", type=int, default=95)
     ap.add_argument("--smoke-problems", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--check-gpus-only", action="store_true")
+    ap.add_argument("--c3-compare-only", action="store_true")
     args = ap.parse_args()
     os.umask(0o077)
+
+    if args.c3_compare_only:
+        if args.seed_selfsolve_dir is None:
+            raise ValueError("--c3-compare-only requires --seed-selfsolve-dir")
+        ref_sids = set(load_reference_solutions(args.seed_selfsolve_dir / "ref_solutions.jsonl").keys())
+        c3_all = load_t038_condition_records(args.t038_records_jsonl, condition_id="C3")
+        cmp_res = compute_c3_94_vs_100_comparison(c3_all, verified_source_ids=ref_sids, seed=args.seed, draws=10000)
+        run_dir = args.run_dir.resolve()
+        run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(run_dir / "c3_94_vs_100.json", cmp_res)
+        print(f"c3_100_self_all_gw: {cmp_res['all_100']['self_all_gw']['mean']:.4f}")
+        print(f"c3_94_self_all_gw: {cmp_res['verified_subset']['self_all_gw']['mean']:.4f}")
+        print(f"c3_6_self_all_gw: {cmp_res['excluded_subset']['self_all_gw']['mean']:.4f}")
+        print(f"c3_100_author_all_g: {cmp_res['all_100']['author_all_g']['mean']:.4f}")
+        print(f"c3_94_author_all_g: {cmp_res['verified_subset']['author_all_g']['mean']:.4f}")
+        print(f"c3_6_author_all_g: {cmp_res['excluded_subset']['author_all_g']['mean']:.4f}")
+        return 0
 
     free_gpus = _check_8_free_gpus()
     if len(free_gpus) < 8:
@@ -176,7 +244,14 @@ def main() -> int:
         preserved_raw, prior_records, preserved_sha_before = load_preserved_selfsolve_seed(
             args.seed_selfsolve_dir
         )
-    pending_dev_items = [it for it in dev_items if str(it["problem_id"]) not in preserved_raw]
+    if args.skip_selfsolve_rerun:
+        if len(preserved_raw) < args.min_dev_verified:
+            raise RuntimeError(
+                f"--skip-selfsolve-rerun: preserved={len(preserved_raw)} < min_dev_verified={args.min_dev_verified}"
+            )
+        pending_dev_items = []
+    else:
+        pending_dev_items = [it for it in dev_items if str(it["problem_id"]) not in preserved_raw]
     dev_buckets = shard_items_deterministic(pending_dev_items, num_shards=4)
 
     try:
@@ -476,7 +551,13 @@ def main() -> int:
         for rs in pb_by_cond.values():
             for r in rs:
                 pb_dlgs += 1
-                total_calls += 1 + int(r.get("followup_total_votes", 0)) + 32
+                total_calls += (
+                    int(r.get("teacher_turns", 0))
+                    + int(r.get("student_turns", 0))
+                    + 3
+                    + int(r.get("followup_total_votes", 0))
+                    + 32
+                )
                 if r.get("tutor_failed"):
                     total_failures += 1
                 if r.get("student_interaction_failed"):
@@ -499,6 +580,12 @@ def main() -> int:
         _cleanup_processes(procs)
         procs.clear()
 
+    c3_all_100 = load_t038_condition_records(args.t038_records_jsonl, condition_id="C3")
+    c3_cmp = compute_c3_94_vs_100_comparison(
+        c3_all_100, verified_source_ids=set(ref_solutions.keys()), seed=args.seed, draws=10000
+    )
+    atomic_write_json(run_dir / "c3_94_vs_100.json", c3_cmp)
+
     elapsed_s = time.monotonic() - t0
     fail_rate = (total_failures / total_calls) if total_calls > 0 else 0.0
     rc = 2 if fail_rate > 0.01 else 0
@@ -506,6 +593,7 @@ def main() -> int:
 
     s0_sum = pb_summary["conditions"]["S0"]
     s1_sum = pb_summary["conditions"]["S1"]
+    ov_1a = m_1a["overall"]
     smoke_summary = {
         "status": status,
         "rc": rc,
@@ -515,6 +603,7 @@ def main() -> int:
         "tech_fail_rate": fail_rate,
         "smoke_source_ids": sorted(smoke_ids),
         "selfsolve_manifest": ss_manifest,
+        "c3_94_vs_100": c3_cmp,
         "smoke_1a_manifest": m_1a,
         "smoke_1b_summary": pa_summary,
         "smoke_1c_summary": pb_summary,
@@ -528,16 +617,20 @@ def main() -> int:
     print(f"dev_selfsolve_verified: {ss_ov['verified_count']}/{ss_ov['total']}")
     print(f"dev_selfsolve_pass1: {ss_ov['pass_at_1']:.4f}")
     print(f"dev_selfsolve_pass4: {ss_ov['pass_at_4']:.4f}")
-    print(f"preserved_81_sha256_before: {ss_manifest['preserved_sha256_before']}")
-    print(f"preserved_81_sha256_after: {ss_manifest['preserved_sha256_after']}")
+    print(f"preserved_sha256_before: {ss_manifest['preserved_sha256_before']}")
+    print(f"preserved_sha256_after: {ss_manifest['preserved_sha256_after']}")
     print(f"preserved_byte_exact: {ss_manifest['preserved_byte_exact']}")
-    print(f"rerun_verified: {ss_rerun['verified_count']}/{ss_rerun['total']}")
-    print(f"rerun_still_truncated: {ss_rerun['still_truncated_count']}")
-    print(f"rerun_exhausted_4_wrong: {ss_rerun['exhausted_4_wrong_count']}")
-    print(f"gen_tok_per_s_total: {ss_tp['gen_tok_per_s_total']:.2f}")
-    print(f"gen_tok_per_s_per_replica: {ss_tp['gen_tok_per_s_per_replica']:.2f}")
     print(f"ref_solutions_sha256: {ss_manifest['ref_solutions_jsonl_sha256']}")
+    print(f"c3_100_self_all_gw: {c3_cmp['all_100']['self_all_gw']['mean']:.4f}")
+    print(f"c3_94_self_all_gw: {c3_cmp['verified_subset']['self_all_gw']['mean']:.4f}")
+    print(f"c3_6_self_all_gw: {c3_cmp['excluded_subset']['self_all_gw']['mean']:.4f}")
+    print(f"c3_100_author_all_g: {c3_cmp['all_100']['author_all_g']['mean']:.4f}")
+    print(f"c3_94_author_all_g: {c3_cmp['verified_subset']['author_all_g']['mean']:.4f}")
+    print(f"c3_6_author_all_g: {c3_cmp['excluded_subset']['author_all_g']['mean']:.4f}")
     print(f"smoke_1a_qualified: {m_1a['qualified_records']}/{m_1a['total_records']}")
+    print(f"smoke_1a_g1_final: {ov_1a['g1_final_rate']:.4f}")
+    print(f"smoke_1a_g2_final: {ov_1a['g2_final_rate']:.4f}")
+    print(f"smoke_1a_g3_final: {ov_1a['g3_final_rate']:.4f}")
     print(f"smoke_1b_calls: {pa_calls}")
     print(f"smoke_1c_dialogues: {pb_dlgs}")
     print(f"s0_hit10_rate: {s0_sum['hit_10_turns_rate']['mean']}")

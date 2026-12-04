@@ -317,22 +317,27 @@ async def self_solve_one_problem(
     new_no_boxed = 0
     new_mismatch = 0
     tech_failed_calls = 0
+    wrong_answer_sha256s: list[str] = []
 
-    def _eval_sample(raw_content: Optional[str], finish_reason: Optional[str]) -> tuple[str, Optional[str]]:
+    def _hash_ans(ans_str: str) -> str:
+        norm = "".join(ans_str.split())
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+    def _eval_sample(raw_content: Optional[str], finish_reason: Optional[str]) -> tuple[str, Optional[str], Optional[str]]:
         vis, is_trunc = extract_visible_solution(
             raw_content, finish_reason=finish_reason, assume_thinking=True
         )
         if is_trunc or not vis:
-            return "truncated", None
+            return "truncated", None, None
         pred_boxed = extract_boxed_answer(vis)
         if not pred_boxed:
-            return "no_boxed", None
+            return "no_boxed", None, None
         g2_ok, _ = validate_g2_math_equivalence(
             pred_boxed, source_answer, verify_fn=verify_fn
         )
         if not g2_ok:
-            return "mismatch", None
-        return "verified", vis
+            return "mismatch", None, _hash_ans(pred_boxed)
+        return "verified", vis, None
 
     if remaining_budget > 0:
         if parallel_wave:
@@ -352,7 +357,7 @@ async def self_solve_one_problem(
                 if is_tech:
                     tech_failed_calls += 1
                     continue
-                status, vis = _eval_sample(raw_c, fin)
+                status, vis, wrong_h = _eval_sample(raw_c, fin)
                 if status == "truncated":
                     new_truncated += 1
                     continue
@@ -363,6 +368,8 @@ async def self_solve_one_problem(
                 if status == "mismatch":
                     new_mismatch += 1
                     wrong_so_far += 1
+                    if wrong_h:
+                        wrong_answer_sha256s.append(wrong_h)
                     continue
                 if not verified and vis is not None:
                     verified = True
@@ -387,7 +394,7 @@ async def self_solve_one_problem(
                         break
                     continue
 
-                status, vis = _eval_sample(raw_c, fin)
+                status, vis, wrong_h = _eval_sample(raw_c, fin)
                 if status == "truncated":
                     new_truncated += 1
                     if new_truncated >= int(max_truncations_seq):
@@ -400,6 +407,8 @@ async def self_solve_one_problem(
                 if status == "mismatch":
                     new_mismatch += 1
                     wrong_so_far += 1
+                    if wrong_h:
+                        wrong_answer_sha256s.append(wrong_h)
                     continue
                 if vis is not None:
                     verified = True
@@ -413,6 +422,12 @@ async def self_solve_one_problem(
 
     total_wrong = int(prior_wrong_attempts) + new_no_boxed + new_mismatch
     total_trunc = int(prior_truncated_calls) + new_truncated
+    all_4_wrong_same = (
+        not verified
+        and total_wrong >= int(max_wrong_attempts)
+        and len(wrong_answer_sha256s) == int(max_wrong_attempts)
+        and len(set(wrong_answer_sha256s)) == 1
+    )
     record: dict[str, Any] = {
         "problem_id": problem_id,
         "split": split,
@@ -429,6 +444,8 @@ async def self_solve_one_problem(
         "new_truncated_calls": new_truncated,
         "no_boxed_calls": new_no_boxed,
         "mismatch_calls": new_mismatch,
+        "wrong_answer_sha256s": wrong_answer_sha256s,
+        "all_4_wrong_same_answer": all_4_wrong_same,
         "tech_failed_calls": tech_failed_calls,
         "tech_failed": bool(not verified and calls_used > 0 and tech_failed_calls == calls_used),
         "exhausted_4_wrong": bool(not verified and total_wrong >= int(max_wrong_attempts)),
@@ -552,6 +569,7 @@ def _summarize_selfsolve_records(records: Sequence[Mapping[str, Any]]) -> dict[s
     tech_fail = sum(int(r.get("tech_failed_calls", 0)) for r in records)
     comp_toks = sum(int(r.get("completion_tokens", 0)) for r in records)
     exhausted_4 = sum(1 for r in records if not r.get("verified") and r.get("exhausted_4_wrong"))
+    exhausted_4_same = sum(1 for r in records if not r.get("verified") and r.get("all_4_wrong_same_answer"))
     still_trunc = sum(1 for r in records if not r.get("verified") and r.get("still_truncated"))
     vis_toks = sorted(int(r.get("visible_tokens", 0)) for r in verified_recs)
     failed_ids = [str(r["problem_id"]) for r in records if not r.get("verified")]
@@ -571,6 +589,7 @@ def _summarize_selfsolve_records(records: Sequence[Mapping[str, Any]]) -> dict[s
         "tech_failed_calls": tech_fail,
         "tech_fail_rate": (tech_fail / total_calls) if total_calls > 0 else 0.0,
         "exhausted_4_wrong_count": exhausted_4,
+        "exhausted_4_wrong_same_answer_count": exhausted_4_same,
         "still_truncated_count": still_trunc,
         "total_completion_tokens": comp_toks,
         "visible_tokens_stats": {

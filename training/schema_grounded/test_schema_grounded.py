@@ -63,6 +63,7 @@ from training.schema_grounded.shard_worker import (
     select_4x_tp2_gpu_pairs,
     shard_items_deterministic,
 )
+from training.schema_grounded.smoke_runner import compute_c3_94_vs_100_comparison
 
 
 def _sample_valid_schema(final_ans: str = "17") -> dict:
@@ -838,6 +839,35 @@ class TestSchemaGrounded(unittest.TestCase):
             self.assertEqual(manifest["overall"]["verified_by_cap"], {"30000": 1, "8192": 2})
             self.assertEqual(manifest["per_problem_summary"]["p_03"]["verified_max_tokens"], 30000)
             self.assertEqual(manifest["per_problem_summary"]["p_04"]["wrong_attempts"], 4)
+
+    def test_16_c3_94_vs_100_and_wrong_answer_hashes(self) -> None:
+        item = {"problem_id": "p_same", "split": "dev", "source_problem": "Prob", "source_answer": "42"}
+
+        async def _same_wrong(msgs):
+            return "t</think>\\boxed{99}", "stop", 10, 10
+
+        rec = asyncio.run(
+            self_solve_one_problem(
+                item,
+                call_llm_fn=_same_wrong,
+                verify_fn=lambda p, g: p == g,
+                max_wrong_attempts=4,
+                parallel_wave=True,
+            )
+        )
+        self.assertTrue(rec["exhausted_4_wrong"])
+        self.assertTrue(rec["all_4_wrong_same_answer"])
+        self.assertEqual(len(rec["wrong_answer_sha256s"]), 4)
+        self.assertNotIn("99", json.dumps(rec))
+
+        c3_recs = [
+            {"source_id": "a", "teaching": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.4, "author_transfer_valid": True, "author_transfer_g": 0.3},
+            {"source_id": "b", "teaching": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.2, "author_transfer_valid": True, "author_transfer_g": 0.1},
+        ]
+        cmp_res = compute_c3_94_vs_100_comparison(c3_recs, verified_source_ids={"a"}, draws=50)
+        self.assertAlmostEqual(cmp_res["all_100"]["self_all_gw"]["mean"], 0.3, places=6)
+        self.assertAlmostEqual(cmp_res["verified_subset"]["self_all_gw"]["mean"], 0.4, places=6)
+        self.assertAlmostEqual(cmp_res["excluded_subset"]["self_all_gw"]["mean"], 0.2, places=6)
 
 
 if __name__ == "__main__":
