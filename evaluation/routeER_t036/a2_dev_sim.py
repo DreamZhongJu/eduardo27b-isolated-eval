@@ -12,6 +12,7 @@ T-038's own headroom_runner (pinned kit) once per condition --
     D3 base + LoRA_r                -> C2 with --a2-tutor = merged model in /dev/shm
     D4/D5 repro-A + 0.5/1.0 LoRA_r  -> same
     D6 repro-A + full-rank dW_A2    -> same
+    DR route A (T-026 step 100)     -> C2 with --a2-tutor = route A export (card v3 RA-2)
 
 -- with one shared student (DP) + 27B judge (TP=2) started here and passed to every runner call
 as external URLs, and the GPU search limited to --gpus.  Merged models go to /dev/shm only and are
@@ -39,6 +40,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import a2_common as A  # noqa: E402
+from calibrate_fp32 import ROUTEA_RUN_REL  # noqa: E402
 from common_t036 import (  # noqa: E402
     AGROUP_EXPORT_REL,
     AGROUP_SHA_REL,
@@ -53,7 +55,7 @@ from common_t036 import (  # noqa: E402
 T035_RUN = "t035_stage4_formal_20261130_164515"
 SUMMARY_MARK = "==== T036 A2 DEVSIM SUMMARY ===="
 SHM_MERGE_ROOT = Path("/dev/shm/zhujie_a_group/t036_a2_merged")
-ALL_CONDITIONS = ("D0", "D1", "D2", "D3", "D4", "D5", "D6")
+ALL_CONDITIONS = ("D0", "D1", "D2", "D3", "D4", "D5", "D6", "DR")
 # host model, runner condition, adapter alpha, full-delta alpha
 PLAN: Dict[str, Dict[str, Any]] = {
     "D0": {"host": "base", "runner": "C1", "lora": None, "delta": None},
@@ -63,6 +65,7 @@ PLAN: Dict[str, Dict[str, Any]] = {
     "D4": {"host": "repro_a", "runner": "C2", "lora": 0.5, "delta": None},
     "D5": {"host": "repro_a", "runner": "C2", "lora": 1.0, "delta": None},
     "D6": {"host": "repro_a", "runner": "C2", "lora": None, "delta": 1.0},
+    "DR": {"host": "routea", "runner": "C2", "lora": None, "delta": None},
 }
 
 
@@ -127,6 +130,7 @@ def condition_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     Turn rates are over tutor turns, as in T-038's turn metrics."""
     per: Dict[str, Dict[str, List[float]]] = {}
     sums = {"num_turns": 0, "empty_visible_turns": 0, "unterminated_think_turns": 0, "bad_len_turns": 0}
+    think, think_n = 0.0, 0
     n = teach_rej = leak_rej = trunc = 0
     for r in records:
         n += 1
@@ -135,6 +139,9 @@ def condition_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         trunc += int(r.get("truncated_seq", 0))
         for k in sums:
             sums[k] += int(r.get(k, 0))
+        if r.get("thinking_tokens_total") is not None:
+            think += float(r["thinking_tokens_total"])
+            think_n += int(r.get("num_turns", 0))
         d = per.setdefault(str(r["source_id"]), {"gw_all": [], "gw_teach_ok": [], "g_simple": []})
         if r.get("wnorm_valid"):
             d["gw_all"].append(float(r["wnorm_g_over_w"]))
@@ -145,7 +152,8 @@ def condition_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     turns = max(1, sums["num_turns"])
     rates = {"dialogues": n, "gate_fail": teach_rej / n if n else None, "leak_fail": leak_rej / n if n else None,
              "empty": sums["empty_visible_turns"] / turns, "unfinished": sums["unterminated_think_turns"] / turns,
-             "token_cap": sums["bad_len_turns"] / turns, "truncated_seq": trunc / n if n else None}
+             "token_cap": sums["bad_len_turns"] / turns, "truncated_seq": trunc / n if n else None,
+             "think_tokens_per_turn": think / think_n if think_n else None}
     per_problem = {pid: {k: (sum(v) / len(v) if v else None) for k, v in d.items()} for pid, d in per.items()}
     return {"rates": rates, "per_problem": per_problem}
 
@@ -272,7 +280,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         hosts = {"base": (BASE_MODEL_DIR, None),
                  "repro_a": (base / AGROUP_EXPORT_REL, base / AGROUP_SHA_REL),
-                 "a2": (base / "runs" / T035_RUN / "exports" / "step_100", base / "runs" / T035_RUN / "export_step100_sha256.txt")}
+                 "a2": (base / "runs" / T035_RUN / "exports" / "step_100", base / "runs" / T035_RUN / "export_step100_sha256.txt"),
+                 "routea": (base / ROUTEA_RUN_REL / "exports" / "step_100", base / ROUTEA_RUN_REL / "export_step100_sha256.txt")}
         if args.a2_lora_dir is not None and args.rank is not None:
             sums = parse_sha256_manifest(args.a2_lora_dir / f"r{args.rank}_sha256.txt")
             ok = sha256_file(args.a2_lora_dir / f"r{args.rank}" / "adapter_model.safetensors") == sums.get("adapter_model.safetensors")

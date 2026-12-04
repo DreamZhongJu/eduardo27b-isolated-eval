@@ -10,6 +10,10 @@
    repro-A, at alpha = 1.0 and alpha = 0.5 (B scaled copy); each is compared with the same thing
    merged in fp32 then cast to bf16 (written to /dev/shm, deleted after).  Max abs log-prob diff on
    fixed self-written prompts.  An unsupported mount is reported as such.
+
+Card v3 RA-2 uses the same code with route A (T-026) as the reference (--a2-dir / --ref-sha-file) and
+one extra variant, read only (inbox #14): base + LoRA_r32 + the embedding rows of the full-rank
+delta (--emb-variant-rank 32), added in fp32 then cast to bf16 like the rest.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from common_t036 import (  # noqa: E402
     AGROUP_EXPORT_REL,
     BASE_MODEL_DIR,
     PRO5000_BASE,
+    canonical_name,
     fidelity,
     kl_top1_chunk,
     load_peft_adapter,
@@ -78,6 +83,37 @@ def pick_rank(fid: Dict[int, Optional[float]]) -> Tuple[int, bool]:
     return (sel[0], False) if sel else (max(fid), True)
 
 
+def embedding_delta(full_delta_dir: Path) -> Dict[str, Tuple[Path, str]]:
+    """{canonical name: (file, key)} of the embed_tokens entries of the full-rank delta, files sha256-checked."""
+    delta = {c: fk for c, fk in A.load_full_delta(full_delta_dir).items() if c.endswith("embed_tokens.weight")}
+    if not delta:
+        raise RuntimeError(f"no embed_tokens delta in {full_delta_dir}")
+    man = parse_sha256_manifest(full_delta_dir.parent / "full_delta_sha256.txt")
+    for f in {Path(f).name for f, _ in delta.values()}:
+        if sha256_file(full_delta_dir / f) != man.get(f):
+            raise RuntimeError(f"full_delta {f} does not match its sha256")
+    return delta
+
+
+def add_delta_in_memory(model, delta: Dict[str, Tuple[Path, str]]) -> int:
+    from safetensors import safe_open
+
+    n = 0
+    for name, param in model.named_parameters():
+        c = canonical_name(name)
+        if c in delta:
+            f, k = delta[c]
+            with safe_open(str(f), "pt") as fh:
+                d = fh.get_tensor(k).to(param.device, torch.float32)
+            if list(d.shape) != list(param.shape):
+                raise RuntimeError(f"delta shape {list(d.shape)} != {list(param.shape)} for {name}")
+            param.data.copy_((param.data.float() + d).to(param.dtype))
+            n += 1
+    if n != len(delta):
+        raise RuntimeError(f"in-memory delta matched {n}/{len(delta)} tensors")
+    return n
+
+
 def read_dialogues(paths: List[Path], field: str, split: str) -> List[Tuple[str, List[Dict[str, Any]]]]:
     out = []
     for p in paths:
@@ -94,7 +130,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--pro5000-base", type=Path, default=PRO5000_BASE)
     ap.add_argument("--base-dir", type=Path, default=BASE_MODEL_DIR)
-    ap.add_argument("--a2-dir", type=Path, default=None, help="T-035 step-100 bf16 export")
+    ap.add_argument("--a2-dir", type=Path, default=None, help="reference model: T-035 step-100 bf16 export (RA-2: route A's)")
+    ap.add_argument("--ref-sha-file", type=Path, default=None, help="its export_step100_sha256.txt (default: two levels up)")
+    ap.add_argument("--emb-variant-rank", type=int, default=0, help="also score base + LoRA_r + embedding delta (RA-2, read only)")
+    ap.add_argument("--full-delta-dir", type=Path, default=None, help="default <adapters>/full_delta")
     ap.add_argument("--repro-a-dir", type=Path, default=None)
     ap.add_argument("--adapters", type=Path, required=True, help="A2-1 shm dir holding r32/ r128/ r512/")
     ap.add_argument("--transcripts", type=Path, action="append", required=True)
@@ -116,14 +155,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     ranks = sorted(int(x) for x in args.ranks.split(","))
     run_dir = args.run_dir.resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
-    a2_dir = (args.a2_dir or args.pro5000_base / "runs" / T035_RUN / "exports" / "step_100").resolve()
+    a2_arg = args.a2_dir or args.pro5000_base / "runs" / T035_RUN / "exports" / "step_100"
+    ref_sha = args.ref_sha_file or a2_arg.parent.parent / "export_step100_sha256.txt"  # before resolving a symlinked export
+    a2_dir = a2_arg.resolve()
     rep_dir = (args.repro_a_dir or args.pro5000_base / AGROUP_EXPORT_REL).resolve()
     summary: Dict[str, Any] = {"status": "T036_A2_FIDELITY_DONE", "rc": 0, "calls": 0, "failures": 0, "ranks": ranks}
     try:
-        man = parse_sha256_manifest(a2_dir.parent.parent / "export_step100_sha256.txt")
-        for p in sorted(a2_dir.glob("*.safetensors")):
+        man = parse_sha256_manifest(ref_sha)
+        shards = sorted(a2_dir.glob("*.safetensors"))
+        if not man or not shards:
+            raise RuntimeError(f"reference export or manifest missing: {a2_dir} {ref_sha}")
+        for p in shards:
             if sha256_file(p) != man.get(p.name):
-                raise RuntimeError(f"A-2 export sha256 mismatch: {p.name}")
+                raise RuntimeError(f"reference export sha256 mismatch: {p.name}")
         adapters = {r: args.adapters / f"r{r}" for r in ranks}
         for r, d in adapters.items():
             sums = parse_sha256_manifest(args.adapters / f"r{r}_sha256.txt")
@@ -154,6 +198,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         factors = {r: load_peft_adapter(d)[1] for r, d in adapters.items()}
         variants = ["base"] + [f"r{r}" for r in ranks]
+        emb = None
+        if args.emb_variant_rank:
+            if args.emb_variant_rank not in factors:
+                raise RuntimeError(f"--emb-variant-rank {args.emb_variant_rank} not among --ranks")
+            emb = embedding_delta(args.full_delta_dir or args.adapters / "full_delta")
+            variants.append(f"r{args.emb_variant_rank}_emb")
+            log(f"[fidelity] embedding variant r{args.emb_variant_rank}_emb tensors={len(emb)} (sha256 ok)")
         model_ref = load_model(a2_dir, dev)
         stats = {v: [0.0, 0, 0] for v in variants}
         per_dlg: Dict[str, Dict[str, List[float]]] = {v: {} for v in variants}
@@ -163,7 +214,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             for v in group:
                 m = load_model(args.base_dir, dev)
                 if v != "base":
-                    apply_factors_in_memory(m, factors[int(v[1:])], int(v[1:]))
+                    r = int(v[1:].split("_")[0])
+                    apply_factors_in_memory(m, factors[r], r)
+                if v.endswith("_emb"):
+                    add_delta_in_memory(m, emb)
                 models[v] = m
             for i, (did, p, t) in enumerate(turns):
                 ids = torch.tensor(p + t, device=dev)
@@ -198,6 +252,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             fid[r] = fidelity(kl[f"r{r}"], kl["base"])
             summary[f"fidelity_r{r}"] = fid[r]
             summary[f"fidelity_r{r}_ci"] = list(bootstrap_fidelity(per_list, f"r{r}"))
+        if emb is not None:
+            v = f"r{args.emb_variant_rank}_emb"
+            summary[f"fidelity_{v}"] = fidelity(kl[v], kl["base"])
+            summary[f"fidelity_{v}_ci"] = list(bootstrap_fidelity(per_list, v))
         for v in variants:
             summary[f"kl_{v}"] = kl[v]
             summary[f"top1_agree_{v}"] = stats[v][2] / max(1, stats[v][1])

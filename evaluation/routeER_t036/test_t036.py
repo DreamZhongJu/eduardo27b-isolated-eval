@@ -1053,7 +1053,7 @@ class TestA2DevSim(unittest.TestCase):
         import a2_dev_sim as S
 
         self.assertEqual([S.condition_label(c, 128) for c in S.ALL_CONDITIONS],
-                         ["D0", "D1", "D2", "D3:r128:a1.0", "D4:r128:a0.5", "D5:r128:a1.0", "D6:full:a1.0"])
+                         ["D0", "D1", "D2", "D3:r128:a1.0", "D4:r128:a0.5", "D5:r128:a1.0", "D6:full:a1.0", "DR"])
         self.assertEqual({c: S.PLAN[c]["runner"] for c in S.PLAN}, {"D0": "C1", **{c: "C2" for c in S.ALL_CONDITIONS[1:]}})
         argv = S.runner_argv(Path("r.py"), Path("/b"), Path("/rd"), "C2", Path("/dev/shm/x"), Path("/dev/shm/x.txt"),
                              "full", "http://s/v1", "http://j/v1", "K")
@@ -1416,6 +1416,126 @@ class TestRASpectrum(unittest.TestCase):
             shutil.rmtree(arch / "global_step_100")
             rc, out, _ = self.run_ra_default_ckpt(td, ra, arch, nbytes)
             self.assert_stopped(td, rc, out, "fp32 checkpoint missing")
+
+
+class TestRA2(unittest.TestCase):
+    """RA-2: DR condition, think tokens, gate numbers, lm_head check, embedding variant helpers."""
+
+    @staticmethod
+    def rec(pid, i, teach_ok, empty=0, turns=4, think=None):
+        r = {"condition": "C2", "source_id": pid, "dialogue_idx": i, "teaching": "OK" if teach_ok else "BAD", "no_leak": "OK",
+             "num_turns": turns, "empty_visible_turns": empty, "unterminated_think_turns": 0, "bad_len_turns": 0,
+             "wnorm_valid": True, "wnorm_g_over_w": 0.5, "simple_valid": True, "simple_g": 0.25}
+        if think is not None:
+            r["thinking_tokens_total"] = think
+        return r
+
+    def test_dr_plan_and_think_tokens(self):
+        import a2_dev_sim as S
+
+        self.assertEqual(S.PLAN["DR"], {"host": "routea", "runner": "C2", "lora": None, "delta": None})
+        self.assertIn("DR", S.ALL_CONDITIONS)
+        self.assertEqual(S.condition_label("DR", 32), "DR")
+        met = S.condition_metrics([self.rec("p0", 0, True, think=400), self.rec("p0", 1, True, think=800)])
+        self.assertEqual(met["rates"]["think_tokens_per_turn"], 150.0)
+        self.assertIsNone(S.condition_metrics([self.rec("p0", 0, True)])["rates"]["think_tokens_per_turn"])
+
+    def test_ra_gate(self):
+        import a2_tools as T
+
+        with tmpdir() as td:
+            td = Path(td)
+            for cid, fail_every, empty in (("DR", 4, 1), ("D1", 2, 0), ("D2", 3, 0)):
+                (td / cid).mkdir()
+                rows = [self.rec(f"p{p}", i, (p * 4 + i) % fail_every != 0, empty=empty) for p in range(10) for i in range(4)]
+                rows.append({**self.rec("p0", 9, False), "condition": "C1"})  # other runner conditions are ignored
+                (td / cid / "t038_records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            (td / "fid.json").write_text(json.dumps({"ranks": [32, 128], "fidelity_r32": 0.7, "fidelity_r128": 0.85,
+                                                     "selected_ranks": [128], "fidelity_r32_emb": 0.9, "kl_r32_emb": 0.1}))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = T.main(["ra-gate", "--cond", f"DR={td / 'DR'}", "--cond", f"D1={td / 'D1'}", "--cond", f"D2={td / 'D2'}",
+                             "--fidelity", str(td / "fid.json"), "--out", str(td / "gate.json")])
+            self.assertEqual(rc, 0)
+            g = json.loads((td / "gate.json").read_text())
+            self.assertTrue(g["gate"]["1_fidelity_any_ge_0.8"]["met"])
+            tf = g["gate"]["2_teach_fail_DR_minus_D1"]
+            self.assertEqual(tf["n"], 10)
+            self.assertAlmostEqual(tf["diff"], 0.25 - 0.5)
+            self.assertTrue(tf["met"] and tf["ci"][1] < 0)
+            self.assertAlmostEqual(g["gate"]["3_empty_DR_minus_D1"]["diff"], 0.25)
+            self.assertFalse(g["gate"]["3_empty_DR_minus_D1"]["met"])
+            self.assertFalse(g["all_three_met"])
+            self.assertEqual(g["smallest_passing_rank"], 128)
+            self.assertEqual(g["conditions"]["D1"]["dialogues"], 40)
+            self.assertEqual(g["extra_read_only"], {"fidelity_r32_emb": 0.9, "kl_r32_emb": 0.1})
+
+    def test_tied_check(self):
+        import ra_tied_check as R
+        from safetensors.torch import save_file
+
+        g = torch.Generator().manual_seed(5)
+        emb = torch.randn(12, 4, generator=g)
+        base = {"model.language_model.embed_tokens.weight": emb.to(torch.bfloat16),
+                "model.language_model.layers.0.mlp.down_proj.weight": torch.randn(4, 4, generator=g).to(torch.bfloat16)}
+        ck = {k: v.float() for k, v in base.items()}
+        ck["lm_head.weight"] = ck["model.language_model.embed_tokens.weight"].clone()
+        with tmpdir() as td:
+            td = Path(td)
+            (td / "base").mkdir()
+            save_file(base, str(td / "base" / "model.safetensors"))
+            (td / "base" / "config.json").write_text(json.dumps({"tie_word_embeddings": True}))
+            write_fsdp_shards(td / "step" / "actor", ck, ws=2)
+            (td / "exp").mkdir()
+            ex = {k: v.to(torch.bfloat16) for k, v in ck.items()}
+            ex["lm_head.weight"] = ex["lm_head.weight"] + 1
+            save_file(ex, str(td / "exp" / "model.safetensors"))
+            with redirect_stdout(io.StringIO()):
+                rc = R.main(["--base-dir", str(td / "base"), "--ckpt-step", str(td / "step"), "--export-dir", str(td / "exp"),
+                             "--out", str(td / "o.json"), "--threads", "1"])
+            self.assertEqual(rc, 0)
+            o = json.loads((td / "o.json").read_text())
+            self.assertEqual(o["tie_word_embeddings"]["base"]["top"], True)
+            (c,) = o["ckpt"]["extra"]
+            self.assertTrue(c["is_lm_head"] and c["bit_identical_to_embed"])
+            (e,) = o["export"]["extra"]
+            self.assertFalse(e["bit_identical_to_embed"])
+            self.assertGreater(e["max_abs_diff_to_embed"], 0.5)
+
+    def test_embedding_variant_helpers(self):
+        import a2_fidelity as F
+        from safetensors.torch import save_file
+
+        key = "model.language_model.embed_tokens.weight"
+        with tmpdir() as td:
+            td = Path(td)
+            fd = td / "full_delta"
+            fd.mkdir()
+            d = torch.full((5, 4), 0.5).to(torch.bfloat16)
+            save_file({key: d, "model.language_model.layers.0.mlp.down_proj.weight": torch.ones(4, 4, dtype=torch.bfloat16)},
+                      str(fd / "delta-00001.safetensors"))
+            (fd / "delta.safetensors.index.json").write_text(json.dumps({"weight_map": {
+                key: "delta-00001.safetensors", "model.language_model.layers.0.mlp.down_proj.weight": "delta-00001.safetensors"}}))
+            C.write_sha256_manifest(fd, td / "full_delta_sha256.txt")
+            emb = F.embedding_delta(fd)
+            self.assertEqual(len(emb), 1)
+
+            class Tiny(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.model = torch.nn.Module()
+                    self.model.language_model = torch.nn.Module()
+                    self.model.language_model.embed_tokens = torch.nn.Embedding(5, 4)
+                    self.lm_head = torch.nn.Linear(4, 5, bias=False)
+                    self.lm_head.weight = self.model.language_model.embed_tokens.weight  # tied
+
+            m = Tiny().to(torch.bfloat16)
+            w0 = m.lm_head.weight.detach().float().clone()
+            self.assertEqual(F.add_delta_in_memory(m, emb), 1)
+            self.assertTrue(torch.equal(m.lm_head.weight.float(), (w0 + 0.5).to(torch.bfloat16).float()))
+            (fd / "delta-00001.safetensors").write_bytes(b"corrupt")
+            with self.assertRaises(RuntimeError):
+                F.embedding_delta(fd)
 
 
 def module_path_of_k(key):

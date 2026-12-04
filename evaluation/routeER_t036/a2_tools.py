@@ -11,6 +11,8 @@
   blind-export    A2-4 item 3: 150 items, shuffled, neutral ids, visible text only; sealed key.
   blind-stats     A2-4 item 6, after both label passes are back: rates, McNemar, author judge
                   vs blind labels, kappa.
+  ra-gate         card v3 RA-2 item 4 (gate, fixed before results) and item 5 (side-by-side numbers):
+                  reads each condition's T-038 records and the fidelity summary; reports, never decides.
 """
 
 from __future__ import annotations
@@ -78,6 +80,70 @@ def cmd_decide(args) -> int:
         log(f"D3: {json.dumps(out['D3'])}")
     for c, r in rules.items():
         log(f"rules_{c}: {json.dumps(r)}")
+    return 0
+
+
+RA_GATE_SEED = 20261203
+
+
+def teach_fail_by_problem(records: List[Dict[str, Any]]) -> Dict[str, float]:
+    per: Dict[str, List[float]] = {}
+    for r in records:
+        per.setdefault(str(r["source_id"]), []).append(float(r.get("teaching") != "OK"))
+    return {k: sum(v) / len(v) for k, v in per.items()}
+
+
+def paired_bootstrap(a: Dict[str, float], b: Dict[str, float], n_boot: int = 10000, seed: int = RA_GATE_SEED) -> Dict[str, Any]:
+    """Mean over problems of a - b and its 95% percentile interval, problems resampled with replacement."""
+    import random
+
+    ids = sorted(set(a) & set(b))
+    d = [a[i] - b[i] for i in ids]
+    if not d:
+        return {"n": 0, "diff": None, "ci": [None, None]}
+    rng = random.Random(seed)
+    boots = sorted(sum(d[rng.randrange(len(d))] for _ in d) / len(d) for _ in range(n_boot))
+    return {"n": len(d), "diff": sum(d) / len(d), "ci": [boots[int(0.025 * n_boot)], boots[int(0.975 * n_boot) - 1]]}
+
+
+def cmd_ra_gate(args) -> int:
+    from a2_dev_sim import condition_metrics
+
+    conds: Dict[str, Dict[str, Any]] = {}
+    recs: Dict[str, List[Dict[str, Any]]] = {}
+    for spec in args.cond:
+        cid, d = spec.split("=", 1)
+        rs = [r for r in read_jsonl(Path(d) / "t038_records.jsonl") if r.get("condition") == args.runner_condition]
+        if not rs:
+            raise RuntimeError(f"{cid}: no {args.runner_condition} records in {d}")
+        met = condition_metrics(rs)
+        pp = met["per_problem"].values()
+        conds[cid] = {**met["rates"], **{f"{k}_mean": A.mean([x[k] for x in pp if x[k] is not None])
+                                          for k in ("gw_all", "gw_teach_ok", "g_simple")}}
+        recs[cid] = rs
+    fid = json.loads(Path(args.fidelity).read_text(encoding="utf-8"))
+    ranks = fid.get("ranks", [])
+    fids = {f"r{r}": fid.get(f"fidelity_r{r}") for r in ranks}
+    tf = paired_bootstrap(teach_fail_by_problem(recs["DR"]), teach_fail_by_problem(recs["D1"]))
+    empty_pp = conds["DR"]["empty"] - conds["D1"]["empty"]
+    gate = {
+        "1_fidelity_any_ge_0.8": {"fidelity": fids, "met": any(v is not None and v >= 0.8 for v in fids.values())},
+        "2_teach_fail_DR_minus_D1": {**tf, "met": tf["ci"][1] is not None and tf["ci"][1] < 0},
+        "3_empty_DR_minus_D1": {"diff": empty_pp, "met": empty_pp < 0.10},
+    }
+    out = {"status": "T036_RA_GATE_COMPUTED", "rc": 0, "all_three_met": all(g["met"] for g in gate.values()),
+           "gate": gate, "conditions": conds, "smallest_passing_rank": fid.get("selected_ranks", [None])[0] if fid.get("selected_ranks") else None,
+           "extra_read_only": {k: fid[k] for k in fid if k.startswith(("fidelity_", "kl_", "top1_agree_")) and "_emb" in k}}
+    write_json_atomic(args.out, out)
+    log(f"status: {out['status']}")
+    log("rc: 0")
+    log(f"all_three_met: {out['all_three_met']}")
+    log(f"smallest_passing_rank: {out['smallest_passing_rank']}")
+    for k, g in gate.items():
+        log(f"gate_{k}: {json.dumps(g)}")
+    for c, d in conds.items():
+        log(f"cond_{c}: {json.dumps(d)}")
+    log(f"extra_read_only: {json.dumps(out['extra_read_only'])}")
     return 0
 
 
@@ -207,6 +273,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     st.add_argument("--author-judge", action="append", default=None, help="COND=transcripts.jsonl (uses gates[<field>])")
     st.add_argument("--teach-gate-field", default="teaching_failed")
     st.add_argument("--out", type=Path, required=True)
+    g = sub.add_parser("ra-gate")
+    g.add_argument("--cond", action="append", required=True, help="CID=<runner dir>; DR and D1 required, D2 optional")
+    g.add_argument("--runner-condition", default="C2")
+    g.add_argument("--fidelity", type=Path, required=True, help="a2_fidelity_summary.json")
+    g.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
 
     if args.cmd == "scale-adapter":
@@ -231,6 +302,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_blind_sample(args)
     if args.cmd == "blind-export":
         return cmd_blind_export(args)
+    if args.cmd == "ra-gate":
+        return cmd_ra_gate(args)
     return cmd_blind_stats(args)
 
 
