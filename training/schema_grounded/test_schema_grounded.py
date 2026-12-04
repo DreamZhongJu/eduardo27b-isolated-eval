@@ -27,6 +27,7 @@ from training.schema_grounded.preflight_t042 import inspect_t023_reference_solut
 from training.schema_grounded.probe_runner import (
     build_probe_a_final_messages,
     build_probe_a_student_context,
+    detect_wrapup_tutor_turn,
     evaluate_probe_a_decision,
     extract_student_method_card_texts,
     summarize_probe_b_results,
@@ -40,11 +41,19 @@ from training.schema_grounded.schema_prompts import (
 from training.schema_grounded.schema_validator import (
     build_denumber_rewrite_messages,
     build_extraction_messages,
+    build_selfsolve_messages,
+    extract_visible_solution,
     validate_extraction_input_row,
     validate_g1_format,
     validate_g2_math_equivalence,
     validate_g3_denumerized,
     validate_schema_all_gates,
+    validate_selfsolve_input_row,
+)
+from training.schema_grounded.self_solve_worker import (
+    merge_self_solve_shards,
+    process_selfsolve_shard_items,
+    self_solve_one_problem,
 )
 from training.schema_grounded.shard_worker import (
     merge_shard_outputs,
@@ -483,6 +492,183 @@ class TestSchemaGrounded(unittest.TestCase):
             S0_WRAPUP_APPENDIX,
         ):
             self.assertGreater(len(prompt_text), 100)
+
+    def test_11_selfsolve_single_column_guard(self) -> None:
+        prob = validate_selfsolve_input_row({"source_problem": "Compute 2+3."})
+        self.assertEqual(prob, "Compute 2+3.")
+        msgs = build_selfsolve_messages({"source_problem": "Compute 2+3."})
+        self.assertEqual(len(msgs), 2)
+        self.assertIn("Compute 2+3.", msgs[1]["content"])
+
+        for extra_col in (
+            "source_answer",
+            "answer",
+            "variants",
+            "transfer_problem",
+            "transfer_answer",
+            "ground_truth_solution",
+            "problem_id",
+        ):
+            bad = {"source_problem": "Compute 2+3.", extra_col: "LEAK"}
+            with self.assertRaises(ValueError):
+                validate_selfsolve_input_row(bad)
+            with self.assertRaises(ValueError):
+                build_selfsolve_messages(bad)
+
+        with self.assertRaises(ValueError):
+            validate_selfsolve_input_row({})
+
+    def test_12_selfsolve_thinking_stripping_verification_and_privacy(self) -> None:
+        # Thinking stripping & truncation detection
+        vis_ok, trunc_ok = extract_visible_solution(
+            "private_chain</think>Step 1: x = 4. Final: \\boxed{4}",
+            finish_reason="stop",
+            assume_thinking=True,
+        )
+        self.assertFalse(trunc_ok)
+        self.assertEqual(vis_ok, r"Step 1: x = 4. Final: \boxed{4}")
+        self.assertNotIn("private_chain", vis_ok)
+        self.assertNotIn("</think>", vis_ok)
+
+        vis_t1, is_t1 = extract_visible_solution(
+            "cut off mid-thinking", finish_reason="length", assume_thinking=True
+        )
+        self.assertTrue(is_t1)
+        self.assertEqual(vis_t1, "")
+
+        vis_t2, is_t2 = extract_visible_solution(
+            "no closing tag at all", finish_reason="stop", assume_thinking=True
+        )
+        self.assertTrue(is_t2)
+        self.assertEqual(vis_t2, "")
+
+        vis_t3, is_t3 = extract_visible_solution(
+            "<think>unclosed", finish_reason="stop", assume_thinking=True
+        )
+        self.assertTrue(is_t3)
+        self.assertEqual(vis_t3, "")
+
+        # End-to-end 4-attempt sampling + unverified exclusion + zero-text manifest
+        sentinels = (
+            "SENTINEL_SS_PROB_101",
+            "SENTINEL_SS_PROB_102",
+            "SENTINEL_SS_THINK_999",
+            "SENTINEL_SS_VIS_888",
+            "SENTINEL_SS_ANS_777",
+        )
+        items = [
+            {
+                "problem_id": "p_ok",
+                "split": "dev",
+                "source_problem": sentinels[0],
+                "source_answer": sentinels[4],
+            },
+            {
+                "problem_id": "p_fail",
+                "split": "dev",
+                "source_problem": sentinels[1],
+                "source_answer": "999",
+            },
+        ]
+        attempt_counter = {"p_ok": 0, "p_fail": 0}
+
+        async def _mock_ss_llm(msgs: list[dict[str, str]]):
+            user_txt = msgs[-1]["content"]
+            if sentinels[0] in user_txt:
+                attempt_counter["p_ok"] += 1
+                k = attempt_counter["p_ok"]
+                if k == 1:
+                    return f"{sentinels[2]}", "length", 20, 100  # truncated
+                if k == 2:
+                    return f"{sentinels[2]}</think>No boxed answer here.", "stop", 20, 30  # missing boxed
+                if k == 3:
+                    return f"{sentinels[2]}</think>Wrong answer \\boxed{{WRONG}}", "stop", 20, 30  # mismatch
+                return f"{sentinels[2]}</think>{sentinels[3]} \\boxed{{{sentinels[4]}}}", "stop", 20, 40
+            attempt_counter["p_fail"] += 1
+            return "think</think>Always wrong \\boxed{0}", "stop", 20, 20
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as td, redirect_stdout(out_buf), redirect_stderr(err_buf):
+            root = Path(td)
+            shard_p = root / "selfsolve_shard_0.jsonl"
+            asyncio.run(
+                process_selfsolve_shard_items(
+                    items,
+                    shard_path=shard_p,
+                    call_llm_fn=_mock_ss_llm,
+                    verify_fn=lambda p, g: p == g,
+                    concurrency=2,
+                    max_attempts=4,
+                )
+            )
+            manifest = merge_self_solve_shards(
+                [shard_p],
+                ref_solutions_out=root / "ref_solutions.jsonl",
+                meta_records_out=root / "self_solve_records.jsonl",
+                manifest_out=root / "self_solve_manifest.json",
+            )
+            ref_lines = [
+                json.loads(ln)
+                for ln in (root / "ref_solutions.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            manifest_txt = (root / "self_solve_manifest.json").read_text(encoding="utf-8")
+            meta_txt = (root / "self_solve_records.jsonl").read_text(encoding="utf-8")
+
+        # Only verified problem enters ref_solutions.jsonl; thinking stripped completely
+        self.assertEqual(len(ref_lines), 1)
+        self.assertEqual(ref_lines[0]["problem_id"], "p_ok")
+        self.assertEqual(ref_lines[0]["verified_attempt"], 4)
+        self.assertEqual(ref_lines[0]["source"], "qwen27b_selfsolve")
+        self.assertNotIn(sentinels[2], ref_lines[0]["ground_truth_solution"])
+        self.assertNotIn("</think>", ref_lines[0]["ground_truth_solution"])
+        self.assertIn(sentinels[3], ref_lines[0]["ground_truth_solution"])
+
+        self.assertEqual(manifest["verified_problems"], 1)
+        self.assertEqual(manifest["overall"]["failed_ids"], ["p_fail"])
+        self.assertEqual(manifest["overall"]["pass_at_1"], 0.0)
+        self.assertEqual(manifest["overall"]["pass_at_4"], 0.5)
+        self.assertEqual(manifest["overall"]["truncated_calls"], 1)
+        self.assertEqual(manifest["overall"]["no_boxed_calls"], 1)
+        self.assertEqual(manifest["overall"]["mismatch_calls"], 5)
+
+        leaked_surface = out_buf.getvalue() + err_buf.getvalue() + manifest_txt + meta_txt
+        for s in sentinels:
+            self.assertNotIn(s, leaked_surface)
+
+    def test_13_probe_b_wrapup_turn_and_late_wrapup_gt8(self) -> None:
+        tx_early = [
+            {"role": "user", "content": "Attempt 1"},
+            {"role": "assistant", "content": "Hint 1"},
+            {"role": "user", "content": "Solved! Answer is 4"},
+            {"role": "assistant", "content": "Great! Now write a 3-point General Method Card with no numbers."},
+            {"role": "user", "content": "1. Concept 2. Steps 3. Pitfall"},
+            {"role": "assistant", "content": "Well done.\n<end_of_conversation>"},
+        ]
+        self.assertEqual(
+            detect_wrapup_tutor_turn(tx_early, solved_turn=2, summary_request="YES"),
+            2,
+        )
+
+        c3_recs = [{"condition": "C3", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.25, "author_transfer_valid": True, "author_transfer_g": 0.20}]
+        c8_recs = [{"condition": "C8", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.24, "author_transfer_valid": True, "author_transfer_g": 0.21}]
+        pb_recs = {
+            "S0": [
+                {"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.26, "author_transfer_valid": True, "author_transfer_g": 0.22, "hit_max_turns": False, "solved_turn": 4, "summary_request": "YES", "wrapup_tutor_turn": 4, "late_wrapup_after_turn8": False, "student_summarized": "YES", "student_card_g3_pass": True, "student_visible_tokens": 200, "student_post_solved_tokens": 50},
+                {"source_id": "s2", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.20, "author_transfer_valid": True, "author_transfer_g": 0.18, "hit_max_turns": True, "solved_turn": 9, "summary_request": "YES", "wrapup_tutor_turn": 9, "late_wrapup_after_turn8": True, "student_summarized": "NO", "student_card_g3_pass": None, "student_visible_tokens": 300, "student_post_solved_tokens": 40},
+            ],
+            "S1": [
+                {"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.36, "author_transfer_valid": True, "author_transfer_g": 0.30, "hit_max_turns": False, "solved_turn": 3, "summary_request": "YES", "wrapup_tutor_turn": 3, "late_wrapup_after_turn8": False, "student_summarized": "YES", "student_card_g3_pass": True, "student_visible_tokens": 180, "student_post_solved_tokens": 45},
+            ],
+        }
+        pb_sum = summarize_probe_b_results(
+            pb_recs, t038_c3_records=c3_recs, t038_c8_records=c8_recs, draws=50
+        )
+        self.assertEqual(pb_sum["conditions"]["S0"]["wrapup_turn_hist"], {"4": 1, "9": 1})
+        self.assertEqual(pb_sum["conditions"]["S0"]["solved_gt8_count"], 1)
+        self.assertEqual(pb_sum["conditions"]["S0"]["late_wrapup_after_turn8_count"], 1)
+        self.assertEqual(pb_sum["conditions"]["S1"]["wrapup_turn_hist"], {"3": 1})
+        self.assertEqual(pb_sum["conditions"]["S1"]["late_wrapup_after_turn8_count"], 0)
 
 
 if __name__ == "__main__":

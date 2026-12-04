@@ -21,8 +21,11 @@ from training.schema_grounded.schema_prompts import (
     SCHEMA_DENUMBER_REWRITE_USER_TEMPLATE,
     SCHEMA_EXTRACTION_SYSTEM_PROMPT,
     SCHEMA_EXTRACTION_USER_TEMPLATE,
+    SELFSOLVE_SYSTEM_PROMPT,
+    SELFSOLVE_USER_TEMPLATE,
 )
 
+ALLOWED_SELFSOLVE_INPUT_KEYS: frozenset[str] = frozenset({"source_problem"})
 ALLOWED_EXTRACTION_INPUT_KEYS: frozenset[str] = frozenset(
     {"source_problem", "ground_truth_solution"}
 )
@@ -69,6 +72,105 @@ class SchemaValidationResult:
     @property
     def all_reasons(self) -> list[str]:
         return [*self.g1_reasons, *self.g2_reasons, *self.g3_reasons]
+
+
+def validate_selfsolve_input_row(input_row: Mapping[str, Any]) -> str:
+    """Assert strictly that self-solve input contains ONLY {'source_problem'}."""
+    if not isinstance(input_row, Mapping):
+        raise TypeError(f"Expected Mapping for self-solve input, got {type(input_row).__name__}")
+    keys = frozenset(input_row.keys())
+    extra = sorted(keys - ALLOWED_SELFSOLVE_INPUT_KEYS)
+    if extra:
+        raise ValueError(
+            f"Forbidden input column(s) for self-solve generation (anti-leakage redline): {extra}"
+        )
+    if "source_problem" not in keys:
+        raise ValueError("Missing required self-solve column: 'source_problem'")
+    prob = str(input_row["source_problem"] or "").strip()
+    if not prob:
+        raise ValueError("source_problem must be non-empty")
+    return prob
+
+
+def build_selfsolve_messages(input_row: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Build LLM messages for 27B self-solve after strict single-column validation."""
+    prob = validate_selfsolve_input_row(input_row)
+    return [
+        {"role": "system", "content": SELFSOLVE_SYSTEM_PROMPT},
+        {"role": "user", "content": SELFSOLVE_USER_TEMPLATE.format(source_problem=prob)},
+    ]
+
+
+def _last_boxed_only_string(string: str) -> Optional[str]:
+    idx = string.rfind(r"\boxed")
+    if idx < 0:
+        idx = string.rfind(r"\fbox")
+        if idx < 0:
+            return None
+    i = idx
+    right_brace_idx = None
+    num_left_braces_open = 0
+    while i < len(string):
+        if string[i] == "{":
+            num_left_braces_open += 1
+        elif string[i] == "}":
+            num_left_braces_open -= 1
+            if num_left_braces_open == 0:
+                right_brace_idx = i
+                break
+        i += 1
+    if right_brace_idx is None:
+        return None
+    return string[idx : right_brace_idx + 1]
+
+
+def extract_boxed_answer(text: str) -> str:
+    """Extract the final \\boxed{...} answer string from visible solution text."""
+    if not text:
+        return ""
+    boxed = _last_boxed_only_string(text[-400:]) or _last_boxed_only_string(text)
+    if not boxed:
+        return ""
+    for prefix in (r"\boxed{", r"\fbox{"):
+        if boxed.startswith(prefix) and boxed.endswith("}"):
+            return boxed[len(prefix) : -1].strip()
+    return ""
+
+
+def extract_visible_solution(
+    raw_content: Optional[str],
+    *,
+    finish_reason: Optional[str] = None,
+    assume_thinking: bool = True,
+) -> tuple[str, bool]:
+    """Strip <think>...</think> reasoning and detect truncation.
+
+    Returns ``(visible_solution, is_truncated)``. When truncated or when thinking
+    tags are unclosed/missing under ``assume_thinking=True``, returns ``("", True)``.
+    """
+    if finish_reason == "length":
+        return "", True
+    if not raw_content or not raw_content.strip():
+        return "", False
+
+    text = raw_content
+    if assume_thinking and "</think>" not in text and "<think>" not in text:
+        return "", True
+
+    last_open = text.rfind("<think>")
+    last_close = text.rfind("</think>")
+    if last_open > last_close:
+        return "", True
+
+    if "</think>" in text:
+        visible = text.split("</think>")[-1]
+    else:
+        visible = text
+    visible = re.sub(r"<think>.*?</think>", "", visible, flags=re.DOTALL)
+    visible = visible.replace("<think>", "").replace("</think>", "").strip()
+    if not visible:
+        return "", False
+    return visible, False
 
 
 def validate_extraction_input_row(input_row: Mapping[str, Any]) -> tuple[str, str]:

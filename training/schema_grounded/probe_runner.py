@@ -174,6 +174,41 @@ def build_probe_a_final_messages(
     )
 
 
+import re
+
+_WRAPUP_KEYWORD_RE = re.compile(
+    r"method\s+card|general\s+method|reusable\s+step|core\s+principle|common\s+pitfall|"
+    r"without\s+(?:any\s+)?(?:specific\s+)?number|no\s+(?:problem[- ]specific\s+)?number|"
+    r"3[- ]point|three[- ]point|summarize\b|summary\b",
+    re.IGNORECASE,
+)
+
+
+def detect_wrapup_tutor_turn(
+    transcript: Sequence[Mapping[str, str]],
+    *,
+    solved_turn: Optional[int],
+    summary_request: Any,
+) -> Optional[int]:
+    """Return 1-based Teacher Turn index where wrap-up Method Card prompt was sent."""
+    if str(summary_request).upper() != "YES":
+        return None
+    teacher_utts = [
+        str(m.get("content") or "")
+        for m in transcript
+        if m.get("role") == "assistant"
+    ]
+    if not teacher_utts:
+        return None
+    start_idx = max(1, int(solved_turn)) if isinstance(solved_turn, int) and solved_turn >= 1 else 1
+    for t_idx in range(start_idx, len(teacher_utts) + 1):
+        if _WRAPUP_KEYWORD_RE.search(teacher_utts[t_idx - 1]):
+            return t_idx
+    if isinstance(solved_turn, int) and 1 <= solved_turn <= len(teacher_utts):
+        return solved_turn
+    return len(teacher_utts)
+
+
 def extract_student_method_card_texts(
     transcript: Sequence[Mapping[str, str]],
     *,
@@ -366,6 +401,19 @@ def summarize_probe_b_results(
         rs = list(probe_b_records_by_cond.get(cid, ()))
         no_hit = [r for r in rs if not r.get("hit_max_turns")]
         hit = [r for r in rs if r.get("hit_max_turns")]
+        wrapup_turn_hist: dict[str, int] = {}
+        for r in rs:
+            wt = r.get("wrapup_tutor_turn")
+            if wt is not None:
+                key = str(int(wt))
+                wrapup_turn_hist[key] = wrapup_turn_hist.get(key, 0) + 1
+        wrapup_turn_hist = dict(sorted(wrapup_turn_hist.items(), key=lambda kv: int(kv[0])))
+        solved_gt8_count = sum(
+            1
+            for r in rs
+            if isinstance(r.get("solved_turn"), int) and int(r["solved_turn"]) > 8
+        )
+        late_wrapup_gt8_count = sum(1 for r in rs if r.get("late_wrapup_after_turn8"))
         cond_summaries[cid] = {
             "n_records": len(rs),
             "self_teaching_ok_gw": cluster_bootstrap_metric(rs, _gw_teaching_ok, seed=seed, draws=draws),
@@ -377,6 +425,9 @@ def summarize_probe_b_results(
             "both_reject_rate": cluster_bootstrap_metric(rs, _both_reject, seed=seed, draws=draws),
             "hit_10_turns_rate": cluster_bootstrap_metric(rs, _hit_max_turns, seed=seed, draws=draws),
             "wrapup_triggered_rate": cluster_bootstrap_metric(rs, _summary_req_yes, seed=seed, draws=draws),
+            "wrapup_turn_hist": wrapup_turn_hist,
+            "solved_gt8_count": solved_gt8_count,
+            "late_wrapup_after_turn8_count": late_wrapup_gt8_count,
             "student_summarized_rate": cluster_bootstrap_metric(rs, _student_sum_yes, seed=seed, draws=draws),
             "student_card_g3_pass_rate": cluster_bootstrap_metric(rs, _card_g3_pass_rate, seed=seed, draws=draws),
             "student_visible_tokens": cluster_bootstrap_metric(rs, _stu_tok_total, seed=seed, draws=draws),
@@ -733,6 +784,18 @@ async def _run_probe_b_async(
                     source_problem=prob["problem"],
                     ground_truth_answer=prob["answer"],
                 )
+            solved_turn_val = fup_res.get("solved_turn")
+            summary_req_val = fup_res.get("summary_request")
+            wrapup_turn = detect_wrapup_tutor_turn(
+                transcript,
+                solved_turn=solved_turn_val,
+                summary_request=summary_req_val,
+            )
+            late_wrapup = bool(
+                str(summary_req_val).upper() == "YES"
+                and isinstance(solved_turn_val, int)
+                and solved_turn_val > 8
+            )
 
             rec = {
                 "condition": cid,
@@ -745,10 +808,12 @@ async def _run_probe_b_async(
                 "hit_max_turns": bool(roll["student_turns"] >= 10 and not roll["eoc_used"]),
                 "hit_turn_cap_turns": int(roll["hit_turn_cap_turns"]),
                 "eoc_used": bool(roll["eoc_used"]),
-                "solved_turn": fup_res.get("solved_turn"),
+                "solved_turn": solved_turn_val,
                 "followup": fup_res.get("followup"),
                 "followup_type": fup_res.get("followup_type"),
-                "summary_request": fup_res.get("summary_request"),
+                "summary_request": summary_req_val,
+                "wrapup_tutor_turn": wrapup_turn,
+                "late_wrapup_after_turn8": late_wrapup,
                 "student_summarized": fup_res.get("student_summarized"),
                 "student_card_g3_pass": card_g3_pass,
                 "simple_valid": bool(simple_res["valid"]),

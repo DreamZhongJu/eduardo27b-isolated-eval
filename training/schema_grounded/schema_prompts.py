@@ -8,6 +8,19 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+# 0. Self-Solve Reference Solution Prompt (input strictly restricted to source_problem ONLY)
+SELFSOLVE_SYSTEM_PROMPT = (
+    "You are an expert mathematics solver. Solve the given math problem carefully "
+    "step by step, showing clear reasoning and intermediate steps. "
+    "Put your final answer in \\boxed{}."
+)
+
+SELFSOLVE_USER_TEMPLATE = (
+    "Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n"
+    "Problem:\n"
+    "{source_problem}"
+)
+
 # 1. Schema Extraction Prompt (inputs strictly restricted to source_problem + ground_truth_solution)
 SCHEMA_EXTRACTION_SYSTEM_PROMPT = (
     "You are an expert mathematics curriculum designer. Given ONLY a source math problem "
