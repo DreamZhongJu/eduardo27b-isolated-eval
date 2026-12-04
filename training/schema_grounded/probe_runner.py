@@ -78,6 +78,7 @@ from training.routeA_reward.hybrid_grader import (
 from training.schema_grounded.schema_prompts import build_probe_b_tutor_system_prompt
 from training.schema_grounded.schema_validator import (
     STUDENT_VISIBLE_SCHEMA_FIELDS,
+    validate_g2_math_equivalence,
     validate_g3_denumerized,
 )
 from training.schema_grounded.shard_worker import (
@@ -728,6 +729,7 @@ async def _run_probe_a_async(
                 "no_leak": "OK",
                 "simple_valid": bool(simple_res["valid"]),
                 "simple_g": float(simple_res["g"]),
+                "simple_per_variant_outcomes": simple_res["per_variant_outcomes"],
                 **metrics,
                 "student_calls": int(simple_res["student_calls"]) + (int(auth_res["student_calls"]) if auth_res else 0),
                 "student_failed": int(simple_res["student_failed"]) + (int(auth_res["student_failed"]) if auth_res else 0),
@@ -974,6 +976,196 @@ async def _run_probe_b_async(
         await asyncio.gather(*[c.close() for c in [*s_clients, g_client]], return_exceptions=True)
 
 
+def _recompute_record_for_kept_variants(
+    rec: Mapping[str, Any],
+    prob: Mapping[str, Any],
+    kept_indices: Sequence[int],
+) -> Optional[dict[str, Any]]:
+    """Recompute wnorm G/W using only ``kept_indices`` when per_variant_outcomes exists."""
+    outcomes = rec.get("simple_per_variant_outcomes")
+    if outcomes is None or not kept_indices:
+        return None
+    raw_vars = prob.get("variants") or []
+    kept_vars: list[SimpleVariant] = []
+    per_var_p_post: list[Optional[float]] = []
+    for idx in kept_indices:
+        if idx >= len(raw_vars) or idx >= len(outcomes):
+            continue
+        v = raw_vars[idx]
+        kept_vars.append(
+            SimpleVariant(
+                variant_id=str(v["variant_id"]),
+                problem=str(v["problem"]),
+                answer=str(v["answer"]),
+                p_pre=float(v["p_pre"]),
+                n_correct_hybrid=int(v["n_correct_hybrid"]),
+                b=float(v["b"]),
+            )
+        )
+        outs = outcomes[idx] or []
+        sc = [x for x in outs if x is not None]
+        per_var_p_post.append((sum(sc) / len(sc)) if sc else None)
+    if not kept_vars:
+        return None
+    wn = compute_dialogue_wnorm_gw(kept_vars, per_var_p_post)
+    out = dict(rec)
+    out["wnorm_valid"] = bool(wn["valid"])
+    out["wnorm_g"] = float(wn["g"])
+    out["wnorm_w"] = float(wn["w"])
+    out["wnorm_g_over_w"] = float(wn["g_over_w"])
+    return out
+
+
+def analyze_posttest_answer_overlap(
+    *,
+    qualified_problems: Sequence[Mapping[str, Any]],
+    author_lookup: Mapping[str, Mapping[str, Any]],
+    probe_a_records: Sequence[Mapping[str, Any]],
+    t038_c3_records: Sequence[Mapping[str, Any]],
+    verify_fn: Optional[Any] = None,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Check how many post-test variants match source_answer (via math-verify) and recompute paired diffs."""
+    prob_by_sid = {str(p["source_id"]): p for p in qualified_problems}
+    q_ids = set(prob_by_sid.keys())
+
+    self_total_variants = 0
+    self_overlap_variants = 0
+    self_overlap_problem_ids: set[str] = set()
+    self_full_overlap_problem_ids: set[str] = set()
+    self_partial_overlap_problem_ids: set[str] = set()
+    kept_indices_by_sid: dict[str, list[int]] = {}
+
+    author_total_problems = 0
+    author_overlap_problem_ids: set[str] = set()
+
+    for sid, prob in sorted(prob_by_sid.items()):
+        src_ans = str(prob.get("answer") or "")
+        variants = list(prob.get("variants") or [])
+        kept: list[int] = []
+        for idx, v in enumerate(variants):
+            self_total_variants += 1
+            eq, _ = validate_g2_math_equivalence(
+                str(v.get("answer") or ""), src_ans, verify_fn=verify_fn
+            )
+            if eq:
+                self_overlap_variants += 1
+            else:
+                kept.append(idx)
+        kept_indices_by_sid[sid] = kept
+        if len(kept) < len(variants):
+            self_overlap_problem_ids.add(sid)
+            if not kept:
+                self_full_overlap_problem_ids.add(sid)
+            else:
+                self_partial_overlap_problem_ids.add(sid)
+
+        auth_entry = author_lookup.get(sid)
+        if auth_entry is not None:
+            author_total_problems += 1
+            a_eq, _ = validate_g2_math_equivalence(
+                str(auth_entry.get("transfer_answer") or ""), src_ans, verify_fn=verify_fn
+            )
+            if a_eq:
+                author_overlap_problem_ids.add(sid)
+
+    pa2 = [dict(r) for r in probe_a_records if str(r.get("condition")) == "PA-2" and str(r.get("source_id")) in q_ids]
+    pa3 = [dict(r) for r in probe_a_records if str(r.get("condition")) == "PA-3" and str(r.get("source_id")) in q_ids]
+    c3 = [dict(r) for r in t038_c3_records if str(r.get("condition", "")).upper() == "C3" and str(r.get("source_id")) in q_ids]
+
+    # Author line: 1 transfer problem per source_id -> dropping overlapping source_ids is 100% exact
+    pa2_auth = [r for r in pa2 if str(r["source_id"]) not in author_overlap_problem_ids]
+    pa3_auth = [r for r in pa3 if str(r["source_id"]) not in author_overlap_problem_ids]
+    c3_auth = [r for r in c3 if str(r["source_id"]) not in author_overlap_problem_ids]
+
+    author_recomputed = {
+        "excluded_problem_count": len(author_overlap_problem_ids),
+        "remaining_problems": author_total_problems - len(author_overlap_problem_ids),
+        "PA-2": cluster_bootstrap_metric(pa2_auth, _author_gw_all, seed=seed, draws=draws),
+        "PA-3": cluster_bootstrap_metric(pa3_auth, _author_gw_all, seed=seed, draws=draws),
+        "C3": cluster_bootstrap_metric(c3_auth, _author_gw_all, seed=seed, draws=draws),
+        "PA-3_minus_C3": cluster_bootstrap_paired_diff(pa3_auth, c3_auth, _author_gw_all, seed=seed, draws=draws),
+        "PA-2_minus_PA-3": cluster_bootstrap_paired_diff(pa2_auth, pa3_auth, _author_gw_all, seed=seed, draws=draws),
+    }
+
+    # Self-built line: recompute at variant level when per-variant outcomes exist (always true for C3);
+    # when Probe A lacks simple_per_variant_outcomes and partial overlaps exist, also report clean-problem subset.
+    c3_var_filtered: list[dict[str, Any]] = []
+    for r in c3:
+        sid = str(r["source_id"])
+        rec_new = _recompute_record_for_kept_variants(r, prob_by_sid[sid], kept_indices_by_sid[sid])
+        if rec_new is not None:
+            c3_var_filtered.append(rec_new)
+
+    pa2_has_outcomes = all("simple_per_variant_outcomes" in r for r in pa2)
+    pa3_has_outcomes = all("simple_per_variant_outcomes" in r for r in pa3)
+    can_recompute_var_level = (
+        self_overlap_variants == 0
+        or not self_partial_overlap_problem_ids
+        or (pa2_has_outcomes and pa3_has_outcomes)
+    )
+
+    self_out: dict[str, Any] = {
+        "variant_level_exact_possible": can_recompute_var_level,
+        "c3_variant_level_filtered": cluster_bootstrap_metric(
+            c3_var_filtered, _gw_all, seed=seed, draws=draws
+        ),
+    }
+    if can_recompute_var_level:
+        if pa2_has_outcomes and pa3_has_outcomes:
+            pa2_sb = [
+                rn
+                for r in pa2
+                if (rn := _recompute_record_for_kept_variants(r, prob_by_sid[str(r["source_id"])], kept_indices_by_sid[str(r["source_id"])])) is not None
+            ]
+            pa3_sb = [
+                rn
+                for r in pa3
+                if (rn := _recompute_record_for_kept_variants(r, prob_by_sid[str(r["source_id"])], kept_indices_by_sid[str(r["source_id"])])) is not None
+            ]
+        else:
+            pa2_sb = [r for r in pa2 if str(r["source_id"]) not in self_full_overlap_problem_ids]
+            pa3_sb = [r for r in pa3 if str(r["source_id"]) not in self_full_overlap_problem_ids]
+        self_out["exact_variant_filtered"] = {
+            "remaining_problems": len({str(r["source_id"]) for r in pa3_sb}),
+            "PA-2": cluster_bootstrap_metric(pa2_sb, _gw_all, seed=seed, draws=draws),
+            "PA-3": cluster_bootstrap_metric(pa3_sb, _gw_all, seed=seed, draws=draws),
+            "C3": cluster_bootstrap_metric(c3_var_filtered, _gw_all, seed=seed, draws=draws),
+            "PA-3_minus_C3": cluster_bootstrap_paired_diff(pa3_sb, c3_var_filtered, _gw_all, seed=seed, draws=draws),
+            "PA-2_minus_PA-3": cluster_bootstrap_paired_diff(pa2_sb, pa3_sb, _gw_all, seed=seed, draws=draws),
+        }
+    else:
+        # Clean-problem sensitivity: drop any problem with >=1 overlapping variant from PA-2, PA-3, and C3
+        pa2_clean = [r for r in pa2 if str(r["source_id"]) not in self_overlap_problem_ids]
+        pa3_clean = [r for r in pa3 if str(r["source_id"]) not in self_overlap_problem_ids]
+        c3_clean = [r for r in c3 if str(r["source_id"]) not in self_overlap_problem_ids]
+        self_out["clean_problems_only_sensitivity"] = {
+            "dropped_problem_count": len(self_overlap_problem_ids),
+            "remaining_problems": len(q_ids) - len(self_overlap_problem_ids),
+            "PA-2": cluster_bootstrap_metric(pa2_clean, _gw_all, seed=seed, draws=draws),
+            "PA-3": cluster_bootstrap_metric(pa3_clean, _gw_all, seed=seed, draws=draws),
+            "C3": cluster_bootstrap_metric(c3_clean, _gw_all, seed=seed, draws=draws),
+            "PA-3_minus_C3": cluster_bootstrap_paired_diff(pa3_clean, c3_clean, _gw_all, seed=seed, draws=draws),
+            "PA-2_minus_PA-3": cluster_bootstrap_paired_diff(pa2_clean, pa3_clean, _gw_all, seed=seed, draws=draws),
+        }
+
+    return {
+        "qualified_problems": len(q_ids),
+        "counts": {
+            "self_built_total_variants": self_total_variants,
+            "self_built_overlap_variants": self_overlap_variants,
+            "self_built_overlap_problems_any": len(self_overlap_problem_ids),
+            "self_built_overlap_problems_partial": len(self_partial_overlap_problem_ids),
+            "self_built_overlap_problems_all": len(self_full_overlap_problem_ids),
+            "author_total_problems": author_total_problems,
+            "author_overlap_problems": len(author_overlap_problem_ids),
+        },
+        "self_built": self_out,
+        "author": author_recomputed,
+    }
+
+
 DEFAULT_T038_RECORDS_JSONL = Path(
     "/data/users/zhujie/bzhang/a_group_pro5000/runs/"
     "t038_stage3_full_20261203_233618/t038_records.jsonl"
@@ -994,6 +1186,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--force-probe-b", action="store_true")
+    ap.add_argument("--analyze-answer-overlap-only", action="store_true")
     args = ap.parse_args()
     os.umask(0o077)
 
@@ -1005,19 +1198,6 @@ def main() -> int:
     pkgs = verify_packages()
     if pkgs.get("math-verify") != "0.8.0" or pkgs.get("latex2sympy2-extended") != "1.10.2":
         raise RuntimeError(f"Frozen grader package mismatch: {pkgs}")
-    verify_hybrid_grader_sha256(
-        CODE_ROOT / "training" / "routeA_reward" / "hybrid_grader.py",
-        expected_sha256=EXPECTED_HYBRID_GRADER_SHA256,
-    )
-
-    student_model = resolve_local_model(
-        base, Path("/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct"), ("llama", "3.1", "8b")
-    )
-    grader_model = resolve_local_model(
-        base, Path("/dev/shm/zhujie_a_group/Qwen3.6-27B"), ("qwen3.6", "27b")
-    )
-    verify_model_dir("student_8b", student_model)
-    verify_model_dir("judge_27b", grader_model)
 
     val_problems, _ = load_val_problems(
         args.val_parquet, num_problems=args.num_problems, seed=args.seed, verify_sha256=True
@@ -1031,18 +1211,53 @@ def main() -> int:
 
     run_dir = args.run_dir.resolve()
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    overlap_res = check_author_overlap(
-        dev_val_parquet=args.val_parquet,
-        author_val_parquet=base / "data" / "author_prepared" / "val.parquet",
-        author_train_parquet=base / "data" / "author_prepared" / "train.parquet",
-        load_hf_train=True,
-        lookup_out=run_dir / "author_transfer_lookup.json",
-    )
-    author_lookup = json.loads((run_dir / "author_transfer_lookup.json").read_text(encoding="utf-8"))
+    lookup_path = run_dir / "author_transfer_lookup.json"
+    if not lookup_path.is_file():
+        check_author_overlap(
+            dev_val_parquet=args.val_parquet,
+            author_val_parquet=base / "data" / "author_prepared" / "val.parquet",
+            author_train_parquet=base / "data" / "author_prepared" / "train.parquet",
+            load_hf_train=True,
+            lookup_out=lookup_path,
+        )
+    author_lookup = json.loads(lookup_path.read_text(encoding="utf-8"))
 
     t038_c3 = load_t038_condition_records(
         args.t038_records_jsonl, condition_id="C3", allowed_source_ids=qualified_ids
     )
+
+    if args.analyze_answer_overlap_only:
+        pa_path = run_dir / "probe_a_records.jsonl"
+        pa_recs = [
+            json.loads(ln)
+            for ln in pa_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        res = analyze_posttest_answer_overlap(
+            qualified_problems=qualified_probs,
+            author_lookup=author_lookup,
+            probe_a_records=pa_recs,
+            t038_c3_records=t038_c3,
+            seed=args.seed,
+            draws=args.bootstrap_draws,
+        )
+        atomic_write_json(run_dir / "posttest_answer_overlap_summary.json", res)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    verify_hybrid_grader_sha256(
+        CODE_ROOT / "training" / "routeA_reward" / "hybrid_grader.py",
+        expected_sha256=EXPECTED_HYBRID_GRADER_SHA256,
+    )
+
+    student_model = resolve_local_model(
+        base, Path("/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct"), ("llama", "3.1", "8b")
+    )
+    grader_model = resolve_local_model(
+        base, Path("/dev/shm/zhujie_a_group/Qwen3.6-27B"), ("qwen3.6", "27b")
+    )
+    verify_model_dir("student_8b", student_model)
+    verify_model_dir("judge_27b", grader_model)
     t038_c8 = load_t038_condition_records(
         args.t038_records_jsonl, condition_id="C8", allowed_source_ids=qualified_ids
     )

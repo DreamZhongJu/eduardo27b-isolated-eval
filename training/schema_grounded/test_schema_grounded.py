@@ -30,6 +30,7 @@ from training.routeA2_train.stage2_dev_sim import SimpleVariant
 from training.routeA_reward.stage2_dev_sim import parse_gpu_snapshot, select_free_gpus
 from training.schema_grounded.preflight_t042 import inspect_t023_reference_solution_coverage
 from training.schema_grounded.probe_runner import (
+    analyze_posttest_answer_overlap,
     build_probe_a_final_messages,
     build_probe_a_student_context,
     compute_wnorm_and_author_from_posttests,
@@ -1124,6 +1125,116 @@ class TestSchemaGrounded(unittest.TestCase):
                 manifest_out=root / "m3.json",
             )
             self.assertFalse(m_stage2["gates_passed"])
+
+    def test_20_posttest_answer_overlap_cpu_filter(self) -> None:
+        q_probs = [
+            {
+                "source_id": "p1",
+                "answer": "10",
+                "variants": [
+                    {"variant_id": "p1_v1", "problem": "V1", "answer": "10", "p_pre": 0.25, "n_correct_hybrid": 4, "b": 0.0},
+                    {"variant_id": "p1_v2", "problem": "V2", "answer": "20", "p_pre": 0.25, "n_correct_hybrid": 4, "b": 0.0},
+                ],
+            },
+            {
+                "source_id": "p2",
+                "answer": "7",
+                "variants": [
+                    {"variant_id": "p2_v1", "problem": "V3", "answer": "14", "p_pre": 0.5, "n_correct_hybrid": 8, "b": 0.0},
+                ],
+            },
+        ]
+        auth_lookup = {
+            "p1": {"transfer_answer": "10"},  # overlaps p1 source answer!
+            "p2": {"transfer_answer": "99"},
+        }
+        pa_recs_with_outcomes = [
+            {
+                "condition": "PA-2",
+                "source_id": "p1",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.2,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.5,
+                "simple_per_variant_outcomes": [[True] * 16, [False] * 16],
+            },
+            {
+                "condition": "PA-2",
+                "source_id": "p2",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.1,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.1,
+                "simple_per_variant_outcomes": [[True] * 8 + [False] * 8],
+            },
+            {
+                "condition": "PA-3",
+                "source_id": "p1",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.8,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.9,
+                "simple_per_variant_outcomes": [[True] * 16, [True] * 16],
+            },
+            {
+                "condition": "PA-3",
+                "source_id": "p2",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.6,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.4,
+                "simple_per_variant_outcomes": [[True] * 16],
+            },
+        ]
+        c3_recs = [
+            {
+                "condition": "C3",
+                "source_id": "p1",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.3,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.3,
+                "simple_per_variant_outcomes": [[True] * 16, [False] * 16],
+            },
+            {
+                "condition": "C3",
+                "source_id": "p2",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.2,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.2,
+                "simple_per_variant_outcomes": [[False] * 16],
+            },
+        ]
+        res = analyze_posttest_answer_overlap(
+            qualified_problems=q_probs,
+            author_lookup=auth_lookup,
+            probe_a_records=pa_recs_with_outcomes,
+            t038_c3_records=c3_recs,
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+            draws=50,
+        )
+        self.assertEqual(res["counts"]["self_built_total_variants"], 3)
+        self.assertEqual(res["counts"]["self_built_overlap_variants"], 1)
+        self.assertEqual(res["counts"]["self_built_overlap_problems_partial"], 1)
+        self.assertEqual(res["counts"]["author_overlap_problems"], 1)
+        self.assertEqual(res["author"]["remaining_problems"], 1)
+        self.assertAlmostEqual(res["author"]["PA-3_minus_C3"]["diff"], 0.2, places=6)  # p2 only: 0.4 - 0.2
+        self.assertAlmostEqual(res["author"]["PA-2_minus_PA-3"]["diff"], -0.3, places=6)  # p2 only: 0.1 - 0.4
+        self.assertTrue(res["self_built"]["variant_level_exact_possible"])
+
+        # Fallback sensitivity when Probe A records lack simple_per_variant_outcomes
+        pa_legacy = [{k: v for k, v in r.items() if k != "simple_per_variant_outcomes"} for r in pa_recs_with_outcomes]
+        res_legacy = analyze_posttest_answer_overlap(
+            qualified_problems=q_probs,
+            author_lookup=auth_lookup,
+            probe_a_records=pa_legacy,
+            t038_c3_records=c3_recs,
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+            draws=50,
+        )
+        self.assertFalse(res_legacy["self_built"]["variant_level_exact_possible"])
+        self.assertEqual(res_legacy["self_built"]["clean_problems_only_sensitivity"]["remaining_problems"], 1)
 
 
 if __name__ == "__main__":
