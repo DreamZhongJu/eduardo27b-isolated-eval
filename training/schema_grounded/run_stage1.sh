@@ -60,13 +60,14 @@ fi
   "${PY_EXE}" -B "${SCRIPT_DIR}/smoke_runner.py" --run-dir "${RUN_DIR}" --check-gpus-only
 } 2>&1 | tee -a "${LOG}"
 
-# Step 1A: 94 verified dev problems -> 4x TP=2 Schema extraction
+# Step 1A: 94 verified dev problems -> 4x TP=2 Schema extraction (>= 85 qualified & 0 leak proceeds)
 set +e
 T042_RUN_DIR="${RUN_DIR}/stage1a" PRO5000_BASE="${BASE}" bash "${SCRIPT_DIR}/run_4x_27b_schema.sh" \
   --ref-solutions-jsonl "${SEED_REF}" \
   --num-problems 100 \
   --seed 42 \
   --min-verified 94 \
+  --min-qualified-records 85 \
   --concurrency 24 \
   --max-tokens 2048 2>&1 | tee -a "${LOG}"
 RC_1A="${PIPESTATUS[0]}"

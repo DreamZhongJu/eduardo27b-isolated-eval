@@ -50,6 +50,8 @@ from training.schema_grounded.schema_validator import (
     build_extraction_messages,
     build_selfsolve_messages,
     extract_visible_solution,
+    parse_schema_json,
+    repair_latex_json_backslashes,
     validate_extraction_input_row,
     validate_g1_format,
     validate_g2_math_equivalence,
@@ -1018,6 +1020,110 @@ class TestSchemaGrounded(unittest.TestCase):
             },
         )
         self.assertAlmostEqual(s0_s["both_gates_accept_rate"]["mean"], 2 / 3, places=6)
+
+    def test_19_latex_json_backslash_repair_g1_control_chars_and_stage1_min85(self) -> None:
+        raw_payload = (
+            '{"core_concepts": ["Trig \\theta & \\tan", "Already \\\\frac{a}{b}"],'
+            '"transferable_steps": ['
+            '"Step 1:\\n 1) Use \\frac{x}{y} and \\binom{n}{k}",'
+            '"Step 2:\\n1. Multiply \\times and divide \\neq 0",'
+            '"Step 3: Apply \\nabla and \\rho with \\right) \\u00b0\\n"'
+            '],'
+            '"key_milestones": ['
+            '{"step_idx": 1, "description": "Set ratio", "canonical_expr": "\\frac{1}{2}"},'
+            '{"step_idx": 2, "description": "Combo", "canonical_expr": "\\binom{4}{2}"},'
+            '{"step_idx": 3, "description": "Final angle", "canonical_expr": "90\\u00b0"}'
+            '],'
+            '"common_pitfalls": ["Watch domain \\{x \\neq 0\\}"],'
+            '"self_check_final_answer": "\\frac{3}{4}"}'
+        )
+        parsed, err = parse_schema_json(raw_payload)
+        self.assertIsNone(err)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["core_concepts"], [r"Trig \theta & \tan", r"Already \frac{a}{b}"])
+        self.assertEqual(parsed["transferable_steps"][0], "Step 1:\n 1) Use \\frac{x}{y} and \\binom{n}{k}")
+        self.assertEqual(parsed["transferable_steps"][1], "Step 2:\n1. Multiply \\times and divide \\neq 0")
+        self.assertEqual(parsed["transferable_steps"][2], "Step 3: Apply \\nabla and \\rho with \\right) \u00b0\n")
+        self.assertEqual(parsed["key_milestones"][0]["canonical_expr"], r"\frac{1}{2}")
+        self.assertEqual(parsed["key_milestones"][1]["canonical_expr"], r"\binom{4}{2}")
+        self.assertEqual(parsed["common_pitfalls"], [r"Watch domain \{x \neq 0\}"])
+        self.assertEqual(parsed["self_check_final_answer"], r"\frac{3}{4}")
+        ok, reasons = validate_g1_format(parsed)
+        self.assertTrue(ok, reasons)
+
+        # Verify G1 rejects \f, \b, \t, \r control characters inside parsed fields
+        for ctrl, tag in (("\f", "ff"), ("\b", "bs"), ("\t", "tab"), ("\r", "cr")):
+            bad_schema = {
+                "core_concepts": [f"bad{ctrl}text"],
+                "transferable_steps": ["step a", "step b", "step c"],
+                "key_milestones": [
+                    {"step_idx": 1, "description": "d1", "canonical_expr": "1"},
+                    {"step_idx": 2, "description": "d2", "canonical_expr": "2"},
+                    {"step_idx": 3, "description": "d3", "canonical_expr": "3"},
+                ],
+                "common_pitfalls": ["pitfall"],
+                "self_check_final_answer": "3",
+            }
+            g1_ok, g1_reasons = validate_g1_format(bad_schema)
+            self.assertFalse(g1_ok, f"expected control char {tag} to fail G1")
+            self.assertTrue(any("g1_forbidden_control_char" in r for r in g1_reasons), g1_reasons)
+
+        # Verify min_qualified_records=85 gate mode vs rate-based Stage 2 mode
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard = root / "shard_0.jsonl"
+            recs = []
+            for i in range(94):
+                passed = i < 86
+                recs.append(
+                    {
+                        "problem_id": f"p_{i:03d}",
+                        "split": "dev",
+                        "passed_all": passed,
+                        "tech_failed": False,
+                        "g1_first_pass": passed,
+                        "g2_first_pass": passed,
+                        "g3_first_pass": passed,
+                        "g1_pass": passed,
+                        "g2_pass": passed,
+                        "g3_pass": passed,
+                        "attempts_used": 1 if passed else 3,
+                        "calls_used": 1 if passed else 3,
+                        "prompt_tokens": 100,
+                        "completion_tokens": 50,
+                        "failure_reasons": [] if passed else ["g3_forbidden_problem_numbers"],
+                        "schema": {"problem_id": f"p_{i:03d}", "core_concepts": ["c"], "transferable_steps": ["a", "b", "c"], "key_milestones": [], "common_pitfalls": ["p"], "self_check_final_answer": "1"} if passed else None,
+                    }
+                )
+            shard.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            m_stage1 = merge_shard_outputs(
+                [shard],
+                qualified_jsonl_out=root / "q1.jsonl",
+                all_records_jsonl_out=root / "a1.jsonl",
+                manifest_out=root / "m1.json",
+                min_qualified_records=85,
+            )
+            self.assertTrue(m_stage1["gates_passed"])
+            self.assertFalse(m_stage1["rate_gates_passed"])
+            self.assertEqual(m_stage1["qualified_records"], 86)
+
+            m_stage1_fail = merge_shard_outputs(
+                [shard],
+                qualified_jsonl_out=root / "q2.jsonl",
+                all_records_jsonl_out=root / "a2.jsonl",
+                manifest_out=root / "m2.json",
+                min_qualified_records=87,
+            )
+            self.assertFalse(m_stage1_fail["gates_passed"])
+
+            m_stage2 = merge_shard_outputs(
+                [shard],
+                qualified_jsonl_out=root / "q3.jsonl",
+                all_records_jsonl_out=root / "a3.jsonl",
+                manifest_out=root / "m3.json",
+            )
+            self.assertFalse(m_stage2["gates_passed"])
 
 
 if __name__ == "__main__":

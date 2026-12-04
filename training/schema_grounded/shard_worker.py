@@ -383,6 +383,7 @@ def merge_shard_outputs(
     all_records_jsonl_out: Path,
     manifest_out: Path,
     elapsed_s: Optional[float] = None,
+    min_qualified_records: Optional[int] = None,
 ) -> dict[str, Any]:
     """Deterministically merge shard JSONLs sorted by problem_id and write manifest."""
     merged: dict[str, dict[str, Any]] = {}
@@ -417,23 +418,44 @@ def merge_shard_outputs(
         by_split.setdefault(str(rec.get("split") or "unknown"), []).append(rec)
 
     overall = _summarize_records(ordered_records)
-    thresholds = {
+    text_leak_count = sum(
+        1 for rec in ordered_records if rec.get("passed_all") and not rec.get("g3_pass")
+    )
+    rate_thresholds = {
         "g1_min": 0.99,
         "g2_min": 0.95,
         "g3_min": 0.95,
         "tech_fail_max": 0.01,
     }
-    gates_passed = (
+    rate_gates_passed = (
         overall["total"] > 0
-        and overall["g1_final_rate"] >= thresholds["g1_min"]
-        and overall["g2_final_rate"] >= thresholds["g2_min"]
-        and overall["g3_final_rate"] >= thresholds["g3_min"]
-        and overall["tech_fail_rate"] <= thresholds["tech_fail_max"]
+        and overall["g1_final_rate"] >= rate_thresholds["g1_min"]
+        and overall["g2_final_rate"] >= rate_thresholds["g2_min"]
+        and overall["g3_final_rate"] >= rate_thresholds["g3_min"]
+        and overall["tech_fail_rate"] <= rate_thresholds["tech_fail_max"]
+        and text_leak_count == 0
     )
+    if min_qualified_records is not None:
+        thresholds: dict[str, Any] = {
+            "min_qualified_records": int(min_qualified_records),
+            "text_leak_max": 0,
+            "tech_fail_max": 0.01,
+            "rate_thresholds_info": rate_thresholds,
+        }
+        gates_passed = (
+            overall["total"] > 0
+            and len(qualified_schemas) >= int(min_qualified_records)
+            and text_leak_count == 0
+            and overall["tech_fail_rate"] <= 0.01
+        )
+    else:
+        thresholds = rate_thresholds
+        gates_passed = rate_gates_passed
 
     manifest = {
         "total_records": len(ordered_records),
         "qualified_records": len(qualified_schemas),
+        "text_leak_count": text_leak_count,
         "qualified_jsonl": str(qualified_jsonl_out),
         "qualified_jsonl_sha256": sha256_file(qualified_jsonl_out),
         "all_records_jsonl": str(all_records_jsonl_out),
@@ -441,6 +463,7 @@ def merge_shard_outputs(
         "overall": overall,
         "by_split": {sp: _summarize_records(rs) for sp, rs in sorted(by_split.items())},
         "thresholds": thresholds,
+        "rate_gates_passed": rate_gates_passed,
         "gates_passed": gates_passed,
         "elapsed_s": elapsed_s,
     }
@@ -626,6 +649,7 @@ def main() -> int:
     ap.add_argument("--num-problems", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--min-verified", type=int, default=94)
+    ap.add_argument("--min-qualified-records", type=int, default=None)
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--out-jsonl", type=Path, default=None)
     ap.add_argument("--manifest-out", type=Path, default=None)
@@ -653,6 +677,7 @@ def main() -> int:
             qualified_jsonl_out=out_jsonl,
             all_records_jsonl_out=all_jsonl,
             manifest_out=manifest_out,
+            min_qualified_records=args.min_qualified_records,
         )
         print(f"status: {'SCHEMA_EXTRACT_DONE' if manifest['gates_passed'] else 'SCHEMA_EXTRACT_GATE_FAILED'}")
         print(f"rc: {0 if manifest['gates_passed'] else 2}")
@@ -774,6 +799,7 @@ def main() -> int:
         all_records_jsonl_out=all_jsonl,
         manifest_out=manifest_out,
         elapsed_s=elapsed_s,
+        min_qualified_records=args.min_qualified_records,
     )
     ov = manifest["overall"]
     rc = 0 if manifest["gates_passed"] else 2

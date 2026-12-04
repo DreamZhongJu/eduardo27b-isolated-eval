@@ -233,6 +233,57 @@ def build_denumber_rewrite_messages(
     ]
 
 
+_VALID_JSON_1CHAR_ESCAPES = frozenset({'"', "/", "b", "f", "n", "r", "t"})
+_HEX4_ESCAPE_RE = re.compile(r"u[0-9a-fA-F]{4}")
+_TWO_LETTERS_RE = re.compile(r"[A-Za-z]{2,}")
+_FORBIDDEN_CONTROL_CHARS = ("\f", "\b", "\t", "\r")
+
+
+def repair_latex_json_backslashes(raw: str) -> str:
+    """Escape LaTeX single-backslash commands and invalid JSON escapes prior to json.loads.
+
+    Rules:
+      - Already-escaped ``\\\\`` pairs are left untouched (e.g. ``\\\\frac`` stays ``\\\\frac``).
+      - ``\\uXXXX`` (4 hex digits) is preserved as a valid JSON unicode escape.
+      - Any ``\\`` followed by 2+ ASCII letters (``\\frac``, ``\\binom``, ``\\times``,
+        ``\\theta``, ``\\tan``, ``\\nabla``, ``\\neq``, ``\\right``, ``\\rho``, etc.)
+        is treated as a LaTeX command and escaped to ``\\\\``.
+      - Single-char JSON escapes not followed by another letter (e.g. ``\\n ``, ``\\n1``,
+        trailing ``\\n``, ``\\"``, ``\\/``) are preserved.
+      - All other invalid single-backslash escapes are escaped to ``\\\\``.
+    """
+    out: list[str] = []
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\\\")
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt == "\\":
+            out.append("\\\\")
+            i += 2
+        elif _HEX4_ESCAPE_RE.match(raw, i + 1):
+            out.append(raw[i : i + 6])
+            i += 6
+        elif _TWO_LETTERS_RE.match(raw, i + 1):
+            out.append("\\\\")
+            i += 1
+        elif nxt in _VALID_JSON_1CHAR_ESCAPES:
+            out.append(raw[i : i + 2])
+            i += 2
+        else:
+            out.append("\\\\")
+            i += 1
+    return "".join(out)
+
+
 def _strict_json_loads(text: str) -> Any:
     def _pairs_to_dict(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -246,7 +297,7 @@ def _strict_json_loads(text: str) -> Any:
 
 
 def parse_schema_json(raw_text: Optional[str]) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-    """Extract and parse a JSON object from model output, stripping optional think/code fences."""
+    """Extract and parse a JSON object from model output, repairing LaTeX backslashes first."""
     if not raw_text or not raw_text.strip():
         return None, "empty_response"
     text = raw_text.strip()
@@ -257,15 +308,16 @@ def parse_schema_json(raw_text: Optional[str]) -> tuple[Optional[dict[str, Any]]
         if len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json") and lines[-1].strip() == "```":
             text = "\n".join(lines[1:-1]).strip()
 
+    repaired = repair_latex_json_backslashes(text)
     try:
-        parsed = _strict_json_loads(text)
+        parsed = _strict_json_loads(repaired)
     except Exception:
-        start = text.find("{")
-        end = text.rfind("}")
+        start = repaired.find("{")
+        end = repaired.rfind("}")
         if start == -1 or end <= start:
             return None, "no_json_object_found"
         try:
-            parsed = _strict_json_loads(text[start : end + 1])
+            parsed = _strict_json_loads(repaired[start : end + 1])
         except Exception as exc:
             return None, f"json_parse_error:{type(exc).__name__}"
 
@@ -275,10 +327,14 @@ def parse_schema_json(raw_text: Optional[str]) -> tuple[Optional[dict[str, Any]]
 
 
 def validate_g1_format(schema: Any) -> tuple[bool, list[str]]:
-    """G1: Validate strict JSON fields, cardinalities, types, and non-empty strings."""
+    """G1: Validate strict JSON fields, cardinalities, types, and reject control chars."""
     if not isinstance(schema, dict):
         return False, ["schema_not_dict"]
     reasons: list[str] = []
+
+    def _check_ctrl(val: str, label: str) -> None:
+        if any(c in val for c in _FORBIDDEN_CONTROL_CHARS):
+            reasons.append(f"g1_forbidden_control_char:{label}")
 
     def _check_str_list(key: str, min_len: int, max_len: int) -> None:
         val = schema.get(key)
@@ -290,6 +346,8 @@ def validate_g1_format(schema: Any) -> tuple[bool, list[str]]:
         for idx, item in enumerate(val):
             if not isinstance(item, str) or not item.strip():
                 reasons.append(f"{key}_{idx}_empty_or_not_str")
+            else:
+                _check_ctrl(item, f"{key}[{idx}]")
 
     _check_str_list("core_concepts", 1, 3)
     _check_str_list("transferable_steps", 3, 5)
@@ -311,13 +369,19 @@ def validate_g1_format(schema: Any) -> tuple[bool, list[str]]:
             desc = m.get("description")
             if not isinstance(desc, str) or not desc.strip():
                 reasons.append(f"key_milestones_{idx}_empty_description")
+            else:
+                _check_ctrl(desc, f"key_milestones[{idx}].description")
             expr = m.get("canonical_expr")
             if not isinstance(expr, str) or not expr.strip():
                 reasons.append(f"key_milestones_{idx}_empty_canonical_expr")
+            else:
+                _check_ctrl(expr, f"key_milestones[{idx}].canonical_expr")
 
     final_ans = schema.get("self_check_final_answer")
     if not isinstance(final_ans, str) or not final_ans.strip():
         reasons.append("self_check_final_answer_empty_or_not_str")
+    else:
+        _check_ctrl(final_ans, "self_check_final_answer")
 
     return len(reasons) == 0, reasons
 
