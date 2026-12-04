@@ -592,7 +592,12 @@ def _compute_sw2_feedback_and_rewrite_fields(
         else None
     )
     pass2_written = bool(pass2_info is not None and pass2_info["written"])
-    fb_kw_hit = bool(first_post_wu_tutor is not None and _SW2_FEEDBACK_KEYWORD_RE.search(first_post_wu_tutor))
+    first_post_wu_has_eoc = bool(first_post_wu_tutor is not None and "<end_of_conversation>" in first_post_wu_tutor)
+    fb_kw_hit = bool(
+        first_post_wu_tutor is not None
+        and ((not first_post_wu_has_eoc) or pass2_written)
+        and _SW2_FEEDBACK_KEYWORD_RE.search(first_post_wu_tutor)
+    )
     fb_cont_fallback = bool((not fb_kw_hit) and first_post_wu_tutor is not None and pass2_written)
     fb_source = "keyword" if fb_kw_hit else ("continuation_fallback" if fb_cont_fallback else None)
 
@@ -3081,6 +3086,34 @@ def _summarize_sw2_turn_buckets(sw2_records: Sequence[dict[str, Any]]) -> dict[s
     return out
 
 
+def select_sw2_smoke_problems(
+    problems: Sequence[dict[str, Any]],
+    *,
+    sw_records: Sequence[Mapping[str, Any]],
+    pa7_items: Sequence[Mapping[str, Any]],
+    count: int = 5,
+) -> list[dict[str, Any]]:
+    """Select smoke problems that actually exercise <=6-turn solves in SW (and appear in PA-7)."""
+    if count <= 0:
+        return []
+    pa7_sids = {str(it["source_id"]) for it in pa7_items}
+    le6_counts: dict[str, int] = {}
+    for r in sw_records:
+        sid = str(r.get("source_id", ""))
+        st = r.get("solved_turn")
+        if isinstance(st, int) and not isinstance(st, bool) and 1 <= st <= 6:
+            le6_counts[sid] = le6_counts.get(sid, 0) + 1
+    ranked = sorted(
+        enumerate(problems),
+        key=lambda idx_p: (
+            -(1 if str(idx_p[1]["source_id"]) in pa7_sids else 0),
+            -le6_counts.get(str(idx_p[1]["source_id"]), 0),
+            idx_p[0],
+        ),
+    )
+    return [p for _, p in ranked[:count]]
+
+
 def summarize_sw2_pa7_results(
     *,
     sw2_records: Sequence[dict[str, Any]],
@@ -3930,7 +3963,12 @@ def main() -> int:
             pa3_recs = sw2_pa7_ctx["pa3_recs"]
 
             if args.sw2_smoke_problems > 0:
-                smoke_probs = qualified_probs[: args.sw2_smoke_problems]
+                smoke_probs = select_sw2_smoke_problems(
+                    qualified_probs,
+                    sw_records=pc_by_c["SW"],
+                    pa7_items=pa7_items,
+                    count=args.sw2_smoke_problems,
+                )
                 smoke_ids = {str(p["source_id"]) for p in smoke_probs}
                 smoke_pa7_items = [it for it in pa7_items if str(it["source_id"]) in smoke_ids]
                 smoke_dir = run_dir / "smoke"

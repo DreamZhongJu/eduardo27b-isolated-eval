@@ -51,6 +51,7 @@ from training.schema_grounded.probe_runner import (
     inspect_worked_solution_answer_extraction,
     prepare_pa4_pa5_pa0_items,
     prepare_pa7_items,
+    select_sw2_smoke_problems,
     rescore_probe_c_smoke_records,
     summarize_pa4_results,
     summarize_probe_b_results,
@@ -1837,6 +1838,34 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertFalse(f_78["sw2_student_rewrote"])
         self.assertTrue(f_78["sw2_pass1_written"])
         self.assertFalse(f_78["sw2_pass2_written"])
+
+        # Closing turn with <end_of_conversation> mentioning "justification" must NOT count as feedback round
+        tx_78_eoc_kw = tx_78[:-1] + [
+            {"role": "assistant", "content": "Nice justification and clear steps!\n<end_of_conversation>"},
+        ]
+        f_78_eoc = compute_wrapup_and_worked_solution_fields(
+            "SW-2",
+            tx_78_eoc_kw,
+            solved_turn=7,
+            summary_request="YES",
+            student_summarized="YES",
+            source_answer="42",
+            verify_fn=exact_verify,
+        )
+        self.assertFalse(f_78_eoc["sw2_feedback_keyword_hit"])
+        self.assertFalse(f_78_eoc["sw2_feedback_triggered"])
+
+        sel = select_sw2_smoke_problems(
+            [{"source_id": "hard"}, {"source_id": "fast"}],
+            sw_records=[
+                {"source_id": "hard", "solved_turn": 9},
+                {"source_id": "fast", "solved_turn": 4},
+                {"source_id": "fast", "solved_turn": 5},
+            ],
+            pa7_items=[{"source_id": "hard"}, {"source_id": "fast"}],
+            count=1,
+        )
+        self.assertEqual([x["source_id"] for x in sel], ["fast"])
 
         # 4. PA-7 items + strict zero-tutor-speech + trailing ref solution audit
         prob1 = {"source_id": "p1", "problem": "Solve P1", "answer": "42", "variants": []}
