@@ -2900,9 +2900,10 @@ def audit_pa7_context_isolation(
     probe_c_transcripts_by_key: Mapping[tuple[str, str, int], Sequence[Mapping[str, str]]],
     ref_solutions_by_sid: Mapping[str, str],
 ) -> dict[str, Any]:
-    """Verify PA-7 preserves SW student turns + trailing 27B ref solution with ZERO tutor speech."""
+    """Verify PA-7 preserves SW student turns + trailing 27B ref solution with ZERO tutor turns."""
     checked = 0
     violations: list[dict[str, Any]] = []
+    overlap_notes: list[dict[str, Any]] = []
     for it in items:
         sid = str(it["source_id"])
         d_idx = int(it.get("dialogue_idx", 0))
@@ -2910,6 +2911,11 @@ def audit_pa7_context_isolation(
         ref_sol = str(ref_solutions_by_sid.get(sid) or "").strip()
         sw_msgs = probe_c_transcripts_by_key.get(("SW", sid, d_idx), ())
         checked += 1
+
+        expected_pa7_tr = build_pa7_transcript(sw_msgs, reference_solution=ref_sol)
+        if [dict(m) for m in (it.get("pa7_transcript") or ())] != expected_pa7_tr:
+            violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "pa7_transcript_mismatch"})
+            continue
 
         final_msgs = build_pa7_final_messages(
             source_problem=str(prob["problem"]),
@@ -2937,20 +2943,29 @@ def audit_pa7_context_isolation(
             violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "control_or_turn_marker_leak"})
             continue
 
-        tutor_leaked = False
-        for m in sw_msgs:
-            if m.get("role") == "assistant":
-                cleaned = _clean_tutor_text_for_audit(str(m.get("content") or ""))
-                if len(cleaned) >= 40 and cleaned in joined:
-                    tutor_leaked = True
-                    break
-        if tutor_leaked:
-            violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "tutor_text_leaked_into_pa7"})
+        student_joined = "\n".join(mid_assistants)
+        matched_turns = [
+            ti
+            for ti, m in enumerate((x for x in sw_msgs if x.get("role") == "assistant"), 1)
+            if len(cleaned := _clean_tutor_text_for_audit(str(m.get("content") or ""))) >= 40
+            and cleaned in student_joined
+        ]
+        if matched_turns:
+            overlap_notes.append(
+                {
+                    "condition": "PA-7",
+                    "source_id": sid,
+                    "dialogue_idx": d_idx,
+                    "matched_tutor_turns": matched_turns,
+                }
+            )
 
     return {
         "pa7_checked": checked,
         "violations": len(violations),
         "violation_items": violations[:20],
+        "verbatim_tutor_overlap_count": len(overlap_notes),
+        "verbatim_overlap_items": overlap_notes[:20],
     }
 
 

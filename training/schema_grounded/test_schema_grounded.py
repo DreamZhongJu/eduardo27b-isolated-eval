@@ -1889,14 +1889,38 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertEqual(final_pa7[5]["content"], ref_map["p1"])
         self.assertIn("Transfer P1", final_pa7[6]["content"])
 
-        # Tampered SW transcript containing raw tutor text catches leak
+        # Tampered pa7_transcript (e.g., mismatched or leaked tutor text) catches violation;
+        # student verbatim echo of tutor phrase (>=40 chars) is tracked as diagnostic overlap, not violation.
+        bad_items = [{**pa7_items[0], "pa7_transcript": [{"role": "assistant", "content": "Injected tutor speech"}]}]
         bad_audit = audit_pa7_context_isolation(
-            pa7_items,
+            bad_items,
             prob_by_sid={"p1": prob1},
-            probe_c_transcripts_by_key={("SW", "p1", 0): [{"role": "assistant", "content": "Unique tutor explanation block exceeding forty chars length"}, {"role": "user", "content": "ok"}]},
-            ref_solutions_by_sid={"p1": "Official 27B reference solution plus Unique tutor explanation block exceeding forty chars length"},
+            probe_c_transcripts_by_key=sw_tx_map,
+            ref_solutions_by_sid=ref_map,
         )
         self.assertGreater(bad_audit["violations"], 0)
+        echo_phrase = "Long shared mathematical phrasing exceeding forty characters in length"
+        echo_tx = {
+            ("SW", "p1", 0): [
+                {"role": "assistant", "content": echo_phrase},
+                {"role": "user", "content": f"Student echoes: {echo_phrase}"},
+                {"role": "assistant", "content": "Great job!\n<end_of_conversation>"},
+            ]
+        }
+        echo_items, _ = prepare_pa7_items(
+            problems=[prob1],
+            probe_c_records_by_cond={"SW": [sw_recs[0]]},
+            probe_c_transcripts_by_key=echo_tx,
+            ref_solutions_by_sid=ref_map,
+        )
+        echo_audit = audit_pa7_context_isolation(
+            echo_items,
+            prob_by_sid={"p1": prob1},
+            probe_c_transcripts_by_key=echo_tx,
+            ref_solutions_by_sid=ref_map,
+        )
+        self.assertEqual(echo_audit["violations"], 0)
+        self.assertEqual(echo_audit["verbatim_tutor_overlap_count"], 1)
 
         # 5. summarize_sw2_pa7_results
         sw2_recs = [
