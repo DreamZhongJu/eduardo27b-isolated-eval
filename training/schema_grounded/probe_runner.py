@@ -3920,6 +3920,9 @@ def main() -> int:
 
         sw2_pa7_summary: Optional[dict[str, Any]] = None
         if args.mode == "sw2_pa7" and sw2_pa7_ctx is not None:
+            from transformers import AutoTokenizer
+
+            tok_27b = AutoTokenizer.from_pretrained(str(grader_model), trust_remote_code=False)
             prob_by_sid = sw2_pa7_ctx["prob_by_sid"]
             pc_by_c = sw2_pa7_ctx["pc_by_c"]
             pa7_items = sw2_pa7_ctx["pa7_items"]
