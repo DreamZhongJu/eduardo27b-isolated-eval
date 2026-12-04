@@ -2132,11 +2132,12 @@ def audit_pa4_context_isolation(
     prob_by_sid: Mapping[str, Mapping[str, Any]],
     probe_c_transcripts_by_key: Mapping[tuple[str, str, int], Sequence[Mapping[str, str]]],
 ) -> dict[str, Any]:
-    """Verify PA-4 contains zero tutor turns/prior student turns and PA-0 is problem-only."""
+    """Verify PA-4/PA-5 strictly use post-wrapup student turns with zero tutor turns/controls."""
     pa4_checked = 0
     pa5_checked = 0
     pa0_checked = 0
     violations: list[dict[str, Any]] = []
+    overlap_notes: list[dict[str, Any]] = []
 
     for it in items:
         cid = str(it["condition"]).upper()
@@ -2145,7 +2146,7 @@ def audit_pa4_context_isolation(
         prob = prob_by_sid[sid]
         note = str(it.get("note") or "")
         if cid == "PA-0":
-            sys_prob, tr = build_probe_a_student_context("PA-0", source_problem=prob["problem"])
+            _, tr = build_probe_a_student_context("PA-0", source_problem=prob["problem"])
             final_msgs = build_probe_a_final_messages(
                 "PA-0", source_problem=prob["problem"], transfer_problem="dummy"
             )
@@ -2156,7 +2157,7 @@ def audit_pa4_context_isolation(
 
         if cid in ("PA-4", "PA-5"):
             src_cond = "SW" if cid == "PA-4" else "S0"
-            sys_prob, tr = build_probe_a_student_context(
+            _, tr = build_probe_a_student_context(
                 cid,
                 source_problem=prob["problem"],
                 worked_solution=(note if cid == "PA-4" else None),
@@ -2177,15 +2178,39 @@ def audit_pa4_context_isolation(
             if len(tr) != 1 or tr[0]["role"] != "user" or [m["role"] for m in final_msgs] != ["system", "assistant", "user"]:
                 violations.append({"condition": cid, "source_id": sid, "dialogue_idx": d_idx, "reason": "bad_message_structure"})
                 continue
+            if any(tok in note for tok in ("<think>", "</think>", "<end_of_conversation>")):
+                violations.append({"condition": cid, "source_id": sid, "dialogue_idx": d_idx, "reason": "control_token_in_note"})
+                continue
 
             src_msgs = probe_c_transcripts_by_key.get((src_cond, sid, d_idx), ())
-            for m in src_msgs:
-                if m.get("role") != "assistant":
-                    continue
-                cleaned = _clean_tutor_text_for_audit(str(m.get("content") or ""))
-                if len(cleaned) >= 40 and cleaned in note:
-                    violations.append({"condition": cid, "source_id": sid, "dialogue_idx": d_idx, "reason": "tutor_turn_substring_in_note"})
-                    break
+            wt = it.get("wrapup_tutor_turn")
+            expected_turns = extract_student_worked_solution_texts(
+                src_msgs,
+                wrapup_tutor_turn=wt,
+                solved_turn=None,
+                summary_request=None,
+            )
+            expected_note = "\n\n".join(t.strip() for t in expected_turns if t.strip()).strip()
+            if note != expected_note:
+                violations.append({"condition": cid, "source_id": sid, "dialogue_idx": d_idx, "reason": "note_differs_from_post_wrapup_student_turns"})
+                continue
+
+            matched_turns = [
+                ti
+                for ti, m in enumerate((x for x in src_msgs if x.get("role") == "assistant"), 1)
+                if len(cleaned := _clean_tutor_text_for_audit(str(m.get("content") or ""))) >= 40
+                and cleaned in note
+            ]
+            if matched_turns:
+                overlap_notes.append(
+                    {
+                        "condition": cid,
+                        "source_id": sid,
+                        "dialogue_idx": d_idx,
+                        "wrapup_tutor_turn": wt,
+                        "matched_tutor_turns": matched_turns,
+                    }
+                )
 
     return {
         "pa4_checked": pa4_checked,
@@ -2193,6 +2218,8 @@ def audit_pa4_context_isolation(
         "pa0_checked": pa0_checked,
         "violations": len(violations),
         "violation_items": violations[:20],
+        "verbatim_tutor_overlap_count": len(overlap_notes),
+        "verbatim_overlap_items": overlap_notes[:20],
     }
 
 

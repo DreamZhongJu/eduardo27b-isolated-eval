@@ -1660,11 +1660,12 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertEqual([m["role"] for m in pa0_msgs], ["system", "user"])
         self.assertIn(prob_p1, pa0_msgs[0]["content"])
 
-        # Audit clean items passes with 0 violations; polluted note containing tutor text is caught!
+        # Audit clean items passes with 0 violations; corrupted note (differs from post-wrapup student turns / tutor polluted) is caught!
         audit_ok = audit_pa4_context_isolation(
             items, prob_by_sid=prob_by_sid, probe_c_transcripts_by_key=tx_by_key
         )
         self.assertEqual(audit_ok["violations"], 0)
+        self.assertEqual(audit_ok["verbatim_tutor_overlap_count"], 0)
         bad_item = dict(pa4_item, note=pa4_item["note"] + "\n" + tutor_msg_sw_1)
         audit_bad = audit_pa4_context_isolation(
             [bad_item], prob_by_sid=prob_by_sid, probe_c_transcripts_by_key=tx_by_key
