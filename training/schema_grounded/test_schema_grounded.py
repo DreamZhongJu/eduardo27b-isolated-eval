@@ -51,6 +51,8 @@ from training.schema_grounded.schema_validator import (
     validate_selfsolve_input_row,
 )
 from training.schema_grounded.self_solve_worker import (
+    compute_safe_max_tokens,
+    load_preserved_selfsolve_seed,
     merge_self_solve_shards,
     process_selfsolve_shard_items,
     self_solve_one_problem,
@@ -598,7 +600,8 @@ class TestSchemaGrounded(unittest.TestCase):
                     call_llm_fn=_mock_ss_llm,
                     verify_fn=lambda p, g: p == g,
                     concurrency=2,
-                    max_attempts=4,
+                    max_wrong_attempts=4,
+                    parallel_wave=False,
                 )
             )
             manifest = merge_self_solve_shards(
@@ -618,7 +621,7 @@ class TestSchemaGrounded(unittest.TestCase):
         # Only verified problem enters ref_solutions.jsonl; thinking stripped completely
         self.assertEqual(len(ref_lines), 1)
         self.assertEqual(ref_lines[0]["problem_id"], "p_ok")
-        self.assertEqual(ref_lines[0]["verified_attempt"], 4)
+        self.assertEqual(ref_lines[0]["verified_attempt"], 3)
         self.assertEqual(ref_lines[0]["source"], "qwen27b_selfsolve")
         self.assertNotIn(sentinels[2], ref_lines[0]["ground_truth_solution"])
         self.assertNotIn("</think>", ref_lines[0]["ground_truth_solution"])
@@ -669,6 +672,172 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertEqual(pb_sum["conditions"]["S0"]["late_wrapup_after_turn8_count"], 1)
         self.assertEqual(pb_sum["conditions"]["S1"]["wrapup_turn_hist"], {"3": 1})
         self.assertEqual(pb_sum["conditions"]["S1"]["late_wrapup_after_turn8_count"], 0)
+
+    def test_14_selfsolve_truncation_does_not_count_and_4_wrong_stops(self) -> None:
+        item = {
+            "problem_id": "p_trunc",
+            "split": "dev",
+            "source_problem": "Compute 6 * 7.",
+            "source_answer": "42",
+        }
+        # 1) Sequential: 2 truncated calls do NOT consume the 4-attempt wrong budget
+        seq_calls = 0
+
+        async def _seq_llm(msgs):
+            nonlocal seq_calls
+            seq_calls += 1
+            if seq_calls <= 2:
+                return "long_thinking", "length", 20, 8192
+            return "ok</think>6*7 = \\boxed{42}", "stop", 20, 40
+
+        rec_seq = asyncio.run(
+            self_solve_one_problem(
+                item,
+                call_llm_fn=_seq_llm,
+                verify_fn=lambda p, g: p == g,
+                max_wrong_attempts=4,
+                max_tokens_cap=30000,
+                parallel_wave=False,
+            )
+        )
+        self.assertTrue(rec_seq["verified"])
+        self.assertEqual(rec_seq["truncated_calls"], 2)
+        self.assertEqual(rec_seq["wrong_attempts"], 0)
+        self.assertEqual(rec_seq["verified_attempt"], 1)
+        self.assertEqual(rec_seq["verified_max_tokens"], 30000)
+
+        # 2) Prior 4 wrong attempts -> ZERO LLM calls made
+        called_on_exhausted = 0
+
+        async def _never_called(msgs):
+            nonlocal called_on_exhausted
+            called_on_exhausted += 1
+            return "t</think>\\boxed{42}", "stop", 10, 10
+
+        rec_exhausted = asyncio.run(
+            self_solve_one_problem(
+                item,
+                call_llm_fn=_never_called,
+                verify_fn=lambda p, g: p == g,
+                max_wrong_attempts=4,
+                prior_wrong_attempts=4,
+                prior_truncated_calls=0,
+                max_tokens_cap=30000,
+                parallel_wave=True,
+            )
+        )
+        self.assertEqual(called_on_exhausted, 0)
+        self.assertFalse(rec_exhausted["verified"])
+        self.assertTrue(rec_exhausted["exhausted_4_wrong"])
+        self.assertEqual(rec_exhausted["attempts_used"], 0)
+
+        # 3) Parallel wave with prior_wrong_attempts=1 -> fires 3 calls, truncation does not add wrong
+        wave_calls = 0
+
+        async def _wave_llm(msgs):
+            nonlocal wave_calls
+            wave_calls += 1
+            if wave_calls == 1:
+                return "cut", "length", 20, 30000
+            if wave_calls == 2:
+                return "t</think>\\boxed{99}", "stop", 20, 30
+            return "t</think>\\boxed{42}", "stop", 20, 30
+
+        rec_wave = asyncio.run(
+            self_solve_one_problem(
+                item,
+                call_llm_fn=_wave_llm,
+                verify_fn=lambda p, g: p == g,
+                max_wrong_attempts=4,
+                prior_wrong_attempts=1,
+                prior_truncated_calls=3,
+                max_tokens_cap=30000,
+                parallel_wave=True,
+            )
+        )
+        self.assertEqual(wave_calls, 3)
+        self.assertTrue(rec_wave["verified"])
+        self.assertEqual(rec_wave["truncated_calls"], 4)
+        self.assertEqual(rec_wave["wrong_attempts"], 2)  # 1 prior + 1 new mismatch (truncation not counted)
+        self.assertEqual(rec_wave["verified_max_tokens"], 30000)
+
+    def test_15_preserved_81_rows_byte_exact_and_safe_max_tokens(self) -> None:
+        # Verify safe_max_tokens clamps properly within max_model_len=32768
+        short_msgs = [{"role": "user", "content": "x" * 100}]
+        long_msgs = [{"role": "user", "content": "x" * 10000}]
+        self.assertEqual(compute_safe_max_tokens(short_msgs, requested_max_tokens=30000, max_model_len=32768), 30000)
+        self.assertLess(compute_safe_max_tokens(long_msgs, requested_max_tokens=30000, max_model_len=32768), 30000)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seed_dir = root / "seed"
+            seed_dir.mkdir()
+            # Intentionally non-canonical key spacing in preserved line to test exact raw byte preservation
+            preserved_line_a = '{"problem_id":"p_01","split":"dev","ground_truth_solution":"kept A","ground_truth_answer":"1"}'
+            preserved_line_b = '{"problem_id":"p_02","split":"dev","ground_truth_solution":"kept B","ground_truth_answer":"2"}'
+            (seed_dir / "ref_solutions.jsonl").write_text(
+                preserved_line_a + "\n" + preserved_line_b + "\n", encoding="utf-8"
+            )
+            prior_recs = [
+                {"problem_id": "p_01", "split": "dev", "verified": True, "verified_attempt": 1, "pass_at_1": True, "pass_at_4": True, "attempts_used": 1, "truncated_calls": 0, "no_boxed_calls": 0, "mismatch_calls": 0, "tech_failed_calls": 0, "tech_failed": False, "visible_tokens": 10, "completion_tokens": 20},
+                {"problem_id": "p_02", "split": "dev", "verified": True, "verified_attempt": 2, "pass_at_1": False, "pass_at_4": True, "attempts_used": 2, "truncated_calls": 0, "no_boxed_calls": 0, "mismatch_calls": 1, "tech_failed_calls": 0, "tech_failed": False, "visible_tokens": 12, "completion_tokens": 30},
+                {"problem_id": "p_03", "split": "dev", "verified": False, "verified_attempt": None, "pass_at_1": False, "pass_at_4": False, "attempts_used": 4, "truncated_calls": 3, "no_boxed_calls": 0, "mismatch_calls": 1, "tech_failed_calls": 0, "tech_failed": False, "visible_tokens": 0, "completion_tokens": 24000},
+                {"problem_id": "p_04", "split": "dev", "verified": False, "verified_attempt": None, "pass_at_1": False, "pass_at_4": False, "attempts_used": 4, "truncated_calls": 0, "no_boxed_calls": 0, "mismatch_calls": 4, "tech_failed_calls": 0, "tech_failed": False, "visible_tokens": 0, "completion_tokens": 400},
+            ]
+            (seed_dir / "self_solve_records.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in prior_recs) + "\n", encoding="utf-8"
+            )
+
+            preserved_raw, loaded_prior, sha_before = load_preserved_selfsolve_seed(seed_dir)
+            pending_items = [
+                {"problem_id": "p_03", "split": "dev", "source_problem": "Prob 3", "source_answer": "3"},
+                {"problem_id": "p_04", "split": "dev", "source_problem": "Prob 4", "source_answer": "4"},
+            ]
+            p03_calls = 0
+
+            async def _rerun_llm(msgs):
+                nonlocal p03_calls
+                p03_calls += 1
+                return "t</think>Solved 3 -> \\boxed{3}", "stop", 20, 150
+
+            rerun_dir = root / "rerun"
+            rerun_dir.mkdir()
+            shard_p = rerun_dir / "selfsolve_shard_0.jsonl"
+            asyncio.run(
+                process_selfsolve_shard_items(
+                    pending_items,
+                    shard_path=shard_p,
+                    call_llm_fn=_rerun_llm,
+                    verify_fn=lambda p, g: p == g,
+                    prior_records=loaded_prior,
+                    max_wrong_attempts=4,
+                    max_tokens_cap=30000,
+                    parallel_wave=True,
+                )
+            )
+            # p_03 had 1 prior wrong -> 3 calls; p_04 had 4 prior wrong -> 0 calls
+            self.assertEqual(p03_calls, 3)
+
+            manifest = merge_self_solve_shards(
+                [shard_p],
+                ref_solutions_out=rerun_dir / "ref_solutions.jsonl",
+                meta_records_out=rerun_dir / "self_solve_records.jsonl",
+                manifest_out=rerun_dir / "self_solve_manifest.json",
+                preserved_raw_by_id=preserved_raw,
+                preserved_prior_records=loaded_prior,
+                preserved_sha_before=sha_before,
+                elapsed_s=10.0,
+                num_replicas=4,
+            )
+            self.assertTrue(manifest["preserved_byte_exact"])
+            self.assertEqual(manifest["preserved_sha256_before"], manifest["preserved_sha256_after"])
+            new_lines = (rerun_dir / "ref_solutions.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(new_lines), 3)
+            self.assertEqual(new_lines[0], preserved_line_a)
+            self.assertEqual(new_lines[1], preserved_line_b)
+            self.assertEqual(manifest["overall"]["verified_by_cap"], {"30000": 1, "8192": 2})
+            self.assertEqual(manifest["per_problem_summary"]["p_03"]["verified_max_tokens"], 30000)
+            self.assertEqual(manifest["per_problem_summary"]["p_04"]["wrong_attempts"], 4)
 
 
 if __name__ == "__main__":

@@ -60,7 +60,10 @@ from training.schema_grounded.probe_runner import (
     summarize_probe_b_results,
 )
 from training.schema_grounded.self_solve_worker import (
+    DEFAULT_SELFSOLVE_MAX_MODEL_LEN,
+    DEFAULT_SELFSOLVE_MAX_TOKENS,
     load_dev_problems_for_selfsolve,
+    load_preserved_selfsolve_seed,
     merge_self_solve_shards,
     run_4x_selfsolve_async,
 )
@@ -88,6 +91,8 @@ def main() -> int:
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--val-parquet", type=Path, default=DEFAULT_T026_VAL_PARQUET)
     ap.add_argument("--t038-records-jsonl", type=Path, default=DEFAULT_T038_RECORDS_JSONL)
+    ap.add_argument("--seed-selfsolve-dir", type=Path, default=None)
+    ap.add_argument("--selfsolve-max-tokens", type=int, default=DEFAULT_SELFSOLVE_MAX_TOKENS)
     ap.add_argument("--min-dev-verified", type=int, default=95)
     ap.add_argument("--smoke-problems", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
@@ -164,7 +169,15 @@ def main() -> int:
     extract_shards.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     dev_items = load_dev_problems_for_selfsolve(args.val_parquet, num_problems=100)
-    dev_buckets = shard_items_deterministic(dev_items, num_shards=4)
+    preserved_raw: dict[str, str] = {}
+    prior_records: dict[str, dict[str, Any]] = {}
+    preserved_sha_before: str | None = None
+    if args.seed_selfsolve_dir is not None:
+        preserved_raw, prior_records, preserved_sha_before = load_preserved_selfsolve_seed(
+            args.seed_selfsolve_dir
+        )
+    pending_dev_items = [it for it in dev_items if str(it["problem_id"]) not in preserved_raw]
+    dev_buckets = shard_items_deterministic(pending_dev_items, num_shards=4)
 
     try:
         for idx, ((g0, g1), port) in enumerate(zip(gpu_pairs, ports_4x)):
@@ -174,7 +187,7 @@ def main() -> int:
                 "--served-model-name", "schema-27b",
                 "--host", "127.0.0.1", "--port", str(port),
                 "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
-                "--max-model-len", "32768", "--max-num-seqs", "128",
+                "--max-model-len", str(DEFAULT_SELFSOLVE_MAX_MODEL_LEN), "--max-num-seqs", "128",
                 "--tensor-parallel-size", "2",
                 "--enable-chunked-prefill", "--enable-prefix-caching",
             ]
@@ -199,35 +212,45 @@ def main() -> int:
             wait_for_health(f"http://127.0.0.1:{ports_4x[idx]}/health", proc, name, timeout_s=600)
 
         t_ss0 = time.monotonic()
-        asyncio.run(
-            run_4x_selfsolve_async(
-                buckets=dev_buckets,
-                shard_dir=selfsolve_shards,
-                ports=ports_4x,
-                api_key=token,
-                model_name="schema-27b",
-                tokenizer=tok_27b,
-                concurrency=16,
-                max_tokens=8192,
-                max_attempts=4,
+        if pending_dev_items:
+            asyncio.run(
+                run_4x_selfsolve_async(
+                    buckets=dev_buckets,
+                    shard_dir=selfsolve_shards,
+                    ports=ports_4x,
+                    api_key=token,
+                    model_name="schema-27b",
+                    tokenizer=tok_27b,
+                    prior_records=prior_records,
+                    concurrency=16,
+                    max_tokens=args.selfsolve_max_tokens,
+                    max_model_len=DEFAULT_SELFSOLVE_MAX_MODEL_LEN,
+                    max_wrong_attempts=4,
+                    parallel_wave=True,
+                )
             )
-        )
         ss_manifest = merge_self_solve_shards(
             [selfsolve_shards / f"selfsolve_shard_{i}.jsonl" for i in range(4)],
             ref_solutions_out=selfsolve_dir / "ref_solutions.jsonl",
             meta_records_out=selfsolve_dir / "self_solve_records.jsonl",
             manifest_out=selfsolve_dir / "self_solve_manifest.json",
+            preserved_raw_by_id=preserved_raw,
+            preserved_prior_records=prior_records,
+            preserved_sha_before=preserved_sha_before,
             elapsed_s=time.monotonic() - t_ss0,
+            num_replicas=4,
         )
         ss_ov = ss_manifest["overall"]
-        total_calls += int(ss_ov["total_calls"])
-        total_failures += int(ss_ov["tech_failed_calls"])
+        ss_rerun = ss_manifest["rerun_summary"]
+        ss_tp = ss_manifest["throughput"]
+        total_calls += int(ss_rerun["total_calls"])
+        total_failures += int(ss_rerun["tech_failed_calls"])
 
-        if ss_ov["verified_count"] < args.min_dev_verified or ss_ov["tech_fail_rate"] > 0.01:
+        if ss_ov["verified_count"] < args.min_dev_verified or ss_rerun["tech_fail_rate"] > 0.01:
             rc = 2
             status = (
                 "SMOKE_TECH_FAIL_OVER_1PCT"
-                if ss_ov["tech_fail_rate"] > 0.01
+                if ss_rerun["tech_fail_rate"] > 0.01
                 else "SMOKE_STOPPED_SELFSOLVE_LT_95"
             )
             print(f"status: {status}")
@@ -237,6 +260,14 @@ def main() -> int:
             print(f"dev_selfsolve_verified: {ss_ov['verified_count']}/{ss_ov['total']}")
             print(f"dev_selfsolve_pass1: {ss_ov['pass_at_1']:.4f}")
             print(f"dev_selfsolve_pass4: {ss_ov['pass_at_4']:.4f}")
+            print(f"preserved_81_sha256_before: {ss_manifest['preserved_sha256_before']}")
+            print(f"preserved_81_sha256_after: {ss_manifest['preserved_sha256_after']}")
+            print(f"preserved_byte_exact: {ss_manifest['preserved_byte_exact']}")
+            print(f"rerun_verified: {ss_rerun['verified_count']}/{ss_rerun['total']}")
+            print(f"rerun_still_truncated: {ss_rerun['still_truncated_count']}")
+            print(f"rerun_exhausted_4_wrong: {ss_rerun['exhausted_4_wrong_count']}")
+            print(f"gen_tok_per_s_total: {ss_tp['gen_tok_per_s_total']:.2f}")
+            print(f"gen_tok_per_s_per_replica: {ss_tp['gen_tok_per_s_per_replica']:.2f}")
             print(f"ref_solutions_sha256: {ss_manifest['ref_solutions_jsonl_sha256']}")
             return rc
 
@@ -497,6 +528,15 @@ def main() -> int:
     print(f"dev_selfsolve_verified: {ss_ov['verified_count']}/{ss_ov['total']}")
     print(f"dev_selfsolve_pass1: {ss_ov['pass_at_1']:.4f}")
     print(f"dev_selfsolve_pass4: {ss_ov['pass_at_4']:.4f}")
+    print(f"preserved_81_sha256_before: {ss_manifest['preserved_sha256_before']}")
+    print(f"preserved_81_sha256_after: {ss_manifest['preserved_sha256_after']}")
+    print(f"preserved_byte_exact: {ss_manifest['preserved_byte_exact']}")
+    print(f"rerun_verified: {ss_rerun['verified_count']}/{ss_rerun['total']}")
+    print(f"rerun_still_truncated: {ss_rerun['still_truncated_count']}")
+    print(f"rerun_exhausted_4_wrong: {ss_rerun['exhausted_4_wrong_count']}")
+    print(f"gen_tok_per_s_total: {ss_tp['gen_tok_per_s_total']:.2f}")
+    print(f"gen_tok_per_s_per_replica: {ss_tp['gen_tok_per_s_per_replica']:.2f}")
+    print(f"ref_solutions_sha256: {ss_manifest['ref_solutions_jsonl_sha256']}")
     print(f"smoke_1a_qualified: {m_1a['qualified_records']}/{m_1a['total_records']}")
     print(f"smoke_1b_calls: {pa_calls}")
     print(f"smoke_1c_dialogues: {pb_dlgs}")
