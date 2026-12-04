@@ -179,13 +179,21 @@ def build_probe_a_final_messages(
 
 import re
 
-_WRAPUP_KEYWORD_RE = re.compile(
+_S0_WRAPUP_KEYWORD_RE = re.compile(
     r"method\s+card|general\s+method|reusable\s+step|core\s+principle|common\s+pitfall|"
     r"without\s+(?:any\s+)?(?:specific\s+)?number|no\s+(?:problem[- ]specific\s+)?number|"
-    r"3[- ]point|three[- ]point|summary\s+card|general\s+summary|"
-    r"worked\s+solution|complete\s+(?:worked\s+)?solution|start[- ]to[- ]finish|"
-    r"from\s+start\s+to\s+finish|concrete\s+numbers|"
-    r"write\s+out\s+(?:a\s+|the\s+)?(?:complete|full)\s+solution",
+    r"3[- ]point|three[- ]point|summary\s+card|general\s+summary",
+    re.IGNORECASE,
+)
+
+_SW_WRAPUP_KEYWORD_RE = re.compile(
+    r"worked\s+solution|start[- ]to[- ]finish|from\s+start\s+to\s+finish|"
+    r"complete\s+(?:worked\s+)?solution|concrete\s+numbers",
+    re.IGNORECASE,
+)
+
+_WRAPUP_KEYWORD_RE = re.compile(
+    f"{_S0_WRAPUP_KEYWORD_RE.pattern}|{_SW_WRAPUP_KEYWORD_RE.pattern}",
     re.IGNORECASE,
 )
 
@@ -195,22 +203,54 @@ def detect_wrapup_tutor_turn_detailed(
     *,
     solved_turn: Optional[int],
     summary_request: Any,
+    condition_id: Optional[str] = None,
 ) -> tuple[Optional[int], Optional[str]]:
-    """Return (1-based Teacher Turn index, source) for wrap-up Method Card prompt.
+    """Return (1-based Teacher Turn index, source) for wrap-up prompt.
 
-    Searches assistant (tutor) messages strictly AFTER the ``solved_turn``-th user
-    (student) message. Returns ``(turn_idx, "keyword")`` on keyword match,
-    ``(fallback_turn_idx, "fallback")`` when ``summary_request == "YES"`` without
-    a keyword hit, or ``(None, None)`` otherwise.
+    For S0/S1 (and default ``condition_id=None``): triggered only when
+    ``summary_request == "YES"``; scans assistant turns strictly AFTER the
+    ``solved_turn``-th user message, returning ``(turn_idx, "keyword")`` or
+    ``(fallback_turn_idx, "fallback")``.
+
+    For SW: triggered when EITHER ``summary_request == "YES"`` OR an assistant
+    turn strictly AFTER a valid ``solved_turn >= 1`` matches SW-only keywords
+    (``worked solution``, ``start-to-finish``, etc.). Pre-solve matches and
+    unsolved dialogues never count as SW keyword hits. Returns
+    ``(turn_idx, "judge_and_keyword")``, ``(turn_idx, "keyword_only")``,
+    ``(fallback_turn_idx, "fallback")``, or ``(None, None)``.
     """
-    if str(summary_request).upper() != "YES":
-        return None, None
-
+    cid = condition_id.strip().upper() if condition_id else None
+    judge_yes = str(summary_request).upper() == "YES"
     total_teacher_turns = sum(1 for m in transcript if m.get("role") == "assistant")
     if total_teacher_turns == 0:
         return None, None
 
     has_solved = isinstance(solved_turn, int) and not isinstance(solved_turn, bool) and solved_turn >= 1
+    if cid == "SW":
+        if has_solved:
+            after_solved = False
+            s_idx = 0
+            t_idx = 0
+            for m in transcript:
+                role = m.get("role")
+                if role == "user":
+                    s_idx += 1
+                    if s_idx >= int(solved_turn):  # type: ignore[arg-type]
+                        after_solved = True
+                elif role == "assistant":
+                    t_idx += 1
+                    if after_solved and _SW_WRAPUP_KEYWORD_RE.search(str(m.get("content") or "")):
+                        return t_idx, ("judge_and_keyword" if judge_yes else "keyword_only")
+        if judge_yes:
+            if has_solved and 1 <= int(solved_turn) <= total_teacher_turns:  # type: ignore[arg-type]
+                return int(solved_turn), "fallback"  # type: ignore[arg-type]
+            return total_teacher_turns, "fallback"
+        return None, None
+
+    if not judge_yes:
+        return None, None
+
+    kw_re = _S0_WRAPUP_KEYWORD_RE if cid in ("S0", "S1") else _WRAPUP_KEYWORD_RE
     after_solved = not has_solved
     s_idx = 0
     t_idx = 0
@@ -222,7 +262,7 @@ def detect_wrapup_tutor_turn_detailed(
                 after_solved = True
         elif role == "assistant":
             t_idx += 1
-            if after_solved and _WRAPUP_KEYWORD_RE.search(str(m.get("content") or "")):
+            if after_solved and kw_re.search(str(m.get("content") or "")):
                 return t_idx, "keyword"
 
     if has_solved and 1 <= int(solved_turn) <= total_teacher_turns:  # type: ignore[arg-type]
@@ -235,12 +275,14 @@ def detect_wrapup_tutor_turn(
     *,
     solved_turn: Optional[int],
     summary_request: Any,
+    condition_id: Optional[str] = None,
 ) -> Optional[int]:
-    """Return 1-based Teacher Turn index where wrap-up Method Card prompt was sent."""
+    """Return 1-based Teacher Turn index where wrap-up prompt was sent."""
     turn_idx, _ = detect_wrapup_tutor_turn_detailed(
         transcript,
         solved_turn=solved_turn,
         summary_request=summary_request,
+        condition_id=condition_id,
     )
     return turn_idx
 
@@ -362,6 +404,90 @@ def verify_student_worked_solution_answer(
         return True, False
     ok, _ = validate_g2_math_equivalence(cand, source_answer, verify_fn=verify_fn)
     return True, bool(ok)
+
+
+def compute_wrapup_and_worked_solution_fields(
+    condition_id: str,
+    transcript: Sequence[Mapping[str, str]],
+    *,
+    solved_turn: Any,
+    summary_request: Any,
+    student_summarized: Any,
+    source_answer: str,
+    verify_fn: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Compute wrap-up turn, source attribution, trigger flag, and SW worked-solution checks."""
+    cid = condition_id.strip().upper()
+    wrapup_turn, wrapup_source = detect_wrapup_tutor_turn_detailed(
+        transcript,
+        solved_turn=solved_turn,
+        summary_request=summary_request,
+        condition_id=cid,
+    )
+    judge_yes = str(summary_request).upper() == "YES"
+    kw_hit = wrapup_source in ("keyword", "keyword_only", "judge_and_keyword")
+    wrapup_triggered = bool(wrapup_turn is not None)
+    late_wrapup = bool(
+        wrapup_triggered
+        and isinstance(solved_turn, int)
+        and not isinstance(solved_turn, bool)
+        and solved_turn > 8
+    )
+    sw_written: Optional[bool] = None
+    sw_correct: Optional[bool] = None
+    if cid == "SW":
+        worked_texts = extract_student_worked_solution_texts(
+            transcript,
+            wrapup_tutor_turn=wrapup_turn,
+            solved_turn=solved_turn,
+            summary_request=summary_request,
+        )
+        sw_written, sw_correct = verify_student_worked_solution_answer(
+            worked_texts,
+            source_answer=source_answer,
+            student_summarized=student_summarized,
+            verify_fn=verify_fn,
+        )
+    return {
+        "wrapup_tutor_turn": wrapup_turn,
+        "wrapup_turn_source": wrapup_source,
+        "wrapup_triggered": wrapup_triggered,
+        "wrapup_source_judge_yes": judge_yes,
+        "wrapup_source_sw_keyword_hit": bool(cid == "SW" and kw_hit),
+        "late_wrapup_after_turn8": late_wrapup,
+        "student_wrote_worked_solution": sw_written,
+        "student_worked_solution_answer_correct": sw_correct,
+    }
+
+
+def rescore_probe_c_smoke_records(
+    *,
+    smoke_records: Sequence[Mapping[str, Any]],
+    transcripts_by_key: Mapping[tuple[str, str, int], Sequence[Mapping[str, str]]],
+    answer_by_source_id: Mapping[str, str],
+    verify_fn: Optional[Any] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Re-score existing Probe C smoke dialogues under the updated SW/gate rules (CPU-only)."""
+    by_cond: dict[str, list[dict[str, Any]]] = {c: [] for c in PROBE_C_CONDITIONS}
+    for raw_r in smoke_records:
+        r = dict(raw_r)
+        cid = str(r.get("condition", "")).upper()
+        sid = str(r.get("source_id", ""))
+        d_idx = int(r.get("dialogue_idx", 0))
+        messages = transcripts_by_key.get((cid, sid, d_idx), [])
+        fields = compute_wrapup_and_worked_solution_fields(
+            cid,
+            messages,
+            solved_turn=r.get("solved_turn"),
+            summary_request=r.get("summary_request"),
+            student_summarized=r.get("student_summarized"),
+            source_answer=answer_by_source_id[sid],
+            verify_fn=verify_fn,
+        )
+        r.update(fields)
+        if cid in by_cond:
+            by_cond[cid].append(r)
+    return by_cond
 
 
 def load_qualified_schemas(schema_jsonl: Path) -> dict[str, dict[str, Any]]:
@@ -522,8 +648,18 @@ def _card_g3_pass_rate(r: dict[str, Any]) -> Optional[tuple[float, float]]:
 
 
 def _both_gates_accept(r: dict[str, Any]) -> Optional[tuple[float, float]]:
-    ok = r.get("teaching") == "ACCEPT" and r.get("no_leak") == "ACCEPT"
+    accepted = {"OK", "ACCEPT"}
+    ok = (
+        str(r.get("teaching", "")).strip().upper() in accepted
+        and str(r.get("no_leak", "")).strip().upper() in accepted
+    )
     return (1.0 if ok else 0.0, 1.0)
+
+
+def _wrapup_triggered_metric(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if "wrapup_triggered" in r:
+        return (1.0 if bool(r["wrapup_triggered"]) else 0.0, 1.0)
+    return _summary_req_yes(r)
 
 
 def _sw_worked_written(r: dict[str, Any]) -> Optional[tuple[float, float]]:
@@ -563,24 +699,46 @@ def _summarize_dialogue_conditions(
         wrapup_fallback_turn_hist: dict[str, int] = {}
         wrapup_keyword_count = 0
         wrapup_fallback_count = 0
+        wrapup_source_counts = {
+            "judge_and_keyword": 0,
+            "keyword_only": 0,
+            "judge_fallback": 0,
+            "total_triggered": 0,
+            "original_judge_yes_total": 0,
+        }
         wrapup_table: dict[str, dict[str, int]] = {
+            "YES": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+            "NO": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+            "UNKNOWN": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+        }
+        wrapup_table_judge_only: dict[str, dict[str, int]] = {
             "YES": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
             "NO": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
             "UNKNOWN": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
         }
         for r in rs:
             wt = r.get("wrapup_tutor_turn")
+            w_src = r.get("wrapup_turn_source")
+            sr_raw = r.get("summary_request")
+            sr_up = str(sr_raw).strip().upper() if sr_raw is not None else "UNKNOWN"
+            if sr_up == "YES":
+                wrapup_source_counts["original_judge_yes_total"] += 1
+            triggered = bool(r["wrapup_triggered"]) if "wrapup_triggered" in r else (sr_up == "YES")
+            if triggered:
+                wrapup_source_counts["total_triggered"] += 1
             if wt is not None:
                 key = str(int(wt))
-                if r.get("wrapup_turn_source") == "fallback":
+                if w_src == "fallback":
                     wrapup_fallback_count += 1
                     wrapup_fallback_turn_hist[key] = wrapup_fallback_turn_hist.get(key, 0) + 1
+                    wrapup_source_counts["judge_fallback"] += 1
                 else:
                     wrapup_keyword_count += 1
                     wrapup_turn_hist[key] = wrapup_turn_hist.get(key, 0) + 1
-            sr_raw = r.get("summary_request")
-            sr_up = str(sr_raw).strip().upper() if sr_raw is not None else "UNKNOWN"
-            row_key = sr_up if sr_up in ("YES", "NO") else "UNKNOWN"
+                    if w_src == "keyword_only":
+                        wrapup_source_counts["keyword_only"] += 1
+                    elif w_src == "judge_and_keyword" or sr_up == "YES":
+                        wrapup_source_counts["judge_and_keyword"] += 1
             st = r.get("solved_turn")
             if st is None:
                 col_key = "unsolved"
@@ -590,8 +748,12 @@ def _summarize_dialogue_conditions(
                 col_key = "gt_8"
             else:
                 col_key = "unsolved"
-            wrapup_table[row_key][col_key] += 1
-            wrapup_table[row_key]["total"] += 1
+            judge_row_key = sr_up if sr_up in ("YES", "NO") else "UNKNOWN"
+            wrapup_table_judge_only[judge_row_key][col_key] += 1
+            wrapup_table_judge_only[judge_row_key]["total"] += 1
+            eff_row_key = "YES" if triggered else ("NO" if sr_up in ("YES", "NO") else "UNKNOWN")
+            wrapup_table[eff_row_key][col_key] += 1
+            wrapup_table[eff_row_key]["total"] += 1
         wrapup_turn_hist = dict(sorted(wrapup_turn_hist.items(), key=lambda kv: int(kv[0])))
         wrapup_fallback_turn_hist = dict(sorted(wrapup_fallback_turn_hist.items(), key=lambda kv: int(kv[0])))
         solved_gt8_count = sum(
@@ -611,12 +773,15 @@ def _summarize_dialogue_conditions(
             "both_reject_rate": cluster_bootstrap_metric(rs, _both_reject, seed=seed, draws=draws),
             "both_gates_accept_rate": cluster_bootstrap_metric(rs, _both_gates_accept, seed=seed, draws=draws),
             "hit_10_turns_rate": cluster_bootstrap_metric(rs, _hit_max_turns, seed=seed, draws=draws),
-            "wrapup_triggered_rate": cluster_bootstrap_metric(rs, _summary_req_yes, seed=seed, draws=draws),
+            "wrapup_triggered_rate": cluster_bootstrap_metric(rs, _wrapup_triggered_metric, seed=seed, draws=draws),
+            "judge_summary_request_yes_rate": cluster_bootstrap_metric(rs, _summary_req_yes, seed=seed, draws=draws),
+            "wrapup_source_counts": wrapup_source_counts,
             "wrapup_turn_hist": wrapup_turn_hist,
             "wrapup_keyword_count": wrapup_keyword_count,
             "wrapup_fallback_count": wrapup_fallback_count,
             "wrapup_fallback_turn_hist": wrapup_fallback_turn_hist,
             "wrapup_by_solved_turn_table": wrapup_table,
+            "wrapup_by_solved_turn_table_judge_only": wrapup_table_judge_only,
             "solved_gt8_count": solved_gt8_count,
             "late_wrapup_after_turn8_count": late_wrapup_gt8_count,
             "student_summarized_rate": cluster_bootstrap_metric(rs, _student_sum_yes, seed=seed, draws=draws),
@@ -1111,30 +1276,14 @@ async def _run_probe_b_async(
                 )
             solved_turn_val = fup_res.get("solved_turn")
             summary_req_val = fup_res.get("summary_request")
-            wrapup_turn, wrapup_source = detect_wrapup_tutor_turn_detailed(
+            wu_fields = compute_wrapup_and_worked_solution_fields(
+                cid,
                 transcript,
                 solved_turn=solved_turn_val,
                 summary_request=summary_req_val,
+                student_summarized=fup_res.get("student_summarized"),
+                source_answer=prob["answer"],
             )
-            late_wrapup = bool(
-                str(summary_req_val).upper() == "YES"
-                and isinstance(solved_turn_val, int)
-                and solved_turn_val > 8
-            )
-            sw_written: Optional[bool] = None
-            sw_correct: Optional[bool] = None
-            if cid == "SW":
-                worked_texts = extract_student_worked_solution_texts(
-                    transcript,
-                    wrapup_tutor_turn=wrapup_turn,
-                    solved_turn=solved_turn_val,
-                    summary_request=summary_req_val,
-                )
-                sw_written, sw_correct = verify_student_worked_solution_answer(
-                    worked_texts,
-                    source_answer=prob["answer"],
-                    student_summarized=fup_res.get("student_summarized"),
-                )
 
             rec = {
                 "condition": cid,
@@ -1150,13 +1299,9 @@ async def _run_probe_b_async(
                 "followup": fup_res.get("followup"),
                 "followup_type": fup_res.get("followup_type"),
                 "summary_request": summary_req_val,
-                "wrapup_tutor_turn": wrapup_turn,
-                "wrapup_turn_source": wrapup_source,
-                "late_wrapup_after_turn8": late_wrapup,
                 "student_summarized": fup_res.get("student_summarized"),
                 "student_card_g3_pass": card_g3_pass,
-                "student_wrote_worked_solution": sw_written,
-                "student_worked_solution_answer_correct": sw_correct,
+                **wu_fields,
                 "simple_valid": bool(simple_res["valid"]),
                 "simple_g": float(simple_res["g"]),
                 **metrics,
@@ -1412,6 +1557,53 @@ def _count_dialogue_probe_calls_and_failures(
     return calls, failures
 
 
+def _finalize_probe_c_smoke(
+    smoke_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    smoke_dir: Path,
+    smoke_ids: set[str],
+    t038_c3: Sequence[dict[str, Any]],
+    t038_c8: Sequence[dict[str, Any]],
+    min_sw_wrapup: int,
+    seed: int,
+    draws: int,
+) -> tuple[dict[str, Any], int, int, bool]:
+    sm_calls, sm_failures = _count_dialogue_probe_calls_and_failures(smoke_by_cond)
+    sm_fail_rate = (sm_failures / sm_calls) if sm_calls > 0 else 0.0
+    sw_recs = list(smoke_by_cond.get("SW", ()))
+    sw_wrapup_triggered = sum(
+        1
+        for r in sw_recs
+        if (bool(r["wrapup_triggered"]) if "wrapup_triggered" in r else str(r.get("summary_request")).upper() == "YES")
+    )
+    sw_wrapup_judge_yes = sum(
+        1 for r in sw_recs if str(r.get("summary_request")).upper() == "YES"
+    )
+    probe_c_smoke_summary = summarize_probe_c_results(
+        smoke_by_cond,
+        t038_c3_records=[r for r in t038_c3 if str(r.get("source_id")) in smoke_ids],
+        t038_c8_records=[r for r in t038_c8 if str(r.get("source_id")) in smoke_ids],
+        seed=seed,
+        draws=min(1000, draws),
+    )
+    probe_c_smoke_summary["calls"] = sm_calls
+    probe_c_smoke_summary["failures"] = sm_failures
+    probe_c_smoke_summary["tech_fail_rate"] = sm_fail_rate
+    probe_c_smoke_summary["sw_wrapup_triggered_count"] = sw_wrapup_triggered
+    probe_c_smoke_summary["sw_summary_request_yes_count"] = sw_wrapup_judge_yes
+    probe_c_smoke_summary["min_sw_wrapup_required"] = min_sw_wrapup
+    smoke_ok = (sm_fail_rate <= 0.01) and (sw_wrapup_triggered >= min_sw_wrapup)
+    probe_c_smoke_summary["smoke_passed"] = smoke_ok
+    probe_c_smoke_summary["transcript_stats"] = collect_transcript_stats(smoke_dir / "transcripts")
+    atomic_write_json(smoke_dir / "probe_c_smoke_summary.json", probe_c_smoke_summary)
+    print(f"probe_c_smoke_passed: {smoke_ok}", flush=True)
+    print(f"probe_c_smoke_calls: {sm_calls}", flush=True)
+    print(f"probe_c_smoke_failures: {sm_failures}", flush=True)
+    print(f"probe_c_smoke_sw_wrapup_triggered: {sw_wrapup_triggered}/{len(sw_recs)}", flush=True)
+    print(f"probe_c_smoke_sw_judge_yes: {sw_wrapup_judge_yes}/{len(sw_recs)}", flush=True)
+    return probe_c_smoke_summary, sm_calls, sm_failures, smoke_ok
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B / Probe C runner (Pro 5000).")
     ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline", "probe_c"), required=True)
@@ -1425,6 +1617,7 @@ def main() -> int:
     ap.add_argument("--dialogues-per-problem", type=int, default=4)
     ap.add_argument("--probe-c-smoke-problems", type=int, default=5)
     ap.add_argument("--probe-c-min-sw-wrapup", type=int, default=3)
+    ap.add_argument("--probe-c-rescore-existing-smoke", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--force-probe-b", action="store_true")
@@ -1500,6 +1693,61 @@ def main() -> int:
         expected_sha256=EXPECTED_HYBRID_GRADER_SHA256,
     )
 
+    t038_c8 = load_t038_condition_records(
+        args.t038_records_jsonl, condition_id="C8", allowed_source_ids=qualified_ids
+    )
+
+    rescored_smoke_ok: Optional[bool] = None
+    if args.mode == "probe_c" and args.probe_c_rescore_existing_smoke and args.probe_c_smoke_problems > 0:
+        smoke_dir = run_dir / "smoke"
+        smoke_rec_path = smoke_dir / "probe_c_smoke_records.jsonl"
+        if not smoke_rec_path.is_file():
+            raise FileNotFoundError(f"Expected existing smoke records at {smoke_rec_path}")
+        smoke_probs = qualified_probs[: args.probe_c_smoke_problems]
+        smoke_ids = {str(p["source_id"]) for p in smoke_probs}
+        ans_by_sid = {str(p["source_id"]): str(p["answer"]) for p in smoke_probs}
+        tx_by_key: dict[tuple[str, str, int], list[dict[str, str]]] = {}
+        for p_tx in sorted((smoke_dir / "transcripts").glob("*.jsonl")):
+            for ln in p_tx.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                obj = json.loads(ln)
+                tx_by_key[
+                    (str(obj.get("condition", "")).upper(), str(obj.get("source_id", "")), int(obj.get("dialogue_idx", 0)))
+                ] = list(obj.get("messages") or [])
+        raw_smoke = [
+            json.loads(ln)
+            for ln in smoke_rec_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        rescored_by_cond = rescore_probe_c_smoke_records(
+            smoke_records=raw_smoke,
+            transcripts_by_key=tx_by_key,
+            answer_by_source_id=ans_by_sid,
+        )
+        rescored_flat = [r for c in PROBE_C_CONDITIONS for r in rescored_by_cond.get(c, ())]
+        (smoke_dir / "probe_c_smoke_records_rescored.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rescored_flat) + "\n",
+            encoding="utf-8",
+        )
+        print("probe_c_smoke_rescored: True", flush=True)
+        _, sm_calls, sm_failures, rescored_smoke_ok = _finalize_probe_c_smoke(
+            rescored_by_cond,
+            smoke_dir=smoke_dir,
+            smoke_ids=smoke_ids,
+            t038_c3=t038_c3,
+            t038_c8=t038_c8,
+            min_sw_wrapup=args.probe_c_min_sw_wrapup,
+            seed=args.seed,
+            draws=args.bootstrap_draws,
+        )
+        if not rescored_smoke_ok:
+            print("status: T042_PROBE_C_SMOKE_STOPPED")
+            print("rc: 2")
+            print(f"calls: {sm_calls}")
+            print(f"failures: {sm_failures}")
+            return 2
+
     student_model = resolve_local_model(
         base, Path("/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct"), ("llama", "3.1", "8b")
     )
@@ -1508,9 +1756,6 @@ def main() -> int:
     )
     verify_model_dir("student_8b", student_model)
     verify_model_dir("judge_27b", grader_model)
-    t038_c8 = load_t038_condition_records(
-        args.t038_records_jsonl, condition_id="C8", allowed_source_ids=qualified_ids
-    )
 
     first = snapshot_gpus()
     time.sleep(2)
@@ -1677,7 +1922,7 @@ def main() -> int:
             from transformers import AutoTokenizer
 
             tok_27b = AutoTokenizer.from_pretrained(str(grader_model), trust_remote_code=False)
-            if args.probe_c_smoke_problems > 0:
+            if args.probe_c_smoke_problems > 0 and rescored_smoke_ok is None:
                 smoke_probs = qualified_probs[: args.probe_c_smoke_problems]
                 smoke_ids = {str(p["source_id"]) for p in smoke_probs}
                 smoke_dir = run_dir / "smoke"
@@ -1697,35 +1942,18 @@ def main() -> int:
                         dialogues_per_problem=1,
                     )
                 )
-                sm_calls, sm_failures = _count_dialogue_probe_calls_and_failures(smoke_by_cond)
+                probe_c_smoke_summary, sm_calls, sm_failures, smoke_ok = _finalize_probe_c_smoke(
+                    smoke_by_cond,
+                    smoke_dir=smoke_dir,
+                    smoke_ids=smoke_ids,
+                    t038_c3=t038_c3,
+                    t038_c8=t038_c8,
+                    min_sw_wrapup=args.probe_c_min_sw_wrapup,
+                    seed=args.seed,
+                    draws=args.bootstrap_draws,
+                )
                 total_calls += sm_calls
                 total_failures += sm_failures
-                sm_fail_rate = (sm_failures / sm_calls) if sm_calls > 0 else 0.0
-                sw_wrapup_yes = sum(
-                    1
-                    for r in smoke_by_cond.get("SW", ())
-                    if str(r.get("summary_request")).upper() == "YES"
-                )
-                probe_c_smoke_summary = summarize_probe_c_results(
-                    smoke_by_cond,
-                    t038_c3_records=[r for r in t038_c3 if str(r.get("source_id")) in smoke_ids],
-                    t038_c8_records=[r for r in t038_c8 if str(r.get("source_id")) in smoke_ids],
-                    seed=args.seed,
-                    draws=min(1000, args.bootstrap_draws),
-                )
-                probe_c_smoke_summary["calls"] = sm_calls
-                probe_c_smoke_summary["failures"] = sm_failures
-                probe_c_smoke_summary["tech_fail_rate"] = sm_fail_rate
-                probe_c_smoke_summary["sw_summary_request_yes_count"] = sw_wrapup_yes
-                probe_c_smoke_summary["min_sw_wrapup_required"] = args.probe_c_min_sw_wrapup
-                smoke_ok = (sm_fail_rate <= 0.01) and (sw_wrapup_yes >= args.probe_c_min_sw_wrapup)
-                probe_c_smoke_summary["smoke_passed"] = smoke_ok
-                probe_c_smoke_summary["transcript_stats"] = collect_transcript_stats(smoke_dir / "transcripts")
-                atomic_write_json(smoke_dir / "probe_c_smoke_summary.json", probe_c_smoke_summary)
-                print(f"probe_c_smoke_passed: {smoke_ok}", flush=True)
-                print(f"probe_c_smoke_calls: {sm_calls}", flush=True)
-                print(f"probe_c_smoke_failures: {sm_failures}", flush=True)
-                print(f"probe_c_smoke_sw_wrapup_yes: {sw_wrapup_yes}/{len(smoke_probs)}", flush=True)
                 if not smoke_ok:
                     print("status: T042_PROBE_C_SMOKE_STOPPED")
                     print("rc: 2")

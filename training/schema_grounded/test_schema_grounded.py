@@ -34,11 +34,13 @@ from training.schema_grounded.probe_runner import (
     build_probe_a_final_messages,
     build_probe_a_student_context,
     compute_wnorm_and_author_from_posttests,
+    compute_wrapup_and_worked_solution_fields,
     detect_wrapup_tutor_turn,
     detect_wrapup_tutor_turn_detailed,
     evaluate_probe_a_decision,
     extract_student_method_card_texts,
     extract_student_worked_solution_texts,
+    rescore_probe_c_smoke_records,
     summarize_probe_b_results,
     summarize_probe_c_results,
     verify_student_worked_solution_answer,
@@ -1328,6 +1330,78 @@ class TestSchemaGrounded(unittest.TestCase):
                 "UNKNOWN": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
             },
         )
+
+    def test_22_sw_keyword_postsolve_rescore_s0_unchanged_and_ok_accept(self) -> None:
+        # 1) SW: pre-solve SW keyword does NOT count; post-solve SW keyword counts even when summary_request == "NO"
+        tx_sw = [
+            {"role": "user", "content": "Solve 2x = 10."},
+            {"role": "assistant", "content": "Think of a worked solution from start-to-finish."},
+            {"role": "user", "content": "Wait I got x = 5!"},
+            {"role": "assistant", "content": "Let's check step by step."},
+            {"role": "user", "content": "2*5 = 10."},
+            {"role": "assistant", "content": "Good! Now write out a complete worked solution keeping the concrete numbers and put \\boxed{}."},
+            {"role": "user", "content": "Start: 2x = 10, divide both sides by 2 to get x = \\boxed{5}."},
+            {"role": "assistant", "content": "Well done.\n<end_of_conversation>"},
+        ]
+        # Pre-solve assistant turn 1 had SW keyword, should be skipped when solved_turn=2;
+        # post-solve assistant turn 2 has only casual "step by step" (ignored!); turn 3 matches SW keyword!
+        turn_sw, src_sw = detect_wrapup_tutor_turn_detailed(
+            tx_sw, solved_turn=2, summary_request="NO", condition_id="SW"
+        )
+        self.assertEqual((turn_sw, src_sw), (3, "keyword_only"))
+
+        # Pre-solve-only hit when no post-solve hit -> NOT triggered if summary_request == "NO"
+        tx_pre_only = [
+            {"role": "user", "content": "Solve 2x = 10."},
+            {"role": "assistant", "content": "Think of a worked solution from start-to-finish."},
+            {"role": "user", "content": "x = 5"},
+            {"role": "assistant", "content": "Good job! <end_of_conversation>"},
+        ]
+        self.assertEqual(
+            detect_wrapup_tutor_turn_detailed(tx_pre_only, solved_turn=2, summary_request="NO", condition_id="SW"),
+            (None, None),
+        )
+        # Unsolved dialogue -> SW keyword does NOT count
+        self.assertEqual(
+            detect_wrapup_tutor_turn_detailed(tx_pre_only, solved_turn=None, summary_request="NO", condition_id="SW"),
+            (None, None),
+        )
+
+        # 2) S0 rule unchanged: summary_request == "NO" NEVER triggers S0 wrap-up
+        self.assertEqual(
+            detect_wrapup_tutor_turn_detailed(tx_sw, solved_turn=2, summary_request="NO", condition_id="S0"),
+            (None, None),
+        )
+
+        # 3) Rescore existing smoke records cleanly updates SW fields, worked solution extraction, and _both_gates_accept("OK")
+        smoke_recs = [
+            {"condition": "SW", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "solved_turn": 2, "summary_request": "NO", "student_summarized": "YES", "wnorm_valid": True, "wnorm_g_over_w": 0.4, "author_transfer_valid": True, "author_transfer_g": 0.3, "hit_max_turns": False, "student_visible_tokens_total": 100, "student_visible_tokens_after_solved": 40, "followup_total_votes": 3, "posttest_student_calls": 16},
+            {"condition": "S0", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "solved_turn": 2, "summary_request": "NO", "student_summarized": "NO", "wnorm_valid": True, "wnorm_g_over_w": 0.2, "author_transfer_valid": True, "author_transfer_g": 0.1, "hit_max_turns": False, "student_visible_tokens_total": 80, "student_visible_tokens_after_solved": 10, "followup_total_votes": 3, "posttest_student_calls": 16},
+        ]
+        rescored = rescore_probe_c_smoke_records(
+            smoke_records=smoke_recs,
+            transcripts_by_key={("SW", "p1", 0): tx_sw, ("S0", "p1", 0): tx_sw},
+            answer_by_source_id={"p1": "5"},
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+        )
+        sw_r = rescored["SW"][0]
+        s0_r = rescored["S0"][0]
+        self.assertTrue(sw_r["wrapup_triggered"])
+        self.assertEqual(sw_r["wrapup_turn_source"], "keyword_only")
+        self.assertEqual(sw_r["wrapup_tutor_turn"], 3)
+        self.assertTrue(sw_r["student_wrote_worked_solution"])
+        self.assertTrue(sw_r["student_worked_solution_answer_correct"])
+        self.assertFalse(s0_r["wrapup_triggered"])
+
+        c3 = [{"condition": "C3", "source_id": "p1", "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.2, "author_transfer_valid": True, "author_transfer_g": 0.1}]
+        pc_sum = summarize_probe_c_results(rescored, t038_c3_records=c3, t038_c8_records=c3, draws=50)
+        self.assertAlmostEqual(pc_sum["conditions"]["SW"]["both_gates_accept_rate"]["mean"], 1.0, places=6)
+        self.assertAlmostEqual(pc_sum["conditions"]["SW"]["wrapup_triggered_rate"]["mean"], 1.0, places=6)
+        self.assertAlmostEqual(pc_sum["conditions"]["SW"]["judge_summary_request_yes_rate"]["mean"], 0.0, places=6)
+        self.assertEqual(pc_sum["conditions"]["SW"]["wrapup_source_counts"]["keyword_only"], 1)
+        self.assertEqual(pc_sum["conditions"]["SW"]["wrapup_source_counts"]["original_judge_yes_total"], 0)
+        self.assertAlmostEqual(pc_sum["conditions"]["S0"]["both_gates_accept_rate"]["mean"], 1.0, places=6)
+        self.assertAlmostEqual(pc_sum["conditions"]["S0"]["wrapup_triggered_rate"]["mean"], 0.0, places=6)
 
 
 if __name__ == "__main__":
