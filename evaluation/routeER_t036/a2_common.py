@@ -35,7 +35,7 @@ from common_t036 import (
 )
 
 SHM_ROOT = Path("/dev/shm")
-CONDITIONS = ("D0", "D1", "D2", "D3", "D4", "D5", "D6")
+CONDITIONS = ("D0", "D1", "D2", "D3", "D4", "D5", "D6", "DR", "E3", "E4", "E5", "E6")  # DR, E3-E6: card v3 RA-2 / RA-3
 
 
 # ----------------------------------------------------------------------------- adapters and merges
@@ -178,7 +178,7 @@ def validate_record(rec: Dict[str, Any]) -> List[str]:
         errs.append(f"split must be dev/train, got {rec.get('split')!r}")
     cond = str(rec.get("condition", ""))
     if not (cond.split(":")[0] in CONDITIONS or cond.startswith("A2-5:")):
-        errs.append(f"condition {cond!r} not D0-D6[:rank/alpha] or A2-5:<generator>")
+        errs.append(f"condition {cond!r} not D0-D6/DR/E3-E6[:rank/alpha] or A2-5:<generator>")
     for t in rec.get("turns") or []:
         errs += [f"turn missing {k}" for k in TURN_FIELDS if k not in t]
     return errs

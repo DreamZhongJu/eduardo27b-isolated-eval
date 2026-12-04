@@ -875,6 +875,8 @@ class TestA2Line(unittest.TestCase):
         self.assertEqual(A.validate_record(rec), [])
         self.assertTrue(A.validate_record({**rec, "split": "val"}))
         self.assertTrue(A.validate_record({**rec, "condition": "D9"}))
+        self.assertEqual(A.validate_record({**rec, "condition": "DR"}), [])
+        self.assertEqual(A.validate_record({**rec, "condition": "E4:r32:a0.5"}), [])
         self.assertEqual(A.validate_record({**rec, "split": "train", "condition": "A2-5:D2"}), [])
         with tmpdir() as td:
             td = Path(td)

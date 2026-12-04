@@ -159,6 +159,11 @@ def load_hf(path: Path, device: str, dtype: torch.dtype):
         model = transformers.AutoModelForCausalLM.from_pretrained(str(path), **kw)
     except (ValueError, KeyError):
         model = transformers.AutoModelForImageTextToText.from_pretrained(str(path), **kw)
+    if dtype == torch.float32:
+        # from_pretrained(dtype=float32) leaves some Qwen3.5 sub-modules in bf16; the reference R must be all fp32
+        n = sum(p.dtype != torch.float32 for p in model.parameters())
+        model = model.float()
+        print(f"[diag] fp32 reference: cast {n} non-fp32 parameter tensors to fp32", flush=True)
     return model.to(device).eval()
 
 
