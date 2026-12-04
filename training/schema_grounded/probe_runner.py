@@ -11,11 +11,12 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import random
 import secrets
 import subprocess
 import sys
 import time
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 HERE = Path(__file__).resolve().parent
 CODE_ROOT = HERE.parent.parent
@@ -37,6 +38,7 @@ from training.headroom_test.analysis import (
     _student_sum_yes,
     _summary_req_yes,
     _teach_reject,
+    _percentile,
     cluster_bootstrap_paired_diff,
     cluster_bootstrap_metric,
     compute_dialogue_wnorm_gw,
@@ -375,6 +377,86 @@ def is_substantive_worked_solution(
     return len(combined) >= 25 or str(student_summarized).upper() == "YES"
 
 
+_RAW_BOXED_TAG_RE = re.compile(r"\\(?:boxed|fbox)\b")
+
+
+def inspect_worked_solution_answer_extraction(
+    texts: Sequence[str],
+    *,
+    source_answer: str,
+    student_summarized: Any = None,
+    verify_fn: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Inspect extraction source and math equivalence without leaking solution text."""
+    if not is_substantive_worked_solution(texts, student_summarized=student_summarized):
+        return {
+            "written": False,
+            "answer_correct": None,
+            "extraction_source": None,
+            "has_raw_boxed_tag": False,
+            "boxed_extracted": False,
+            "g2_reason": None,
+            "mv_parse_status": None,
+        }
+    combined = "\n".join(str(t or "").strip() for t in texts if str(t or "").strip())
+    has_raw_boxed_tag = bool(_RAW_BOXED_TAG_RE.search(combined))
+
+    extraction_source = "unextracted"
+    cand = extract_boxed_answer(combined)
+    if cand:
+        extraction_source = "boxed"
+    else:
+        matches = _FINAL_ANSWER_LINE_RE.findall(combined)
+        if matches:
+            extracted_line = matches[-1].strip().strip("$").rstrip(".,;")
+            if extracted_line:
+                cand = extracted_line
+                extraction_source = "answer_is_line"
+    if not cand:
+        non_empty = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+        if non_empty:
+            tail = non_empty[-1]
+            tail_cand = tail.split("=")[-1].strip().strip("$").rstrip(".,;") if "=" in tail else tail
+            if tail_cand:
+                cand = tail_cand
+                extraction_source = "last_line"
+
+    if not cand:
+        return {
+            "written": True,
+            "answer_correct": False,
+            "extraction_source": "unextracted",
+            "has_raw_boxed_tag": has_raw_boxed_tag,
+            "boxed_extracted": False,
+            "g2_reason": "empty_extracted_answer",
+            "mv_parse_status": "not_checked",
+        }
+
+    ok, reasons = validate_g2_math_equivalence(cand, source_answer, verify_fn=verify_fn)
+    g2_reason = "ok" if ok else (str(reasons[0]) if reasons else "g2_answer_mismatch")
+    mv_parse_status = "not_checked"
+    if not ok and verify_fn is None and extraction_source == "boxed":
+        try:
+            from math_verify import parse as mv_parse
+
+            pred_clean = cand.strip()
+            p1 = mv_parse(pred_clean)
+            p2 = mv_parse(f"\\boxed{{{pred_clean}}}")
+            mv_parse_status = "parsed_unequal" if (p1 or p2) else "unparsed_empty"
+        except Exception:
+            mv_parse_status = "parse_exception"
+
+    return {
+        "written": True,
+        "answer_correct": bool(ok),
+        "extraction_source": extraction_source,
+        "has_raw_boxed_tag": has_raw_boxed_tag,
+        "boxed_extracted": extraction_source == "boxed",
+        "g2_reason": g2_reason,
+        "mv_parse_status": mv_parse_status,
+    }
+
+
 def verify_student_worked_solution_answer(
     texts: Sequence[str],
     *,
@@ -387,23 +469,13 @@ def verify_student_worked_solution_answer(
     Returns ``(written_flag, answer_correct_or_None)``. When ``written_flag`` is False,
     returns ``(False, None)``. When ``written_flag`` is True, returns ``(True, bool)``.
     """
-    if not is_substantive_worked_solution(texts, student_summarized=student_summarized):
-        return False, None
-    combined = "\n".join(str(t or "").strip() for t in texts if str(t or "").strip())
-    cand = extract_boxed_answer(combined)
-    if not cand:
-        matches = _FINAL_ANSWER_LINE_RE.findall(combined)
-        if matches:
-            cand = matches[-1].strip().strip("$").rstrip(".,;")
-    if not cand:
-        non_empty = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-        if non_empty:
-            tail = non_empty[-1]
-            cand = tail.split("=")[-1].strip().strip("$").rstrip(".,;") if "=" in tail else tail
-    if not cand:
-        return True, False
-    ok, _ = validate_g2_math_equivalence(cand, source_answer, verify_fn=verify_fn)
-    return True, bool(ok)
+    info = inspect_worked_solution_answer_extraction(
+        texts,
+        source_answer=source_answer,
+        student_summarized=student_summarized,
+        verify_fn=verify_fn,
+    )
+    return bool(info["written"]), info["answer_correct"]
 
 
 def compute_wrapup_and_worked_solution_fields(
@@ -1539,6 +1611,215 @@ DEFAULT_T038_RECORDS_JSONL = Path(
 )
 
 
+def _paired_problem_mean_diff(
+    records_a: Sequence[dict[str, Any]],
+    records_b: Sequence[dict[str, Any]],
+    ratio_fn: Callable[[dict[str, Any]], Optional[tuple[float, float]]],
+    *,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Compute equal-problem-weight paired diff ``mean(mean_a(p) - mean_b(p))`` and bootstrap 95% CI."""
+    ga: dict[str, list[float]] = {}
+    gb: dict[str, list[float]] = {}
+    for r in records_a:
+        pair = ratio_fn(r)
+        if pair is not None and pair[1] > 0:
+            ga.setdefault(str(r["source_id"]), []).append(float(pair[0]) / float(pair[1]))
+    for r in records_b:
+        pair = ratio_fn(r)
+        if pair is not None and pair[1] > 0:
+            gb.setdefault(str(r["source_id"]), []).append(float(pair[0]) / float(pair[1]))
+
+    paired_sids = sorted(set(ga.keys()) & set(gb.keys()))
+    total_a_valid = sum(len(v) for v in ga.values())
+    total_b_valid = sum(len(v) for v in gb.values())
+    if not paired_sids:
+        return {
+            "diff": None,
+            "ci_lo": None,
+            "ci_hi": None,
+            "mean_a": None,
+            "mean_b": None,
+            "n_paired_problems": 0,
+            "n_a_problems_valid": len(ga),
+            "n_b_problems_valid": len(gb),
+            "n_a_dialogues_paired": 0,
+            "n_b_dialogues_paired": 0,
+            "n_a_dialogues_total_valid": total_a_valid,
+            "n_b_dialogues_total_valid": total_b_valid,
+            "valid_draws": 0,
+        }
+
+    mean_a_by_sid = {sid: sum(ga[sid]) / len(ga[sid]) for sid in paired_sids}
+    mean_b_by_sid = {sid: sum(gb[sid]) / len(gb[sid]) for sid in paired_sids}
+    diffs_by_sid = [mean_a_by_sid[sid] - mean_b_by_sid[sid] for sid in paired_sids]
+
+    k = len(paired_sids)
+    point_mean_a = sum(mean_a_by_sid.values()) / k
+    point_mean_b = sum(mean_b_by_sid.values()) / k
+    point_diff = sum(diffs_by_sid) / k
+
+    rng = random.Random(seed)
+    boot_diffs: list[float] = []
+    for _ in range(draws):
+        idxs = rng.choices(range(k), k=k)
+        boot_diffs.append(sum(diffs_by_sid[i] for i in idxs) / k)
+    boot_diffs.sort()
+
+    return {
+        "diff": float(point_diff),
+        "ci_lo": _percentile(boot_diffs, 0.025) if boot_diffs else None,
+        "ci_hi": _percentile(boot_diffs, 0.975) if boot_diffs else None,
+        "mean_a": float(point_mean_a),
+        "mean_b": float(point_mean_b),
+        "n_paired_problems": k,
+        "n_a_problems_valid": len(ga),
+        "n_b_problems_valid": len(gb),
+        "n_a_dialogues_paired": sum(len(ga[sid]) for sid in paired_sids),
+        "n_b_dialogues_paired": sum(len(gb[sid]) for sid in paired_sids),
+        "n_a_dialogues_total_valid": total_a_valid,
+        "n_b_dialogues_total_valid": total_b_valid,
+        "valid_draws": len(boot_diffs),
+    }
+
+
+def analyze_probe_c_sw_worked_breakdown(
+    *,
+    sw_records: Sequence[dict[str, Any]],
+    t038_c3_records: Sequence[dict[str, Any]],
+    sw_transcripts_by_key: Mapping[tuple[str, int], Sequence[Mapping[str, str]]],
+    answer_by_source_id: Mapping[str, str],
+    verify_fn: Optional[Any] = None,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """CPU-only Inbox #9 breakdown of SW by worked-solution status & extraction source."""
+    written_correct = [
+        r
+        for r in sw_records
+        if r.get("student_wrote_worked_solution") is True
+        and r.get("student_worked_solution_answer_correct") is True
+    ]
+    written_wrong = [
+        r
+        for r in sw_records
+        if r.get("student_wrote_worked_solution") is True
+        and r.get("student_worked_solution_answer_correct") is False
+    ]
+    not_written = [r for r in sw_records if not r.get("student_wrote_worked_solution")]
+
+    metric_axes = (
+        ("self_teaching_ok_gw", _gw_teaching_ok),
+        ("self_all_gw", _gw_all),
+        ("author_teaching_ok_g", _author_gw_teaching_ok),
+        ("author_all_g", _author_gw_all),
+    )
+
+    groups_out: dict[str, Any] = {}
+    for g_name, g_recs in (
+        ("written_correct", written_correct),
+        ("written_wrong", written_wrong),
+        ("not_written", not_written),
+    ):
+        tok_ok_recs = [r for r in g_recs if r.get("teaching") != "REJECT"]
+        groups_out[g_name] = {
+            "n_dialogues": len(g_recs),
+            "n_problems": len({str(r["source_id"]) for r in g_recs}),
+            "n_teaching_ok_dialogues": len(tok_ok_recs),
+            "n_teaching_ok_problems": len({str(r["source_id"]) for r in tok_ok_recs}),
+            "teaching_reject_rate": cluster_bootstrap_metric(g_recs, _teach_reject, seed=seed, draws=draws),
+            "both_gates_accept_rate": cluster_bootstrap_metric(g_recs, _both_gates_accept, seed=seed, draws=draws),
+            "metrics": {
+                axis_name: cluster_bootstrap_metric(g_recs, ratio_fn, seed=seed, draws=draws)
+                for axis_name, ratio_fn in metric_axes
+            },
+            "vs_c3_problem_mean_paired": {
+                axis_name: _paired_problem_mean_diff(g_recs, t038_c3_records, ratio_fn, seed=seed, draws=draws)
+                for axis_name, ratio_fn in metric_axes
+            },
+        }
+
+    within_problem_correct_minus_wrong = {
+        axis_name: _paired_problem_mean_diff(written_correct, written_wrong, ratio_fn, seed=seed, draws=draws)
+        for axis_name, ratio_fn in metric_axes
+    }
+
+    extraction_sources = ("boxed", "answer_is_line", "last_line", "unextracted")
+    wrong_by_source: dict[str, int] = {k: 0 for k in extraction_sources}
+    wrong_raw_boxed_by_source: dict[str, int] = {k: 0 for k in extraction_sources}
+    wrong_boxed_reasons: dict[str, int] = {}
+    wrong_boxed_mv_parse: dict[str, int] = {}
+    all_written_by_source: dict[str, dict[str, int]] = {
+        k: {"total": 0, "correct": 0, "wrong": 0} for k in extraction_sources
+    }
+    rescore_mismatch_count = 0
+
+    for r in sw_records:
+        sid = str(r.get("source_id", ""))
+        d_idx = int(r.get("dialogue_idx", 0))
+        msgs = sw_transcripts_by_key.get((sid, d_idx), ())
+        wrapup_turn = r.get("wrapup_tutor_turn")
+        if wrapup_turn is None:
+            wrapup_turn, _ = detect_wrapup_tutor_turn_detailed(
+                msgs,
+                solved_turn=r.get("solved_turn"),
+                summary_request=r.get("summary_request"),
+                condition_id="SW",
+            )
+        texts = extract_student_worked_solution_texts(
+            msgs,
+            wrapup_tutor_turn=wrapup_turn,
+            solved_turn=r.get("solved_turn"),
+            summary_request=r.get("summary_request"),
+        )
+        info = inspect_worked_solution_answer_extraction(
+            texts,
+            source_answer=str(answer_by_source_id[sid]),
+            student_summarized=r.get("student_summarized"),
+            verify_fn=verify_fn,
+        )
+        if (bool(info["written"]) != bool(r.get("student_wrote_worked_solution"))) or (
+            info["answer_correct"] != r.get("student_worked_solution_answer_correct")
+        ):
+            rescore_mismatch_count += 1
+
+        if not info["written"]:
+            continue
+        src = str(info["extraction_source"] or "unextracted")
+        all_written_by_source.setdefault(src, {"total": 0, "correct": 0, "wrong": 0})
+        all_written_by_source[src]["total"] += 1
+        if info["answer_correct"]:
+            all_written_by_source[src]["correct"] += 1
+        else:
+            all_written_by_source[src]["wrong"] += 1
+            wrong_by_source[src] = wrong_by_source.get(src, 0) + 1
+            if info["has_raw_boxed_tag"]:
+                wrong_raw_boxed_by_source[src] = wrong_raw_boxed_by_source.get(src, 0) + 1
+            if src == "boxed":
+                reason = str(info["g2_reason"] or "unknown")
+                wrong_boxed_reasons[reason] = wrong_boxed_reasons.get(reason, 0) + 1
+                mv_st = str(info["mv_parse_status"] or "not_checked")
+                wrong_boxed_mv_parse[mv_st] = wrong_boxed_mv_parse.get(mv_st, 0) + 1
+
+    return {
+        "total_sw_records": len(sw_records),
+        "total_c3_records": len(t038_c3_records),
+        "rescore_mismatch_count": rescore_mismatch_count,
+        "groups": groups_out,
+        "within_problem_correct_minus_wrong": within_problem_correct_minus_wrong,
+        "extraction_breakdown": {
+            "written_wrong_total": len(written_wrong),
+            "wrong_by_extraction_source": wrong_by_source,
+            "wrong_has_raw_boxed_tag_total": sum(wrong_raw_boxed_by_source.values()),
+            "wrong_has_raw_boxed_tag_by_source": wrong_raw_boxed_by_source,
+            "wrong_boxed_g2_reason_counts": wrong_boxed_reasons,
+            "wrong_boxed_mv_parse_counts": wrong_boxed_mv_parse,
+            "all_written_by_source": all_written_by_source,
+        },
+    }
+
+
 def _count_dialogue_probe_calls_and_failures(
     records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
 ) -> tuple[int, int]:
@@ -1622,6 +1903,7 @@ def main() -> int:
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--force-probe-b", action="store_true")
     ap.add_argument("--analyze-answer-overlap-only", action="store_true")
+    ap.add_argument("--analyze-sw-worked-breakdown-only", action="store_true")
     args = ap.parse_args()
     os.umask(0o077)
 
@@ -1654,6 +1936,43 @@ def main() -> int:
 
     run_dir = args.run_dir.resolve()
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    t038_c3 = load_t038_condition_records(
+        args.t038_records_jsonl, condition_id="C3", allowed_source_ids=qualified_ids
+    )
+
+    if args.analyze_sw_worked_breakdown_only:
+        pc_path = run_dir / "probe_c_records.jsonl"
+        sw_recs = [
+            obj
+            for ln in pc_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+            for obj in [json.loads(ln)]
+            if str(obj.get("condition", "")).upper() == "SW"
+        ]
+        sw_tx_by_key: dict[tuple[str, int], list[dict[str, str]]] = {}
+        for p_tx in sorted((run_dir / "transcripts").glob("*.jsonl")):
+            for ln in p_tx.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                obj = json.loads(ln)
+                if str(obj.get("condition", "")).upper() != "SW":
+                    continue
+                sw_tx_by_key[(str(obj.get("source_id", "")), int(obj.get("dialogue_idx", 0)))] = list(
+                    obj.get("messages") or []
+                )
+        ans_by_sid = {str(p["source_id"]): str(p["answer"]) for p in qualified_probs}
+        res = analyze_probe_c_sw_worked_breakdown(
+            sw_records=sw_recs,
+            t038_c3_records=t038_c3,
+            sw_transcripts_by_key=sw_tx_by_key,
+            answer_by_source_id=ans_by_sid,
+            seed=args.seed,
+            draws=args.bootstrap_draws,
+        )
+        atomic_write_json(run_dir / "sw_worked_breakdown_summary.json", res)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
     lookup_path = run_dir / "author_transfer_lookup.json"
     if not lookup_path.is_file():
         check_author_overlap(
@@ -1664,10 +1983,6 @@ def main() -> int:
             lookup_out=lookup_path,
         )
     author_lookup = json.loads(lookup_path.read_text(encoding="utf-8"))
-
-    t038_c3 = load_t038_condition_records(
-        args.t038_records_jsonl, condition_id="C3", allowed_source_ids=qualified_ids
-    )
 
     if args.analyze_answer_overlap_only:
         pa_path = run_dir / "probe_a_records.jsonl"

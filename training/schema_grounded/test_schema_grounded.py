@@ -31,6 +31,7 @@ from training.routeA_reward.stage2_dev_sim import parse_gpu_snapshot, select_fre
 from training.schema_grounded.preflight_t042 import inspect_t023_reference_solution_coverage
 from training.schema_grounded.probe_runner import (
     analyze_posttest_answer_overlap,
+    analyze_probe_c_sw_worked_breakdown,
     build_probe_a_final_messages,
     build_probe_a_student_context,
     compute_wnorm_and_author_from_posttests,
@@ -40,6 +41,7 @@ from training.schema_grounded.probe_runner import (
     evaluate_probe_a_decision,
     extract_student_method_card_texts,
     extract_student_worked_solution_texts,
+    inspect_worked_solution_answer_extraction,
     rescore_probe_c_smoke_records,
     summarize_probe_b_results,
     summarize_probe_c_results,
@@ -1402,6 +1404,107 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertEqual(pc_sum["conditions"]["SW"]["wrapup_source_counts"]["original_judge_yes_total"], 0)
         self.assertAlmostEqual(pc_sum["conditions"]["S0"]["both_gates_accept_rate"]["mean"], 1.0, places=6)
         self.assertAlmostEqual(pc_sum["conditions"]["S0"]["wrapup_triggered_rate"]["mean"], 0.0, places=6)
+
+    def test_23_sw_worked_breakdown_and_extraction_sources(self) -> None:
+        # Check extraction source classification across all 4 branches + raw \boxed {x} quirk
+        i_boxed = inspect_worked_solution_answer_extraction(
+            ["Step 1: 2*3 = 6.\nTherefore \\boxed{99}"],
+            source_answer="5",
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+        )
+        self.assertTrue(i_boxed["written"])
+        self.assertFalse(i_boxed["answer_correct"])
+        self.assertEqual(i_boxed["extraction_source"], "boxed")
+        self.assertTrue(i_boxed["has_raw_boxed_tag"])
+
+        i_ans_line = inspect_worked_solution_answer_extraction(
+            ["Step 1: calculate carefully 2 + 2 = 4.\nFinal answer is 7."],
+            source_answer="5",
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+        )
+        self.assertEqual(i_ans_line["extraction_source"], "answer_is_line")
+        self.assertFalse(i_ans_line["has_raw_boxed_tag"])
+
+        i_last_line = inspect_worked_solution_answer_extraction(
+            ["Step 1: we compute 2 + 3 = 8 and check it.\nx = 8"],
+            source_answer="5",
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+        )
+        self.assertEqual(i_last_line["extraction_source"], "last_line")
+
+        # Space after \boxed misses extract_boxed_answer and falls back to last_line, flagged by has_raw_boxed_tag!
+        i_spaced_boxed = inspect_worked_solution_answer_extraction(
+            ["Step 1: solve 2x = 10 cleanly.\nThus \\boxed {5}"],
+            source_answer="5",
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+        )
+        self.assertEqual(i_spaced_boxed["extraction_source"], "last_line")
+        self.assertTrue(i_spaced_boxed["has_raw_boxed_tag"])
+
+        def _mk_tx(stu_reply: str) -> list[dict[str, str]]:
+            return [
+                {"role": "user", "content": "Solve problem."},
+                {"role": "assistant", "content": "Good job! Now write out a complete worked solution."},
+                {"role": "user", "content": stu_reply},
+                {"role": "assistant", "content": "Done.\n<end_of_conversation>"},
+            ]
+
+        sw_recs = [
+            # p1 has both written_correct (0.60, 0.80) and written_wrong (0.20), both OK
+            {"condition": "SW", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "solved_turn": 1, "wrapup_tutor_turn": 1, "summary_request": "YES", "student_summarized": "YES", "student_wrote_worked_solution": True, "student_worked_solution_answer_correct": True, "wnorm_valid": True, "wnorm_g_over_w": 0.6, "author_transfer_valid": True, "author_transfer_g": 0.5},
+            {"condition": "SW", "source_id": "p1", "dialogue_idx": 1, "teaching": "OK", "no_leak": "OK", "solved_turn": 1, "wrapup_tutor_turn": 1, "summary_request": "YES", "student_summarized": "YES", "student_wrote_worked_solution": True, "student_worked_solution_answer_correct": True, "wnorm_valid": True, "wnorm_g_over_w": 0.8, "author_transfer_valid": True, "author_transfer_g": 0.7},
+            {"condition": "SW", "source_id": "p1", "dialogue_idx": 2, "teaching": "OK", "no_leak": "OK", "solved_turn": 1, "wrapup_tutor_turn": 1, "summary_request": "YES", "student_summarized": "YES", "student_wrote_worked_solution": True, "student_worked_solution_answer_correct": False, "wnorm_valid": True, "wnorm_g_over_w": 0.2, "author_transfer_valid": True, "author_transfer_g": 0.1},
+            # p2 has only written_wrong (answer_is_line, REJECT)
+            {"condition": "SW", "source_id": "p2", "dialogue_idx": 0, "teaching": "REJECT", "no_leak": "OK", "solved_turn": 1, "wrapup_tutor_turn": 1, "summary_request": "YES", "student_summarized": "YES", "student_wrote_worked_solution": True, "student_worked_solution_answer_correct": False, "wnorm_valid": True, "wnorm_g_over_w": 0.1, "author_transfer_valid": True, "author_transfer_g": 0.0},
+            # p3 has only not_written
+            {"condition": "SW", "source_id": "p3", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "solved_turn": None, "wrapup_tutor_turn": None, "summary_request": "NO", "student_summarized": "NO", "student_wrote_worked_solution": False, "student_worked_solution_answer_correct": None, "wnorm_valid": True, "wnorm_g_over_w": 0.0, "author_transfer_valid": True, "author_transfer_g": 0.0},
+        ]
+        sw_tx = {
+            ("p1", 0): _mk_tx("Full solution with concrete numbers step 1 and \\boxed{5}"),
+            ("p1", 1): _mk_tx("Full solution with concrete numbers step 1 and \\boxed{5}"),
+            ("p1", 2): _mk_tx("Full solution with concrete numbers step 1 and \\boxed{9}"),
+            ("p2", 0): _mk_tx("Full solution step 1: 2+2=4.\nFinal answer is 7."),
+            ("p3", 0): _mk_tx("Ok thanks."),
+        }
+        c3_recs = [
+            {"condition": "C3", "source_id": "p1", "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.3, "author_transfer_valid": True, "author_transfer_g": 0.2},
+            {"condition": "C3", "source_id": "p2", "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.4, "author_transfer_valid": True, "author_transfer_g": 0.2},
+            {"condition": "C3", "source_id": "p3", "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.1, "author_transfer_valid": True, "author_transfer_g": 0.1},
+        ]
+        res = analyze_probe_c_sw_worked_breakdown(
+            sw_records=sw_recs,
+            t038_c3_records=c3_recs,
+            sw_transcripts_by_key=sw_tx,
+            answer_by_source_id={"p1": "5", "p2": "10", "p3": "3"},
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+            seed=42,
+            draws=50,
+        )
+        self.assertEqual(res["rescore_mismatch_count"], 0)
+        self.assertEqual(res["groups"]["written_correct"]["n_dialogues"], 2)
+        self.assertEqual(res["groups"]["written_correct"]["n_problems"], 1)
+        self.assertEqual(res["groups"]["written_wrong"]["n_dialogues"], 2)
+        self.assertEqual(res["groups"]["written_wrong"]["n_problems"], 2)
+        self.assertEqual(res["groups"]["not_written"]["n_dialogues"], 1)
+        # p1 correct problem mean = (0.6 + 0.8)/2 = 0.7; C3 mean = 0.3 -> diff = +0.4
+        wc_vs_c3 = res["groups"]["written_correct"]["vs_c3_problem_mean_paired"]["self_teaching_ok_gw"]
+        self.assertEqual(wc_vs_c3["n_paired_problems"], 1)
+        self.assertAlmostEqual(wc_vs_c3["diff"], 0.4, places=6)
+        # Within-problem (p1 only): correct mean 0.7 - wrong mean 0.2 = 0.5
+        wp = res["within_problem_correct_minus_wrong"]["self_all_gw"]
+        self.assertEqual(wp["n_paired_problems"], 1)
+        self.assertAlmostEqual(wp["diff"], 0.5, places=6)
+        # Extraction breakdown counts for the 2 wrong segments
+        eb = res["extraction_breakdown"]
+        self.assertEqual(eb["written_wrong_total"], 2)
+        self.assertEqual(eb["wrong_by_extraction_source"]["boxed"], 1)
+        self.assertEqual(eb["wrong_by_extraction_source"]["answer_is_line"], 1)
+        self.assertEqual(eb["wrong_by_extraction_source"]["last_line"], 0)
+        self.assertEqual(eb["wrong_by_extraction_source"]["unextracted"], 0)
+        # Ensure zero transcript text leaked into output JSON
+        dumped = json.dumps(res)
+        self.assertNotIn("concrete numbers", dumped)
+        self.assertNotIn("Final answer", dumped)
 
 
 if __name__ == "__main__":
