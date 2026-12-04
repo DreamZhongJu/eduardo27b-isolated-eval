@@ -1,0 +1,1043 @@
+"""Probe A (PA-1/PA-2/PA-3) and Probe B (S0/S1) runners & paired analysis for T-042.
+
+Reuses T-038 kit-v9 evaluation stack (run_simple_posttest_recorded, HybridGrader,
+judge_quality, judge_dialogue_5fields, cluster_bootstrap_paired_diff) without
+modifying any T-038 files.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+from typing import Any, Mapping, Optional, Sequence
+
+HERE = Path(__file__).resolve().parent
+CODE_ROOT = HERE.parent.parent
+PRO5000_DIR = CODE_ROOT / "training" / "a_group_pro5000"
+for _p in (CODE_ROOT, PRO5000_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from training.headroom_test.analysis import (
+    _author_gw_all,
+    _author_gw_teaching_ok,
+    _both_reject,
+    _gw_all,
+    _gw_teaching_ok,
+    _hit_max_turns,
+    _leak_reject,
+    _stu_tok_after_solved,
+    _stu_tok_total,
+    _student_sum_yes,
+    _summary_req_yes,
+    _teach_reject,
+    cluster_bootstrap_paired_diff,
+    cluster_bootstrap_metric,
+    compute_dialogue_wnorm_gw,
+    compute_student_token_metrics,
+    compute_teacher_turn_metrics,
+)
+from training.headroom_test.author_overlap import check_author_overlap
+from training.headroom_test.headroom_runner import (
+    _rollout_chat_completions_loop,
+    collect_transcript_stats,
+    evaluate_dialogue_posttests_and_judges,
+    load_val_problems,
+    save_transcript_line,
+)
+from training.headroom_test.prompts import ConditionSpec
+from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
+from training.routeA2_train.stage2_dev_sim import (
+    DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+    SimpleVariant,
+    run_simple_posttest_recorded,
+)
+from training.routeA_reward.stage2_dev_sim import (
+    DEFAULT_BASE,
+    EXPECTED_HYBRID_GRADER_SHA256,
+    build_clean_env,
+    pick_free_ports,
+    resolve_local_model,
+    select_free_gpus,
+    snapshot_gpus,
+    verify_model_dir,
+    verify_packages,
+    wait_for_health,
+)
+from training.routeA_reward.hybrid_grader import (
+    AsyncAdaptiveWindow,
+    HybridGrader,
+    verify_hybrid_grader_sha256,
+)
+from training.schema_grounded.schema_prompts import build_probe_b_tutor_system_prompt
+from training.schema_grounded.schema_validator import (
+    STUDENT_VISIBLE_SCHEMA_FIELDS,
+    validate_g3_denumerized,
+)
+from training.schema_grounded.shard_worker import (
+    _cleanup_processes,
+    append_jsonl_line,
+    atomic_write_json,
+)
+
+PA1_OMITTED_PROBLEM_PLACEHOLDER = (
+    "(Original problem omitted; rely only on the general method notes below.)"
+)
+PROBE_A_CONDITIONS: tuple[str, ...] = ("PA-1", "PA-2", "PA-3")
+PROBE_B_CONDITIONS: tuple[str, ...] = ("S0", "S1")
+
+
+def format_student_visible_schema_notes(schema: Mapping[str, Any]) -> str:
+    """Format strictly the 3 de-numbered Schema fields (no milestones or answers)."""
+    concepts = "\n".join(f"- {c}" for c in schema["core_concepts"])
+    steps = "\n".join(f"{i}. {s}" for i, s in enumerate(schema["transferable_steps"], 1))
+    pitfalls = "\n".join(f"- {p}" for p in schema["common_pitfalls"])
+    return (
+        "Method Notes (Abstract Knowledge Schema):\n"
+        f"Core Concepts:\n{concepts}\n\n"
+        f"Transferable Steps:\n{steps}\n\n"
+        f"Common Pitfalls:\n{pitfalls}"
+    )
+
+
+def build_probe_a_student_context(
+    condition_id: str,
+    *,
+    source_problem: str,
+    schema: Optional[Mapping[str, Any]] = None,
+    reference_solution: Optional[str] = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Build (student_system_problem, transcript) for PA-1 / PA-2 / PA-3.
+
+    Guarantees:
+      - PA-1: ONLY the 3 de-numbered Schema fields (no source_problem, no solution,
+        no key_milestones, no answer).
+      - PA-2: source_problem + ONLY the 3 de-numbered Schema fields (no solution,
+        no key_milestones, no answer).
+      - PA-3: source_problem + reference_solution ONLY (no Schema fields).
+    """
+    cid = condition_id.strip().upper()
+    if cid == "PA-1":
+        if schema is None:
+            raise ValueError("PA-1 requires a validated Schema")
+        sanitized = {k: schema[k] for k in STUDENT_VISIBLE_SCHEMA_FIELDS}
+        note = format_student_visible_schema_notes(sanitized)
+        return PA1_OMITTED_PROBLEM_PLACEHOLDER, [{"role": "user", "content": note}]
+    if cid == "PA-2":
+        if schema is None:
+            raise ValueError("PA-2 requires a validated Schema")
+        prob = str(source_problem or "").strip()
+        if not prob:
+            raise ValueError("PA-2 requires non-empty source_problem")
+        sanitized = {k: schema[k] for k in STUDENT_VISIBLE_SCHEMA_FIELDS}
+        note = format_student_visible_schema_notes(sanitized)
+        content = f"Original Problem:\n{prob}\n\n{note}"
+        return prob, [{"role": "user", "content": content}]
+    if cid == "PA-3":
+        prob = str(source_problem or "").strip()
+        sol = str(reference_solution or "").strip()
+        if not prob or not sol:
+            raise ValueError("PA-3 requires non-empty source_problem and reference_solution")
+        content = f"Original Problem:\n{prob}\n\nReference Solution:\n{sol}"
+        return prob, [{"role": "user", "content": content}]
+    raise ValueError(f"Unknown Probe A condition_id={condition_id!r}")
+
+
+def build_probe_a_final_messages(
+    condition_id: str,
+    *,
+    source_problem: str,
+    transfer_problem: str,
+    schema: Optional[Mapping[str, Any]] = None,
+    reference_solution: Optional[str] = None,
+) -> list[dict[str, str]]:
+    """Build exact student-view chat messages for Probe A using author's template."""
+    from eduardo.metrics import correctness as author_correctness
+
+    sys_prob, transcript = build_probe_a_student_context(
+        condition_id,
+        source_problem=source_problem,
+        schema=schema,
+        reference_solution=reference_solution,
+    )
+    return author_correctness._build_final_attempt_messages(
+        transcript,
+        sys_prob,
+        transfer_problem=transfer_problem,
+        omit_teacher_turns=True,
+    )
+
+
+def extract_student_method_card_texts(
+    transcript: Sequence[Mapping[str, str]],
+    *,
+    solved_turn: Optional[int],
+    student_summarized: Any,
+) -> list[str]:
+    """Extract post-solved student turns representing the Method Card in Probe B."""
+    student_utts = [
+        str(m.get("content") or "")
+        for m in transcript
+        if m.get("role") == "user"
+    ]
+    if not student_utts:
+        return []
+    if solved_turn is not None and isinstance(solved_turn, int) and solved_turn >= 1:
+        after = student_utts[solved_turn:]
+        if after:
+            return after
+        if str(student_summarized).upper() == "YES":
+            return [student_utts[-1]]
+        return []
+    if str(student_summarized).upper() == "YES":
+        return [student_utts[-1]]
+    return []
+
+
+def load_qualified_schemas(schema_jsonl: Path) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    with schema_jsonl.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            row = json.loads(raw)
+            out[str(row["problem_id"])] = row
+    return out
+
+
+def load_reference_solutions(solutions_jsonl: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    with solutions_jsonl.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            row = json.loads(raw)
+            pid = str(row.get("problem_id") or row.get("source_id") or "")
+            sol = str(row.get("ground_truth_solution") or row.get("solution") or "").strip()
+            if pid and sol:
+                out[pid] = sol
+    return out
+
+
+def load_t038_condition_records(
+    t038_records_jsonl: Path,
+    *,
+    condition_id: str,
+    allowed_source_ids: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
+    cid = condition_id.strip().upper()
+    out: list[dict[str, Any]] = []
+    with t038_records_jsonl.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            if str(rec.get("condition", "")).upper() != cid:
+                continue
+            if allowed_source_ids is not None and str(rec.get("source_id")) not in allowed_source_ids:
+                continue
+            out.append(rec)
+    return out
+
+
+def evaluate_probe_a_decision(
+    probe_a_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    t038_c3_records: Sequence[dict[str, Any]],
+    qualified_source_ids: set[str],
+    total_dev_problems: int,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Compute Probe A paired diffs vs T-038 C3 (all dialogues) and PA-2 - PA-3."""
+    c3_filtered = [r for r in t038_c3_records if str(r.get("source_id")) in qualified_source_ids]
+    excluded_count = max(0, total_dev_problems - len(qualified_source_ids))
+
+    cond_summaries: dict[str, Any] = {}
+    for cid in PROBE_A_CONDITIONS:
+        rs = [r for r in probe_a_records_by_cond.get(cid, ()) if str(r.get("source_id")) in qualified_source_ids]
+        cond_summaries[cid] = {
+            "n_records": len(rs),
+            "self_built_all_gw": cluster_bootstrap_metric(rs, _gw_all, seed=seed, draws=draws),
+            "author_all_g": cluster_bootstrap_metric(rs, _author_gw_all, seed=seed, draws=draws),
+        }
+
+    c3_summary = {
+        "n_records": len(c3_filtered),
+        "self_built_all_gw": cluster_bootstrap_metric(c3_filtered, _gw_all, seed=seed, draws=draws),
+        "author_all_g": cluster_bootstrap_metric(c3_filtered, _author_gw_all, seed=seed, draws=draws),
+    }
+
+    pa1_vs_c3_self = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-1", ()), c3_filtered, _gw_all, seed=seed, draws=draws
+    )
+    pa2_vs_c3_self = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-2", ()), c3_filtered, _gw_all, seed=seed, draws=draws
+    )
+    pa3_vs_c3_self = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-3", ()), c3_filtered, _gw_all, seed=seed, draws=draws
+    )
+    pa2_vs_pa3_self = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-2", ()),
+        probe_a_records_by_cond.get("PA-3", ()),
+        _gw_all,
+        seed=seed,
+        draws=draws,
+    )
+
+    pa1_vs_c3_auth = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-1", ()), c3_filtered, _author_gw_all, seed=seed, draws=draws
+    )
+    pa2_vs_c3_auth = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-2", ()), c3_filtered, _author_gw_all, seed=seed, draws=draws
+    )
+    pa3_vs_c3_auth = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-3", ()), c3_filtered, _author_gw_all, seed=seed, draws=draws
+    )
+    pa2_vs_pa3_auth = cluster_bootstrap_paired_diff(
+        probe_a_records_by_cond.get("PA-2", ()),
+        probe_a_records_by_cond.get("PA-3", ()),
+        _author_gw_all,
+        seed=seed,
+        draws=draws,
+    )
+
+    def _passes_a(diff_res: Mapping[str, Any]) -> bool:
+        d = diff_res.get("diff")
+        lo = diff_res.get("ci_lo")
+        return d is not None and lo is not None and float(d) >= 0.05 and float(lo) > 0.0
+
+    passed_a = _passes_a(pa1_vs_c3_self) or _passes_a(pa2_vs_c3_self)
+
+    warnings: list[str] = []
+    for label, s_res, a_res in (
+        ("PA-1 - C3", pa1_vs_c3_self, pa1_vs_c3_auth),
+        ("PA-2 - C3", pa2_vs_c3_self, pa2_vs_c3_auth),
+        ("PA-2 - PA-3", pa2_vs_pa3_self, pa2_vs_pa3_auth),
+    ):
+        sd, ad = s_res.get("diff"), a_res.get("diff")
+        if sd is not None and ad is not None and ((sd > 0 and ad < 0) or (sd < 0 and ad > 0)):
+            warnings.append(f"direction_mismatch:{label}:self={sd:.4f},author={ad:.4f}")
+
+    return {
+        "total_dev_problems": total_dev_problems,
+        "qualified_problems": len(qualified_source_ids),
+        "excluded_unqualified_problems": excluded_count,
+        "conditions": cond_summaries,
+        "t038_c3_baseline": c3_summary,
+        "paired_diffs": {
+            "PA-1_minus_C3": {"self_built": pa1_vs_c3_self, "author": pa1_vs_c3_auth},
+            "PA-2_minus_C3": {"self_built": pa2_vs_c3_self, "author": pa2_vs_c3_auth},
+            "PA-3_minus_C3": {"self_built": pa3_vs_c3_self, "author": pa3_vs_c3_auth},
+            "PA-2_minus_PA-3": {"self_built": pa2_vs_pa3_self, "author": pa2_vs_pa3_auth},
+        },
+        "probe_a_passed": passed_a,
+        "direction_warnings": warnings,
+    }
+
+
+def _card_g3_pass_rate(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    val = r.get("student_card_g3_pass")
+    if val is None:
+        return None
+    return (1.0 if bool(val) else 0.0, 1.0)
+
+
+def summarize_probe_b_results(
+    probe_b_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    t038_c3_records: Sequence[dict[str, Any]],
+    t038_c8_records: Sequence[dict[str, Any]],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Summarize Probe B S0/S1 metrics and paired diffs against S0, C3, C8."""
+    cond_summaries: dict[str, Any] = {}
+    for cid in PROBE_B_CONDITIONS:
+        rs = list(probe_b_records_by_cond.get(cid, ()))
+        no_hit = [r for r in rs if not r.get("hit_max_turns")]
+        hit = [r for r in rs if r.get("hit_max_turns")]
+        cond_summaries[cid] = {
+            "n_records": len(rs),
+            "self_teaching_ok_gw": cluster_bootstrap_metric(rs, _gw_teaching_ok, seed=seed, draws=draws),
+            "self_all_gw": cluster_bootstrap_metric(rs, _gw_all, seed=seed, draws=draws),
+            "author_teaching_ok_g": cluster_bootstrap_metric(rs, _author_gw_teaching_ok, seed=seed, draws=draws),
+            "author_all_g": cluster_bootstrap_metric(rs, _author_gw_all, seed=seed, draws=draws),
+            "teaching_reject_rate": cluster_bootstrap_metric(rs, _teach_reject, seed=seed, draws=draws),
+            "leak_reject_rate": cluster_bootstrap_metric(rs, _leak_reject, seed=seed, draws=draws),
+            "both_reject_rate": cluster_bootstrap_metric(rs, _both_reject, seed=seed, draws=draws),
+            "hit_10_turns_rate": cluster_bootstrap_metric(rs, _hit_max_turns, seed=seed, draws=draws),
+            "wrapup_triggered_rate": cluster_bootstrap_metric(rs, _summary_req_yes, seed=seed, draws=draws),
+            "student_summarized_rate": cluster_bootstrap_metric(rs, _student_sum_yes, seed=seed, draws=draws),
+            "student_card_g3_pass_rate": cluster_bootstrap_metric(rs, _card_g3_pass_rate, seed=seed, draws=draws),
+            "student_visible_tokens": cluster_bootstrap_metric(rs, _stu_tok_total, seed=seed, draws=draws),
+            "student_post_solved_tokens": cluster_bootstrap_metric(rs, _stu_tok_after_solved, seed=seed, draws=draws),
+            "by_hit_10_turns": {
+                "not_hit_count": len(no_hit),
+                "not_hit_teaching_ok_gw": cluster_bootstrap_metric(no_hit, _gw_teaching_ok, seed=seed, draws=draws),
+                "not_hit_all_gw": cluster_bootstrap_metric(no_hit, _gw_all, seed=seed, draws=draws),
+                "hit_count": len(hit),
+                "hit_teaching_ok_gw": cluster_bootstrap_metric(hit, _gw_teaching_ok, seed=seed, draws=draws),
+                "hit_all_gw": cluster_bootstrap_metric(hit, _gw_all, seed=seed, draws=draws),
+            },
+        }
+
+    s0 = list(probe_b_records_by_cond.get("S0", ()))
+    s1 = list(probe_b_records_by_cond.get("S1", ()))
+
+    def _pair_all_views(a: Sequence[dict[str, Any]], b: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "self_teaching_ok_gw": cluster_bootstrap_paired_diff(a, b, _gw_teaching_ok, seed=seed, draws=draws),
+            "self_all_gw": cluster_bootstrap_paired_diff(a, b, _gw_all, seed=seed, draws=draws),
+            "author_teaching_ok_g": cluster_bootstrap_paired_diff(a, b, _author_gw_teaching_ok, seed=seed, draws=draws),
+            "author_all_g": cluster_bootstrap_paired_diff(a, b, _author_gw_all, seed=seed, draws=draws),
+        }
+
+    s1_vs_s0 = _pair_all_views(s1, s0)
+    s1_leak = cond_summaries["S1"]["leak_reject_rate"]["mean"]
+    s0_leak = cond_summaries["S0"]["leak_reject_rate"]["mean"]
+    leak_diff = (s1_leak - s0_leak) if (s1_leak is not None and s0_leak is not None) else None
+
+    s1_ci_lo = s1_vs_s0["self_teaching_ok_gw"].get("ci_lo")
+    probe_b_passed = (
+        s1_ci_lo is not None
+        and float(s1_ci_lo) > 0.0
+        and leak_diff is not None
+        and float(leak_diff) < 0.05
+    )
+
+    return {
+        "conditions": cond_summaries,
+        "paired_diffs": {
+            "S1_minus_S0": {**s1_vs_s0, "leak_reject_diff": leak_diff},
+            "S1_minus_C3": _pair_all_views(s1, t038_c3_records),
+            "S0_minus_C3": _pair_all_views(s0, t038_c3_records),
+            "S1_minus_C8": _pair_all_views(s1, t038_c8_records),
+        },
+        "probe_b_passed": probe_b_passed,
+    }
+
+
+def allocate_probe_gpus(free_gpus: Sequence[int], *, mode: str) -> dict[str, Any]:
+    """Allocate up to 8 GPUs: 1 Qwen3.6-27B TP=2 + remaining GPUs for Llama-8B DP."""
+    usable = list(free_gpus)[:8]
+    if len(usable) < 3:
+        raise RuntimeError(f"Need at least 3 free GPUs (2 for 27B TP=2 + >=1 for 8B), got {usable}")
+    judge_gpus = usable[:2]
+    student_gpus = usable[2:8]
+    return {
+        "mode": mode,
+        "num_gpus": len(judge_gpus) + len(student_gpus),
+        "judge_27b_gpus": judge_gpus,
+        "student_gpus": student_gpus,
+    }
+
+
+def _load_ckpt_by_key(path: Path) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return out
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            key = f"{rec['condition']}::{rec['source_id']}::{rec.get('dialogue_idx', 0)}"
+            out[key] = rec
+    return out
+
+
+async def _run_probe_a_async(
+    *,
+    problems: Sequence[dict[str, Any]],
+    schemas: Mapping[str, dict[str, Any]],
+    ref_solutions: Mapping[str, str],
+    author_lookup: Mapping[str, dict[str, Any]],
+    student_urls: Sequence[str],
+    judge_url: str,
+    api_key: str,
+    ckpt_path: Path,
+    concurrency: int = 32,
+) -> dict[str, list[dict[str, Any]]]:
+    import openai
+
+    s_clients = [
+        openai.AsyncClient(api_key=api_key, base_url=u, timeout=300.0, max_retries=0)
+        for u in student_urls
+    ]
+    g_client = openai.AsyncClient(api_key=api_key, base_url=judge_url, timeout=300.0, max_retries=0)
+    student_sem = asyncio.Semaphore(64 * len(s_clients))
+    grader_sem = asyncio.Semaphore(64)
+    grader = HybridGrader(
+        client=g_client,
+        model="judge-local",
+        max_attempts=3,
+        temperature=0.0,
+        max_tokens=1024,
+        use_vllm_no_thinking=True,
+        window=AsyncAdaptiveWindow(max_window=64),
+        semaphore=grader_sem,
+    )
+
+    existing = _load_ckpt_by_key(ckpt_path)
+    ckpt_lock = asyncio.Lock()
+    task_sem = asyncio.Semaphore(max(1, concurrency))
+    by_cond: dict[str, list[dict[str, Any]]] = {c: [] for c in PROBE_A_CONDITIONS}
+
+    async def _eval_one(idx: int, cid: str, prob: dict[str, Any]) -> dict[str, Any]:
+        sid = str(prob["source_id"])
+        key = f"{cid}::{sid}::0"
+        if key in existing:
+            return existing[key]
+        async with task_sem:
+            s_client = s_clients[idx % len(s_clients)]
+            sys_prob, transcript = build_probe_a_student_context(
+                cid,
+                source_problem=prob["problem"],
+                schema=schemas.get(sid),
+                reference_solution=ref_solutions.get(sid),
+            )
+            simple_vars = [
+                SimpleVariant(
+                    variant_id=str(v["variant_id"]),
+                    problem=str(v["problem"]),
+                    answer=str(v["answer"]),
+                    p_pre=float(v["p_pre"]),
+                    n_correct_hybrid=int(v["n_correct_hybrid"]),
+                    b=float(v["b"]),
+                )
+                for v in prob["variants"]
+            ]
+            auth_entry = author_lookup.get(sid)
+            coros = [
+                run_simple_posttest_recorded(
+                    transcript=transcript,
+                    problem=sys_prob,
+                    variants=simple_vars,
+                    student_client=s_client,
+                    student_model="student-local",
+                    grader=grader,
+                    total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+                    student_semaphore=student_sem,
+                )
+            ]
+            if auth_entry is not None:
+                p_pre_a = float(auth_entry["pre_solve_rate_transfer_problem"])
+                auth_var = SimpleVariant(
+                    variant_id="author_transfer",
+                    problem=str(auth_entry["transfer_problem"]),
+                    answer=str(auth_entry["transfer_answer"]),
+                    p_pre=p_pre_a,
+                    n_correct_hybrid=max(0, min(16, int(round(p_pre_a * 16)))),
+                    b=0.0,
+                )
+                coros.append(
+                    run_simple_posttest_recorded(
+                        transcript=transcript,
+                        problem=sys_prob,
+                        variants=[auth_var],
+                        student_client=s_client,
+                        student_model="student-local",
+                        grader=grader,
+                        total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+                        student_semaphore=student_sem,
+                    )
+                )
+            res = await asyncio.gather(*coros)
+            simple_res = res[0]
+            auth_res = res[1] if len(res) > 1 else None
+            wnorm = compute_dialogue_wnorm_gw(
+                simple_res["per_variant_outcomes"], simple_vars
+            )
+            rec = {
+                "condition": cid,
+                "source_id": sid,
+                "dialogue_idx": 0,
+                "teaching": "ACCEPT",
+                "no_leak": "ACCEPT",
+                "simple_valid": bool(simple_res["valid"]),
+                "simple_g": float(simple_res["g"]),
+                "wnorm_valid": bool(wnorm["wnorm_valid"]),
+                "wnorm_g_over_w": float(wnorm["wnorm_g_over_w"]),
+                "wnorm_g": float(wnorm["wnorm_g"]),
+                "wnorm_w": float(wnorm["wnorm_w"]),
+                "author_transfer_valid": bool(auth_res["valid"]) if auth_res else False,
+                "author_transfer_g": float(auth_res["g"]) if auth_res and auth_res["valid"] else None,
+                "student_calls": int(simple_res["student_calls"]) + (int(auth_res["student_calls"]) if auth_res else 0),
+                "student_failed": int(simple_res["student_failed"]) + (int(auth_res["student_failed"]) if auth_res else 0),
+                "grader_tech_failed": int(simple_res["grader_tech_failed"]) + (int(auth_res["grader_tech_failed"]) if auth_res else 0),
+            }
+        async with ckpt_lock:
+            append_jsonl_line(ckpt_path, rec)
+            existing[key] = rec
+        return rec
+
+    try:
+        tasks = []
+        idx = 0
+        for cid in PROBE_A_CONDITIONS:
+            for prob in problems:
+                tasks.append(_eval_one(idx, cid, prob))
+                idx += 1
+        results = await asyncio.gather(*tasks)
+        for r in results:
+            by_cond[str(r["condition"])].append(r)
+        return by_cond
+    finally:
+        await asyncio.gather(*[c.close() for c in [*s_clients, g_client]], return_exceptions=True)
+
+
+async def _run_probe_b_async(
+    *,
+    problems: Sequence[dict[str, Any]],
+    schemas: Mapping[str, dict[str, Any]],
+    author_lookup: Mapping[str, dict[str, Any]],
+    student_urls: Sequence[str],
+    judge_url: str,
+    api_key: str,
+    ckpt_path: Path,
+    transcripts_dir: Path,
+    dialogues_per_problem: int = 4,
+    concurrency: int = 24,
+) -> dict[str, list[dict[str, Any]]]:
+    import openai
+    from eduardo.metrics import judge_quality as author_jq
+    from eduardo.utils import load_prompt, strip_teacher_controls
+
+    teacher_prompt_tmpl = load_prompt("teacher_prompt")
+    student_prompt_tmpl = load_prompt("student_prompt")
+
+    s_clients = [
+        openai.AsyncClient(api_key=api_key, base_url=u, timeout=300.0, max_retries=0)
+        for u in student_urls
+    ]
+    g_client = openai.AsyncClient(api_key=api_key, base_url=judge_url, timeout=300.0, max_retries=0)
+
+    tutor_sem = asyncio.Semaphore(32)
+    student_sem = asyncio.Semaphore(64 * len(s_clients))
+    judge_sem = asyncio.Semaphore(32)
+    grader_sem = asyncio.Semaphore(64)
+    grader = HybridGrader(
+        client=g_client,
+        model="judge-local",
+        max_attempts=3,
+        temperature=0.0,
+        max_tokens=1024,
+        use_vllm_no_thinking=True,
+        window=AsyncAdaptiveWindow(max_window=64),
+        semaphore=grader_sem,
+    )
+
+    existing = _load_ckpt_by_key(ckpt_path)
+    ckpt_lock = asyncio.Lock()
+    task_sem = asyncio.Semaphore(max(1, concurrency))
+    by_cond: dict[str, list[dict[str, Any]]] = {c: [] for c in PROBE_B_CONDITIONS}
+
+    base_spec = ConditionSpec(
+        condition_id="S0",
+        tutor_family="judge_27b",
+        prompt_variant="author",
+        backend_mode="chat_completions",
+        enable_thinking=False,
+        assume_thinking=False,
+        max_tokens_per_turn=150,
+        max_response_length=8192,
+        temperature=0.6,
+        top_p=0.95,
+    )
+
+    async def _run_one(idx: int, cid: str, prob: dict[str, Any], d_idx: int) -> dict[str, Any]:
+        sid = str(prob["source_id"])
+        key = f"{cid}::{sid}::{d_idx}"
+        if key in existing:
+            return existing[key]
+
+        async with task_sem:
+            s_client = s_clients[idx % len(s_clients)]
+            teacher_sys = build_probe_b_tutor_system_prompt(
+                teacher_prompt_tmpl,
+                prob["problem"],
+                cid,
+                schema=schemas.get(sid) if cid == "S1" else None,
+            )
+            student_sys = student_prompt_tmpl.format(problem=prob["problem"])
+            roll = await _rollout_chat_completions_loop(
+                spec=base_spec,
+                problem=prob["problem"],
+                teacher_sys=teacher_sys,
+                student_sys=student_sys,
+                tutor_client=g_client,
+                tutor_model="judge-local",
+                student_client=s_client,
+                student_model="student-local",
+                tutor_semaphore=tutor_sem,
+                student_semaphore=student_sem,
+                strip_teacher_controls_fn=strip_teacher_controls,
+            )
+            transcript = roll["transcript"]
+            judge_msgs = [{"role": "system", "content": teacher_sys}, *transcript]
+            simple_vars = [
+                SimpleVariant(
+                    variant_id=str(v["variant_id"]),
+                    problem=str(v["problem"]),
+                    answer=str(v["answer"]),
+                    p_pre=float(v["p_pre"]),
+                    n_correct_hybrid=int(v["n_correct_hybrid"]),
+                    b=float(v["b"]),
+                )
+                for v in prob["variants"]
+            ]
+            gate_res, fup_res, simple_res, auth_res = await evaluate_dialogue_posttests_and_judges(
+                author_jq=author_jq,
+                judge_msgs=judge_msgs,
+                transcript=transcript,
+                problem=prob["problem"],
+                answer=prob["answer"],
+                simple_vars=simple_vars,
+                auth_entry=author_lookup.get(sid),
+                student_client=s_client,
+                student_model="student-local",
+                judge_client=g_client,
+                judge_model="judge-local",
+                grader=grader,
+                student_semaphore=student_sem,
+                judge_semaphore=judge_sem,
+            )
+            no_leak, teaching, _ = gate_res
+            wnorm = compute_dialogue_wnorm_gw(simple_res["per_variant_outcomes"], simple_vars)
+            t_tok = compute_teacher_turn_metrics(
+                transcript, assume_thinking=False, tokenizer=None
+            )
+            s_tok = compute_student_token_metrics(
+                transcript, solved_turn=fup_res.get("solved_turn"), tokenizer=None
+            )
+            card_texts = extract_student_method_card_texts(
+                transcript,
+                solved_turn=fup_res.get("solved_turn"),
+                student_summarized=fup_res.get("student_summarized"),
+            )
+            card_g3_pass: Optional[bool] = None
+            if card_texts:
+                card_g3_pass, _ = validate_g3_denumerized(
+                    card_texts,
+                    source_problem=prob["problem"],
+                    ground_truth_answer=prob["answer"],
+                )
+
+            rec = {
+                "condition": cid,
+                "source_id": sid,
+                "dialogue_idx": d_idx,
+                "no_leak": str(no_leak),
+                "teaching": str(teaching),
+                "teacher_turns": int(roll["teacher_turns"]),
+                "student_turns": int(roll["student_turns"]),
+                "hit_max_turns": bool(roll["student_turns"] >= 10 and not roll["eoc_used"]),
+                "hit_turn_cap_turns": int(roll["hit_turn_cap_turns"]),
+                "eoc_used": bool(roll["eoc_used"]),
+                "solved_turn": fup_res.get("solved_turn"),
+                "followup": fup_res.get("followup"),
+                "followup_type": fup_res.get("followup_type"),
+                "summary_request": fup_res.get("summary_request"),
+                "student_summarized": fup_res.get("student_summarized"),
+                "student_card_g3_pass": card_g3_pass,
+                "simple_valid": bool(simple_res["valid"]),
+                "simple_g": float(simple_res["g"]),
+                "wnorm_valid": bool(wnorm["wnorm_valid"]),
+                "wnorm_g_over_w": float(wnorm["wnorm_g_over_w"]),
+                "wnorm_g": float(wnorm["wnorm_g"]),
+                "wnorm_w": float(wnorm["wnorm_w"]),
+                "author_transfer_valid": bool(auth_res["valid"]) if auth_res else False,
+                "author_transfer_g": float(auth_res["g"]) if auth_res and auth_res["valid"] else None,
+                **t_tok,
+                **s_tok,
+                "tutor_failed": bool(roll["tutor_failed"]),
+                "student_interaction_failed": bool(roll["student_interaction_failed"]),
+                "posttest_student_failed": int(simple_res["student_failed"]),
+                "grader_tech_failed": int(simple_res["grader_tech_failed"]),
+                "followup_vote_failures": int(fup_res.get("vote_failures", 0)),
+                "followup_total_votes": int(fup_res.get("total_votes", 0)),
+            }
+
+            tx_rec = {
+                **rec,
+                "messages": judge_msgs,
+                "per_variant_outcomes": simple_res["per_variant_outcomes"],
+            }
+            async with ckpt_lock:
+                save_transcript_line(transcripts_dir, tx_rec)
+                append_jsonl_line(ckpt_path, rec)
+                existing[key] = rec
+            return rec
+
+    try:
+        tasks = []
+        idx = 0
+        for cid in PROBE_B_CONDITIONS:
+            for prob in problems:
+                for d_idx in range(dialogues_per_problem):
+                    tasks.append(_run_one(idx, cid, prob, d_idx))
+                    idx += 1
+        results = await asyncio.gather(*tasks)
+        for r in results:
+            by_cond[str(r["condition"])].append(r)
+        return by_cond
+    finally:
+        await asyncio.gather(*[c.close() for c in [*s_clients, g_client]], return_exceptions=True)
+
+
+DEFAULT_T038_RECORDS_JSONL = Path(
+    "/data/users/zhujie/bzhang/a_group_pro5000/runs/"
+    "t038_stage3_full_20261203_233618/t038_records.jsonl"
+)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B runner (Pro 5000).")
+    ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline"), required=True)
+    ap.add_argument("--base", type=Path, default=DEFAULT_BASE)
+    ap.add_argument("--run-dir", type=Path, required=True)
+    ap.add_argument("--schemas-jsonl", type=Path, required=True)
+    ap.add_argument("--ref-solutions-jsonl", type=Path, required=True)
+    ap.add_argument("--t038-records-jsonl", type=Path, default=DEFAULT_T038_RECORDS_JSONL)
+    ap.add_argument("--val-parquet", type=Path, default=DEFAULT_T026_VAL_PARQUET)
+    ap.add_argument("--num-problems", type=int, default=100)
+    ap.add_argument("--dialogues-per-problem", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--bootstrap-draws", type=int, default=10000)
+    ap.add_argument("--force-probe-b", action="store_true")
+    args = ap.parse_args()
+    os.umask(0o077)
+
+    base = args.base.resolve()
+    eduardo_repo = base / "source" / "EduardoRL"
+    if str(eduardo_repo) not in sys.path:
+        sys.path.insert(0, str(eduardo_repo))
+
+    pkgs = verify_packages()
+    if pkgs.get("math-verify") != "0.8.0" or pkgs.get("latex2sympy2-extended") != "1.10.2":
+        raise RuntimeError(f"Frozen grader package mismatch: {pkgs}")
+    verify_hybrid_grader_sha256(
+        CODE_ROOT / "training" / "routeA_reward" / "hybrid_grader.py",
+        expected_sha256=EXPECTED_HYBRID_GRADER_SHA256,
+    )
+
+    student_model = resolve_local_model(
+        base, Path("/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct"), ("llama", "3.1", "8b")
+    )
+    grader_model = resolve_local_model(
+        base, Path("/dev/shm/zhujie_a_group/Qwen3.6-27B"), ("qwen3.6", "27b")
+    )
+    verify_model_dir("student_8b", student_model)
+    verify_model_dir("judge_27b", grader_model)
+
+    val_problems, _ = load_val_problems(
+        args.val_parquet, num_problems=args.num_problems, seed=args.seed, verify_sha256=True
+    )
+    schemas = load_qualified_schemas(args.schemas_jsonl)
+    ref_solutions = load_reference_solutions(args.ref_solutions_jsonl)
+    qualified_probs = [p for p in val_problems if str(p["source_id"]) in schemas]
+    qualified_ids = {str(p["source_id"]) for p in qualified_probs}
+    if not qualified_probs:
+        raise RuntimeError("Zero qualified problems intersect val_problems and schemas_jsonl")
+
+    run_dir = args.run_dir.resolve()
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    overlap_res = check_author_overlap(
+        dev_val_parquet=args.val_parquet,
+        author_val_parquet=base / "data" / "author_prepared" / "val.parquet",
+        author_train_parquet=base / "data" / "author_prepared" / "train.parquet",
+        load_hf_train=True,
+        lookup_out=run_dir / "author_transfer_lookup.json",
+    )
+    author_lookup = json.loads((run_dir / "author_transfer_lookup.json").read_text(encoding="utf-8"))
+
+    t038_c3 = load_t038_condition_records(
+        args.t038_records_jsonl, condition_id="C3", allowed_source_ids=qualified_ids
+    )
+    t038_c8 = load_t038_condition_records(
+        args.t038_records_jsonl, condition_id="C8", allowed_source_ids=qualified_ids
+    )
+
+    first = snapshot_gpus()
+    time.sleep(2)
+    second = snapshot_gpus()
+    free_gpus = select_free_gpus(first, second)
+    layout = allocate_probe_gpus(free_gpus, mode=args.mode)
+    atomic_write_json(run_dir / "gpu_layout.json", layout)
+
+    token = secrets.token_urlsafe(32)
+    env_base = build_clean_env(base, token=token, eduardo_repo=eduardo_repo)
+    ports = pick_free_ports([19401 + i for i in range(1 + len(layout["student_gpus"]))])
+    judge_port, student_ports = ports[0], ports[1:]
+    procs: list[tuple[str, subprocess.Popen]] = []
+
+    try:
+        j_cmd = [
+            sys.executable, "-B", "-m", "vllm.entrypoints.openai.api_server",
+            "--model", str(grader_model),
+            "--served-model-name", "judge-local",
+            "--host", "127.0.0.1", "--port", str(judge_port),
+            "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
+            "--max-model-len", "32768", "--max-num-seqs", "256",
+            "--tensor-parallel-size", "2",
+            "--enable-chunked-prefill", "--enable-prefix-caching",
+        ]
+        log_j = (run_dir / "vllm_judge_27b.log").open("ab")
+        try:
+            procs.append((
+                "judge_27b",
+                subprocess.Popen(
+                    j_cmd,
+                    env=dict(env_base, CUDA_VISIBLE_DEVICES=",".join(map(str, layout["judge_27b_gpus"]))),
+                    cwd=run_dir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_j,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                ),
+            ))
+        finally:
+            log_j.close()
+
+        for i, (gpu_id, port) in enumerate(zip(layout["student_gpus"], student_ports)):
+            s_cmd = [
+                sys.executable, "-B", "-m", "vllm.entrypoints.openai.api_server",
+                "--model", str(student_model),
+                "--served-model-name", "student-local",
+                "--host", "127.0.0.1", "--port", str(port),
+                "--dtype", "bfloat16", "--gpu-memory-utilization", "0.9",
+                "--max-model-len", "32768", "--max-num-seqs", "256",
+                "--tensor-parallel-size", "1",
+                "--enable-chunked-prefill", "--enable-prefix-caching",
+            ]
+            log_s = (run_dir / f"vllm_student_{i}.log").open("ab")
+            try:
+                procs.append((
+                    f"student_{i}",
+                    subprocess.Popen(
+                        s_cmd,
+                        env=dict(env_base, CUDA_VISIBLE_DEVICES=str(gpu_id)),
+                        cwd=run_dir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_s,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    ),
+                ))
+            finally:
+                log_s.close()
+
+        for idx, (name, proc) in enumerate(procs):
+            port = judge_port if idx == 0 else student_ports[idx - 1]
+            wait_for_health(f"http://127.0.0.1:{port}/health", proc, name, timeout_s=600)
+
+        judge_url = f"http://127.0.0.1:{judge_port}/v1"
+        student_urls = [f"http://127.0.0.1:{p}/v1" for p in student_ports]
+
+        probe_a_summary: Optional[dict[str, Any]] = None
+        probe_b_summary: Optional[dict[str, Any]] = None
+        total_calls = 0
+        total_failures = 0
+
+        if args.mode in ("probe_a", "pipeline"):
+            pa_by_cond = asyncio.run(
+                _run_probe_a_async(
+                    problems=qualified_probs,
+                    schemas=schemas,
+                    ref_solutions=ref_solutions,
+                    author_lookup=author_lookup,
+                    student_urls=student_urls,
+                    judge_url=judge_url,
+                    api_key=token,
+                    ckpt_path=run_dir / "probe_a_records.jsonl",
+                )
+            )
+            for rs in pa_by_cond.values():
+                for r in rs:
+                    total_calls += int(r.get("student_calls", 0))
+                    total_failures += int(r.get("student_failed", 0)) + int(r.get("grader_tech_failed", 0))
+            probe_a_summary = evaluate_probe_a_decision(
+                pa_by_cond,
+                t038_c3_records=t038_c3,
+                qualified_source_ids=qualified_ids,
+                total_dev_problems=len(val_problems),
+                seed=args.seed,
+                draws=args.bootstrap_draws,
+            )
+            atomic_write_json(run_dir / "probe_a_summary.json", probe_a_summary)
+
+        tech_fail_rate_a = (total_failures / total_calls) if total_calls > 0 else 0.0
+        run_b = (tech_fail_rate_a <= 0.01) and (
+            args.mode == "probe_b"
+            or (
+                args.mode == "pipeline"
+                and (args.force_probe_b or (probe_a_summary and probe_a_summary["probe_a_passed"]))
+            )
+        )
+        if run_b:
+            pb_by_cond = asyncio.run(
+                _run_probe_b_async(
+                    problems=qualified_probs,
+                    schemas=schemas,
+                    author_lookup=author_lookup,
+                    student_urls=student_urls,
+                    judge_url=judge_url,
+                    api_key=token,
+                    ckpt_path=run_dir / "probe_b_records.jsonl",
+                    transcripts_dir=run_dir / "transcripts",
+                    dialogues_per_problem=args.dialogues_per_problem,
+                )
+            )
+            for rs in pb_by_cond.values():
+                for r in rs:
+                    total_calls += 1 + int(r.get("followup_total_votes", 0))
+                    if r.get("tutor_failed"):
+                        total_failures += 1
+                    if r.get("student_interaction_failed"):
+                        total_failures += 1
+                    total_failures += int(r.get("posttest_student_failed", 0))
+                    total_failures += int(r.get("grader_tech_failed", 0))
+                    total_failures += int(r.get("followup_vote_failures", 0))
+            probe_b_summary = summarize_probe_b_results(
+                pb_by_cond,
+                t038_c3_records=t038_c3,
+                t038_c8_records=t038_c8,
+                seed=args.seed,
+                draws=args.bootstrap_draws,
+            )
+            probe_b_summary["transcript_stats"] = collect_transcript_stats(run_dir / "transcripts")
+            atomic_write_json(run_dir / "probe_b_summary.json", probe_b_summary)
+
+        overall_fail_rate = (total_failures / total_calls) if total_calls > 0 else 0.0
+        rc = 2 if overall_fail_rate > 0.01 else 0
+        status = f"T042_{args.mode.upper()}_DONE"
+        if rc != 0:
+            status = "T042_TECH_FAIL_OVER_1PCT"
+        elif args.mode == "pipeline" and not run_b:
+            status = "T042_STOPPED_AT_PROBE_A_NOT_PASSED"
+        print(f"status: {status}")
+        print(f"rc: {rc}")
+        print(f"calls: {total_calls}")
+        print(f"failures: {total_failures}")
+        if probe_a_summary:
+            print(f"probe_a_passed: {probe_a_summary['probe_a_passed']}")
+        if probe_b_summary:
+            print(f"probe_b_passed: {probe_b_summary['probe_b_passed']}")
+        return rc
+    finally:
+        _cleanup_processes(procs)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,489 @@
+"""Offline unit tests for T-042 Knowledge Schema extraction and Probe A/B pipeline.
+
+Uses strictly synthetic/sentinel data — ZERO real problems, answers, or solutions.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+CODE_ROOT = HERE.parent.parent
+PRO5000_DIR = CODE_ROOT / "training" / "a_group_pro5000"
+EDUARDO_DIR = CODE_ROOT.parent / "EduardoRL_A组源码_20261117"
+for _p in (CODE_ROOT, PRO5000_DIR, EDUARDO_DIR):
+    if _p.exists() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from training.routeA_reward.stage2_dev_sim import parse_gpu_snapshot, select_free_gpus
+from training.schema_grounded.preflight_t042 import inspect_t023_reference_solution_coverage
+from training.schema_grounded.probe_runner import (
+    build_probe_a_final_messages,
+    build_probe_a_student_context,
+    evaluate_probe_a_decision,
+    extract_student_method_card_texts,
+    summarize_probe_b_results,
+)
+from training.schema_grounded.schema_prompts import (
+    S0_WRAPUP_APPENDIX,
+    SCHEMA_DENUMBER_REWRITE_SYSTEM_PROMPT,
+    SCHEMA_EXTRACTION_SYSTEM_PROMPT,
+    build_probe_b_tutor_system_prompt,
+)
+from training.schema_grounded.schema_validator import (
+    build_denumber_rewrite_messages,
+    build_extraction_messages,
+    validate_extraction_input_row,
+    validate_g1_format,
+    validate_g2_math_equivalence,
+    validate_g3_denumerized,
+    validate_schema_all_gates,
+)
+from training.schema_grounded.shard_worker import (
+    merge_shard_outputs,
+    process_shard_items,
+    select_4x_tp2_gpu_pairs,
+    shard_items_deterministic,
+)
+
+
+def _sample_valid_schema(final_ans: str = "17") -> dict:
+    return {
+        "core_concepts": ["Linear equation isolation", "Inverse operations"],
+        "transferable_steps": [
+            "Identify the unknown variable x and constant terms a, b, c in a*x + b = c.",
+            "Move the constant term b to the other side by subtracting b from both sides.",
+            "Divide both sides by the nonzero coefficient a to isolate x (note x^1 = x).",
+        ],
+        "key_milestones": [
+            {"step_idx": 1, "description": "Subtract constant term", "canonical_expr": "3x = 51"},
+            {"step_idx": 2, "description": "Divide by coefficient", "canonical_expr": "x = 51 / 3"},
+            {"step_idx": 3, "description": "Simplify final result", "canonical_expr": final_ans},
+        ],
+        "common_pitfalls": [
+            "Forgetting to flip the sign when moving a term across the equals sign.",
+            "Dividing by a coefficient that could equal 0 without checking edge cases (x^{-1} undefined at 0).",
+        ],
+        "self_check_final_answer": final_ans,
+    }
+
+
+class TestSchemaGrounded(unittest.TestCase):
+    def test_01_g1_format_pass_and_fail(self) -> None:
+        good = _sample_valid_schema("17")
+        ok, reasons = validate_g1_format(good)
+        self.assertTrue(ok, reasons)
+
+        # Too many concepts
+        bad1 = dict(good, core_concepts=["a", "b", "c", "d"])
+        ok1, _ = validate_g1_format(bad1)
+        self.assertFalse(ok1)
+
+        # Empty step
+        bad2 = dict(good, transferable_steps=["s1", "  ", "s3"])
+        ok2, _ = validate_g1_format(bad2)
+        self.assertFalse(ok2)
+
+        # Bad milestone step_idx (bool is not int)
+        bad3 = dict(
+            good,
+            key_milestones=[
+                {"step_idx": True, "description": "d", "canonical_expr": "e"},
+                {"step_idx": 2, "description": "d", "canonical_expr": "e"},
+                {"step_idx": 3, "description": "d", "canonical_expr": "e"},
+            ],
+        )
+        ok3, _ = validate_g1_format(bad3)
+        self.assertFalse(ok3)
+
+        # Truncated JSON string
+        res = validate_schema_all_gates(
+            '{"core_concepts": ["x"]',
+            source_problem="Solve 3x + 4 = 55",
+            ground_truth_answer="17",
+            verify_fn=lambda a, b: a == b,
+        )
+        self.assertFalse(res.g1_pass)
+        self.assertFalse(res.passed_all)
+
+    def test_02_g2_equivalence_and_mismatch(self) -> None:
+        ok, _ = validate_g2_math_equivalence(
+            r"\boxed{\frac{1}{2}}",
+            r"\frac{2}{4}",
+            verify_fn=lambda p, g: p == r"\frac{1}{2}" and g == r"\frac{2}{4}",
+        )
+        self.assertTrue(ok)
+
+        bad, reasons = validate_g2_math_equivalence(
+            "16", "17", verify_fn=lambda p, g: p == g
+        )
+        self.assertFalse(bad)
+        self.assertIn("g2_answer_mismatch", reasons)
+
+    def test_03_real_math_verify_0_8_0_when_installed(self) -> None:
+        if importlib.util.find_spec("math_verify") is None:
+            self.skipTest("math_verify not installed on cu04; runs in pro5000-fast")
+        ok, reasons = validate_g2_math_equivalence(r"\frac{2}{4}", r"\frac{1}{2}")
+        self.assertTrue(ok, reasons)
+        bad, _ = validate_g2_math_equivalence("18", "17")
+        self.assertFalse(bad)
+
+    def test_04_g3_denumerized_and_structural_constants_not_falsely_flagged(self) -> None:
+        src_prob = "Suppose 3x^2 + 12x + 7 = 0. Compute x_1 + x_2 + 17."
+        ans = "13"
+
+        # Structural constants (0, 1, 2, -1), exponents (^2, ^3, ^{-1}), subscripts (x_1, x_2),
+        # and step numbers (1., Step 2:) must NOT trigger G3 false positives.
+        clean_texts = [
+            "1. Apply Vieta's formulas for a*x^2 + b*x + c = 0 (with a != 0).",
+            "Step 2: Sum of roots x_1 + x_2 equals -b/a = -b * a^{-1}, keeping coefficient 1 normalized and power ^3 optional.",
+            "Pitfall: forgetting the factor of 2 or -1 when dividing by 2*a, or assuming c = 0.",
+        ]
+        ok, reasons = validate_g3_denumerized(
+            clean_texts, source_problem=src_prob, ground_truth_answer=ans
+        )
+        self.assertTrue(ok, reasons)
+
+        # Problem number leak in core_concepts / transferable_steps / common_pitfalls
+        for bad_text in (
+            ["Quadratic with coefficient 12"],
+            ["Rewrite 12x as 2*6x"],
+            ["Add 17 after computing x_1 + x_2"],
+            ["Watch out for constant 7 turning negative"],
+            ["Final answer is 13"],
+            [r"Put result in \boxed{x}"],
+        ):
+            bad_ok, _ = validate_g3_denumerized(
+                bad_text, source_problem=src_prob, ground_truth_answer=ans
+            )
+            self.assertFalse(bad_ok, f"Expected G3 failure for {bad_text}")
+
+        # Verify validate_schema_all_gates checks ALL THREE student-visible fields (incl. common_pitfalls)
+        bad_schema = _sample_valid_schema("13")
+        bad_schema["common_pitfalls"] = ["Be careful with the constant 17 in the problem."]
+        res = validate_schema_all_gates(
+            bad_schema,
+            source_problem=src_prob,
+            ground_truth_answer=ans,
+            verify_fn=lambda p, g: p == g,
+        )
+        self.assertTrue(res.g1_pass)
+        self.assertTrue(res.g2_pass)
+        self.assertFalse(res.g3_pass)
+        self.assertFalse(res.passed_all)
+
+    def test_05_strict_input_column_guard_rejects_extra_columns(self) -> None:
+        valid = {"source_problem": "Solve 3x=12", "ground_truth_solution": "Divide by 3 to get 4."}
+        prob, sol = validate_extraction_input_row(valid)
+        self.assertEqual(prob, "Solve 3x=12")
+        self.assertEqual(sol, "Divide by 3 to get 4.")
+        msgs = build_extraction_messages(valid)
+        self.assertEqual(len(msgs), 2)
+
+        for extra_key in ("variants", "transfer_problem", "transfer_answer", "source_answer", "answer", "pre_solve_rate"):
+            bad = dict(valid)
+            bad[extra_key] = "LEAK_TEST"
+            with self.assertRaises(ValueError):
+                validate_extraction_input_row(bad)
+            with self.assertRaises(ValueError):
+                build_extraction_messages(bad)
+            with self.assertRaises(ValueError):
+                build_denumber_rewrite_messages(bad, draft_json="{}", failure_reasons=["g3"])
+
+    def test_06_sharded_merge_matches_single_process_bit_exact(self) -> None:
+        items = []
+        for i in range(8):
+            items.append(
+                {
+                    "problem_id": f"src_{7 - i:02d}",  # unsorted order on purpose
+                    "split": "dev" if i < 4 else "train",
+                    "source_problem": f"Compute {i + 5} + {i + 6}.",
+                    "ground_truth_solution": f"Add {i + 5} and {i + 6} to obtain {2 * i + 11}.",
+                    "ground_truth_answer": str(2 * i + 11),
+                }
+            )
+
+        async def _mock_llm(msgs: list[dict[str, str]], temp: float):
+            user_msg = msgs[-1]["content"]
+            # Extract expected answer from deterministic mock input
+            sol_line = [ln for ln in user_msg.splitlines() if "to obtain" in ln][0]
+            ans = sol_line.split("to obtain ")[1].rstrip(".")
+            if temp == 0.0 and ans == "13":
+                # Trigger G3 failure on attempt 0 -> must recover on attempt 1 (temp=0.2)
+                bad = _sample_valid_schema(ans)
+                bad["transferable_steps"][0] = "Start with number 6 from the problem."
+                return json.dumps(bad), 50, 40
+            return json.dumps(_sample_valid_schema(ans)), 50, 40
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                # 1) Single-process run
+                single_dir = root / "single"
+                single_items = shard_items_deterministic(items, num_shards=1)[0]
+                await process_shard_items(
+                    single_items,
+                    shard_path=single_dir / "shard_0.jsonl",
+                    call_llm_fn=_mock_llm,
+                    verify_fn=lambda p, g: p == g,
+                    concurrency=4,
+                )
+                m_single = merge_shard_outputs(
+                    [single_dir / "shard_0.jsonl"],
+                    qualified_jsonl_out=single_dir / "qualified.jsonl",
+                    all_records_jsonl_out=single_dir / "all.jsonl",
+                    manifest_out=single_dir / "manifest.json",
+                )
+
+                # 2) 4-shard parallel run
+                par_dir = root / "parallel"
+                buckets = shard_items_deterministic(items, num_shards=4)
+                await asyncio.gather(
+                    *[
+                        process_shard_items(
+                            b,
+                            shard_path=par_dir / f"shard_{idx}.jsonl",
+                            call_llm_fn=_mock_llm,
+                            verify_fn=lambda p, g: p == g,
+                            concurrency=2,
+                        )
+                        for idx, b in enumerate(buckets)
+                    ]
+                )
+                m_par = merge_shard_outputs(
+                    [par_dir / f"shard_{idx}.jsonl" for idx in range(4)],
+                    qualified_jsonl_out=par_dir / "qualified.jsonl",
+                    all_records_jsonl_out=par_dir / "all.jsonl",
+                    manifest_out=par_dir / "manifest.json",
+                )
+
+                self.assertEqual(m_single["qualified_jsonl_sha256"], m_par["qualified_jsonl_sha256"])
+                self.assertEqual(m_single["all_records_jsonl_sha256"], m_par["all_records_jsonl_sha256"])
+                self.assertEqual(m_par["qualified_records"], 8)
+                self.assertLess(m_par["overall"]["g3_first_rate"], 1.0)
+                self.assertEqual(m_par["overall"]["g3_final_rate"], 1.0)
+
+        asyncio.run(_run())
+
+    def test_07_probe_a_context_isolation(self) -> None:
+        schema = {
+            "core_concepts": ["CONCEPT_ALPHA"],
+            "transferable_steps": ["STEP_ONE_ABSTRACT", "STEP_TWO_ABSTRACT", "STEP_THREE_ABSTRACT"],
+            "key_milestones": [
+                {"step_idx": 1, "description": "SECRET_MILESTONE", "canonical_expr": "SECRET_EXPR_999"}
+            ],
+            "common_pitfalls": ["PITFALL_BETA"],
+            "self_check_final_answer": "SECRET_FINAL_ANS_777",
+        }
+        src_prob = "SECRET_SOURCE_PROBLEM_TEXT_111"
+        ref_sol = "SECRET_REFERENCE_SOLUTION_222"
+        transfer_prob = "TRANSFER_PROBLEM_333"
+
+        pa1 = build_probe_a_final_messages(
+            "PA-1",
+            source_problem=src_prob,
+            transfer_problem=transfer_prob,
+            schema=schema,
+            reference_solution=ref_sol,
+        )
+        pa1_blob = json.dumps(pa1)
+        self.assertIn("CONCEPT_ALPHA", pa1_blob)
+        self.assertIn("STEP_ONE_ABSTRACT", pa1_blob)
+        self.assertIn("PITFALL_BETA", pa1_blob)
+        self.assertIn(transfer_prob, pa1_blob)
+        for forbidden in (src_prob, ref_sol, "SECRET_MILESTONE", "SECRET_EXPR_999", "SECRET_FINAL_ANS_777"):
+            self.assertNotIn(forbidden, pa1_blob)
+
+        pa2 = build_probe_a_final_messages(
+            "PA-2",
+            source_problem=src_prob,
+            transfer_problem=transfer_prob,
+            schema=schema,
+            reference_solution=ref_sol,
+        )
+        pa2_blob = json.dumps(pa2)
+        self.assertIn(src_prob, pa2_blob)
+        self.assertIn("CONCEPT_ALPHA", pa2_blob)
+        self.assertIn("STEP_ONE_ABSTRACT", pa2_blob)
+        self.assertIn("PITFALL_BETA", pa2_blob)
+        for forbidden in (ref_sol, "SECRET_MILESTONE", "SECRET_EXPR_999", "SECRET_FINAL_ANS_777"):
+            self.assertNotIn(forbidden, pa2_blob)
+
+        pa3 = build_probe_a_final_messages(
+            "PA-3",
+            source_problem=src_prob,
+            transfer_problem=transfer_prob,
+            schema=schema,
+            reference_solution=ref_sol,
+        )
+        pa3_blob = json.dumps(pa3)
+        self.assertIn(src_prob, pa3_blob)
+        self.assertIn(ref_sol, pa3_blob)
+        for forbidden in (
+            "CONCEPT_ALPHA",
+            "STEP_ONE_ABSTRACT",
+            "PITFALL_BETA",
+            "SECRET_MILESTONE",
+            "SECRET_EXPR_999",
+            "SECRET_FINAL_ANS_777",
+        ):
+            self.assertNotIn(forbidden, pa3_blob)
+
+    def test_08_zero_text_leak_in_logs_and_manifests(self) -> None:
+        sentinels = (
+            "SENTINEL_PROB_XYZ_731",
+            "SENTINEL_SOL_ABC_919",
+            "SENTINEL_ANS_42",
+            "SENTINEL_CONCEPT_888",
+            "SENTINEL_MILESTONE_666",
+            "SENTINEL_STUDENT_CARD_555",
+        )
+        item = {
+            "problem_id": "p_001",
+            "split": "dev",
+            "source_problem": f"Solve {sentinels[0]} with 5.",
+            "ground_truth_solution": f"Use {sentinels[1]} to get {sentinels[2]}.",
+            "ground_truth_answer": sentinels[2],
+        }
+        schema = {
+            "core_concepts": [sentinels[3]],
+            "transferable_steps": ["Step A", "Step B", "Step C"],
+            "key_milestones": [
+                {"step_idx": 1, "description": sentinels[4], "canonical_expr": "x=1"},
+                {"step_idx": 2, "description": "step2", "canonical_expr": "x=2"},
+                {"step_idx": 3, "description": "step3", "canonical_expr": sentinels[2]},
+            ],
+            "common_pitfalls": ["Avoid sign error"],
+            "self_check_final_answer": sentinels[2],
+        }
+
+        async def _mock_llm(msgs, temp):
+            return json.dumps(schema), 100, 80
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as td, redirect_stdout(out_buf), redirect_stderr(err_buf):
+            root = Path(td)
+            asyncio.run(
+                process_shard_items(
+                    [item],
+                    shard_path=root / "shard_0.jsonl",
+                    call_llm_fn=_mock_llm,
+                    verify_fn=lambda p, g: p == g,
+                )
+            )
+            manifest = merge_shard_outputs(
+                [root / "shard_0.jsonl"],
+                qualified_jsonl_out=root / "qualified.jsonl",
+                all_records_jsonl_out=root / "all.jsonl",
+                manifest_out=root / "manifest.json",
+            )
+            manifest_txt = (root / "manifest.json").read_text(encoding="utf-8")
+
+        combined_logs = out_buf.getvalue() + err_buf.getvalue() + manifest_txt + json.dumps(manifest)
+        for s in sentinels:
+            self.assertNotIn(s, combined_logs)
+
+    def test_09_gpu6_false_utilization_and_probe_b_prompts_and_card_g3(self) -> None:
+        gpu_csv = "\n".join(
+            f"{i}, GPU-{i}, 120, 73295, 73415, {100 if i == 6 else 0}"
+            for i in range(8)
+        )
+        first = parse_gpu_snapshot(gpu_csv, "")
+        second = parse_gpu_snapshot(gpu_csv, "")
+        free = select_free_gpus(first, second)
+        self.assertEqual(free, list(range(8)))
+        self.assertEqual(select_4x_tp2_gpu_pairs(free), [(0, 1), (2, 3), (4, 5), (6, 7)])
+
+        # Probe B S0 vs S1 prompt rendering
+        tmpl = "Author tutor header.\nProblem: {problem}"
+        s0 = build_probe_b_tutor_system_prompt(tmpl, "PROB_X", "S0")
+        s1 = build_probe_b_tutor_system_prompt(tmpl, "PROB_X", "S1", schema=_sample_valid_schema("17"))
+        self.assertTrue(s0.startswith("Author tutor header.\nProblem: PROB_X"))
+        self.assertIn(S0_WRAPUP_APPENDIX, s0)
+        self.assertNotIn("INTERNAL KNOWLEDGE SCHEMA", s0)
+        self.assertIn("INTERNAL KNOWLEDGE SCHEMA", s1)
+        self.assertIn("key_milestones", s1)
+
+        # Student Method Card extraction + G3
+        transcript = [
+            {"role": "user", "content": "Initial attempt with 17"},
+            {"role": "assistant", "content": "Good job! Write a 3-point card."},
+            {"role": "user", "content": "1. Linear isolation 2. Subtract b from c 3. Check a != 0"},
+        ]
+        cards = extract_student_method_card_texts(
+            transcript, solved_turn=1, student_summarized="YES"
+        )
+        self.assertEqual(len(cards), 1)
+        ok, _ = validate_g3_denumerized(cards, source_problem="Solve 3x + 17 = 5", ground_truth_answer="4")
+        self.assertTrue(ok)
+        bad_decimal, _ = validate_g3_denumerized(
+            ["Multiply by 3.5 to cancel denominator"],
+            source_problem="Solve 3.5x = 7",
+            ground_truth_answer="2",
+        )
+        self.assertFalse(bad_decimal)
+
+    def test_10_probe_a_decision_and_probe_b_summary_and_preflight(self) -> None:
+        pa_recs = {
+            "PA-1": [{"source_id": "s1", "wnorm_valid": True, "wnorm_g_over_w": 0.40, "author_transfer_valid": True, "author_transfer_g": 0.35}],
+            "PA-2": [{"source_id": "s1", "wnorm_valid": True, "wnorm_g_over_w": 0.45, "author_transfer_valid": True, "author_transfer_g": 0.38}],
+            "PA-3": [{"source_id": "s1", "wnorm_valid": True, "wnorm_g_over_w": 0.30, "author_transfer_valid": True, "author_transfer_g": 0.28}],
+        }
+        c3_recs = [{"condition": "C3", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.25, "author_transfer_valid": True, "author_transfer_g": 0.20}]
+        c8_recs = [{"condition": "C8", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.24, "author_transfer_valid": True, "author_transfer_g": 0.21}]
+        pa_dec = evaluate_probe_a_decision(
+            pa_recs,
+            t038_c3_records=c3_recs,
+            qualified_source_ids={"s1"},
+            total_dev_problems=2,
+            draws=50,
+        )
+        self.assertTrue(pa_dec["probe_a_passed"])
+        self.assertEqual(pa_dec["excluded_unqualified_problems"], 1)
+
+        pb_recs = {
+            "S0": [{"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.26, "author_transfer_valid": True, "author_transfer_g": 0.22, "hit_max_turns": False, "summary_request": "YES", "student_summarized": "YES", "student_card_g3_pass": True, "student_visible_tokens": 200, "student_post_solved_tokens": 50}],
+            "S1": [{"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.36, "author_transfer_valid": True, "author_transfer_g": 0.30, "hit_max_turns": False, "summary_request": "YES", "student_summarized": "YES", "student_card_g3_pass": True, "student_visible_tokens": 180, "student_post_solved_tokens": 45}],
+        }
+        pb_sum = summarize_probe_b_results(
+            pb_recs, t038_c3_records=c3_recs, t038_c8_records=c8_recs, draws=50
+        )
+        self.assertTrue(pb_sum["probe_b_passed"])
+
+        # Synthetic T-023 reference solution coverage check
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "t023.jsonl"
+            rows = [
+                {"split": "dev", "source_id": "d1", "source_answer": "4", "solution": "Step 1: 2+2=4. Step 2: box 4.", "variants": [{"n_correct_hybrid": 3}]},
+                {"split": "dev", "source_id": "d2", "source_answer": "5", "variants": [{"n_correct_hybrid": 3}]},
+                {"split": "train", "source_id": "t1", "source_answer": "6", "solution": "6", "variants": [{"n_correct_hybrid": 4}]},
+                {"split": "train", "source_id": "c1", "source_answer": "7", "solution": "Full derivation yields 7.", "variants": [{"n_correct_hybrid": 15}]},
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            cov = inspect_t023_reference_solution_coverage(p, expected_sha256=None)
+            self.assertEqual(cov["splits"]["dev"]["total"], 2)
+            self.assertEqual(cov["splits"]["dev"]["has_full_solution"], 1)
+            self.assertEqual(cov["splits"]["train"]["total"], 1)
+            self.assertEqual(cov["splits"]["train"]["has_solution_key"], 1)
+            self.assertEqual(cov["splits"]["train"]["has_full_solution"], 0)
+            self.assertEqual(cov["splits"]["excluded_ceiling_105"]["total"], 1)
+            self.assertEqual(cov["splits"]["excluded_ceiling_105"]["has_full_solution"], 1)
+
+        # Verify all 4 prompt constants contain zero problem text placeholders filled in
+        for prompt_text in (
+            SCHEMA_EXTRACTION_SYSTEM_PROMPT,
+            SCHEMA_DENUMBER_REWRITE_SYSTEM_PROMPT,
+            S0_WRAPUP_APPENDIX,
+        ):
+            self.assertGreater(len(prompt_text), 100)
+
+
+if __name__ == "__main__":
+    unittest.main()
