@@ -30,12 +30,17 @@ from training.routeA2_train.stage2_dev_sim import SimpleVariant
 from training.routeA_reward.stage2_dev_sim import parse_gpu_snapshot, select_free_gpus
 from training.schema_grounded.preflight_t042 import inspect_t023_reference_solution_coverage
 from training.schema_grounded.probe_runner import (
+    TURN_STATUS_PREFIX_RE,
     analyze_posttest_answer_overlap,
     analyze_probe_c_sw_worked_breakdown,
     analyze_sw_c7_and_late_wrapup,
     audit_pa4_context_isolation,
+    audit_pa7_context_isolation,
+    build_pa7_final_messages,
+    build_pa7_transcript,
     build_probe_a_final_messages,
     build_probe_a_student_context,
+    build_sw2_teacher_messages,
     compute_wnorm_and_author_from_posttests,
     compute_wrapup_and_worked_solution_fields,
     detect_wrapup_tutor_turn,
@@ -45,16 +50,19 @@ from training.schema_grounded.probe_runner import (
     extract_student_worked_solution_texts,
     inspect_worked_solution_answer_extraction,
     prepare_pa4_pa5_pa0_items,
+    prepare_pa7_items,
     rescore_probe_c_smoke_records,
     summarize_pa4_results,
     summarize_probe_b_results,
     summarize_probe_c_results,
+    summarize_sw2_pa7_results,
     verify_student_worked_solution_answer,
 )
 from training.schema_grounded.schema_prompts import (
     S0_WRAPUP_APPENDIX,
     SCHEMA_DENUMBER_REWRITE_SYSTEM_PROMPT,
     SCHEMA_EXTRACTION_SYSTEM_PROMPT,
+    SW2_WRAPUP_APPENDIX,
     SW_WRAPUP_APPENDIX,
     build_probe_b_tutor_system_prompt,
 )
@@ -1724,6 +1732,202 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertEqual(c7_res["late_wrapup_hit10"]["SW"]["late_wrapup_gt8_keyword_hit10_total"], 1)
         self.assertEqual(c7_res["late_wrapup_hit10"]["S0"]["late_wrapup_gt8_keyword_total"], 0)
         self.assertEqual(c7_res["late_wrapup_hit10"]["S0"]["late_wrapup_gt8_keyword_hit10_total"], 0)
+
+    def test_25_sw2_turn_marker_feedback_pass1_pass2_and_pa7_context_summary(self) -> None:
+        # 1. SW-2 prompt encodes turn awareness, <=6 feedback/rewrite, 7-8 single write, >=9 concise close
+        sys_sw2 = build_probe_b_tutor_system_prompt("Teacher base {problem}", "Find X", "SW-2")
+        self.assertIn(SW2_WRAPUP_APPENDIX, sys_sw2)
+        self.assertIn("[Turn Status:", sys_sw2)
+        self.assertIn("<= 6", sys_sw2)
+        self.assertIn("7 or 8", sys_sw2)
+        self.assertIn(">= 9", sys_sw2)
+
+        # 2. Turn status annotation is ONLY injected on tutor's last user view without mutating transcript
+        base_tx = [
+            {"role": "user", "content": "Attempt 1"},
+            {"role": "assistant", "content": "Check step 1."},
+            {"role": "user", "content": "Solved X = 42."},
+        ]
+        tutor_view = build_sw2_teacher_messages(sys_sw2, base_tx, max_turns=11)
+        self.assertEqual(tutor_view[0]["content"], sys_sw2)
+        self.assertEqual(tutor_view[1]["content"], "Attempt 1")
+        self.assertIn("[Turn Status: Student turn 2/11; Tutor turn 2/11]", tutor_view[3]["content"])
+        self.assertNotRegex(base_tx[0]["content"], TURN_STATUS_PREFIX_RE)
+        self.assertNotRegex(base_tx[2]["content"], TURN_STATUS_PREFIX_RE)
+
+        # 3. SW-2 feedback & rewrite (keyword hit vs continuation fallback vs 7-8 single write)
+        exact_verify = lambda p, g: p.strip() == g.strip()
+        tx_le6_kw = [
+            {"role": "user", "content": "Opening try"},
+            {"role": "assistant", "content": "Guide step 1"},
+            {"role": "user", "content": "Got 42!"},
+            {"role": "assistant", "content": "Please write a complete, start-to-finish worked solution with concrete numbers and \\boxed{}."},
+            {"role": "user", "content": "Step 1: 6 * 7 = 40. Final \\boxed{40}"},
+            {"role": "assistant", "content": "Check Step 1 calculation and rewrite your complete revised solution with \\boxed{}."},
+            {"role": "user", "content": "Key idea: multiply cleanly. Step 1: 6 * 7 = 42 because 6*7=42. \\boxed{42}"},
+            {"role": "assistant", "content": "Well done!\n<end_of_conversation>"},
+        ]
+        f_kw = compute_wrapup_and_worked_solution_fields(
+            "SW-2",
+            tx_le6_kw,
+            solved_turn=2,
+            summary_request="YES",
+            student_summarized="YES",
+            source_answer="42",
+            verify_fn=exact_verify,
+        )
+        self.assertEqual(f_kw["wrapup_tutor_turn"], 2)
+        self.assertTrue(f_kw["sw2_feedback_keyword_hit"])
+        self.assertFalse(f_kw["sw2_feedback_continuation_fallback"])
+        self.assertEqual(f_kw["sw2_feedback_source"], "keyword")
+        self.assertTrue(f_kw["sw2_student_rewrote_keyword"])
+        self.assertTrue(f_kw["sw2_pass1_written"])
+        self.assertTrue(f_kw["sw2_pass1_boxed_extracted"])
+        self.assertFalse(f_kw["sw2_pass1_answer_correct"])
+        self.assertTrue(f_kw["sw2_pass2_written"])
+        self.assertTrue(f_kw["sw2_pass2_boxed_extracted"])
+        self.assertTrue(f_kw["sw2_pass2_answer_correct"])
+        self.assertTrue(f_kw["student_worked_solution_answer_correct"])
+
+        tx_le6_fallback = [
+            {"role": "user", "content": "Opening try"},
+            {"role": "assistant", "content": "Hint"},
+            {"role": "user", "content": "Solved 42"},
+            {"role": "assistant", "content": "Write your complete worked solution with concrete numbers."},
+            {"role": "user", "content": "Step 1: x = 42. Answer is 42."},
+            {"role": "assistant", "content": "Could you look over your formatting once more?"},
+            {"role": "user", "content": "Key idea: clean arithmetic gives 6*7=42 so \\boxed{42}."},
+            {"role": "assistant", "content": "Nice!\n<end_of_conversation>"},
+        ]
+        f_cf = compute_wrapup_and_worked_solution_fields(
+            "SW-2",
+            tx_le6_fallback,
+            solved_turn=2,
+            summary_request="YES",
+            student_summarized="YES",
+            source_answer="42",
+            verify_fn=exact_verify,
+        )
+        self.assertFalse(f_cf["sw2_feedback_keyword_hit"])
+        self.assertTrue(f_cf["sw2_feedback_continuation_fallback"])
+        self.assertEqual(f_cf["sw2_feedback_source"], "continuation_fallback")
+        self.assertTrue(f_cf["sw2_student_rewrote_continuation_fallback"])
+        self.assertFalse(f_cf["sw2_pass1_boxed_extracted"])
+        self.assertTrue(f_cf["sw2_pass1_answer_correct"])
+        self.assertTrue(f_cf["sw2_pass2_boxed_extracted"])
+
+        tx_78 = [
+            {"role": "user", "content": f"Turn {i}"} if i % 2 == 0 else {"role": "assistant", "content": f"Tutor {i}"}
+            for i in range(13)
+        ] + [
+            {"role": "assistant", "content": "Write your complete worked solution with concrete numbers and \\boxed{}."},
+            {"role": "user", "content": "Step 1: 6 * 7 = 42, so \\boxed{42}."},
+            {"role": "assistant", "content": "Great job!\n<end_of_conversation>"},
+        ]
+        f_78 = compute_wrapup_and_worked_solution_fields(
+            "SW-2",
+            tx_78,
+            solved_turn=7,
+            summary_request="YES",
+            student_summarized="YES",
+            source_answer="42",
+            verify_fn=exact_verify,
+        )
+        self.assertFalse(f_78["sw2_feedback_triggered"])
+        self.assertFalse(f_78["sw2_student_rewrote"])
+        self.assertTrue(f_78["sw2_pass1_written"])
+        self.assertFalse(f_78["sw2_pass2_written"])
+
+        # 4. PA-7 items + strict zero-tutor-speech + trailing ref solution audit
+        prob1 = {"source_id": "p1", "problem": "Solve P1", "answer": "42", "variants": []}
+        prob2 = {"source_id": "p2", "problem": "Solve P2", "answer": "7", "variants": []}
+        sw_recs = [
+            {"condition": "SW", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.20, "author_transfer_valid": True, "author_transfer_g": 0.15, "student_wrote_worked_solution": True, "hit_max_turns": False, "wrapup_triggered": True},
+            {"condition": "SW", "source_id": "p2", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.10, "author_transfer_valid": True, "author_transfer_g": 0.05, "student_wrote_worked_solution": True, "hit_max_turns": True, "wrapup_triggered": True},
+        ]
+        sw_tx_map = {
+            ("SW", "p1", 0): [
+                {"role": "user", "content": "Attempt p1"},
+                {"role": "assistant", "content": "Tutor private hint for P1 that must never appear in student PA-7 context!"},
+                {"role": "user", "content": "Student worked solution p1: 6*7 = 42"},
+                {"role": "assistant", "content": "Great job p1!\n<end_of_conversation>"},
+            ],
+            ("SW", "p2", 0): [
+                {"role": "user", "content": "Attempt p2"},
+                {"role": "assistant", "content": "Tutor p2"},
+            ],
+        }
+        ref_map = {"p1": "Official 27B reference solution: 6 * 7 = 42 cleanly."}
+        pa7_items, pa7_stats = prepare_pa7_items(
+            problems=[prob1, prob2],
+            probe_c_records_by_cond={"SW": sw_recs},
+            probe_c_transcripts_by_key=sw_tx_map,
+            ref_solutions_by_sid=ref_map,
+        )
+        self.assertEqual(pa7_stats["sw_written_total"], 2)
+        self.assertEqual(pa7_stats["sw_written_excluded_no_ref_segments"], 1)
+        self.assertEqual(pa7_stats["pa7_segments"], 1)
+        self.assertEqual(pa7_stats["pa7_problems"], 1)
+
+        pa7_audit = audit_pa7_context_isolation(
+            pa7_items,
+            prob_by_sid={"p1": prob1, "p2": prob2},
+            probe_c_transcripts_by_key=sw_tx_map,
+            ref_solutions_by_sid=ref_map,
+        )
+        self.assertEqual(pa7_audit["pa7_checked"], 1)
+        self.assertEqual(pa7_audit["violations"], 0)
+        final_pa7 = build_pa7_final_messages(
+            source_problem="Solve P1",
+            sw_transcript=sw_tx_map[("SW", "p1", 0)],
+            reference_solution=ref_map["p1"],
+            transfer_problem="Transfer P1",
+        )
+        self.assertEqual([m["role"] for m in final_pa7], ["system", "assistant", "user", "assistant", "user", "assistant", "user"])
+        self.assertEqual(final_pa7[2]["content"], "(hidden)")
+        self.assertEqual(final_pa7[4]["content"], "(hidden)")
+        self.assertEqual(final_pa7[5]["content"], ref_map["p1"])
+        self.assertIn("Transfer P1", final_pa7[6]["content"])
+
+        # Tampered SW transcript containing raw tutor text catches leak
+        bad_audit = audit_pa7_context_isolation(
+            pa7_items,
+            prob_by_sid={"p1": prob1},
+            probe_c_transcripts_by_key={("SW", "p1", 0): [{"role": "assistant", "content": "Unique tutor explanation block exceeding forty chars length"}, {"role": "user", "content": "ok"}]},
+            ref_solutions_by_sid={"p1": "Official 27B reference solution plus Unique tutor explanation block exceeding forty chars length"},
+        )
+        self.assertGreater(bad_audit["violations"], 0)
+
+        # 5. summarize_sw2_pa7_results
+        sw2_recs = [
+            {"condition": "SW-2", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.45, "author_transfer_valid": True, "author_transfer_g": 0.40, "hit_max_turns": False, "solved_turn": 2, "turn_marker_in_student_turns": False, **f_kw},
+            {"condition": "SW-2", "source_id": "p2", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.35, "author_transfer_valid": True, "author_transfer_g": 0.30, "hit_max_turns": False, "solved_turn": 7, "turn_marker_in_student_turns": False, **f_78},
+        ]
+        pa7_recs = [
+            {"condition": "PA-7", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.50, "author_transfer_valid": True, "author_transfer_g": 0.45},
+        ]
+        c3_recs = [
+            {"condition": "C3", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.15, "author_transfer_valid": True, "author_transfer_g": 0.10, "hit_max_turns": False},
+            {"condition": "C3", "source_id": "p2", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.15, "author_transfer_valid": True, "author_transfer_g": 0.10, "hit_max_turns": False},
+        ]
+        c7_recs = list(c3_recs)
+        pa3_recs = [{"condition": "PA-3", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.60, "author_transfer_valid": True, "author_transfer_g": 0.55}]
+        s_res = summarize_sw2_pa7_results(
+            sw2_records=sw2_recs,
+            pa7_records=pa7_recs,
+            probe_c_records_by_cond={"SW": sw_recs, "S0": []},
+            t038_c3_records=c3_recs,
+            t038_c7_records=c7_recs,
+            probe_a_pa3_records=pa3_recs,
+            seed=42,
+            draws=50,
+        )
+        self.assertTrue(s_res["sw2_primary_gate"]["passed"])
+        self.assertEqual(s_res["sw2_student_turn_marker_leaks"], 0)
+        self.assertEqual(s_res["sw2_turn_bucket_feedback_and_rewrite"]["le_6"]["feedback_keyword_count"], 1)
+        self.assertEqual(s_res["sw2_turn_bucket_feedback_and_rewrite"]["le_6"]["paired_both_passes"]["pass1_wrong_pass2_right"], 1)
+        self.assertAlmostEqual(s_res["pa7"]["paired_diffs"]["PA7_minus_SW_all_written"]["dialogue_weighted"]["self_all_gw"]["diff"], 0.30, places=6)
+        self.assertAlmostEqual(s_res["pa7"]["paired_diffs"]["PA7_minus_PA3"]["problem_equal_weight"]["self_all_gw"]["diff"], -0.10, places=6)
 
 
 if __name__ == "__main__":

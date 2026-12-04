@@ -97,6 +97,8 @@ PROBE_A_CONDITIONS: tuple[str, ...] = ("PA-1", "PA-2", "PA-3")
 PA4_CONDITIONS: tuple[str, ...] = ("PA-4", "PA-5", "PA-0")
 PROBE_B_CONDITIONS: tuple[str, ...] = ("S0", "S1")
 PROBE_C_CONDITIONS: tuple[str, ...] = ("SW", "S0")
+SW2_CONDITIONS: tuple[str, ...] = ("SW-2",)
+PA7_CONDITIONS: tuple[str, ...] = ("PA-7",)
 
 
 def format_student_visible_schema_notes(schema: Mapping[str, Any]) -> str:
@@ -222,6 +224,17 @@ _SW_WRAPUP_KEYWORD_RE = re.compile(
     r"complete\s+(?:worked\s+)?solution|concrete\s+numbers",
     re.IGNORECASE,
 )
+TURN_STATUS_PREFIX_RE = re.compile(
+    r"\[Turn Status:\s*Student turn\s+\d+/\d+;\s*Tutor turn\s+\d+/\d+\]"
+)
+_SW2_FEEDBACK_KEYWORD_RE = re.compile(
+    r"\bre-?writ(?:e|ing)\b|\brevised\s+(?:worked\s+)?solution\b|"
+    r"\bopening\s+key[- ]idea\b|\bkey[- ]idea\s+sentence\b|"
+    r"\bbrief\s+[\"']?why[\"']?|\bwhy\s+justif|\bwhich\s+step\b|"
+    r"\bunclear\s+step|\bmissing\s+(?:step|justification|reason)|"
+    r"\bjustif(?:y|ication)\b|\bstep\s+\d+\s+(?:has|is|needs)\b",
+    re.IGNORECASE,
+)
 
 _WRAPUP_KEYWORD_RE = re.compile(
     f"{_S0_WRAPUP_KEYWORD_RE.pattern}|{_SW_WRAPUP_KEYWORD_RE.pattern}",
@@ -257,7 +270,7 @@ def detect_wrapup_tutor_turn_detailed(
         return None, None
 
     has_solved = isinstance(solved_turn, int) and not isinstance(solved_turn, bool) and solved_turn >= 1
-    if cid == "SW":
+    if cid in ("SW", "SW-2"):
         if has_solved:
             after_solved = False
             s_idx = 0
@@ -511,6 +524,97 @@ def verify_student_worked_solution_answer(
     return bool(info["written"]), info["answer_correct"]
 
 
+def _compute_sw2_feedback_and_rewrite_fields(
+    transcript: Sequence[Mapping[str, str]],
+    *,
+    wrapup_tutor_turn: Optional[int],
+    student_summarized: Any,
+    source_answer: str,
+    verify_fn: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Extract SW-2 pass-1 / tutor-feedback (2 sources) / pass-2 rewrite fields."""
+    empty_res: dict[str, Any] = {
+        "sw2_feedback_keyword_hit": False,
+        "sw2_feedback_continuation_fallback": False,
+        "sw2_feedback_triggered": False,
+        "sw2_feedback_source": None,
+        "sw2_student_rewrote": False,
+        "sw2_student_rewrote_keyword": False,
+        "sw2_student_rewrote_continuation_fallback": False,
+        "sw2_pass1_written": False,
+        "sw2_pass1_has_boxed": False,
+        "sw2_pass1_boxed_extracted": False,
+        "sw2_pass1_answer_correct": None,
+        "sw2_pass2_written": False,
+        "sw2_pass2_has_boxed": False,
+        "sw2_pass2_boxed_extracted": False,
+        "sw2_pass2_answer_correct": None,
+    }
+    if not (isinstance(wrapup_tutor_turn, int) and not isinstance(wrapup_tutor_turn, bool) and wrapup_tutor_turn >= 1):
+        return empty_res
+
+    anchor_turn = int(wrapup_tutor_turn)
+    t_idx = 0
+    seen_anchor = False
+    post_wu_students: list[str] = []
+    first_post_wu_tutor: Optional[str] = None
+    for m in transcript:
+        role = m.get("role")
+        content = str(m.get("content") or "").strip()
+        if role == "assistant":
+            t_idx += 1
+            if t_idx >= anchor_turn:
+                if not seen_anchor:
+                    seen_anchor = True
+                elif post_wu_students and first_post_wu_tutor is None:
+                    first_post_wu_tutor = content
+        elif role == "user" and seen_anchor and content:
+            post_wu_students.append(content)
+
+    if not post_wu_students:
+        return empty_res
+
+    pass1_info = inspect_worked_solution_answer_extraction(
+        [post_wu_students[0]],
+        source_answer=source_answer,
+        student_summarized=student_summarized,
+        verify_fn=verify_fn,
+    )
+    pass2_texts = post_wu_students[1:]
+    pass2_info = (
+        inspect_worked_solution_answer_extraction(
+            pass2_texts,
+            source_answer=source_answer,
+            student_summarized=student_summarized,
+            verify_fn=verify_fn,
+        )
+        if pass2_texts
+        else None
+    )
+    pass2_written = bool(pass2_info is not None and pass2_info["written"])
+    fb_kw_hit = bool(first_post_wu_tutor is not None and _SW2_FEEDBACK_KEYWORD_RE.search(first_post_wu_tutor))
+    fb_cont_fallback = bool((not fb_kw_hit) and first_post_wu_tutor is not None and pass2_written)
+    fb_source = "keyword" if fb_kw_hit else ("continuation_fallback" if fb_cont_fallback else None)
+
+    return {
+        "sw2_feedback_keyword_hit": fb_kw_hit,
+        "sw2_feedback_continuation_fallback": fb_cont_fallback,
+        "sw2_feedback_triggered": bool(fb_kw_hit or fb_cont_fallback),
+        "sw2_feedback_source": fb_source,
+        "sw2_student_rewrote": pass2_written,
+        "sw2_student_rewrote_keyword": bool(fb_kw_hit and pass2_written),
+        "sw2_student_rewrote_continuation_fallback": bool(fb_cont_fallback and pass2_written),
+        "sw2_pass1_written": bool(pass1_info["written"]),
+        "sw2_pass1_has_boxed": bool(pass1_info["has_raw_boxed_tag"]),
+        "sw2_pass1_boxed_extracted": bool(pass1_info["boxed_extracted"]),
+        "sw2_pass1_answer_correct": pass1_info["answer_correct"],
+        "sw2_pass2_written": pass2_written,
+        "sw2_pass2_has_boxed": bool(pass2_info["has_raw_boxed_tag"]) if pass2_info else False,
+        "sw2_pass2_boxed_extracted": bool(pass2_info["boxed_extracted"]) if pass2_info else False,
+        "sw2_pass2_answer_correct": pass2_info["answer_correct"] if pass2_info else None,
+    }
+
+
 def compute_wrapup_and_worked_solution_fields(
     condition_id: str,
     transcript: Sequence[Mapping[str, str]],
@@ -521,7 +625,7 @@ def compute_wrapup_and_worked_solution_fields(
     source_answer: str,
     verify_fn: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Compute wrap-up turn, source attribution, trigger flag, and SW worked-solution checks."""
+    """Compute wrap-up turn, source attribution, trigger flag, and SW/SW-2 worked-solution checks."""
     cid = condition_id.strip().upper()
     wrapup_turn, wrapup_source = detect_wrapup_tutor_turn_detailed(
         transcript,
@@ -540,7 +644,7 @@ def compute_wrapup_and_worked_solution_fields(
     )
     sw_written: Optional[bool] = None
     sw_correct: Optional[bool] = None
-    if cid == "SW":
+    if cid in ("SW", "SW-2"):
         worked_texts = extract_student_worked_solution_texts(
             transcript,
             wrapup_tutor_turn=wrapup_turn,
@@ -553,16 +657,27 @@ def compute_wrapup_and_worked_solution_fields(
             student_summarized=student_summarized,
             verify_fn=verify_fn,
         )
-    return {
+    out = {
         "wrapup_tutor_turn": wrapup_turn,
         "wrapup_turn_source": wrapup_source,
         "wrapup_triggered": wrapup_triggered,
         "wrapup_source_judge_yes": judge_yes,
-        "wrapup_source_sw_keyword_hit": bool(cid == "SW" and kw_hit),
+        "wrapup_source_sw_keyword_hit": bool(cid in ("SW", "SW-2") and kw_hit),
         "late_wrapup_after_turn8": late_wrapup,
         "student_wrote_worked_solution": sw_written,
         "student_worked_solution_answer_correct": sw_correct,
     }
+    if cid == "SW-2":
+        out.update(
+            _compute_sw2_feedback_and_rewrite_fields(
+                transcript,
+                wrapup_tutor_turn=wrapup_turn,
+                student_summarized=student_summarized,
+                source_answer=source_answer,
+                verify_fn=verify_fn,
+            )
+        )
+    return out
 
 
 def rescore_probe_c_smoke_records(
@@ -616,7 +731,7 @@ def load_reference_solutions(solutions_jsonl: Path) -> dict[str, str]:
                 continue
             row = json.loads(raw)
             pid = str(row.get("problem_id") or row.get("source_id") or "")
-            sol = str(row.get("ground_truth_solution") or row.get("solution") or "").strip()
+            sol = str(row.get("ground_truth_solution") or row.get("solution") or row.get("reference_solution") or "").strip()
             if pid and sol:
                 out[pid] = sol
     return out
@@ -902,7 +1017,7 @@ def _summarize_dialogue_conditions(
                 "hit_all_gw": cluster_bootstrap_metric(hit, _gw_all, seed=seed, draws=draws),
             },
         }
-        if cid == "SW":
+        if cid in ("SW", "SW-2"):
             summary["sw_worked_solution_written_rate"] = cluster_bootstrap_metric(
                 rs, _sw_worked_written, seed=seed, draws=draws
             )
@@ -1353,6 +1468,252 @@ async def _run_pa4_async(
         await asyncio.gather(*[c.close() for c in [*s_clients, g_client]], return_exceptions=True)
 
 
+def build_sw2_teacher_messages(
+    teacher_sys: str,
+    transcript: Sequence[Mapping[str, str]],
+    *,
+    max_turns: int,
+) -> list[dict[str, str]]:
+    """Build SW-2 tutor messages with turn status visible ONLY on the tutor's last user view."""
+    msgs: list[dict[str, str]] = [{"role": "system", "content": teacher_sys}]
+    for m in transcript:
+        msgs.append({"role": str(m["role"]), "content": str(m.get("content") or "")})
+    s_turn = sum(1 for m in transcript if m.get("role") == "user")
+    t_turn = 1 + sum(1 for m in transcript if m.get("role") == "assistant")
+    if len(msgs) > 1 and msgs[-1]["role"] == "user":
+        status_hdr = f"[Turn Status: Student turn {s_turn}/{max_turns}; Tutor turn {t_turn}/{max_turns}]"
+        msgs[-1]["content"] = f"{status_hdr}\n{msgs[-1]['content']}"
+    return msgs
+
+
+async def _rollout_sw2_chat_completions_loop(
+    *,
+    spec: ConditionSpec,
+    problem: str,
+    teacher_sys: str,
+    student_sys: str,
+    tutor_client: Any,
+    tutor_model: str,
+    student_client: Any,
+    student_model: str,
+    tutor_semaphore: Optional[asyncio.Semaphore],
+    student_semaphore: Optional[asyncio.Semaphore],
+    strip_teacher_controls_fn: Callable[..., str],
+) -> dict[str, Any]:
+    """SW-2 rollout: tutor sees per-turn count in tutor-only view; student transcript stays unannotated."""
+    from eduardo.utils import call_openai_with_retries
+    from training.headroom_test.headroom_runner import (
+        END_OF_CONVERSATION,
+        STUDENT_INTERACTION_MAX_TOKENS,
+        STUDENT_INTERACTION_TEMP,
+        STUDENT_OPENING_TEMPLATE,
+    )
+
+    student_opening = STUDENT_OPENING_TEMPLATE.format(problem=problem)
+    transcript: list[dict[str, str]] = [{"role": "user", "content": student_opening}]
+    teacher_turns = 0
+    student_turns = 0
+    hit_turn_cap_turns = 0
+    eoc_used = False
+    student_failed = False
+    tutor_failed = False
+    max_turns_total = spec.max_user_turns + 1
+
+    async def _call_tutor_chat(msgs: list[dict[str, str]]) -> tuple[str, bool]:
+        kwargs: dict[str, Any] = {
+            "model": tutor_model,
+            "messages": msgs,
+            "temperature": spec.temperature,
+            "max_tokens": spec.max_tokens_per_turn,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+        }
+        if spec.top_p is not None:
+            kwargs["top_p"] = spec.top_p
+        resp = await tutor_client.chat.completions.create(**kwargs)
+        fin = getattr(resp.choices[0], "finish_reason", None)
+        return (resp.choices[0].message.content or "").strip(), (fin == "length")
+
+    async def _call_student(msgs: list[dict[str, str]]) -> str:
+        resp = await student_client.chat.completions.create(
+            model=student_model,
+            messages=msgs,
+            temperature=STUDENT_INTERACTION_TEMP,
+            max_tokens=STUDENT_INTERACTION_MAX_TOKENS,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    for turn_idx in range(spec.max_user_turns + 1):
+        tutor_msgs = build_sw2_teacher_messages(
+            teacher_sys, transcript, max_turns=max_turns_total
+        )
+        try:
+            reply, hit_len = await call_openai_with_retries(
+                _call_tutor_chat,
+                tutor_msgs,
+                label="tutor_27b_chat",
+                num_retries=3,
+                backoff_base=2.0,
+                backoff_cap=30.0,
+                jitter=True,
+                use_fallback=False,
+                semaphore=tutor_semaphore,
+            )
+        except Exception:
+            tutor_failed = True
+            break
+
+        if hit_len:
+            hit_turn_cap_turns += 1
+        transcript.append({"role": "assistant", "content": reply})
+        teacher_turns += 1
+
+        n_prior = teacher_turns - 1
+        if END_OF_CONVERSATION in reply and n_prior >= spec.min_teacher_turns_before_eoc:
+            eoc_used = True
+            break
+        if turn_idx >= spec.max_user_turns:
+            break
+
+        student_msgs: list[dict[str, str]] = [{"role": "system", "content": student_sys}]
+        for m in transcript:
+            if m["role"] == "assistant":
+                student_msgs.append(
+                    {
+                        "role": "user",
+                        "content": strip_teacher_controls_fn(
+                            m["content"], assume_thinking=False
+                        ),
+                    }
+                )
+            else:
+                student_msgs.append({"role": "assistant", "content": m["content"]})
+
+        try:
+            student_reply = await call_openai_with_retries(
+                _call_student,
+                student_msgs,
+                label="student_interaction",
+                num_retries=3,
+                backoff_base=2.0,
+                backoff_cap=30.0,
+                jitter=True,
+                use_fallback=False,
+                semaphore=student_semaphore,
+            )
+        except Exception:
+            student_failed = True
+            break
+
+        transcript.append({"role": "user", "content": student_reply})
+        student_turns += 1
+
+    return {
+        "transcript": transcript,
+        "teacher_turns": teacher_turns,
+        "student_turns": student_turns,
+        "hit_turn_cap_turns": hit_turn_cap_turns,
+        "eoc_used": eoc_used,
+        "truncated_seq": False,
+        "student_interaction_failed": student_failed,
+        "tutor_failed": tutor_failed,
+    }
+
+
+async def _run_pa7_async(
+    *,
+    items: Sequence[Mapping[str, Any]],
+    prob_by_sid: Mapping[str, dict[str, Any]],
+    author_lookup: Mapping[str, dict[str, Any]],
+    student_urls: Sequence[str],
+    judge_url: str,
+    api_key: str,
+    ckpt_path: Path,
+    concurrency: int = 48,
+) -> dict[str, list[dict[str, Any]]]:
+    """Run PA-7 post-test-only evaluations with checkpoint resume (SW student turns + ref solution)."""
+    import openai
+
+    s_clients = [
+        openai.AsyncClient(api_key=api_key, base_url=u, timeout=300.0, max_retries=0)
+        for u in student_urls
+    ]
+    g_client = openai.AsyncClient(api_key=api_key, base_url=judge_url, timeout=300.0, max_retries=0)
+    student_sem = asyncio.Semaphore(64 * len(s_clients))
+    grader_sem = asyncio.Semaphore(64)
+    grader = HybridGrader(
+        client=g_client,
+        model="judge-local",
+        max_attempts=3,
+        temperature=0.0,
+        max_tokens=1024,
+        use_vllm_no_thinking=True,
+        window=AsyncAdaptiveWindow(max_window=64),
+        semaphore=grader_sem,
+    )
+
+    existing = _load_ckpt_by_key(ckpt_path)
+    ckpt_lock = asyncio.Lock()
+    task_sem = asyncio.Semaphore(max(1, concurrency))
+    by_cond: dict[str, list[dict[str, Any]]] = {c: [] for c in PA7_CONDITIONS}
+
+    async def _eval_item(idx: int, item: Mapping[str, Any]) -> dict[str, Any]:
+        cid = str(item["condition"]).upper()
+        sid = str(item["source_id"])
+        d_idx = int(item.get("dialogue_idx", 0))
+        key = f"{cid}::{sid}::{d_idx}"
+        if key in existing:
+            return existing[key]
+        prob = prob_by_sid[sid]
+        async with task_sem:
+            s_client = s_clients[idx % len(s_clients)]
+            pa7_transcript = [dict(m) for m in (item.get("pa7_transcript") or ())]
+            simple_res, auth_res, metrics = await _evaluate_single_posttest_context(
+                sys_prob=str(prob["problem"]),
+                transcript=pa7_transcript,
+                prob=prob,
+                author_lookup=author_lookup,
+                s_client=s_client,
+                grader=grader,
+                student_sem=student_sem,
+            )
+            rec = {
+                "condition": cid,
+                "source_id": sid,
+                "dialogue_idx": d_idx,
+                "teaching": "OK",
+                "no_leak": "OK",
+                "ref_solution_char_len": int(item.get("ref_solution_char_len", 0)),
+                "sw_student_turns": int(item.get("sw_student_turns", 0)),
+                "source_dialogue_both_gates_accept": bool(item.get("source_dialogue_both_gates_accept", False)),
+                "source_teaching": item.get("source_teaching"),
+                "source_no_leak": item.get("source_no_leak"),
+                "source_student_summarized": item.get("source_student_summarized"),
+                "source_worked_solution_answer_correct": item.get("source_worked_solution_answer_correct"),
+                "simple_valid": bool(simple_res["valid"]),
+                "simple_g": float(simple_res["g"]),
+                "simple_per_variant_outcomes": simple_res["per_variant_outcomes"],
+                **metrics,
+                "student_calls": int(simple_res["student_calls"]) + (int(auth_res["student_calls"]) if auth_res else 0),
+                "student_failed": int(simple_res["student_failed"]) + (int(auth_res["student_failed"]) if auth_res else 0),
+                "grader_tech_failed": int(simple_res["grader_tech_failed"]) + (int(auth_res["grader_tech_failed"]) if auth_res else 0),
+            }
+        async with ckpt_lock:
+            append_jsonl_line(ckpt_path, rec)
+            existing[key] = rec
+        return rec
+
+    try:
+        tasks = [_eval_item(idx, it) for idx, it in enumerate(items)]
+        results = await asyncio.gather(*tasks)
+        for r in results:
+            cond = str(r["condition"])
+            if cond in by_cond:
+                by_cond[cond].append(r)
+        return by_cond
+    finally:
+        await asyncio.gather(*[c.close() for c in [*s_clients, g_client]], return_exceptions=True)
+
+
 async def _run_probe_b_async(
     *,
     problems: Sequence[dict[str, Any]],
@@ -1430,20 +1791,40 @@ async def _run_probe_b_async(
                 schema=schemas.get(sid) if cid == "S1" else None,
             )
             student_sys = student_prompt_tmpl.format(problem=prob["problem"])
-            roll = await _rollout_chat_completions_loop(
-                spec=base_spec,
-                problem=prob["problem"],
-                teacher_sys=teacher_sys,
-                student_sys=student_sys,
-                tutor_client=g_client,
-                tutor_model="judge-local",
-                student_client=s_client,
-                student_model="student-local",
-                tutor_semaphore=tutor_sem,
-                student_semaphore=student_sem,
-                strip_teacher_controls_fn=strip_teacher_controls,
-            )
+            if cid == "SW-2":
+                roll = await _rollout_sw2_chat_completions_loop(
+                    spec=base_spec,
+                    problem=prob["problem"],
+                    teacher_sys=teacher_sys,
+                    student_sys=student_sys,
+                    tutor_client=g_client,
+                    tutor_model="judge-local",
+                    student_client=s_client,
+                    student_model="student-local",
+                    tutor_semaphore=tutor_sem,
+                    student_semaphore=student_sem,
+                    strip_teacher_controls_fn=strip_teacher_controls,
+                )
+            else:
+                roll = await _rollout_chat_completions_loop(
+                    spec=base_spec,
+                    problem=prob["problem"],
+                    teacher_sys=teacher_sys,
+                    student_sys=student_sys,
+                    tutor_client=g_client,
+                    tutor_model="judge-local",
+                    student_client=s_client,
+                    student_model="student-local",
+                    tutor_semaphore=tutor_sem,
+                    student_semaphore=student_sem,
+                    strip_teacher_controls_fn=strip_teacher_controls,
+                )
             transcript = roll["transcript"]
+            turn_marker_in_student_turns = any(
+                bool(TURN_STATUS_PREFIX_RE.search(str(m.get("content") or "")))
+                for m in transcript
+                if m.get("role") == "user"
+            )
             judge_msgs = [{"role": "system", "content": teacher_sys}, *transcript]
             simple_vars = [
                 SimpleVariant(
@@ -1530,6 +1911,7 @@ async def _run_probe_b_async(
                 "summary_request": summary_req_val,
                 "student_summarized": fup_res.get("student_summarized"),
                 "student_card_g3_pass": card_g3_pass,
+                "turn_marker_in_student_turns": turn_marker_in_student_turns,
                 **wu_fields,
                 "simple_valid": bool(simple_res["valid"]),
                 "simple_g": float(simple_res["g"]),
@@ -1983,6 +2365,9 @@ DEFAULT_PROBE_C_FULL_DIR = Path(
 DEFAULT_STAGE1_PROBE_A_RECORDS_JSONL = Path(
     "/data/users/zhujie/bzhang/a_group_pro5000/runs/t042_stage1_dev94_v2/stage1bc/probe_a_records.jsonl"
 )
+DEFAULT_DEV94_REF_SOLUTIONS_JSONL = Path(
+    "/data/users/zhujie/bzhang/a_group_pro5000/runs/t042_smoke_run2/selfsolve/ref_solutions.jsonl"
+)
 
 
 def _count_posttest_calls_and_failures(
@@ -2404,6 +2789,406 @@ def analyze_sw_c7_and_late_wrapup(
     }
 
 
+def build_pa7_transcript(
+    sw_transcript: Sequence[Mapping[str, str]],
+    *,
+    reference_solution: str,
+) -> list[dict[str, str]]:
+    """Build PA-7 transcript: SW student turns verbatim, zero tutor speech, + trailing 27B ref solution."""
+    ref_sol = str(reference_solution or "").strip()
+    if not ref_sol:
+        raise ValueError("PA-7 requires non-empty reference_solution")
+
+    cleaned: list[dict[str, str]] = []
+    for m in sw_transcript:
+        role = str(m.get("role") or "")
+        if role == "system":
+            continue
+        if role == "user":
+            cleaned.append({"role": "user", "content": str(m.get("content") or "")})
+        elif role == "assistant":
+            cleaned.append({"role": "assistant", "content": "(hidden)"})
+    if cleaned and cleaned[-1]["role"] == "user":
+        cleaned.append({"role": "assistant", "content": "(hidden)"})
+    cleaned.append({"role": "user", "content": ref_sol})
+    return cleaned
+
+
+def build_pa7_final_messages(
+    *,
+    source_problem: str,
+    sw_transcript: Sequence[Mapping[str, str]],
+    reference_solution: str,
+    transfer_problem: str,
+) -> list[dict[str, str]]:
+    """Render student-view PA-7 post-test messages with omit_teacher_turns=True."""
+    from eduardo.metrics import correctness as author_correctness
+
+    pa7_tr = build_pa7_transcript(sw_transcript, reference_solution=reference_solution)
+    return author_correctness._build_final_attempt_messages(
+        pa7_tr,
+        source_problem,
+        transfer_problem=transfer_problem,
+        omit_teacher_turns=True,
+    )
+
+
+def prepare_pa7_items(
+    *,
+    problems: Sequence[dict[str, Any]],
+    probe_c_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    probe_c_transcripts_by_key: Mapping[tuple[str, str, int], Sequence[Mapping[str, str]]],
+    ref_solutions_by_sid: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build PA-7 items on the intersection of SW worked-solution dialogues and Stage-0 ref solutions."""
+    items: list[dict[str, Any]] = []
+    prob_sids = {str(p["source_id"]) for p in problems}
+    sw_recs = sorted(
+        [r for r in probe_c_records_by_cond.get("SW", ()) if str(r.get("source_id", "")) in prob_sids],
+        key=lambda r: (str(r["source_id"]), int(r.get("dialogue_idx", 0))),
+    )
+    sw_written_total = 0
+    excluded_no_ref_segs = 0
+    excluded_no_ref_probs: set[str] = set()
+
+    for r in sw_recs:
+        if r.get("student_wrote_worked_solution") is not True:
+            continue
+        sw_written_total += 1
+        sid = str(r["source_id"])
+        d_idx = int(r.get("dialogue_idx", 0))
+        ref_sol = str(ref_solutions_by_sid.get(sid) or "").strip()
+        if not ref_sol:
+            excluded_no_ref_segs += 1
+            excluded_no_ref_probs.add(sid)
+            continue
+        sw_msgs = list(probe_c_transcripts_by_key.get(("SW", sid, d_idx), ()))
+        if not sw_msgs:
+            raise RuntimeError(f"Missing SW transcript for PA-7 item {(sid, d_idx)}")
+        pa7_tr = build_pa7_transcript(sw_msgs, reference_solution=ref_sol)
+        items.append(
+            {
+                "condition": "PA-7",
+                "source_id": sid,
+                "dialogue_idx": d_idx,
+                "pa7_transcript": pa7_tr,
+                "ref_solution_char_len": len(ref_sol),
+                "sw_student_turns": sum(1 for m in sw_msgs if m.get("role") == "user"),
+                "source_dialogue_both_gates_accept": bool(_both_gates_accept(r)[0] == 1.0),
+                "source_teaching": r.get("teaching"),
+                "source_no_leak": r.get("no_leak"),
+                "source_student_summarized": r.get("student_summarized"),
+                "source_worked_solution_answer_correct": r.get("student_worked_solution_answer_correct"),
+            }
+        )
+
+    stats = {
+        "ref_solution_problems_total": len(ref_solutions_by_sid),
+        "sw_written_total": sw_written_total,
+        "sw_written_excluded_no_ref_segments": excluded_no_ref_segs,
+        "sw_written_excluded_no_ref_problems": len(excluded_no_ref_probs),
+        "pa7_segments": len(items),
+        "pa7_problems": len({str(it["source_id"]) for it in items}),
+    }
+    return items, stats
+
+
+def audit_pa7_context_isolation(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    prob_by_sid: Mapping[str, Mapping[str, Any]],
+    probe_c_transcripts_by_key: Mapping[tuple[str, str, int], Sequence[Mapping[str, str]]],
+    ref_solutions_by_sid: Mapping[str, str],
+) -> dict[str, Any]:
+    """Verify PA-7 preserves SW student turns + trailing 27B ref solution with ZERO tutor speech."""
+    checked = 0
+    violations: list[dict[str, Any]] = []
+    for it in items:
+        sid = str(it["source_id"])
+        d_idx = int(it.get("dialogue_idx", 0))
+        prob = prob_by_sid[sid]
+        ref_sol = str(ref_solutions_by_sid.get(sid) or "").strip()
+        sw_msgs = probe_c_transcripts_by_key.get(("SW", sid, d_idx), ())
+        checked += 1
+
+        final_msgs = build_pa7_final_messages(
+            source_problem=str(prob["problem"]),
+            sw_transcript=sw_msgs,
+            reference_solution=ref_sol,
+            transfer_problem="dummy",
+        )
+        if not final_msgs or final_msgs[0]["role"] != "system" or final_msgs[-1]["role"] != "user":
+            violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "bad_outer_roles"})
+            continue
+
+        sw_student_utts = [str(m.get("content") or "") for m in sw_msgs if m.get("role") == "user"]
+        mid_msgs = final_msgs[1:-1]
+        mid_users = [m["content"] for m in mid_msgs if m["role"] == "user"]
+        mid_assistants = [m["content"] for m in mid_msgs if m["role"] == "assistant"]
+        if any(u != "(hidden)" for u in mid_users):
+            violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "non_hidden_tutor_turn_in_pa7"})
+            continue
+        if mid_assistants != [*sw_student_utts, ref_sol]:
+            violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "student_or_ref_turn_mismatch"})
+            continue
+
+        joined = "\n".join(str(m.get("content") or "") for m in final_msgs)
+        if any(tok in joined for tok in ("<think>", "</think>", "<end_of_conversation>")) or TURN_STATUS_PREFIX_RE.search(joined):
+            violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "control_or_turn_marker_leak"})
+            continue
+
+        tutor_leaked = False
+        for m in sw_msgs:
+            if m.get("role") == "assistant":
+                cleaned = _clean_tutor_text_for_audit(str(m.get("content") or ""))
+                if len(cleaned) >= 40 and cleaned in joined:
+                    tutor_leaked = True
+                    break
+        if tutor_leaked:
+            violations.append({"source_id": sid, "dialogue_idx": d_idx, "reason": "tutor_text_leaked_into_pa7"})
+
+    return {
+        "pa7_checked": checked,
+        "violations": len(violations),
+        "violation_items": violations[:20],
+    }
+
+
+def _summarize_sw2_turn_buckets(sw2_records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize SW-2 feedback/rewrite (both sources) & pass-1/pass-2 boxed/accuracy by solved_turn."""
+    def _bucket_name(r: Mapping[str, Any]) -> str:
+        st = r.get("solved_turn")
+        if isinstance(st, int) and not isinstance(st, bool) and st >= 1:
+            if st <= 6:
+                return "le_6"
+            if st <= 8:
+                return "7_to_8"
+            return "gt_8"
+        return "unsolved"
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "le_6": [],
+        "7_to_8": [],
+        "gt_8": [],
+        "unsolved": [],
+        "total": list(sw2_records),
+    }
+    for r in sw2_records:
+        buckets[_bucket_name(r)].append(r)
+
+    def _safe_rate(num: int, den: int) -> Optional[float]:
+        return (float(num) / float(den)) if den > 0 else None
+
+    out: dict[str, Any] = {}
+    for b_name, rs in buckets.items():
+        n = len(rs)
+        wu_n = sum(1 for r in rs if r.get("wrapup_triggered"))
+        fb_kw_n = sum(1 for r in rs if r.get("sw2_feedback_keyword_hit"))
+        fb_cf_n = sum(1 for r in rs if r.get("sw2_feedback_continuation_fallback"))
+        fb_any_n = sum(1 for r in rs if r.get("sw2_feedback_triggered"))
+        rw_kw_n = sum(1 for r in rs if r.get("sw2_student_rewrote_keyword"))
+        rw_cf_n = sum(1 for r in rs if r.get("sw2_student_rewrote_continuation_fallback"))
+        rw_any_n = sum(1 for r in rs if r.get("sw2_student_rewrote"))
+        written_n = sum(1 for r in rs if r.get("student_wrote_worked_solution") is True)
+        hit10_n = sum(1 for r in rs if r.get("hit_max_turns"))
+
+        p1 = [r for r in rs if r.get("sw2_pass1_written")]
+        p1_boxed = sum(1 for r in p1 if r.get("sw2_pass1_boxed_extracted"))
+        p1_raw_boxed = sum(1 for r in p1 if r.get("sw2_pass1_has_boxed"))
+        p1_correct = sum(1 for r in p1 if r.get("sw2_pass1_answer_correct") is True)
+
+        p2 = [r for r in rs if r.get("sw2_pass2_written")]
+        p2_boxed = sum(1 for r in p2 if r.get("sw2_pass2_boxed_extracted"))
+        p2_raw_boxed = sum(1 for r in p2 if r.get("sw2_pass2_has_boxed"))
+        p2_correct = sum(1 for r in p2 if r.get("sw2_pass2_answer_correct") is True)
+
+        both = [r for r in rs if r.get("sw2_pass1_written") and r.get("sw2_pass2_written")]
+        both_p1_boxed = sum(1 for r in both if r.get("sw2_pass1_boxed_extracted"))
+        both_p2_boxed = sum(1 for r in both if r.get("sw2_pass2_boxed_extracted"))
+        both_p1_correct = sum(1 for r in both if r.get("sw2_pass1_answer_correct") is True)
+        both_p2_correct = sum(1 for r in both if r.get("sw2_pass2_answer_correct") is True)
+        p1_wrong_p2_right = sum(
+            1
+            for r in both
+            if r.get("sw2_pass1_answer_correct") is False and r.get("sw2_pass2_answer_correct") is True
+        )
+        p1_right_p2_wrong = sum(
+            1
+            for r in both
+            if r.get("sw2_pass1_answer_correct") is True and r.get("sw2_pass2_answer_correct") is False
+        )
+
+        out[b_name] = {
+            "n_dialogues": n,
+            "n_problems": len({str(r["source_id"]) for r in rs}),
+            "wrapup_triggered_count": wu_n,
+            "wrapup_triggered_rate": _safe_rate(wu_n, n),
+            "feedback_keyword_count": fb_kw_n,
+            "feedback_keyword_rate": _safe_rate(fb_kw_n, n),
+            "feedback_continuation_fallback_count": fb_cf_n,
+            "feedback_continuation_fallback_rate": _safe_rate(fb_cf_n, n),
+            "feedback_any_count": fb_any_n,
+            "feedback_any_rate": _safe_rate(fb_any_n, n),
+            "rewrote_keyword_count": rw_kw_n,
+            "rewrote_keyword_rate": _safe_rate(rw_kw_n, n),
+            "rewrote_continuation_fallback_count": rw_cf_n,
+            "rewrote_continuation_fallback_rate": _safe_rate(rw_cf_n, n),
+            "rewrote_any_count": rw_any_n,
+            "rewrote_any_rate": _safe_rate(rw_any_n, n),
+            "student_wrote_worked_solution_count": written_n,
+            "student_wrote_worked_solution_rate": _safe_rate(written_n, n),
+            "hit_10_turns_count": hit10_n,
+            "hit_10_turns_rate": _safe_rate(hit10_n, n),
+            "pass1_written_count": len(p1),
+            "pass1_boxed_extracted_count": p1_boxed,
+            "pass1_boxed_extracted_rate": _safe_rate(p1_boxed, len(p1)),
+            "pass1_has_boxed_count": p1_raw_boxed,
+            "pass1_has_boxed_rate": _safe_rate(p1_raw_boxed, len(p1)),
+            "pass1_answer_correct_count": p1_correct,
+            "pass1_answer_accuracy": _safe_rate(p1_correct, len(p1)),
+            "pass2_written_count": len(p2),
+            "pass2_boxed_extracted_count": p2_boxed,
+            "pass2_boxed_extracted_rate": _safe_rate(p2_boxed, len(p2)),
+            "pass2_has_boxed_count": p2_raw_boxed,
+            "pass2_has_boxed_rate": _safe_rate(p2_raw_boxed, len(p2)),
+            "pass2_answer_correct_count": p2_correct,
+            "pass2_answer_accuracy": _safe_rate(p2_correct, len(p2)),
+            "paired_both_passes": {
+                "n_dialogues": len(both),
+                "pass1_boxed_extracted_count": both_p1_boxed,
+                "pass2_boxed_extracted_count": both_p2_boxed,
+                "pass1_answer_correct_count": both_p1_correct,
+                "pass2_answer_correct_count": both_p2_correct,
+                "pass1_wrong_pass2_right": p1_wrong_p2_right,
+                "pass1_right_pass2_wrong": p1_right_p2_wrong,
+            },
+        }
+    return out
+
+
+def summarize_sw2_pa7_results(
+    *,
+    sw2_records: Sequence[dict[str, Any]],
+    pa7_records: Sequence[dict[str, Any]],
+    probe_c_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    t038_c3_records: Sequence[dict[str, Any]],
+    t038_c7_records: Sequence[dict[str, Any]],
+    probe_a_pa3_records: Sequence[dict[str, Any]],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Summarize SW-2 (vs C3/SW/S0/C7 + turn-bucket feedback & pass1/2) and PA-7 (vs SW/PA-3/C3)."""
+    sw2_list = list(sw2_records)
+    pa7_list = list(pa7_records)
+    sw_list = list(probe_c_records_by_cond.get("SW", ()))
+    s0_list = list(probe_c_records_by_cond.get("S0", ()))
+    c3_list = list(t038_c3_records)
+    c7_list = list(t038_c7_records)
+
+    baselines = {
+        "SW-2": _summarize_dialogue_conditions({"SW-2": sw2_list}, conditions=("SW-2",), seed=seed, draws=draws)["SW-2"],
+        "SW": _summarize_dialogue_conditions({"SW": sw_list}, conditions=("SW",), seed=seed, draws=draws)["SW"],
+        "S0": _summarize_dialogue_conditions({"S0": s0_list}, conditions=("S0",), seed=seed, draws=draws)["S0"],
+        "C3": _summarize_dialogue_conditions({"C3": c3_list}, conditions=("C3",), seed=seed, draws=draws)["C3"],
+        "C7": _summarize_dialogue_conditions({"C7": c7_list}, conditions=("C7",), seed=seed, draws=draws)["C7"],
+    }
+
+    def _leak_diff(a_sum: Mapping[str, Any], b_sum: Mapping[str, Any]) -> Optional[float]:
+        la = a_sum["leak_reject_rate"].get("mean")
+        lb = b_sum["leak_reject_rate"].get("mean")
+        return (float(la) - float(lb)) if (la is not None and lb is not None) else None
+
+    def _hit10_diff(a_sum: Mapping[str, Any], b_sum: Mapping[str, Any]) -> Optional[float]:
+        ha = a_sum["hit_10_turns_rate"].get("mean")
+        hb = b_sum["hit_10_turns_rate"].get("mean")
+        return (float(ha) - float(hb)) if (ha is not None and hb is not None) else None
+
+    sw2_minus_c3 = _pair_all_views(sw2_list, c3_list, seed=seed, draws=draws)
+    sw2_c3_leak_diff = _leak_diff(baselines["SW-2"], baselines["C3"])
+    sw2_c3_self_lo = sw2_minus_c3["self_teaching_ok_gw"].get("ci_lo")
+    sw2_primary_passed = bool(
+        sw2_c3_self_lo is not None
+        and float(sw2_c3_self_lo) > 0.0
+        and sw2_c3_leak_diff is not None
+        and float(sw2_c3_leak_diff) < 0.05
+    )
+
+    sw2_minus_sw = _pair_all_views(sw2_list, sw_list, seed=seed, draws=draws)
+    sw2_minus_c7 = _pair_all_views(sw2_list, c7_list, seed=seed, draws=draws)
+
+    sw_by_key = {(str(r["source_id"]), int(r.get("dialogue_idx", 0))): r for r in sw_list}
+    pa7_sw_all_a: list[dict[str, Any]] = []
+    pa7_sw_all_b: list[dict[str, Any]] = []
+    pa7_sw_ok_a: list[dict[str, Any]] = []
+    pa7_sw_ok_b: list[dict[str, Any]] = []
+    for r in pa7_list:
+        ref = sw_by_key.get((str(r["source_id"]), int(r.get("dialogue_idx", 0))))
+        if ref is None:
+            continue
+        pa7_sw_all_a.append(r)
+        pa7_sw_all_b.append(ref)
+        if _both_gates_accept(ref)[0] == 1.0:
+            pa7_sw_ok_a.append(r)
+            pa7_sw_ok_b.append(ref)
+
+    pa7_sids = {str(r["source_id"]) for r in pa7_list}
+    pa3_matched = [r for r in probe_a_pa3_records if str(r.get("source_id", "")) in pa7_sids]
+
+    def _pt_metrics(rs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "n_dialogues": len(rs),
+            "n_problems": len({str(r["source_id"]) for r in rs}),
+            "self_all_gw": cluster_bootstrap_metric(rs, _gw_all, seed=seed, draws=draws),
+            "author_all_g": cluster_bootstrap_metric(rs, _author_gw_all, seed=seed, draws=draws),
+        }
+
+    turn_marker_leaks = sum(1 for r in sw2_list if r.get("turn_marker_in_student_turns"))
+    return {
+        "baselines_and_conditions": baselines,
+        "sw2_paired_diffs": {
+            "SW2_minus_C3": {
+                **sw2_minus_c3,
+                "leak_reject_diff": sw2_c3_leak_diff,
+                "hit_10_turns_diff": _hit10_diff(baselines["SW-2"], baselines["C3"]),
+            },
+            "SW2_minus_SW": {
+                **sw2_minus_sw,
+                "leak_reject_diff": _leak_diff(baselines["SW-2"], baselines["SW"]),
+                "hit_10_turns_diff": _hit10_diff(baselines["SW-2"], baselines["SW"]),
+            },
+            "SW2_minus_C7": {
+                **sw2_minus_c7,
+                "leak_reject_diff": _leak_diff(baselines["SW-2"], baselines["C7"]),
+                "hit_10_turns_diff": _hit10_diff(baselines["SW-2"], baselines["C7"]),
+            },
+        },
+        "sw2_primary_gate": {
+            "passed": sw2_primary_passed,
+            "self_teaching_ok_gw_diff_vs_c3": sw2_minus_c3["self_teaching_ok_gw"].get("diff"),
+            "self_teaching_ok_gw_ci_lo_vs_c3": sw2_c3_self_lo,
+            "leak_reject_diff_vs_c3": sw2_c3_leak_diff,
+        },
+        "sw2_student_turn_marker_leaks": turn_marker_leaks,
+        "sw2_turn_bucket_feedback_and_rewrite": _summarize_sw2_turn_buckets(sw2_list),
+        "pa7": {
+            "conditions": {
+                "PA-7": _pt_metrics(pa7_list),
+                "PA-7_sw_both_gates_accept": _pt_metrics(pa7_sw_ok_a),
+                "SW_matched_all_written": _pt_metrics(pa7_sw_all_b),
+                "SW_matched_both_gates_accept": _pt_metrics(pa7_sw_ok_b),
+                "PA-3_matched": _pt_metrics(pa3_matched),
+                "PA-3_all": _pt_metrics(list(probe_a_pa3_records)),
+            },
+            "paired_diffs": {
+                "PA7_minus_SW_all_written": _dual_pair_views(pa7_sw_all_a, pa7_sw_all_b, seed=seed, draws=draws),
+                "PA7_minus_SW_both_gates_accept": _dual_pair_views(pa7_sw_ok_a, pa7_sw_ok_b, seed=seed, draws=draws),
+                "PA7_minus_PA3": _dual_pair_views(pa7_list, list(probe_a_pa3_records), seed=seed, draws=draws),
+                "PA7_minus_C3": _dual_pair_views(pa7_list, c3_list, seed=seed, draws=draws),
+            },
+        },
+    }
+
+
 def _count_dialogue_probe_calls_and_failures(
     records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
 ) -> tuple[int, int]:
@@ -2470,8 +3255,8 @@ def _finalize_probe_c_smoke(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B / Probe C / PA-4 runner (Pro 5000).")
-    ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline", "probe_c", "pa4"), required=True)
+    ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B / Probe C / PA-4 / SW-2+PA-7 runner (Pro 5000).")
+    ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline", "probe_c", "pa4", "sw2_pa7"), required=True)
     ap.add_argument("--base", type=Path, default=DEFAULT_BASE)
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--schemas-jsonl", type=Path, default=None)
@@ -2486,6 +3271,7 @@ def main() -> int:
     ap.add_argument("--probe-c-min-sw-wrapup", type=int, default=3)
     ap.add_argument("--probe-c-rescore-existing-smoke", action="store_true")
     ap.add_argument("--pa4-smoke-problems", type=int, default=5)
+    ap.add_argument("--sw2-smoke-problems", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--force-probe-b", action="store_true")
@@ -2507,7 +3293,7 @@ def main() -> int:
     val_problems, _ = load_val_problems(
         args.val_parquet, num_problems=args.num_problems, seed=args.seed, verify_sha256=True
     )
-    if args.mode in ("probe_c", "pa4"):
+    if args.mode in ("probe_c", "pa4", "sw2_pa7"):
         schemas = {}
         ref_solutions = {}
         qualified_probs = list(val_problems)
@@ -2683,6 +3469,52 @@ def main() -> int:
             "items": pa4_items,
             "extract_stats": pa4_extract_stats,
             "audit": pa4_audit,
+            "prob_by_sid": prob_by_sid,
+        }
+
+    sw2_pa7_ctx: Optional[dict[str, Any]] = None
+    if args.mode == "sw2_pa7":
+        pc_by_c, pc_tx = _load_probe_c_dir_data(args.probe_c_dir, load_transcripts=True)
+        t038_c7 = load_t038_condition_records(
+            args.t038_records_jsonl, condition_id="C7", allowed_source_ids=qualified_ids
+        )
+        pa3_recs = load_t038_condition_records(
+            args.probe_a_records_jsonl, condition_id="PA-3", allowed_source_ids=qualified_ids
+        )
+        ref_sol_path = args.ref_solutions_jsonl or DEFAULT_DEV94_REF_SOLUTIONS_JSONL
+        ref_solutions_by_sid = load_reference_solutions(ref_sol_path)
+        pa7_items, pa7_stats = prepare_pa7_items(
+            problems=qualified_probs,
+            probe_c_records_by_cond=pc_by_c,
+            probe_c_transcripts_by_key=pc_tx,
+            ref_solutions_by_sid=ref_solutions_by_sid,
+        )
+        prob_by_sid = {str(p["source_id"]): p for p in qualified_probs}
+        pa7_audit = audit_pa7_context_isolation(
+            pa7_items,
+            prob_by_sid=prob_by_sid,
+            probe_c_transcripts_by_key=pc_tx,
+            ref_solutions_by_sid=ref_solutions_by_sid,
+        )
+        print(f"pa7_segments: {pa7_stats['pa7_segments']}", flush=True)
+        print(f"pa7_problems: {pa7_stats['pa7_problems']}", flush=True)
+        print(f"pa7_context_audit_violations: {pa7_audit['violations']}", flush=True)
+        if pa7_audit["violations"] > 0 or pa7_stats["pa7_segments"] == 0:
+            atomic_write_json(run_dir / "pa7_context_audit_failed.json", pa7_audit)
+            print("status: T042_PA7_CONTEXT_AUDIT_FAILED")
+            print("rc: 2")
+            print("calls: 0")
+            print("failures: 0")
+            return 2
+        sw2_pa7_ctx = {
+            "pc_by_c": pc_by_c,
+            "pc_tx": pc_tx,
+            "t038_c7": t038_c7,
+            "pa3_recs": pa3_recs,
+            "ref_solutions_by_sid": ref_solutions_by_sid,
+            "pa7_items": pa7_items,
+            "pa7_stats": pa7_stats,
+            "pa7_audit": pa7_audit,
             "prob_by_sid": prob_by_sid,
         }
 
@@ -3071,11 +3903,167 @@ def main() -> int:
             pa4_summary["cpu_sw_c7_and_late_summary"] = pa4_ctx["cpu_c7_res"]
             atomic_write_json(full_dir / "pa4_summary.json", pa4_summary)
 
+        sw2_pa7_summary: Optional[dict[str, Any]] = None
+        if args.mode == "sw2_pa7" and sw2_pa7_ctx is not None:
+            prob_by_sid = sw2_pa7_ctx["prob_by_sid"]
+            pc_by_c = sw2_pa7_ctx["pc_by_c"]
+            pa7_items = sw2_pa7_ctx["pa7_items"]
+            t038_c7 = sw2_pa7_ctx["t038_c7"]
+            pa3_recs = sw2_pa7_ctx["pa3_recs"]
+
+            if args.sw2_smoke_problems > 0:
+                smoke_probs = qualified_probs[: args.sw2_smoke_problems]
+                smoke_ids = {str(p["source_id"]) for p in smoke_probs}
+                smoke_pa7_items = [it for it in pa7_items if str(it["source_id"]) in smoke_ids]
+                smoke_dir = run_dir / "smoke"
+                smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                sm_sw2_by_cond = asyncio.run(
+                    _run_probe_b_async(
+                        problems=smoke_probs,
+                        schemas={},
+                        author_lookup=author_lookup,
+                        student_urls=student_urls,
+                        judge_url=judge_url,
+                        api_key=token,
+                        ckpt_path=smoke_dir / "sw2_smoke_records.jsonl",
+                        transcripts_dir=smoke_dir / "transcripts",
+                        tokenizer=tok_27b,
+                        conditions=SW2_CONDITIONS,
+                        dialogues_per_problem=1,
+                    )
+                )
+                sm_pa7_by_cond = asyncio.run(
+                    _run_pa7_async(
+                        items=smoke_pa7_items,
+                        prob_by_sid=prob_by_sid,
+                        author_lookup=author_lookup,
+                        student_urls=student_urls,
+                        judge_url=judge_url,
+                        api_key=token,
+                        ckpt_path=smoke_dir / "pa7_smoke_records.jsonl",
+                    )
+                )
+                sm_d_calls, sm_d_fails = _count_dialogue_probe_calls_and_failures(sm_sw2_by_cond)
+                sm_p_calls, sm_p_fails = _count_posttest_calls_and_failures(sm_pa7_by_cond)
+                sm_calls = sm_d_calls + sm_p_calls
+                sm_failures = sm_d_fails + sm_p_fails
+                total_calls += sm_calls
+                total_failures += sm_failures
+                sm_fail_rate = (sm_failures / sm_calls) if sm_calls > 0 else 0.0
+
+                sm_pa7_audit = audit_pa7_context_isolation(
+                    smoke_pa7_items,
+                    prob_by_sid=prob_by_sid,
+                    probe_c_transcripts_by_key=sw2_pa7_ctx["pc_tx"],
+                    ref_solutions_by_sid=sw2_pa7_ctx["ref_solutions_by_sid"],
+                )
+                sm_sum = summarize_sw2_pa7_results(
+                    sw2_records=sm_sw2_by_cond.get("SW-2", ()),
+                    pa7_records=sm_pa7_by_cond.get("PA-7", ()),
+                    probe_c_records_by_cond={
+                        "SW": [r for r in pc_by_c["SW"] if str(r.get("source_id")) in smoke_ids],
+                        "S0": [r for r in pc_by_c["S0"] if str(r.get("source_id")) in smoke_ids],
+                    },
+                    t038_c3_records=[r for r in t038_c3 if str(r.get("source_id")) in smoke_ids],
+                    t038_c7_records=[r for r in t038_c7 if str(r.get("source_id")) in smoke_ids],
+                    probe_a_pa3_records=[r for r in pa3_recs if str(r.get("source_id")) in smoke_ids],
+                    seed=args.seed,
+                    draws=min(1000, args.bootstrap_draws),
+                )
+                le6_b = sm_sum["sw2_turn_bucket_feedback_and_rewrite"]["le_6"]
+                n_le6 = int(le6_b["n_dialogues"])
+                rewrote_le6 = int(le6_b["rewrote_any_count"])
+                marker_leaks = int(sm_sum["sw2_student_turn_marker_leaks"])
+                sm_ok = (
+                    (sm_fail_rate <= 0.01)
+                    and (marker_leaks == 0)
+                    and (sm_pa7_audit["violations"] == 0)
+                    and (n_le6 > 0 and (rewrote_le6 / n_le6) >= 0.5)
+                )
+                sm_sum["calls"] = sm_calls
+                sm_sum["failures"] = sm_failures
+                sm_sum["tech_fail_rate"] = sm_fail_rate
+                sm_sum["pa7_context_audit"] = sm_pa7_audit
+                sm_sum["smoke_passed"] = sm_ok
+                sm_sum["transcript_stats"] = collect_transcript_stats(smoke_dir / "transcripts")
+                atomic_write_json(smoke_dir / "sw2_pa7_smoke_summary.json", sm_sum)
+                print(f"sw2_pa7_smoke_passed: {sm_ok}", flush=True)
+                print(f"sw2_pa7_smoke_calls: {sm_calls}", flush=True)
+                print(f"sw2_pa7_smoke_failures: {sm_failures}", flush=True)
+                print(f"sw2_smoke_le6_rewrote: {rewrote_le6}/{n_le6}", flush=True)
+                print(f"sw2_smoke_turn_marker_leaks: {marker_leaks}", flush=True)
+                print(f"pa7_smoke_context_violations: {sm_pa7_audit['violations']}", flush=True)
+                if not sm_ok:
+                    print("status: T042_SW2_PA7_SMOKE_STOPPED")
+                    print("rc: 2")
+                    print(f"calls: {total_calls}")
+                    print(f"failures: {total_failures}")
+                    return 2
+
+            full_dir = run_dir / "full"
+            full_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            full_sw2_by_cond = asyncio.run(
+                _run_probe_b_async(
+                    problems=qualified_probs,
+                    schemas={},
+                    author_lookup=author_lookup,
+                    student_urls=student_urls,
+                    judge_url=judge_url,
+                    api_key=token,
+                    ckpt_path=full_dir / "sw2_records.jsonl",
+                    transcripts_dir=full_dir / "transcripts",
+                    tokenizer=tok_27b,
+                    conditions=SW2_CONDITIONS,
+                    dialogues_per_problem=args.dialogues_per_problem,
+                )
+            )
+            full_pa7_by_cond = asyncio.run(
+                _run_pa7_async(
+                    items=pa7_items,
+                    prob_by_sid=prob_by_sid,
+                    author_lookup=author_lookup,
+                    student_urls=student_urls,
+                    judge_url=judge_url,
+                    api_key=token,
+                    ckpt_path=full_dir / "pa7_records.jsonl",
+                )
+            )
+            full_d_calls, full_d_fails = _count_dialogue_probe_calls_and_failures(full_sw2_by_cond)
+            full_p_calls, full_p_fails = _count_posttest_calls_and_failures(full_pa7_by_cond)
+            full_calls = full_d_calls + full_p_calls
+            full_failures = full_d_fails + full_p_fails
+            total_calls += full_calls
+            total_failures += full_failures
+
+            sw2_pa7_summary = summarize_sw2_pa7_results(
+                sw2_records=full_sw2_by_cond.get("SW-2", ()),
+                pa7_records=full_pa7_by_cond.get("PA-7", ()),
+                probe_c_records_by_cond=pc_by_c,
+                t038_c3_records=t038_c3,
+                t038_c7_records=t038_c7,
+                probe_a_pa3_records=pa3_recs,
+                seed=args.seed,
+                draws=args.bootstrap_draws,
+            )
+            sw2_pa7_summary["calls"] = full_calls
+            sw2_pa7_summary["failures"] = full_failures
+            sw2_pa7_summary["tech_fail_rate"] = (full_failures / full_calls) if full_calls > 0 else 0.0
+            sw2_pa7_summary["pa7_coverage_stats"] = sw2_pa7_ctx["pa7_stats"]
+            sw2_pa7_summary["pa7_context_audit"] = sw2_pa7_ctx["pa7_audit"]
+            sw2_pa7_summary["transcript_stats"] = collect_transcript_stats(full_dir / "transcripts")
+            atomic_write_json(full_dir / "sw2_pa7_summary.json", sw2_pa7_summary)
+
         overall_fail_rate = (total_failures / total_calls) if total_calls > 0 else 0.0
         rc = 2 if overall_fail_rate > 0.01 else 0
+        if sw2_pa7_summary and int(sw2_pa7_summary["sw2_student_turn_marker_leaks"]) > 0:
+            rc = 2
         status = f"T042_{args.mode.upper()}_DONE"
         if rc != 0:
-            status = "T042_TECH_FAIL_OVER_1PCT"
+            status = (
+                "T042_SW2_TURN_MARKER_LEAK"
+                if (sw2_pa7_summary and int(sw2_pa7_summary["sw2_student_turn_marker_leaks"]) > 0)
+                else "T042_TECH_FAIL_OVER_1PCT"
+            )
         elif args.mode == "pipeline" and not run_b:
             status = "T042_STOPPED_AT_PROBE_A_NOT_PASSED"
         print(f"status: {status}")
@@ -3095,6 +4083,12 @@ def main() -> int:
             print(f"pa4_hyp_a_dilution_both_gates: {interp['hyp_a_dilution_both_gates_dialogue_weighted']}")
             print(f"pa4_hyp_b_author_effect: {interp['hyp_b_author_effect_problem_equal']}")
             print(f"pa0_bias_detected: {interp['pa0_bias_detected']}")
+        if sw2_pa7_summary:
+            print(f"sw2_primary_passed: {sw2_pa7_summary['sw2_primary_gate']['passed']}")
+            print(f"sw2_student_turn_marker_leaks: {sw2_pa7_summary['sw2_student_turn_marker_leaks']}")
+            print(f"pa7_context_violations: {sw2_pa7_summary['pa7_context_audit']['violations']}")
+            print(f"pa7_segments: {sw2_pa7_summary['pa7_coverage_stats']['pa7_segments']}")
+            print(f"pa7_problems: {sw2_pa7_summary['pa7_coverage_stats']['pa7_problems']}")
         return rc
     finally:
         _cleanup_processes(procs)

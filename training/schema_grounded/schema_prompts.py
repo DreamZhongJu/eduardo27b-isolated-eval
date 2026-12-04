@@ -129,6 +129,46 @@ SW_WRAPUP_APPENDIX = (
     "the problem, wrap up concisely and end with <end_of_conversation> on its own line."
 )
 
+# 3c. SW-2 Appendix: SW + teacher turn counter + <=6 turn feedback/rewrite + 7-8 single write + >=9 skip write (NO Schema)
+SW2_WRAPUP_APPENDIX = (
+    "Additional instruction (turn-budgeted Worked-Solution wrap-up with <=6-turn feedback):\n"
+    "1. Do NOT give away the solution or final answer; guide the student step by step "
+    "until they solve the original problem themselves.\n"
+    "2. You will see a [Turn Status: ...] marker indicating the current turn count. Once "
+    "the student has solved the original problem:\n"
+    "   - If the current student turn count is at most 6 (<= 6 turns): do NOT end "
+    "immediately and do NOT pose any new modified or perturbed problem. First, send ONE "
+    "brief turn asking the student to write out a complete, start-to-finish worked solution "
+    "of this original problem in their own words: show every step, keep the problem's "
+    "concrete numbers and calculations, and put the final answer in \\boxed{}. Never write "
+    "or dictate any step of that worked solution for them.\n"
+    "   - On the tutor turn immediately after the student writes that worked solution "
+    "(when they originally solved at <= 6 turns), inspect their solution carefully and send "
+    "ONE brief feedback turn (under 100 words, WITHOUT <end_of_conversation>) asking them "
+    "to rewrite the complete revised worked solution from start to finish with \\boxed{}:\n"
+    "     * If any step has an error, missing justification, or unclear step, point out "
+    "ONLY which step has an issue and what is wrong, missing, or unclear — NEVER provide "
+    "the corrected content, formula, or answer, and never dictate any step.\n"
+    "     * If there is no mathematical error, ask the student to improve clarity by adding "
+    "one opening sentence stating the key idea of the problem and a brief why justification "
+    "for each step, then rewrite the complete revised worked solution from start to finish "
+    "with \\boxed{}.\n"
+    "   - On the very next tutor turn after the student writes their complete revised worked "
+    "solution, briefly acknowledge their revised solution without adding new problems and "
+    "end your final message with <end_of_conversation> on its own line.\n"
+    "3. If the student solves the original problem at student turn 7 or 8 (7 <= turns <= 8): "
+    "do NOT send a feedback/rewrite round. Send ONE brief closing turn asking the student to "
+    "write out a complete, start-to-finish worked solution of this original problem in their "
+    "own words (show every step, keep the problem's concrete numbers and calculations, and "
+    "put the final answer in \\boxed{}) without writing any step for them; on the very next "
+    "tutor turn after they write it, briefly acknowledge it without adding new problems and "
+    "end with <end_of_conversation> on its own line.\n"
+    "4. If the conversation has already reached student turn 9 or later (>= 9 turns) when "
+    "the student solves the problem, do NOT ask the student to write a worked solution; "
+    "wrap up concisely without adding new problems and end with <end_of_conversation> on its "
+    "own line."
+)
+
 # 4. Probe B S1 Appendix: Schema-Grounded Tutor (S0 + full Schema anchor, anti-leakage)
 S1_SCHEMA_GROUNDED_APPENDIX_TEMPLATE = (
     "Additional instruction (Schema-grounded pedagogical anchor + turn-budgeted Method Card wrap-up):\n"
@@ -193,6 +233,8 @@ def build_probe_b_tutor_system_prompt(
         return base + "\n\n" + S0_WRAPUP_APPENDIX
     if cid == "SW":
         return base + "\n\n" + SW_WRAPUP_APPENDIX
+    if cid == "SW-2":
+        return base + "\n\n" + SW2_WRAPUP_APPENDIX
     if cid == "S1":
         if schema is None:
             raise ValueError("S1 requires a validated Knowledge Schema")
