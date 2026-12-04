@@ -22,11 +22,17 @@ for _p in (CODE_ROOT, PRO5000_DIR, EDUARDO_DIR):
     if _p.exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from training.headroom_test.analysis import (
+    compute_student_token_metrics,
+    compute_teacher_turn_metrics,
+)
+from training.routeA2_train.stage2_dev_sim import SimpleVariant
 from training.routeA_reward.stage2_dev_sim import parse_gpu_snapshot, select_free_gpus
 from training.schema_grounded.preflight_t042 import inspect_t023_reference_solution_coverage
 from training.schema_grounded.probe_runner import (
     build_probe_a_final_messages,
     build_probe_a_student_context,
+    compute_wnorm_and_author_from_posttests,
     detect_wrapup_tutor_turn,
     evaluate_probe_a_decision,
     extract_student_method_card_texts,
@@ -868,6 +874,70 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertAlmostEqual(cmp_res["all_100"]["self_all_gw"]["mean"], 0.3, places=6)
         self.assertAlmostEqual(cmp_res["verified_subset"]["self_all_gw"]["mean"], 0.4, places=6)
         self.assertAlmostEqual(cmp_res["excluded_subset"]["self_all_gw"]["mean"], 0.2, places=6)
+
+    def test_17_probe_a_b_wnorm_and_token_metrics_integration(self):
+        simple_vars = [
+            SimpleVariant(
+                variant_id="v1",
+                problem="P1",
+                answer="1",
+                p_pre=0.25,
+                n_correct_hybrid=2,
+                b=0.5,
+            ),
+            SimpleVariant(
+                variant_id="v2",
+                problem="P2",
+                answer="2",
+                p_pre=0.5,
+                n_correct_hybrid=4,
+                b=0.0,
+            ),
+        ]
+        simple_res = {
+            "per_variant_outcomes": [
+                [True, True, False, False],
+                [True, True, True, False],
+            ]
+        }
+        auth_res = {"valid": True, "per_variant_outcomes": [[True, False, True, False]]}
+        auth_entry = {"pre_solve_rate_transfer_problem": 0.25}
+        metrics = compute_wnorm_and_author_from_posttests(
+            simple_vars, simple_res, auth_res, auth_entry
+        )
+        self.assertTrue(metrics["wnorm_valid"])
+        self.assertGreater(metrics["wnorm_w"], 0.0)
+        self.assertAlmostEqual(metrics["wnorm_g_over_w"], metrics["wnorm_g"] / metrics["wnorm_w"], places=6)
+        self.assertTrue(metrics["author_transfer_valid"])
+        self.assertAlmostEqual(metrics["author_transfer_p_pre"], 0.25, places=6)
+        self.assertAlmostEqual(metrics["author_transfer_p_post"], 0.5, places=6)
+        self.assertAlmostEqual(metrics["author_transfer_g"], 0.25, places=6)
+
+        class _DummyTokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return [i for i, _ in enumerate(text.split())]
+
+        tok = _DummyTokenizer()
+        transcript = [
+            {"role": "user", "content": "Opening problem"},
+            {"role": "assistant", "content": "Think about the invariant"},
+            {"role": "user", "content": "Let me try splitting cases"},
+            {"role": "assistant", "content": "Good step check boundary <END_CONVERSATION>"},
+            {"role": "user", "content": "Solved now"},
+        ]
+        t_metrics = compute_teacher_turn_metrics(
+            transcript,
+            tok,
+            enable_thinking=False,
+            max_tokens_per_turn=150,
+            max_teacher_turns=11,
+            eoc_used=True,
+            explicit_turn_cap_hits=0,
+        )
+        self.assertEqual(t_metrics["num_turns"], 2)
+        self.assertFalse(t_metrics["hit_max_turns"])
+        s_metrics = compute_student_token_metrics(transcript, tok, solved_turn=2)
+        self.assertEqual(s_metrics["student_visible_tokens_total"], 7)
 
 
 if __name__ == "__main__":

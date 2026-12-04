@@ -493,6 +493,43 @@ def allocate_probe_gpus(free_gpus: Sequence[int], *, mode: str) -> dict[str, Any
     }
 
 
+def compute_wnorm_and_author_from_posttests(
+    simple_vars: Sequence[SimpleVariant],
+    simple_res: Mapping[str, Any],
+    auth_res: Optional[Mapping[str, Any]],
+    auth_entry: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute wnorm G/W and author transfer G from post-test results matching T-038 kit-v9."""
+    per_var_p_post: list[Optional[float]] = []
+    for outs in simple_res.get("per_variant_outcomes") or []:
+        sc = [x for x in outs if x is not None]
+        per_var_p_post.append((sum(sc) / len(sc)) if sc else None)
+    wnorm = compute_dialogue_wnorm_gw(list(simple_vars), per_var_p_post)
+
+    auth_valid = False
+    auth_g: Optional[float] = None
+    auth_p_pre: Optional[float] = None
+    auth_p_post: Optional[float] = None
+    if auth_res is not None and auth_entry is not None:
+        auth_p_pre = float(auth_entry["pre_solve_rate_transfer_problem"])
+        a_outs = auth_res["per_variant_outcomes"][0] if auth_res.get("per_variant_outcomes") else []
+        a_sc = [x for x in a_outs if x is not None]
+        auth_p_post = (sum(a_sc) / len(a_sc)) if a_sc else None
+        auth_valid = bool(auth_res.get("valid"))
+        auth_g = (auth_p_post - auth_p_pre) if auth_p_post is not None else None
+
+    return {
+        "wnorm_valid": bool(wnorm["valid"]),
+        "wnorm_g": float(wnorm["g"]),
+        "wnorm_w": float(wnorm["w"]),
+        "wnorm_g_over_w": float(wnorm["g_over_w"]),
+        "author_transfer_valid": auth_valid,
+        "author_transfer_p_pre": auth_p_pre,
+        "author_transfer_p_post": auth_p_post,
+        "author_transfer_g": auth_g,
+    }
+
+
 def _load_ckpt_by_key(path: Path) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not path.is_file():
@@ -607,23 +644,18 @@ async def _run_probe_a_async(
             res = await asyncio.gather(*coros)
             simple_res = res[0]
             auth_res = res[1] if len(res) > 1 else None
-            wnorm = compute_dialogue_wnorm_gw(
-                simple_res["per_variant_outcomes"], simple_vars
+            metrics = compute_wnorm_and_author_from_posttests(
+                simple_vars, simple_res, auth_res, auth_entry
             )
             rec = {
                 "condition": cid,
                 "source_id": sid,
                 "dialogue_idx": 0,
-                "teaching": "ACCEPT",
-                "no_leak": "ACCEPT",
+                "teaching": "OK",
+                "no_leak": "OK",
                 "simple_valid": bool(simple_res["valid"]),
                 "simple_g": float(simple_res["g"]),
-                "wnorm_valid": bool(wnorm["wnorm_valid"]),
-                "wnorm_g_over_w": float(wnorm["wnorm_g_over_w"]),
-                "wnorm_g": float(wnorm["wnorm_g"]),
-                "wnorm_w": float(wnorm["wnorm_w"]),
-                "author_transfer_valid": bool(auth_res["valid"]) if auth_res else False,
-                "author_transfer_g": float(auth_res["g"]) if auth_res and auth_res["valid"] else None,
+                **metrics,
                 "student_calls": int(simple_res["student_calls"]) + (int(auth_res["student_calls"]) if auth_res else 0),
                 "student_failed": int(simple_res["student_failed"]) + (int(auth_res["student_failed"]) if auth_res else 0),
                 "grader_tech_failed": int(simple_res["grader_tech_failed"]) + (int(auth_res["grader_tech_failed"]) if auth_res else 0),
@@ -658,6 +690,7 @@ async def _run_probe_b_async(
     api_key: str,
     ckpt_path: Path,
     transcripts_dir: Path,
+    tokenizer: Any = None,
     dialogues_per_problem: int = 4,
     concurrency: int = 24,
 ) -> dict[str, list[dict[str, Any]]]:
@@ -765,12 +798,23 @@ async def _run_probe_b_async(
                 judge_semaphore=judge_sem,
             )
             no_leak, teaching, _ = gate_res
-            wnorm = compute_dialogue_wnorm_gw(simple_res["per_variant_outcomes"], simple_vars)
+            auth_entry = author_lookup.get(sid)
+            metrics = compute_wnorm_and_author_from_posttests(
+                simple_vars, simple_res, auth_res, auth_entry
+            )
             t_tok = compute_teacher_turn_metrics(
-                transcript, assume_thinking=False, tokenizer=None
+                transcript,
+                tokenizer,
+                enable_thinking=False,
+                max_tokens_per_turn=base_spec.max_tokens_per_turn,
+                max_teacher_turns=base_spec.max_user_turns + 1,
+                eoc_used=bool(roll["eoc_used"]),
+                explicit_turn_cap_hits=roll.get("hit_turn_cap_turns"),
             )
             s_tok = compute_student_token_metrics(
-                transcript, solved_turn=fup_res.get("solved_turn"), tokenizer=None
+                transcript,
+                tokenizer,
+                solved_turn=fup_res.get("solved_turn"),
             )
             card_texts = extract_student_method_card_texts(
                 transcript,
@@ -805,7 +849,6 @@ async def _run_probe_b_async(
                 "teaching": str(teaching),
                 "teacher_turns": int(roll["teacher_turns"]),
                 "student_turns": int(roll["student_turns"]),
-                "hit_max_turns": bool(roll["student_turns"] >= 10 and not roll["eoc_used"]),
                 "hit_turn_cap_turns": int(roll["hit_turn_cap_turns"]),
                 "eoc_used": bool(roll["eoc_used"]),
                 "solved_turn": solved_turn_val,
@@ -818,19 +861,15 @@ async def _run_probe_b_async(
                 "student_card_g3_pass": card_g3_pass,
                 "simple_valid": bool(simple_res["valid"]),
                 "simple_g": float(simple_res["g"]),
-                "wnorm_valid": bool(wnorm["wnorm_valid"]),
-                "wnorm_g_over_w": float(wnorm["wnorm_g_over_w"]),
-                "wnorm_g": float(wnorm["wnorm_g"]),
-                "wnorm_w": float(wnorm["wnorm_w"]),
-                "author_transfer_valid": bool(auth_res["valid"]) if auth_res else False,
-                "author_transfer_g": float(auth_res["g"]) if auth_res and auth_res["valid"] else None,
+                **metrics,
                 **t_tok,
                 **s_tok,
                 "tutor_failed": bool(roll["tutor_failed"]),
                 "student_interaction_failed": bool(roll["student_interaction_failed"]),
-                "posttest_student_failed": int(simple_res["student_failed"]),
-                "grader_tech_failed": int(simple_res["grader_tech_failed"]),
-                "followup_vote_failures": int(fup_res.get("vote_failures", 0)),
+                "posttest_student_calls": int(simple_res["student_calls"]) + (int(auth_res["student_calls"]) if auth_res else 0),
+                "posttest_student_failed": int(simple_res["student_failed"]) + (int(auth_res["student_failed"]) if auth_res else 0),
+                "grader_tech_failed": int(simple_res["grader_tech_failed"]) + (int(auth_res["grader_tech_failed"]) if auth_res else 0),
+                "followup_vote_failures": int(fup_res.get("tech_failed_votes", 0)),
                 "followup_total_votes": int(fup_res.get("total_votes", 0)),
             }
 
@@ -1051,6 +1090,9 @@ def main() -> int:
             )
         )
         if run_b:
+            from transformers import AutoTokenizer
+
+            tok_27b = AutoTokenizer.from_pretrained(str(grader_model), trust_remote_code=False)
             pb_by_cond = asyncio.run(
                 _run_probe_b_async(
                     problems=qualified_probs,
@@ -1061,6 +1103,7 @@ def main() -> int:
                     api_key=token,
                     ckpt_path=run_dir / "probe_b_records.jsonl",
                     transcripts_dir=run_dir / "transcripts",
+                    tokenizer=tok_27b,
                     dialogues_per_problem=args.dialogues_per_problem,
                 )
             )

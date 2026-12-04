@@ -544,6 +544,7 @@ def main() -> int:
                 api_key=token,
                 ckpt_path=run_dir / "smoke_1c_records.jsonl",
                 transcripts_dir=run_dir / "transcripts",
+                tokenizer=tok_27b,
                 dialogues_per_problem=1,
             )
         )
