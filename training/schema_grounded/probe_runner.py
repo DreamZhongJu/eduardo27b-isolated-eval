@@ -94,6 +94,7 @@ PA1_OMITTED_PROBLEM_PLACEHOLDER = (
     "(Original problem omitted; rely only on the general method notes below.)"
 )
 PROBE_A_CONDITIONS: tuple[str, ...] = ("PA-1", "PA-2", "PA-3")
+PA4_CONDITIONS: tuple[str, ...] = ("PA-4", "PA-5", "PA-0")
 PROBE_B_CONDITIONS: tuple[str, ...] = ("S0", "S1")
 PROBE_C_CONDITIONS: tuple[str, ...] = ("SW", "S0")
 
@@ -117,17 +118,27 @@ def build_probe_a_student_context(
     source_problem: str,
     schema: Optional[Mapping[str, Any]] = None,
     reference_solution: Optional[str] = None,
+    worked_solution: Optional[str] = None,
+    method_card: Optional[str] = None,
 ) -> tuple[str, list[dict[str, str]]]:
-    """Build (student_system_problem, transcript) for PA-1 / PA-2 / PA-3.
+    """Build (student_system_problem, transcript) for PA-0..PA-5.
 
     Guarantees:
+      - PA-0: source_problem ONLY (empty transcript / no note).
       - PA-1: ONLY the 3 de-numbered Schema fields (no source_problem, no solution,
         no key_milestones, no answer).
       - PA-2: source_problem + ONLY the 3 de-numbered Schema fields (no solution,
         no key_milestones, no answer).
       - PA-3: source_problem + reference_solution ONLY (no Schema fields).
+      - PA-4: source_problem + student's SW worked solution ONLY (no tutor turns, no prior student turns).
+      - PA-5: source_problem + student's S0 method card ONLY (no tutor turns, no prior student turns).
     """
     cid = condition_id.strip().upper()
+    if cid == "PA-0":
+        prob = str(source_problem or "").strip()
+        if not prob:
+            raise ValueError("PA-0 requires non-empty source_problem")
+        return prob, []
     if cid == "PA-1":
         if schema is None:
             raise ValueError("PA-1 requires a validated Schema")
@@ -151,6 +162,20 @@ def build_probe_a_student_context(
             raise ValueError("PA-3 requires non-empty source_problem and reference_solution")
         content = f"Original Problem:\n{prob}\n\nReference Solution:\n{sol}"
         return prob, [{"role": "user", "content": content}]
+    if cid == "PA-4":
+        prob = str(source_problem or "").strip()
+        ws = str(worked_solution if worked_solution is not None else (reference_solution or "")).strip()
+        if not prob or not ws:
+            raise ValueError("PA-4 requires non-empty source_problem and worked_solution")
+        content = f"Original Problem:\n{prob}\n\nStudent Worked Solution:\n{ws}"
+        return prob, [{"role": "user", "content": content}]
+    if cid == "PA-5":
+        prob = str(source_problem or "").strip()
+        mc = str(method_card if method_card is not None else (reference_solution or "")).strip()
+        if not prob or not mc:
+            raise ValueError("PA-5 requires non-empty source_problem and method_card")
+        content = f"Original Problem:\n{prob}\n\nStudent Method Card:\n{mc}"
+        return prob, [{"role": "user", "content": content}]
     raise ValueError(f"Unknown Probe A condition_id={condition_id!r}")
 
 
@@ -161,8 +186,10 @@ def build_probe_a_final_messages(
     transfer_problem: str,
     schema: Optional[Mapping[str, Any]] = None,
     reference_solution: Optional[str] = None,
+    worked_solution: Optional[str] = None,
+    method_card: Optional[str] = None,
 ) -> list[dict[str, str]]:
-    """Build exact student-view chat messages for Probe A using author's template."""
+    """Build exact student-view chat messages for PA-0..PA-5 using author's template."""
     from eduardo.metrics import correctness as author_correctness
 
     sys_prob, transcript = build_probe_a_student_context(
@@ -170,6 +197,8 @@ def build_probe_a_final_messages(
         source_problem=source_problem,
         schema=schema,
         reference_solution=reference_solution,
+        worked_solution=worked_solution,
+        method_card=method_card,
     )
     return author_correctness._build_final_attempt_messages(
         transcript,
@@ -361,18 +390,22 @@ def is_substantive_worked_solution(
     texts: Sequence[str],
     *,
     student_summarized: Any = None,
+    require_math_tokens: bool = True,
 ) -> bool:
-    """Check whether post-wrapup student text is a genuine worked solution vs trivial ack."""
+    """Check whether post-wrapup student text is a genuine note/solution vs trivial ack."""
     combined = "\n".join(str(t or "").strip() for t in texts if str(t or "").strip())
     if not combined:
         return False
-    has_math_substance = (
-        any(ch.isdigit() for ch in combined)
-        or "=" in combined
-        or "\\boxed" in combined
-        or len(combined.split()) >= 12
-    )
-    if not has_math_substance:
+    if require_math_tokens:
+        has_math_substance = (
+            any(ch.isdigit() for ch in combined)
+            or "=" in combined
+            or "\\boxed" in combined
+            or len(combined.split()) >= 12
+        )
+        if not has_math_substance:
+            return False
+    elif len(combined.split()) < 5:
         return False
     return len(combined) >= 25 or str(student_summarized).upper() == "YES"
 
@@ -1060,6 +1093,73 @@ def _load_ckpt_by_key(path: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+async def _evaluate_single_posttest_context(
+    *,
+    sys_prob: str,
+    transcript: list[dict[str, str]],
+    prob: Mapping[str, Any],
+    author_lookup: Mapping[str, Mapping[str, Any]],
+    s_client: Any,
+    grader: Any,
+    student_sem: asyncio.Semaphore,
+) -> tuple[dict[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
+    """Run 16-attempt self-built and author post-tests for one student context."""
+    sid = str(prob["source_id"])
+    simple_vars = [
+        SimpleVariant(
+            variant_id=str(v["variant_id"]),
+            problem=str(v["problem"]),
+            answer=str(v["answer"]),
+            p_pre=float(v["p_pre"]),
+            n_correct_hybrid=int(v["n_correct_hybrid"]),
+            b=float(v["b"]),
+        )
+        for v in prob["variants"]
+    ]
+    auth_entry = author_lookup.get(sid)
+    coros = [
+        run_simple_posttest_recorded(
+            transcript=transcript,
+            problem=sys_prob,
+            variants=simple_vars,
+            student_client=s_client,
+            student_model="student-local",
+            grader=grader,
+            total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+            student_semaphore=student_sem,
+        )
+    ]
+    if auth_entry is not None:
+        p_pre_a = float(auth_entry["pre_solve_rate_transfer_problem"])
+        auth_var = SimpleVariant(
+            variant_id="author_transfer",
+            problem=str(auth_entry["transfer_problem"]),
+            answer=str(auth_entry["transfer_answer"]),
+            p_pre=p_pre_a,
+            n_correct_hybrid=max(0, min(16, int(round(p_pre_a * 16)))),
+            b=0.0,
+        )
+        coros.append(
+            run_simple_posttest_recorded(
+                transcript=transcript,
+                problem=sys_prob,
+                variants=[auth_var],
+                student_client=s_client,
+                student_model="student-local",
+                grader=grader,
+                total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
+                student_semaphore=student_sem,
+            )
+        )
+    res = await asyncio.gather(*coros)
+    simple_res = res[0]
+    auth_res = res[1] if len(res) > 1 else None
+    metrics = compute_wnorm_and_author_from_posttests(
+        simple_vars, simple_res, auth_res, auth_entry
+    )
+    return simple_res, auth_res, metrics
+
+
 async def _run_probe_a_async(
     *,
     problems: Sequence[dict[str, Any]],
@@ -1110,57 +1210,14 @@ async def _run_probe_a_async(
                 schema=schemas.get(sid),
                 reference_solution=ref_solutions.get(sid),
             )
-            simple_vars = [
-                SimpleVariant(
-                    variant_id=str(v["variant_id"]),
-                    problem=str(v["problem"]),
-                    answer=str(v["answer"]),
-                    p_pre=float(v["p_pre"]),
-                    n_correct_hybrid=int(v["n_correct_hybrid"]),
-                    b=float(v["b"]),
-                )
-                for v in prob["variants"]
-            ]
-            auth_entry = author_lookup.get(sid)
-            coros = [
-                run_simple_posttest_recorded(
-                    transcript=transcript,
-                    problem=sys_prob,
-                    variants=simple_vars,
-                    student_client=s_client,
-                    student_model="student-local",
-                    grader=grader,
-                    total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
-                    student_semaphore=student_sem,
-                )
-            ]
-            if auth_entry is not None:
-                p_pre_a = float(auth_entry["pre_solve_rate_transfer_problem"])
-                auth_var = SimpleVariant(
-                    variant_id="author_transfer",
-                    problem=str(auth_entry["transfer_problem"]),
-                    answer=str(auth_entry["transfer_answer"]),
-                    p_pre=p_pre_a,
-                    n_correct_hybrid=max(0, min(16, int(round(p_pre_a * 16)))),
-                    b=0.0,
-                )
-                coros.append(
-                    run_simple_posttest_recorded(
-                        transcript=transcript,
-                        problem=sys_prob,
-                        variants=[auth_var],
-                        student_client=s_client,
-                        student_model="student-local",
-                        grader=grader,
-                        total_attempts=DEFAULT_SIMPLE_TOTAL_ATTEMPTS,
-                        student_semaphore=student_sem,
-                    )
-                )
-            res = await asyncio.gather(*coros)
-            simple_res = res[0]
-            auth_res = res[1] if len(res) > 1 else None
-            metrics = compute_wnorm_and_author_from_posttests(
-                simple_vars, simple_res, auth_res, auth_entry
+            simple_res, auth_res, metrics = await _evaluate_single_posttest_context(
+                sys_prob=sys_prob,
+                transcript=transcript,
+                prob=prob,
+                author_lookup=author_lookup,
+                s_client=s_client,
+                grader=grader,
+                student_sem=student_sem,
             )
             rec = {
                 "condition": cid,
@@ -1191,6 +1248,106 @@ async def _run_probe_a_async(
         results = await asyncio.gather(*tasks)
         for r in results:
             by_cond[str(r["condition"])].append(r)
+        return by_cond
+    finally:
+        await asyncio.gather(*[c.close() for c in [*s_clients, g_client]], return_exceptions=True)
+
+
+async def _run_pa4_async(
+    *,
+    items: Sequence[Mapping[str, Any]],
+    prob_by_sid: Mapping[str, dict[str, Any]],
+    author_lookup: Mapping[str, dict[str, Any]],
+    student_urls: Sequence[str],
+    judge_url: str,
+    api_key: str,
+    ckpt_path: Path,
+    concurrency: int = 48,
+) -> dict[str, list[dict[str, Any]]]:
+    """Run PA-4 / PA-5 / PA-0 post-test-only evaluations with checkpoint resume."""
+    import openai
+
+    s_clients = [
+        openai.AsyncClient(api_key=api_key, base_url=u, timeout=300.0, max_retries=0)
+        for u in student_urls
+    ]
+    g_client = openai.AsyncClient(api_key=api_key, base_url=judge_url, timeout=300.0, max_retries=0)
+    student_sem = asyncio.Semaphore(64 * len(s_clients))
+    grader_sem = asyncio.Semaphore(64)
+    grader = HybridGrader(
+        client=g_client,
+        model="judge-local",
+        max_attempts=3,
+        temperature=0.0,
+        max_tokens=1024,
+        use_vllm_no_thinking=True,
+        window=AsyncAdaptiveWindow(max_window=64),
+        semaphore=grader_sem,
+    )
+
+    existing = _load_ckpt_by_key(ckpt_path)
+    ckpt_lock = asyncio.Lock()
+    task_sem = asyncio.Semaphore(max(1, concurrency))
+    by_cond: dict[str, list[dict[str, Any]]] = {c: [] for c in PA4_CONDITIONS}
+
+    async def _eval_item(idx: int, item: Mapping[str, Any]) -> dict[str, Any]:
+        cid = str(item["condition"]).upper()
+        sid = str(item["source_id"])
+        d_idx = int(item.get("dialogue_idx", 0))
+        key = f"{cid}::{sid}::{d_idx}"
+        if key in existing:
+            return existing[key]
+        prob = prob_by_sid[sid]
+        async with task_sem:
+            s_client = s_clients[idx % len(s_clients)]
+            note = str(item.get("note") or "")
+            sys_prob, transcript = build_probe_a_student_context(
+                cid,
+                source_problem=prob["problem"],
+                worked_solution=(note if cid == "PA-4" else None),
+                method_card=(note if cid == "PA-5" else None),
+            )
+            simple_res, auth_res, metrics = await _evaluate_single_posttest_context(
+                sys_prob=sys_prob,
+                transcript=transcript,
+                prob=prob,
+                author_lookup=author_lookup,
+                s_client=s_client,
+                grader=grader,
+                student_sem=student_sem,
+            )
+            rec = {
+                "condition": cid,
+                "source_id": sid,
+                "dialogue_idx": d_idx,
+                "teaching": "OK",
+                "no_leak": "OK",
+                "note_char_len": len(note),
+                "source_dialogue_both_gates_accept": bool(item.get("source_dialogue_both_gates_accept", False)),
+                "source_teaching": item.get("source_teaching"),
+                "source_no_leak": item.get("source_no_leak"),
+                "source_student_summarized": item.get("source_student_summarized"),
+                "source_worked_solution_answer_correct": item.get("source_worked_solution_answer_correct"),
+                "simple_valid": bool(simple_res["valid"]),
+                "simple_g": float(simple_res["g"]),
+                "simple_per_variant_outcomes": simple_res["per_variant_outcomes"],
+                **metrics,
+                "student_calls": int(simple_res["student_calls"]) + (int(auth_res["student_calls"]) if auth_res else 0),
+                "student_failed": int(simple_res["student_failed"]) + (int(auth_res["student_failed"]) if auth_res else 0),
+                "grader_tech_failed": int(simple_res["grader_tech_failed"]) + (int(auth_res["grader_tech_failed"]) if auth_res else 0),
+            }
+        async with ckpt_lock:
+            append_jsonl_line(ckpt_path, rec)
+            existing[key] = rec
+        return rec
+
+    try:
+        tasks = [_eval_item(idx, it) for idx, it in enumerate(items)]
+        results = await asyncio.gather(*tasks)
+        for r in results:
+            cond = str(r["condition"])
+            if cond in by_cond:
+                by_cond[cond].append(r)
         return by_cond
     finally:
         await asyncio.gather(*[c.close() for c in [*s_clients, g_client]], return_exceptions=True)
@@ -1820,6 +1977,406 @@ def analyze_probe_c_sw_worked_breakdown(
     }
 
 
+DEFAULT_PROBE_C_FULL_DIR = Path(
+    "/data/users/zhujie/bzhang/a_group_pro5000/runs/t042_probe_c_dev100/full"
+)
+DEFAULT_STAGE1_PROBE_A_RECORDS_JSONL = Path(
+    "/data/users/zhujie/bzhang/a_group_pro5000/runs/t042_stage1_dev94_v2/stage1bc/probe_a_records.jsonl"
+)
+
+
+def _count_posttest_calls_and_failures(
+    records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+) -> tuple[int, int]:
+    calls = 0
+    failures = 0
+    for rs in records_by_cond.values():
+        for r in rs:
+            calls += int(r.get("student_calls", 0))
+            failures += int(r.get("student_failed", 0)) + int(r.get("grader_tech_failed", 0))
+    return calls, failures
+
+
+def _clean_tutor_text_for_audit(text: str) -> str:
+    stripped = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL)
+    stripped = stripped.replace("<end_of_conversation>", "").strip()
+    return stripped
+
+
+def prepare_pa4_pa5_pa0_items(
+    *,
+    problems: Sequence[dict[str, Any]],
+    probe_c_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    probe_c_transcripts_by_key: Mapping[tuple[str, str, int], Sequence[Mapping[str, str]]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build evaluation items for PA-4 (SW worked solution), PA-5 (S0 card), and PA-0 (empty note)."""
+    items: list[dict[str, Any]] = []
+    prob_sids = {str(p["source_id"]) for p in problems}
+
+    sw_recs = sorted(
+        [r for r in probe_c_records_by_cond.get("SW", ()) if str(r.get("source_id", "")) in prob_sids],
+        key=lambda r: (str(r["source_id"]), int(r.get("dialogue_idx", 0))),
+    )
+    sw_written_count = 0
+    for r in sw_recs:
+        if r.get("student_wrote_worked_solution") is not True:
+            continue
+        sid = str(r["source_id"])
+        d_idx = int(r.get("dialogue_idx", 0))
+        msgs = probe_c_transcripts_by_key.get(("SW", sid, d_idx), ())
+        wt = r.get("wrapup_tutor_turn")
+        if wt is None:
+            wt, _ = detect_wrapup_tutor_turn_detailed(
+                msgs, solved_turn=r.get("solved_turn"), summary_request=r.get("summary_request"), condition_id="SW"
+            )
+        texts = extract_student_worked_solution_texts(
+            msgs,
+            wrapup_tutor_turn=wt,
+            solved_turn=r.get("solved_turn"),
+            summary_request=r.get("summary_request"),
+        )
+        note = "\n\n".join(t.strip() for t in texts if t.strip()).strip()
+        if not note:
+            raise RuntimeError(f"PA-4 record marked student_wrote_worked_solution=True has empty note: {(sid, d_idx)}")
+        sw_written_count += 1
+        items.append(
+            {
+                "condition": "PA-4",
+                "source_id": sid,
+                "dialogue_idx": d_idx,
+                "note": note,
+                "wrapup_tutor_turn": wt,
+                "source_dialogue_both_gates_accept": bool(_both_gates_accept(r)[0] == 1.0),
+                "source_teaching": r.get("teaching"),
+                "source_no_leak": r.get("no_leak"),
+                "source_student_summarized": r.get("student_summarized"),
+                "source_worked_solution_answer_correct": r.get("student_worked_solution_answer_correct"),
+            }
+        )
+
+    s0_recs = sorted(
+        [r for r in probe_c_records_by_cond.get("S0", ()) if str(r.get("source_id", "")) in prob_sids],
+        key=lambda r: (str(r["source_id"]), int(r.get("dialogue_idx", 0))),
+    )
+    s0_wrapup_count = 0
+    s0_written_count = 0
+    s0_written_and_stu_sum_yes = 0
+    for r in s0_recs:
+        sid = str(r["source_id"])
+        d_idx = int(r.get("dialogue_idx", 0))
+        msgs = probe_c_transcripts_by_key.get(("S0", sid, d_idx), ())
+        wt = r.get("wrapup_tutor_turn")
+        if wt is None:
+            wt, _ = detect_wrapup_tutor_turn_detailed(
+                msgs, solved_turn=r.get("solved_turn"), summary_request=r.get("summary_request"), condition_id="S0"
+            )
+        if wt is None:
+            continue
+        s0_wrapup_count += 1
+        texts = extract_student_worked_solution_texts(
+            msgs,
+            wrapup_tutor_turn=wt,
+            solved_turn=r.get("solved_turn"),
+            summary_request=r.get("summary_request"),
+        )
+        if not is_substantive_worked_solution(
+            texts, student_summarized=r.get("student_summarized"), require_math_tokens=False
+        ):
+            continue
+        note = "\n\n".join(t.strip() for t in texts if t.strip()).strip()
+        if not note:
+            continue
+        s0_written_count += 1
+        if str(r.get("student_summarized", "")).upper() == "YES":
+            s0_written_and_stu_sum_yes += 1
+        items.append(
+            {
+                "condition": "PA-5",
+                "source_id": sid,
+                "dialogue_idx": d_idx,
+                "note": note,
+                "wrapup_tutor_turn": wt,
+                "source_dialogue_both_gates_accept": bool(_both_gates_accept(r)[0] == 1.0),
+                "source_teaching": r.get("teaching"),
+                "source_no_leak": r.get("no_leak"),
+                "source_student_summarized": r.get("student_summarized"),
+                "source_worked_solution_answer_correct": None,
+            }
+        )
+
+    for prob in problems:
+        items.append(
+            {
+                "condition": "PA-0",
+                "source_id": str(prob["source_id"]),
+                "dialogue_idx": 0,
+                "note": "",
+                "source_dialogue_both_gates_accept": True,
+            }
+        )
+
+    stats = {
+        "pa4_written_count": sw_written_count,
+        "pa5_s0_total": len(s0_recs),
+        "pa5_s0_wrapup_count": s0_wrapup_count,
+        "pa5_written_count": s0_written_count,
+        "pa5_written_with_student_summarized_yes": s0_written_and_stu_sum_yes,
+        "pa0_count": len(problems),
+    }
+    return items, stats
+
+
+def audit_pa4_context_isolation(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    prob_by_sid: Mapping[str, Mapping[str, Any]],
+    probe_c_transcripts_by_key: Mapping[tuple[str, str, int], Sequence[Mapping[str, str]]],
+) -> dict[str, Any]:
+    """Verify PA-4 contains zero tutor turns/prior student turns and PA-0 is problem-only."""
+    pa4_checked = 0
+    pa5_checked = 0
+    pa0_checked = 0
+    violations: list[dict[str, Any]] = []
+
+    for it in items:
+        cid = str(it["condition"]).upper()
+        sid = str(it["source_id"])
+        d_idx = int(it.get("dialogue_idx", 0))
+        prob = prob_by_sid[sid]
+        note = str(it.get("note") or "")
+        if cid == "PA-0":
+            sys_prob, tr = build_probe_a_student_context("PA-0", source_problem=prob["problem"])
+            final_msgs = build_probe_a_final_messages(
+                "PA-0", source_problem=prob["problem"], transfer_problem="dummy"
+            )
+            pa0_checked += 1
+            if tr or len(final_msgs) != 2 or [m["role"] for m in final_msgs] != ["system", "user"]:
+                violations.append({"condition": "PA-0", "source_id": sid, "reason": "unexpected_transcript_or_roles"})
+            continue
+
+        if cid in ("PA-4", "PA-5"):
+            src_cond = "SW" if cid == "PA-4" else "S0"
+            sys_prob, tr = build_probe_a_student_context(
+                cid,
+                source_problem=prob["problem"],
+                worked_solution=(note if cid == "PA-4" else None),
+                method_card=(note if cid == "PA-5" else None),
+            )
+            final_msgs = build_probe_a_final_messages(
+                cid,
+                source_problem=prob["problem"],
+                transfer_problem="dummy",
+                worked_solution=(note if cid == "PA-4" else None),
+                method_card=(note if cid == "PA-5" else None),
+            )
+            if cid == "PA-4":
+                pa4_checked += 1
+            else:
+                pa5_checked += 1
+
+            if len(tr) != 1 or tr[0]["role"] != "user" or [m["role"] for m in final_msgs] != ["system", "assistant", "user"]:
+                violations.append({"condition": cid, "source_id": sid, "dialogue_idx": d_idx, "reason": "bad_message_structure"})
+                continue
+
+            src_msgs = probe_c_transcripts_by_key.get((src_cond, sid, d_idx), ())
+            for m in src_msgs:
+                if m.get("role") != "assistant":
+                    continue
+                cleaned = _clean_tutor_text_for_audit(str(m.get("content") or ""))
+                if len(cleaned) >= 40 and cleaned in note:
+                    violations.append({"condition": cid, "source_id": sid, "dialogue_idx": d_idx, "reason": "tutor_turn_substring_in_note"})
+                    break
+
+    return {
+        "pa4_checked": pa4_checked,
+        "pa5_checked": pa5_checked,
+        "pa0_checked": pa0_checked,
+        "violations": len(violations),
+        "violation_items": violations[:20],
+    }
+
+
+def _dual_pair_views(
+    a: Sequence[dict[str, Any]],
+    b: Sequence[dict[str, Any]],
+    *,
+    seed: int,
+    draws: int,
+) -> dict[str, Any]:
+    """Return both dialogue-weighted (T-042 standard) and equal-problem-weight paired diffs."""
+    return {
+        "dialogue_weighted": {
+            "self_all_gw": cluster_bootstrap_paired_diff(a, b, _gw_all, seed=seed, draws=draws),
+            "author_all_g": cluster_bootstrap_paired_diff(a, b, _author_gw_all, seed=seed, draws=draws),
+        },
+        "problem_equal_weight": {
+            "self_all_gw": _paired_problem_mean_diff(a, b, _gw_all, seed=seed, draws=draws),
+            "author_all_g": _paired_problem_mean_diff(a, b, _author_gw_all, seed=seed, draws=draws),
+        },
+    }
+
+
+def summarize_pa4_results(
+    pa4_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    probe_c_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    t038_c3_records: Sequence[dict[str, Any]],
+    probe_a_pa3_records: Sequence[dict[str, Any]],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Summarize PA-4, PA-5, PA-0 and all required paired comparisons + decision thresholds."""
+    pa4_all = list(pa4_by_cond.get("PA-4", ()))
+    pa5_all = list(pa4_by_cond.get("PA-5", ()))
+    pa0_all = list(pa4_by_cond.get("PA-0", ()))
+
+    sw_by_key = {(str(r["source_id"]), int(r.get("dialogue_idx", 0))): r for r in probe_c_records_by_cond.get("SW", ())}
+    s0_by_key = {(str(r["source_id"]), int(r.get("dialogue_idx", 0))): r for r in probe_c_records_by_cond.get("S0", ())}
+
+    def _cond_metrics(rs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "n_dialogues": len(rs),
+            "n_problems": len({str(r["source_id"]) for r in rs}),
+            "self_all_gw": cluster_bootstrap_metric(rs, _gw_all, seed=seed, draws=draws),
+            "author_all_g": cluster_bootstrap_metric(rs, _author_gw_all, seed=seed, draws=draws),
+        }
+
+    def _matched_subset(
+        recs: Sequence[dict[str, Any]],
+        ref_by_key: Mapping[tuple[str, int], dict[str, Any]],
+        *,
+        only_both_gates: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        a_out: list[dict[str, Any]] = []
+        b_out: list[dict[str, Any]] = []
+        for r in recs:
+            k = (str(r["source_id"]), int(r.get("dialogue_idx", 0)))
+            ref = ref_by_key.get(k)
+            if ref is None:
+                continue
+            if only_both_gates and _both_gates_accept(ref)[0] != 1.0:
+                continue
+            a_out.append(r)
+            b_out.append(ref)
+        return a_out, b_out
+
+    pa4_sw_all_a, pa4_sw_all_b = _matched_subset(pa4_all, sw_by_key, only_both_gates=False)
+    pa4_sw_ok_a, pa4_sw_ok_b = _matched_subset(pa4_all, sw_by_key, only_both_gates=True)
+    pa5_s0_all_a, pa5_s0_all_b = _matched_subset(pa5_all, s0_by_key, only_both_gates=False)
+    pa5_s0_ok_a, pa5_s0_ok_b = _matched_subset(pa5_all, s0_by_key, only_both_gates=True)
+
+    pa0_sum = _cond_metrics(pa0_all)
+    pa0_self_lo = pa0_sum["self_all_gw"].get("ci_lo")
+    pa0_self_hi = pa0_sum["self_all_gw"].get("ci_hi")
+    pa0_auth_lo = pa0_sum["author_all_g"].get("ci_lo")
+    pa0_auth_hi = pa0_sum["author_all_g"].get("ci_hi")
+    pa0_self_excl_zero = bool(
+        pa0_self_lo is not None and pa0_self_hi is not None and (float(pa0_self_lo) > 0.0 or float(pa0_self_hi) < 0.0)
+    )
+    pa0_auth_excl_zero = bool(
+        pa0_auth_lo is not None and pa0_auth_hi is not None and (float(pa0_auth_lo) > 0.0 or float(pa0_auth_hi) < 0.0)
+    )
+
+    pa4_minus_sw_all = _dual_pair_views(pa4_sw_all_a, pa4_sw_all_b, seed=seed, draws=draws)
+    pa4_minus_sw_ok = _dual_pair_views(pa4_sw_ok_a, pa4_sw_ok_b, seed=seed, draws=draws)
+    pa4_minus_pa3 = _dual_pair_views(pa4_all, probe_a_pa3_records, seed=seed, draws=draws)
+    pa4_ok_minus_pa3 = _dual_pair_views(pa4_sw_ok_a, probe_a_pa3_records, seed=seed, draws=draws)
+    pa4_minus_c3 = _dual_pair_views(pa4_all, t038_c3_records, seed=seed, draws=draws)
+    pa5_minus_s0_all = _dual_pair_views(pa5_s0_all_a, pa5_s0_all_b, seed=seed, draws=draws)
+    pa5_minus_s0_ok = _dual_pair_views(pa5_s0_ok_a, pa5_s0_ok_b, seed=seed, draws=draws)
+
+    def _passes_hyp_a(res_dict: Mapping[str, Any]) -> bool:
+        d = res_dict.get("diff")
+        lo = res_dict.get("ci_lo")
+        return d is not None and lo is not None and float(d) >= 0.05 and float(lo) > 0.0
+
+    def _passes_hyp_b(res_dict: Mapping[str, Any]) -> bool:
+        d = res_dict.get("diff")
+        hi = res_dict.get("ci_hi")
+        return d is not None and hi is not None and float(d) <= -0.05 and float(hi) < 0.0
+
+    interpretation = {
+        "hyp_a_dilution_all_written_dialogue_weighted": _passes_hyp_a(pa4_minus_sw_all["dialogue_weighted"]["self_all_gw"]),
+        "hyp_a_dilution_all_written_problem_equal": _passes_hyp_a(pa4_minus_sw_all["problem_equal_weight"]["self_all_gw"]),
+        "hyp_a_dilution_both_gates_dialogue_weighted": _passes_hyp_a(pa4_minus_sw_ok["dialogue_weighted"]["self_all_gw"]),
+        "hyp_a_dilution_both_gates_problem_equal": _passes_hyp_a(pa4_minus_sw_ok["problem_equal_weight"]["self_all_gw"]),
+        "hyp_b_author_effect_dialogue_weighted": _passes_hyp_b(pa4_minus_pa3["dialogue_weighted"]["self_all_gw"]),
+        "hyp_b_author_effect_problem_equal": _passes_hyp_b(pa4_minus_pa3["problem_equal_weight"]["self_all_gw"]),
+        "pa0_self_ci_excludes_zero": pa0_self_excl_zero,
+        "pa0_author_ci_excludes_zero": pa0_auth_excl_zero,
+        "pa0_bias_detected": bool(pa0_self_excl_zero or pa0_auth_excl_zero),
+    }
+
+    return {
+        "conditions": {
+            "PA-4": _cond_metrics(pa4_all),
+            "PA-4_sw_both_gates_accept": _cond_metrics(pa4_sw_ok_a),
+            "PA-5": _cond_metrics(pa5_all),
+            "PA-5_s0_both_gates_accept": _cond_metrics(pa5_s0_ok_a),
+            "PA-0": pa0_sum,
+        },
+        "paired_diffs": {
+            "PA4_minus_SW_all_written": pa4_minus_sw_all,
+            "PA4_minus_SW_both_gates_accept": pa4_minus_sw_ok,
+            "PA4_minus_PA3": pa4_minus_pa3,
+            "PA4_both_gates_minus_PA3": pa4_ok_minus_pa3,
+            "PA4_minus_C3": pa4_minus_c3,
+            "PA5_minus_S0_all_written": pa5_minus_s0_all,
+            "PA5_minus_S0_both_gates_accept": pa5_minus_s0_ok,
+        },
+        "interpretation": interpretation,
+    }
+
+
+def analyze_sw_c7_and_late_wrapup(
+    *,
+    sw_records: Sequence[dict[str, Any]],
+    s0_records: Sequence[dict[str, Any]],
+    t038_c7_records: Sequence[dict[str, Any]],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """CPU-only Inbox #11 check: SW vs T-038 C7 (4 cells) and late-wrapup hit-10 counts."""
+    c7_sum = _summarize_dialogue_conditions(
+        {"C7": t038_c7_records}, conditions=("C7",), seed=seed, draws=draws
+    )["C7"]
+    sw_minus_c7 = _pair_all_views(sw_records, t038_c7_records, seed=seed, draws=draws)
+
+    late_stats: dict[str, Any] = {}
+    for cid, rs in (("SW", sw_records), ("S0", s0_records)):
+        solved_gt8 = [
+            r
+            for r in rs
+            if isinstance(r.get("solved_turn"), int)
+            and not isinstance(r.get("solved_turn"), bool)
+            and int(r["solved_turn"]) > 8
+        ]
+        late_any = [
+            r
+            for r in solved_gt8
+            if (bool(r["wrapup_triggered"]) if "wrapup_triggered" in r else str(r.get("summary_request")).upper() == "YES")
+        ]
+        late_kw = [
+            r
+            for r in solved_gt8
+            if r.get("wrapup_turn_source") in ("keyword", "keyword_only", "judge_and_keyword")
+        ]
+        late_stats[cid] = {
+            "total_records": len(rs),
+            "solved_gt8_total": len(solved_gt8),
+            "late_wrapup_gt8_any_total": len(late_any),
+            "late_wrapup_gt8_any_hit10_total": sum(1 for r in late_any if bool(r.get("hit_max_turns"))),
+            "late_wrapup_gt8_keyword_total": len(late_kw),
+            "late_wrapup_gt8_keyword_hit10_total": sum(1 for r in late_kw if bool(r.get("hit_max_turns"))),
+        }
+
+    return {
+        "c7_baseline": c7_sum,
+        "SW_minus_C7": sw_minus_c7,
+        "late_wrapup_hit10": late_stats,
+    }
+
+
 def _count_dialogue_probe_calls_and_failures(
     records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
 ) -> tuple[int, int]:
@@ -1886,24 +2443,28 @@ def _finalize_probe_c_smoke(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B / Probe C runner (Pro 5000).")
-    ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline", "probe_c"), required=True)
+    ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B / Probe C / PA-4 runner (Pro 5000).")
+    ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline", "probe_c", "pa4"), required=True)
     ap.add_argument("--base", type=Path, default=DEFAULT_BASE)
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--schemas-jsonl", type=Path, default=None)
     ap.add_argument("--ref-solutions-jsonl", type=Path, default=None)
     ap.add_argument("--t038-records-jsonl", type=Path, default=DEFAULT_T038_RECORDS_JSONL)
+    ap.add_argument("--probe-c-dir", type=Path, default=DEFAULT_PROBE_C_FULL_DIR)
+    ap.add_argument("--probe-a-records-jsonl", type=Path, default=DEFAULT_STAGE1_PROBE_A_RECORDS_JSONL)
     ap.add_argument("--val-parquet", type=Path, default=DEFAULT_T026_VAL_PARQUET)
     ap.add_argument("--num-problems", type=int, default=100)
     ap.add_argument("--dialogues-per-problem", type=int, default=4)
     ap.add_argument("--probe-c-smoke-problems", type=int, default=5)
     ap.add_argument("--probe-c-min-sw-wrapup", type=int, default=3)
     ap.add_argument("--probe-c-rescore-existing-smoke", action="store_true")
+    ap.add_argument("--pa4-smoke-problems", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--force-probe-b", action="store_true")
     ap.add_argument("--analyze-answer-overlap-only", action="store_true")
     ap.add_argument("--analyze-sw-worked-breakdown-only", action="store_true")
+    ap.add_argument("--analyze-sw-c7-and-late-only", action="store_true")
     args = ap.parse_args()
     os.umask(0o077)
 
@@ -1919,7 +2480,7 @@ def main() -> int:
     val_problems, _ = load_val_problems(
         args.val_parquet, num_problems=args.num_problems, seed=args.seed, verify_sha256=True
     )
-    if args.mode == "probe_c":
+    if args.mode in ("probe_c", "pa4"):
         schemas = {}
         ref_solutions = {}
         qualified_probs = list(val_problems)
@@ -1939,6 +2500,47 @@ def main() -> int:
     t038_c3 = load_t038_condition_records(
         args.t038_records_jsonl, condition_id="C3", allowed_source_ids=qualified_ids
     )
+
+    def _load_probe_c_dir_data(pc_dir: Path, *, load_transcripts: bool) -> tuple[dict[str, list[dict[str, Any]]], dict[tuple[str, str, int], list[dict[str, str]]]]:
+        rec_path = pc_dir / "probe_c_records.jsonl"
+        if not rec_path.is_file():
+            raise FileNotFoundError(f"Expected probe_c_records.jsonl at {rec_path}")
+        by_c: dict[str, list[dict[str, Any]]] = {"SW": [], "S0": []}
+        for ln in rec_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            obj = json.loads(ln)
+            c_up = str(obj.get("condition", "")).upper()
+            if c_up in by_c and str(obj.get("source_id", "")) in qualified_ids:
+                by_c[c_up].append(obj)
+        tx_map: dict[tuple[str, str, int], list[dict[str, str]]] = {}
+        if load_transcripts:
+            for p_tx in sorted((pc_dir / "transcripts").glob("*.jsonl")):
+                for ln in p_tx.read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    obj = json.loads(ln)
+                    c_up = str(obj.get("condition", "")).upper()
+                    sid = str(obj.get("source_id", ""))
+                    if c_up in by_c and sid in qualified_ids:
+                        tx_map[(c_up, sid, int(obj.get("dialogue_idx", 0)))] = list(obj.get("messages") or [])
+        return by_c, tx_map
+
+    if args.analyze_sw_c7_and_late_only:
+        pc_by_c, _ = _load_probe_c_dir_data(args.probe_c_dir, load_transcripts=False)
+        t038_c7 = load_t038_condition_records(
+            args.t038_records_jsonl, condition_id="C7", allowed_source_ids=qualified_ids
+        )
+        res = analyze_sw_c7_and_late_wrapup(
+            sw_records=pc_by_c["SW"],
+            s0_records=pc_by_c["S0"],
+            t038_c7_records=t038_c7,
+            seed=args.seed,
+            draws=args.bootstrap_draws,
+        )
+        atomic_write_json(run_dir / "cpu_sw_c7_and_late_summary.json", res)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     if args.analyze_sw_worked_breakdown_only:
         pc_path = run_dir / "probe_c_records.jsonl"
@@ -2011,6 +2613,51 @@ def main() -> int:
     t038_c8 = load_t038_condition_records(
         args.t038_records_jsonl, condition_id="C8", allowed_source_ids=qualified_ids
     )
+
+    pa4_ctx: Optional[dict[str, Any]] = None
+    if args.mode == "pa4":
+        pc_by_c, pc_tx = _load_probe_c_dir_data(args.probe_c_dir, load_transcripts=True)
+        t038_c7 = load_t038_condition_records(
+            args.t038_records_jsonl, condition_id="C7", allowed_source_ids=qualified_ids
+        )
+        pa3_recs = load_t038_condition_records(
+            args.probe_a_records_jsonl, condition_id="PA-3", allowed_source_ids=qualified_ids
+        )
+        cpu_c7_res = analyze_sw_c7_and_late_wrapup(
+            sw_records=pc_by_c["SW"],
+            s0_records=pc_by_c["S0"],
+            t038_c7_records=t038_c7,
+            seed=args.seed,
+            draws=args.bootstrap_draws,
+        )
+        atomic_write_json(run_dir / "cpu_sw_c7_and_late_summary.json", cpu_c7_res)
+        pa4_items, pa4_extract_stats = prepare_pa4_pa5_pa0_items(
+            problems=qualified_probs,
+            probe_c_records_by_cond=pc_by_c,
+            probe_c_transcripts_by_key=pc_tx,
+        )
+        prob_by_sid = {str(p["source_id"]): p for p in qualified_probs}
+        pa4_audit = audit_pa4_context_isolation(
+            pa4_items, prob_by_sid=prob_by_sid, probe_c_transcripts_by_key=pc_tx
+        )
+        print(f"pa4_context_audit_violations: {pa4_audit['violations']}", flush=True)
+        if pa4_audit["violations"] > 0:
+            atomic_write_json(run_dir / "pa4_context_audit_failed.json", pa4_audit)
+            print("status: T042_PA4_CONTEXT_AUDIT_FAILED")
+            print("rc: 2")
+            print("calls: 0")
+            print("failures: 0")
+            return 2
+        pa4_ctx = {
+            "pc_by_c": pc_by_c,
+            "pc_tx": pc_tx,
+            "pa3_recs": pa3_recs,
+            "cpu_c7_res": cpu_c7_res,
+            "items": pa4_items,
+            "extract_stats": pa4_extract_stats,
+            "audit": pa4_audit,
+            "prob_by_sid": prob_by_sid,
+        }
 
     rescored_smoke_ok: Optional[bool] = None
     if args.mode == "probe_c" and args.probe_c_rescore_existing_smoke and args.probe_c_smoke_problems > 0:
@@ -2309,6 +2956,94 @@ def main() -> int:
             probe_c_summary["transcript_stats"] = collect_transcript_stats(full_dir / "transcripts")
             atomic_write_json(full_dir / "probe_c_summary.json", probe_c_summary)
 
+        pa4_summary: Optional[dict[str, Any]] = None
+        if args.mode == "pa4" and pa4_ctx is not None:
+            prob_by_sid = pa4_ctx["prob_by_sid"]
+            pa4_items = pa4_ctx["items"]
+            pc_by_c = pa4_ctx["pc_by_c"]
+            pa3_recs = pa4_ctx["pa3_recs"]
+            if args.pa4_smoke_problems > 0:
+                smoke_probs = qualified_probs[: args.pa4_smoke_problems]
+                smoke_ids = {str(p["source_id"]) for p in smoke_probs}
+                smoke_items = [it for it in pa4_items if str(it["source_id"]) in smoke_ids]
+                smoke_audit = audit_pa4_context_isolation(
+                    smoke_items, prob_by_sid=prob_by_sid, probe_c_transcripts_by_key=pa4_ctx["pc_tx"]
+                )
+                smoke_dir = run_dir / "smoke"
+                smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                sm_by_cond = asyncio.run(
+                    _run_pa4_async(
+                        items=smoke_items,
+                        prob_by_sid=prob_by_sid,
+                        author_lookup=author_lookup,
+                        student_urls=student_urls,
+                        judge_url=judge_url,
+                        api_key=token,
+                        ckpt_path=smoke_dir / "pa4_smoke_records.jsonl",
+                    )
+                )
+                sm_calls, sm_failures = _count_posttest_calls_and_failures(sm_by_cond)
+                total_calls += sm_calls
+                total_failures += sm_failures
+                sm_fail_rate = (sm_failures / sm_calls) if sm_calls > 0 else 0.0
+                sm_ok = (sm_fail_rate <= 0.01) and (smoke_audit["violations"] == 0)
+                pa4_smoke_summary = summarize_pa4_results(
+                    sm_by_cond,
+                    probe_c_records_by_cond=pc_by_c,
+                    t038_c3_records=[r for r in t038_c3 if str(r.get("source_id")) in smoke_ids],
+                    probe_a_pa3_records=[r for r in pa3_recs if str(r.get("source_id")) in smoke_ids],
+                    seed=args.seed,
+                    draws=min(1000, args.bootstrap_draws),
+                )
+                pa4_smoke_summary["calls"] = sm_calls
+                pa4_smoke_summary["failures"] = sm_failures
+                pa4_smoke_summary["tech_fail_rate"] = sm_fail_rate
+                pa4_smoke_summary["context_audit"] = smoke_audit
+                pa4_smoke_summary["smoke_passed"] = sm_ok
+                atomic_write_json(smoke_dir / "pa4_smoke_summary.json", pa4_smoke_summary)
+                print(f"pa4_smoke_passed: {sm_ok}", flush=True)
+                print(f"pa4_smoke_calls: {sm_calls}", flush=True)
+                print(f"pa4_smoke_failures: {sm_failures}", flush=True)
+                print(f"pa4_smoke_context_violations: {smoke_audit['violations']}", flush=True)
+                if not sm_ok:
+                    print("status: T042_PA4_SMOKE_STOPPED")
+                    print("rc: 2")
+                    print(f"calls: {total_calls}")
+                    print(f"failures: {total_failures}")
+                    return 2
+
+            full_dir = run_dir / "full"
+            full_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            full_by_cond = asyncio.run(
+                _run_pa4_async(
+                    items=pa4_items,
+                    prob_by_sid=prob_by_sid,
+                    author_lookup=author_lookup,
+                    student_urls=student_urls,
+                    judge_url=judge_url,
+                    api_key=token,
+                    ckpt_path=full_dir / "pa4_records.jsonl",
+                )
+            )
+            full_calls, full_failures = _count_posttest_calls_and_failures(full_by_cond)
+            total_calls += full_calls
+            total_failures += full_failures
+            pa4_summary = summarize_pa4_results(
+                full_by_cond,
+                probe_c_records_by_cond=pc_by_c,
+                t038_c3_records=t038_c3,
+                probe_a_pa3_records=pa3_recs,
+                seed=args.seed,
+                draws=args.bootstrap_draws,
+            )
+            pa4_summary["calls"] = full_calls
+            pa4_summary["failures"] = full_failures
+            pa4_summary["tech_fail_rate"] = (full_failures / full_calls) if full_calls > 0 else 0.0
+            pa4_summary["extraction_stats"] = pa4_ctx["extract_stats"]
+            pa4_summary["context_audit"] = pa4_ctx["audit"]
+            pa4_summary["cpu_sw_c7_and_late_summary"] = pa4_ctx["cpu_c7_res"]
+            atomic_write_json(full_dir / "pa4_summary.json", pa4_summary)
+
         overall_fail_rate = (total_failures / total_calls) if total_calls > 0 else 0.0
         rc = 2 if overall_fail_rate > 0.01 else 0
         status = f"T042_{args.mode.upper()}_DONE"
@@ -2326,6 +3061,13 @@ def main() -> int:
             print(f"probe_b_passed: {probe_b_summary['probe_b_passed']}")
         if probe_c_summary:
             print(f"probe_c_passed: {probe_c_summary['probe_c_passed']}")
+        if pa4_summary:
+            interp = pa4_summary["interpretation"]
+            print(f"pa4_context_violations: {pa4_summary['context_audit']['violations']}")
+            print(f"pa4_hyp_a_dilution_all_written: {interp['hyp_a_dilution_all_written_dialogue_weighted']}")
+            print(f"pa4_hyp_a_dilution_both_gates: {interp['hyp_a_dilution_both_gates_dialogue_weighted']}")
+            print(f"pa4_hyp_b_author_effect: {interp['hyp_b_author_effect_problem_equal']}")
+            print(f"pa0_bias_detected: {interp['pa0_bias_detected']}")
         return rc
     finally:
         _cleanup_processes(procs)

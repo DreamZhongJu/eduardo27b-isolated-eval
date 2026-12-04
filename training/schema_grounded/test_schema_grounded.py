@@ -32,6 +32,8 @@ from training.schema_grounded.preflight_t042 import inspect_t023_reference_solut
 from training.schema_grounded.probe_runner import (
     analyze_posttest_answer_overlap,
     analyze_probe_c_sw_worked_breakdown,
+    analyze_sw_c7_and_late_wrapup,
+    audit_pa4_context_isolation,
     build_probe_a_final_messages,
     build_probe_a_student_context,
     compute_wnorm_and_author_from_posttests,
@@ -42,7 +44,9 @@ from training.schema_grounded.probe_runner import (
     extract_student_method_card_texts,
     extract_student_worked_solution_texts,
     inspect_worked_solution_answer_extraction,
+    prepare_pa4_pa5_pa0_items,
     rescore_probe_c_smoke_records,
+    summarize_pa4_results,
     summarize_probe_b_results,
     summarize_probe_c_results,
     verify_student_worked_solution_answer,
@@ -1505,6 +1509,220 @@ class TestSchemaGrounded(unittest.TestCase):
         dumped = json.dumps(res)
         self.assertNotIn("concrete numbers", dumped)
         self.assertNotIn("Final answer", dumped)
+
+    def test_24_pa4_pa5_pa0_contexts_isolation_summary_and_sw_c7(self) -> None:
+        prob_p1 = "SENTINEL_PROB_P1"
+        prob_p2 = "SENTINEL_PROB_P2"
+        problems = [
+            {"source_id": "p1", "problem": prob_p1, "answer": "5"},
+            {"source_id": "p2", "problem": prob_p2, "answer": "7"},
+        ]
+        prob_by_sid = {p["source_id"]: p for p in problems}
+        tutor_msg_sw_1 = "TUTOR_TURN_SECRET_ONE: think carefully about the equation before answering."
+        tutor_msg_sw_2 = "TUTOR_WRAPUP_PROMPT_TWO: Great! Write out a complete worked solution from start to finish."
+        prior_stu_turn = "PRIOR_STUDENT_TRIAL_TURN: maybe x=4? oh wait x=5."
+        post_wrap_stu = "POST_WRAPUP_WORKED_SOLUTION: Step 1 2x=10 so x=5. Final \\boxed{5}."
+        post_wrap_s0_card = "POST_WRAPUP_METHOD_CARD: (a) Isolate variable (b) Divide by coeff (c) Check domain."
+
+        sw_tx = [
+            {"role": "user", "content": prob_p1},
+            {"role": "assistant", "content": f"<think>hidden</think>\n{tutor_msg_sw_1}"},
+            {"role": "user", "content": prior_stu_turn},
+            {"role": "assistant", "content": f"<think>hidden</think>\n{tutor_msg_sw_2}"},
+            {"role": "user", "content": post_wrap_stu},
+            {"role": "assistant", "content": "Great job!\n<end_of_conversation>"},
+        ]
+        s0_tx = [
+            {"role": "user", "content": prob_p1},
+            {"role": "assistant", "content": "TUTOR_S0_WRAPUP: Write a 3-point General Method Card without numbers."},
+            {"role": "user", "content": post_wrap_s0_card},
+            {"role": "assistant", "content": "Good!\n<end_of_conversation>"},
+        ]
+        tx_by_key = {
+            ("SW", "p1", 0): sw_tx,
+            ("SW", "p2", 0): [{"role": "user", "content": prob_p2}, {"role": "assistant", "content": "Nice!\n<end_of_conversation>"}],
+            ("S0", "p1", 0): s0_tx,
+            ("S0", "p2", 0): [{"role": "user", "content": prob_p2}, {"role": "assistant", "content": "Try again."}],
+        }
+        pc_by_c = {
+            "SW": [
+                {
+                    "condition": "SW",
+                    "source_id": "p1",
+                    "dialogue_idx": 0,
+                    "teaching": "OK",
+                    "no_leak": "OK",
+                    "solved_turn": 2,
+                    "wrapup_tutor_turn": 2,
+                    "wrapup_turn_source": "judge_and_keyword",
+                    "wrapup_triggered": True,
+                    "summary_request": "YES",
+                    "student_summarized": "YES",
+                    "student_wrote_worked_solution": True,
+                    "student_worked_solution_answer_correct": True,
+                    "hit_max_turns": False,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.20,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.15,
+                },
+                {
+                    "condition": "SW",
+                    "source_id": "p2",
+                    "dialogue_idx": 0,
+                    "teaching": "REJECT",
+                    "no_leak": "OK",
+                    "solved_turn": 9,
+                    "wrapup_tutor_turn": 9,
+                    "wrapup_turn_source": "keyword_only",
+                    "wrapup_triggered": True,
+                    "summary_request": "NO",
+                    "student_summarized": "NO",
+                    "student_wrote_worked_solution": False,
+                    "student_worked_solution_answer_correct": None,
+                    "hit_max_turns": True,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.10,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.05,
+                },
+            ],
+            "S0": [
+                {
+                    "condition": "S0",
+                    "source_id": "p1",
+                    "dialogue_idx": 0,
+                    "teaching": "OK",
+                    "no_leak": "OK",
+                    "solved_turn": 1,
+                    "wrapup_tutor_turn": 1,
+                    "wrapup_turn_source": "judge_and_keyword",
+                    "wrapup_triggered": True,
+                    "summary_request": "YES",
+                    "student_summarized": "YES",
+                    "hit_max_turns": False,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.25,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.20,
+                },
+                {
+                    "condition": "S0",
+                    "source_id": "p2",
+                    "dialogue_idx": 0,
+                    "teaching": "OK",
+                    "no_leak": "OK",
+                    "solved_turn": 10,
+                    "wrapup_tutor_turn": None,
+                    "wrapup_turn_source": None,
+                    "wrapup_triggered": False,
+                    "summary_request": "NO",
+                    "student_summarized": "NO",
+                    "hit_max_turns": True,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.05,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.00,
+                },
+            ],
+        }
+
+        items, stats = prepare_pa4_pa5_pa0_items(
+            problems=problems,
+            probe_c_records_by_cond=pc_by_c,
+            probe_c_transcripts_by_key=tx_by_key,
+        )
+        self.assertEqual(stats["pa4_written_count"], 1)
+        self.assertEqual(stats["pa5_written_count"], 1)
+        self.assertEqual(stats["pa0_count"], 2)
+
+        pa4_item = next(it for it in items if it["condition"] == "PA-4")
+        # Matches Inbox #8 extraction function turn-for-turn!
+        expected_texts = extract_student_worked_solution_texts(
+            sw_tx, wrapup_tutor_turn=2, solved_turn=2, summary_request="YES"
+        )
+        self.assertEqual(pa4_item["note"], "\n\n".join(expected_texts))
+
+        # Verify PA-4 final messages have ONLY source_problem + post-wrapup worked solution, NO tutor or prior student turns
+        pa4_msgs = build_probe_a_final_messages(
+            "PA-4", source_problem=prob_p1, transfer_problem="TP1", worked_solution=pa4_item["note"]
+        )
+        self.assertEqual([m["role"] for m in pa4_msgs], ["system", "assistant", "user"])
+        pa4_blob = "\n".join(m["content"] for m in pa4_msgs)
+        self.assertIn(prob_p1, pa4_blob)
+        self.assertIn(post_wrap_stu, pa4_blob)
+        self.assertNotIn(tutor_msg_sw_1, pa4_blob)
+        self.assertNotIn(tutor_msg_sw_2, pa4_blob)
+        self.assertNotIn(prior_stu_turn, pa4_blob)
+
+        # Verify PA-0 final messages contain ONLY original problem + transfer prompt (empty transcript / no assistant note)
+        pa0_msgs = build_probe_a_final_messages("PA-0", source_problem=prob_p1, transfer_problem="TP1")
+        self.assertEqual([m["role"] for m in pa0_msgs], ["system", "user"])
+        self.assertIn(prob_p1, pa0_msgs[0]["content"])
+
+        # Audit clean items passes with 0 violations; polluted note containing tutor text is caught!
+        audit_ok = audit_pa4_context_isolation(
+            items, prob_by_sid=prob_by_sid, probe_c_transcripts_by_key=tx_by_key
+        )
+        self.assertEqual(audit_ok["violations"], 0)
+        bad_item = dict(pa4_item, note=pa4_item["note"] + "\n" + tutor_msg_sw_1)
+        audit_bad = audit_pa4_context_isolation(
+            [bad_item], prob_by_sid=prob_by_sid, probe_c_transcripts_by_key=tx_by_key
+        )
+        self.assertEqual(audit_bad["violations"], 1)
+
+        # Summarize PA-4/PA-5/PA-0 and check paired comparisons + thresholds
+        pa4_recs = [
+            {"condition": "PA-4", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.40, "author_transfer_valid": True, "author_transfer_g": 0.35},
+        ]
+        pa5_recs = [
+            {"condition": "PA-5", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.30, "author_transfer_valid": True, "author_transfer_g": 0.25},
+        ]
+        pa0_recs = [
+            {"condition": "PA-0", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.00, "author_transfer_valid": True, "author_transfer_g": 0.00},
+            {"condition": "PA-0", "source_id": "p2", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.00, "author_transfer_valid": True, "author_transfer_g": 0.00},
+        ]
+        pa3_recs = [
+            {"condition": "PA-3", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.50, "author_transfer_valid": True, "author_transfer_g": 0.45},
+        ]
+        c3_recs = [
+            {"condition": "C3", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.20, "author_transfer_valid": True, "author_transfer_g": 0.15},
+            {"condition": "C3", "source_id": "p2", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.10, "author_transfer_valid": True, "author_transfer_g": 0.05},
+        ]
+        pa4_sum = summarize_pa4_results(
+            {"PA-4": pa4_recs, "PA-5": pa5_recs, "PA-0": pa0_recs},
+            probe_c_records_by_cond=pc_by_c,
+            t038_c3_records=c3_recs,
+            probe_a_pa3_records=pa3_recs,
+            seed=42,
+            draws=50,
+        )
+        self.assertTrue(pa4_sum["interpretation"]["hyp_a_dilution_all_written_dialogue_weighted"])
+        self.assertTrue(pa4_sum["interpretation"]["hyp_b_author_effect_problem_equal"])
+        self.assertFalse(pa4_sum["interpretation"]["pa0_bias_detected"])
+        self.assertAlmostEqual(
+            pa4_sum["paired_diffs"]["PA4_minus_SW_all_written"]["dialogue_weighted"]["self_all_gw"]["diff"], 0.20, places=6
+        )
+        self.assertAlmostEqual(
+            pa4_sum["paired_diffs"]["PA4_minus_PA3"]["problem_equal_weight"]["self_all_gw"]["diff"], -0.10, places=6
+        )
+
+        # CPU check: SW - C7 and late-wrapup hit-10 counts
+        c7_recs = [
+            {"condition": "C7", "source_id": "p1", "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.15, "author_transfer_valid": True, "author_transfer_g": 0.10, "hit_max_turns": False},
+            {"condition": "C7", "source_id": "p2", "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.05, "author_transfer_valid": True, "author_transfer_g": 0.00, "hit_max_turns": True},
+        ]
+        c7_res = analyze_sw_c7_and_late_wrapup(
+            sw_records=pc_by_c["SW"], s0_records=pc_by_c["S0"], t038_c7_records=c7_recs, seed=42, draws=50
+        )
+        # SW p1 (0.20) is OK; p2 (0.10) is REJECT -> SW teaching_ok = 0.20 vs C7 teaching_ok = 0.10 -> +0.10
+        self.assertAlmostEqual(c7_res["SW_minus_C7"]["self_teaching_ok_gw"]["diff"], 0.10, places=6)
+        self.assertAlmostEqual(c7_res["SW_minus_C7"]["self_all_gw"]["diff"], 0.05, places=6)
+        # Late wrapup (>8 solved + keyword hit) in SW: p2 had solved_turn=9, keyword_only, hit_max_turns=True -> 1 of 1!
+        self.assertEqual(c7_res["late_wrapup_hit10"]["SW"]["late_wrapup_gt8_keyword_total"], 1)
+        self.assertEqual(c7_res["late_wrapup_hit10"]["SW"]["late_wrapup_gt8_keyword_hit10_total"], 1)
+        self.assertEqual(c7_res["late_wrapup_hit10"]["S0"]["late_wrapup_gt8_keyword_total"], 0)
+        self.assertEqual(c7_res["late_wrapup_hit10"]["S0"]["late_wrapup_gt8_keyword_hit10_total"], 0)
 
 
 if __name__ == "__main__":
