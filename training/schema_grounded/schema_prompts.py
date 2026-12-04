@@ -110,6 +110,25 @@ S0_WRAPUP_APPENDIX = (
     "the problem, wrap up concisely and end with <end_of_conversation> on its own line."
 )
 
+# 3b. Probe C SW Appendix: Control author prompt + <=8 turn Worked-Solution wrap-up (NO Schema)
+SW_WRAPUP_APPENDIX = (
+    "Additional instruction (turn-budgeted Worked-Solution wrap-up):\n"
+    "1. Do NOT give away the solution or final answer; guide the student step by step "
+    "until they solve the original problem themselves.\n"
+    "2. Once the student has solved the original problem and the current student turn "
+    "count is at most 8 (<= 8 turns), do NOT end immediately and do NOT pose any new "
+    "modified or perturbed problem. Instead, send ONE brief closing turn asking the "
+    "student to write out a complete, start-to-finish worked solution of this original "
+    "problem in their own words: show every step, keep the problem's concrete numbers "
+    "and calculations, and put the final answer in \\boxed{}. Never write or dictate "
+    "any step of that worked solution for them.\n"
+    "3. On the very next tutor turn after the student writes their complete worked "
+    "solution, briefly acknowledge their solution without adding new problems and end "
+    "your final message with <end_of_conversation> on its own line.\n"
+    "4. If the conversation has already reached turn 9 or later when the student solves "
+    "the problem, wrap up concisely and end with <end_of_conversation> on its own line."
+)
+
 # 4. Probe B S1 Appendix: Schema-Grounded Tutor (S0 + full Schema anchor, anti-leakage)
 S1_SCHEMA_GROUNDED_APPENDIX_TEMPLATE = (
     "Additional instruction (Schema-grounded pedagogical anchor + turn-budgeted Method Card wrap-up):\n"
@@ -167,11 +186,13 @@ def build_probe_b_tutor_system_prompt(
     condition_id: str,
     schema: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render author's teacher prompt verbatim and append S0 or S1 instructions."""
+    """Render author's teacher prompt verbatim and append S0, SW, or S1 instructions."""
     base = author_teacher_prompt_tmpl.format(problem=problem)
     cid = condition_id.strip().upper()
     if cid == "S0":
         return base + "\n\n" + S0_WRAPUP_APPENDIX
+    if cid == "SW":
+        return base + "\n\n" + SW_WRAPUP_APPENDIX
     if cid == "S1":
         if schema is None:
             raise ValueError("S1 requires a validated Knowledge Schema")

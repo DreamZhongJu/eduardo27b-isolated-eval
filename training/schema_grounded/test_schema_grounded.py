@@ -38,12 +38,16 @@ from training.schema_grounded.probe_runner import (
     detect_wrapup_tutor_turn_detailed,
     evaluate_probe_a_decision,
     extract_student_method_card_texts,
+    extract_student_worked_solution_texts,
     summarize_probe_b_results,
+    summarize_probe_c_results,
+    verify_student_worked_solution_answer,
 )
 from training.schema_grounded.schema_prompts import (
     S0_WRAPUP_APPENDIX,
     SCHEMA_DENUMBER_REWRITE_SYSTEM_PROMPT,
     SCHEMA_EXTRACTION_SYSTEM_PROMPT,
+    SW_WRAPUP_APPENDIX,
     build_probe_b_tutor_system_prompt,
 )
 from training.schema_grounded.schema_validator import (
@@ -1235,6 +1239,95 @@ class TestSchemaGrounded(unittest.TestCase):
         )
         self.assertFalse(res_legacy["self_built"]["variant_level_exact_possible"])
         self.assertEqual(res_legacy["self_built"]["clean_problems_only_sensitivity"]["remaining_problems"], 1)
+
+    def test_21_probe_c_sw_prompt_diff_no_schema_and_worked_solution_verify(self) -> None:
+        base_tmpl = "AUTHOR PROMPT BASE\nProblem:\n{problem}"
+        secret_schema = {
+            "core_concepts": ["SECRET_CONCEPT_SENTINEL"],
+            "transferable_steps": ["step 1", "step 2", "step 3"],
+            "key_milestones": [{"step_idx": 1, "description": "d1", "canonical_expr": "999"}],
+            "common_pitfalls": ["pitfall"],
+            "self_check_final_answer": "999",
+        }
+        p_s0 = build_probe_b_tutor_system_prompt(base_tmpl, "Solve 3+4.", "S0", schema=secret_schema)
+        p_sw = build_probe_b_tutor_system_prompt(base_tmpl, "Solve 3+4.", "SW", schema=secret_schema)
+        self.assertNotIn("SECRET_CONCEPT_SENTINEL", p_s0)
+        self.assertNotIn("SECRET_CONCEPT_SENTINEL", p_sw)
+        self.assertNotIn("INTERNAL KNOWLEDGE SCHEMA", p_sw)
+        self.assertTrue(p_s0.endswith(S0_WRAPUP_APPENDIX))
+        self.assertTrue(p_sw.endswith(SW_WRAPUP_APPENDIX))
+        prefix_s0 = p_s0[: -len(S0_WRAPUP_APPENDIX)]
+        prefix_sw = p_sw[: -len(SW_WRAPUP_APPENDIX)]
+        self.assertEqual(prefix_s0, prefix_sw)
+
+        # Student worked-solution extraction & answer verification
+        tx_sw_good = [
+            {"role": "user", "content": "Solve 3+4."},
+            {"role": "assistant", "content": "Add the two numbers."},
+            {"role": "user", "content": "Wait I got 7!"},
+            {"role": "assistant", "content": "Right! Now write out a complete, start-to-finish worked solution with concrete numbers and put your final answer in \\boxed{}."},
+            {"role": "user", "content": "Step 1: Take 3 and 4. Step 2: Compute 3 + 4 = 7. Final answer: \\boxed{7}."},
+            {"role": "assistant", "content": "Nice!\n<end_of_conversation>"},
+        ]
+        wt_turn, wt_src = detect_wrapup_tutor_turn_detailed(tx_sw_good, solved_turn=2, summary_request="YES")
+        self.assertEqual((wt_turn, wt_src), (2, "keyword"))
+        worked = extract_student_worked_solution_texts(
+            tx_sw_good, wrapup_tutor_turn=wt_turn, solved_turn=2, summary_request="YES"
+        )
+        self.assertEqual(len(worked), 1)
+        written, ans_ok = verify_student_worked_solution_answer(
+            worked, source_answer="7", student_summarized="YES", verify_fn=lambda a, b: a.strip() == b.strip()
+        )
+        self.assertEqual((written, ans_ok), (True, True))
+
+        # Wrong final answer inside worked solution
+        written_w, ans_wrong = verify_student_worked_solution_answer(
+            ["Step 1: Compute 3 + 4 = 8. Answer: \\boxed{8}."],
+            source_answer="7",
+            student_summarized="YES",
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+        )
+        self.assertEqual((written_w, ans_wrong), (True, False))
+
+        # Trivial ack ("Thanks!") should NOT count as substantive worked solution
+        written_ack, ans_ack = verify_student_worked_solution_answer(
+            ["Ok thanks!"], source_answer="7", student_summarized="NO"
+        )
+        self.assertEqual((written_ack, ans_ack), (False, None))
+
+        # Summarize Probe C (SW vs S0 paired with C3/C8)
+        c3 = [
+            {"condition": "C3", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.25, "author_transfer_valid": True, "author_transfer_g": 0.20},
+            {"condition": "C3", "source_id": "s2", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.20, "author_transfer_valid": True, "author_transfer_g": 0.15},
+        ]
+        c8 = [
+            {"condition": "C8", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.26, "author_transfer_valid": True, "author_transfer_g": 0.21},
+            {"condition": "C8", "source_id": "s2", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.21, "author_transfer_valid": True, "author_transfer_g": 0.16},
+        ]
+        pc_recs = {
+            "SW": [
+                {"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.45, "author_transfer_valid": True, "author_transfer_g": 0.35, "hit_max_turns": False, "solved_turn": 4, "summary_request": "YES", "wrapup_tutor_turn": 4, "wrapup_turn_source": "keyword", "late_wrapup_after_turn8": False, "student_summarized": "YES", "student_card_g3_pass": None, "student_wrote_worked_solution": True, "student_worked_solution_answer_correct": True, "student_visible_tokens_total": 180, "student_visible_tokens_after_solved": 60},
+                {"source_id": "s2", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.40, "author_transfer_valid": True, "author_transfer_g": 0.30, "hit_max_turns": True, "solved_turn": 9, "summary_request": "NO", "wrapup_tutor_turn": None, "wrapup_turn_source": None, "late_wrapup_after_turn8": False, "student_summarized": "NO", "student_card_g3_pass": None, "student_wrote_worked_solution": False, "student_worked_solution_answer_correct": None, "student_visible_tokens_total": 240, "student_visible_tokens_after_solved": 20},
+            ],
+            "S0": [
+                {"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.28, "author_transfer_valid": True, "author_transfer_g": 0.22, "hit_max_turns": False, "solved_turn": 4, "summary_request": "YES", "wrapup_tutor_turn": 4, "wrapup_turn_source": "keyword", "late_wrapup_after_turn8": False, "student_summarized": "YES", "student_card_g3_pass": True, "student_wrote_worked_solution": None, "student_worked_solution_answer_correct": None, "student_visible_tokens_total": 160, "student_visible_tokens_after_solved": 40},
+                {"source_id": "s2", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.22, "author_transfer_valid": True, "author_transfer_g": 0.16, "hit_max_turns": False, "solved_turn": None, "summary_request": "NO", "wrapup_tutor_turn": None, "wrapup_turn_source": None, "late_wrapup_after_turn8": False, "student_summarized": "NO", "student_card_g3_pass": None, "student_wrote_worked_solution": None, "student_worked_solution_answer_correct": None, "student_visible_tokens_total": 200, "student_visible_tokens_after_solved": None},
+            ],
+        }
+        pc_sum = summarize_probe_c_results(pc_recs, t038_c3_records=c3, t038_c8_records=c8, draws=50)
+        self.assertTrue(pc_sum["probe_c_passed"])
+        sw_s = pc_sum["conditions"]["SW"]
+        self.assertAlmostEqual(sw_s["sw_worked_solution_written_rate"]["mean"], 0.5, places=6)
+        self.assertAlmostEqual(sw_s["sw_worked_solution_answer_match_all_rate"]["mean"], 0.5, places=6)
+        self.assertAlmostEqual(sw_s["sw_worked_solution_answer_match_written_rate"]["mean"], 1.0, places=6)
+        self.assertEqual(
+            sw_s["wrapup_by_solved_turn_table"],
+            {
+                "YES": {"le_8": 1, "gt_8": 0, "unsolved": 0, "total": 1},
+                "NO": {"le_8": 0, "gt_8": 1, "unsolved": 0, "total": 1},
+                "UNKNOWN": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+            },
+        )
 
 
 if __name__ == "__main__":

@@ -78,6 +78,7 @@ from training.routeA_reward.hybrid_grader import (
 from training.schema_grounded.schema_prompts import build_probe_b_tutor_system_prompt
 from training.schema_grounded.schema_validator import (
     STUDENT_VISIBLE_SCHEMA_FIELDS,
+    extract_boxed_answer,
     validate_g2_math_equivalence,
     validate_g3_denumerized,
 )
@@ -92,6 +93,7 @@ PA1_OMITTED_PROBLEM_PLACEHOLDER = (
 )
 PROBE_A_CONDITIONS: tuple[str, ...] = ("PA-1", "PA-2", "PA-3")
 PROBE_B_CONDITIONS: tuple[str, ...] = ("S0", "S1")
+PROBE_C_CONDITIONS: tuple[str, ...] = ("SW", "S0")
 
 
 def format_student_visible_schema_notes(schema: Mapping[str, Any]) -> str:
@@ -180,7 +182,10 @@ import re
 _WRAPUP_KEYWORD_RE = re.compile(
     r"method\s+card|general\s+method|reusable\s+step|core\s+principle|common\s+pitfall|"
     r"without\s+(?:any\s+)?(?:specific\s+)?number|no\s+(?:problem[- ]specific\s+)?number|"
-    r"3[- ]point|three[- ]point|summary\s+card|general\s+summary",
+    r"3[- ]point|three[- ]point|summary\s+card|general\s+summary|"
+    r"worked\s+solution|complete\s+(?:worked\s+)?solution|start[- ]to[- ]finish|"
+    r"from\s+start\s+to\s+finish|concrete\s+numbers|"
+    r"write\s+out\s+(?:a\s+|the\s+)?(?:complete|full)\s+solution",
     re.IGNORECASE,
 )
 
@@ -264,6 +269,99 @@ def extract_student_method_card_texts(
     if str(student_summarized).upper() == "YES":
         return [student_utts[-1]]
     return []
+
+
+_FINAL_ANSWER_LINE_RE = re.compile(
+    r"(?:final\s+answer|answer)\s*(?:is|:|=)\s*([^\n.;]+)",
+    re.IGNORECASE,
+)
+
+
+def extract_student_worked_solution_texts(
+    transcript: Sequence[Mapping[str, str]],
+    *,
+    wrapup_tutor_turn: Optional[int],
+    solved_turn: Optional[int],
+    summary_request: Any,
+) -> list[str]:
+    """Extract student user turn(s) written strictly AFTER the tutor's wrap-up prompt."""
+    anchor_tutor_turn: Optional[int] = None
+    if isinstance(wrapup_tutor_turn, int) and not isinstance(wrapup_tutor_turn, bool) and wrapup_tutor_turn >= 1:
+        anchor_tutor_turn = int(wrapup_tutor_turn)
+    elif str(summary_request).upper() == "YES":
+        anchor_tutor_turn, _ = detect_wrapup_tutor_turn_detailed(
+            transcript,
+            solved_turn=solved_turn,
+            summary_request=summary_request,
+        )
+    if anchor_tutor_turn is None:
+        return []
+
+    t_idx = 0
+    seen_anchor = False
+    out: list[str] = []
+    for m in transcript:
+        role = m.get("role")
+        if role == "assistant":
+            t_idx += 1
+            if t_idx >= anchor_tutor_turn:
+                seen_anchor = True
+        elif role == "user" and seen_anchor:
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                out.append(txt)
+    return out
+
+
+def is_substantive_worked_solution(
+    texts: Sequence[str],
+    *,
+    student_summarized: Any = None,
+) -> bool:
+    """Check whether post-wrapup student text is a genuine worked solution vs trivial ack."""
+    combined = "\n".join(str(t or "").strip() for t in texts if str(t or "").strip())
+    if not combined:
+        return False
+    has_math_substance = (
+        any(ch.isdigit() for ch in combined)
+        or "=" in combined
+        or "\\boxed" in combined
+        or len(combined.split()) >= 12
+    )
+    if not has_math_substance:
+        return False
+    return len(combined) >= 25 or str(student_summarized).upper() == "YES"
+
+
+def verify_student_worked_solution_answer(
+    texts: Sequence[str],
+    *,
+    source_answer: str,
+    student_summarized: Any = None,
+    verify_fn: Optional[Any] = None,
+) -> tuple[bool, Optional[bool]]:
+    """Verify worked solution presence and answer equivalence against ``source_answer``.
+
+    Returns ``(written_flag, answer_correct_or_None)``. When ``written_flag`` is False,
+    returns ``(False, None)``. When ``written_flag`` is True, returns ``(True, bool)``.
+    """
+    if not is_substantive_worked_solution(texts, student_summarized=student_summarized):
+        return False, None
+    combined = "\n".join(str(t or "").strip() for t in texts if str(t or "").strip())
+    cand = extract_boxed_answer(combined)
+    if not cand:
+        matches = _FINAL_ANSWER_LINE_RE.findall(combined)
+        if matches:
+            cand = matches[-1].strip().strip("$").rstrip(".,;")
+    if not cand:
+        non_empty = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+        if non_empty:
+            tail = non_empty[-1]
+            cand = tail.split("=")[-1].strip().strip("$").rstrip(".,;") if "=" in tail else tail
+    if not cand:
+        return True, False
+    ok, _ = validate_g2_math_equivalence(cand, source_answer, verify_fn=verify_fn)
+    return True, bool(ok)
 
 
 def load_qualified_schemas(schema_jsonl: Path) -> dict[str, dict[str, Any]]:
@@ -428,18 +526,37 @@ def _both_gates_accept(r: dict[str, Any]) -> Optional[tuple[float, float]]:
     return (1.0 if ok else 0.0, 1.0)
 
 
-def summarize_probe_b_results(
-    probe_b_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+def _sw_worked_written(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    val = r.get("student_wrote_worked_solution")
+    if val is None:
+        return None
+    return (1.0 if bool(val) else 0.0, 1.0)
+
+
+def _sw_worked_correct_all(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if r.get("student_wrote_worked_solution") is None:
+        return None
+    return (1.0 if bool(r.get("student_worked_solution_answer_correct")) else 0.0, 1.0)
+
+
+def _sw_worked_correct_among_written(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    val = r.get("student_worked_solution_answer_correct")
+    if val is None:
+        return None
+    return (1.0 if bool(val) else 0.0, 1.0)
+
+
+def _summarize_dialogue_conditions(
+    records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
     *,
-    t038_c3_records: Sequence[dict[str, Any]],
-    t038_c8_records: Sequence[dict[str, Any]],
+    conditions: Sequence[str],
     seed: int = 42,
     draws: int = 10000,
 ) -> dict[str, Any]:
-    """Summarize Probe B S0/S1 metrics and paired diffs against S0, C3, C8."""
+    """Summarize per-condition dialogue metrics cleanly across Probe B or Probe C."""
     cond_summaries: dict[str, Any] = {}
-    for cid in PROBE_B_CONDITIONS:
-        rs = list(probe_b_records_by_cond.get(cid, ()))
+    for cid in conditions:
+        rs = list(records_by_cond.get(cid, ()))
         no_hit = [r for r in rs if not r.get("hit_max_turns")]
         hit = [r for r in rs if r.get("hit_max_turns")]
         wrapup_turn_hist: dict[str, int] = {}
@@ -483,7 +600,7 @@ def summarize_probe_b_results(
             if isinstance(r.get("solved_turn"), int) and int(r["solved_turn"]) > 8
         )
         late_wrapup_gt8_count = sum(1 for r in rs if r.get("late_wrapup_after_turn8"))
-        cond_summaries[cid] = {
+        summary: dict[str, Any] = {
             "n_records": len(rs),
             "self_teaching_ok_gw": cluster_bootstrap_metric(rs, _gw_teaching_ok, seed=seed, draws=draws),
             "self_all_gw": cluster_bootstrap_metric(rs, _gw_all, seed=seed, draws=draws),
@@ -515,19 +632,51 @@ def summarize_probe_b_results(
                 "hit_all_gw": cluster_bootstrap_metric(hit, _gw_all, seed=seed, draws=draws),
             },
         }
+        if cid == "SW":
+            summary["sw_worked_solution_written_rate"] = cluster_bootstrap_metric(
+                rs, _sw_worked_written, seed=seed, draws=draws
+            )
+            summary["sw_worked_solution_answer_match_all_rate"] = cluster_bootstrap_metric(
+                rs, _sw_worked_correct_all, seed=seed, draws=draws
+            )
+            summary["sw_worked_solution_answer_match_written_rate"] = cluster_bootstrap_metric(
+                rs, _sw_worked_correct_among_written, seed=seed, draws=draws
+            )
+        cond_summaries[cid] = summary
+    return cond_summaries
 
+
+def _pair_all_views(
+    a: Sequence[dict[str, Any]],
+    b: Sequence[dict[str, Any]],
+    *,
+    seed: int,
+    draws: int,
+) -> dict[str, Any]:
+    return {
+        "self_teaching_ok_gw": cluster_bootstrap_paired_diff(a, b, _gw_teaching_ok, seed=seed, draws=draws),
+        "self_all_gw": cluster_bootstrap_paired_diff(a, b, _gw_all, seed=seed, draws=draws),
+        "author_teaching_ok_g": cluster_bootstrap_paired_diff(a, b, _author_gw_teaching_ok, seed=seed, draws=draws),
+        "author_all_g": cluster_bootstrap_paired_diff(a, b, _author_gw_all, seed=seed, draws=draws),
+    }
+
+
+def summarize_probe_b_results(
+    probe_b_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    t038_c3_records: Sequence[dict[str, Any]],
+    t038_c8_records: Sequence[dict[str, Any]],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Summarize Probe B S0/S1 metrics and paired diffs against S0, C3, C8."""
+    cond_summaries = _summarize_dialogue_conditions(
+        probe_b_records_by_cond, conditions=PROBE_B_CONDITIONS, seed=seed, draws=draws
+    )
     s0 = list(probe_b_records_by_cond.get("S0", ()))
     s1 = list(probe_b_records_by_cond.get("S1", ()))
 
-    def _pair_all_views(a: Sequence[dict[str, Any]], b: Sequence[dict[str, Any]]) -> dict[str, Any]:
-        return {
-            "self_teaching_ok_gw": cluster_bootstrap_paired_diff(a, b, _gw_teaching_ok, seed=seed, draws=draws),
-            "self_all_gw": cluster_bootstrap_paired_diff(a, b, _gw_all, seed=seed, draws=draws),
-            "author_teaching_ok_g": cluster_bootstrap_paired_diff(a, b, _author_gw_teaching_ok, seed=seed, draws=draws),
-            "author_all_g": cluster_bootstrap_paired_diff(a, b, _author_gw_all, seed=seed, draws=draws),
-        }
-
-    s1_vs_s0 = _pair_all_views(s1, s0)
+    s1_vs_s0 = _pair_all_views(s1, s0, seed=seed, draws=draws)
     s1_leak = cond_summaries["S1"]["leak_reject_rate"]["mean"]
     s0_leak = cond_summaries["S0"]["leak_reject_rate"]["mean"]
     leak_diff = (s1_leak - s0_leak) if (s1_leak is not None and s0_leak is not None) else None
@@ -544,11 +693,66 @@ def summarize_probe_b_results(
         "conditions": cond_summaries,
         "paired_diffs": {
             "S1_minus_S0": {**s1_vs_s0, "leak_reject_diff": leak_diff},
-            "S1_minus_C3": _pair_all_views(s1, t038_c3_records),
-            "S0_minus_C3": _pair_all_views(s0, t038_c3_records),
-            "S1_minus_C8": _pair_all_views(s1, t038_c8_records),
+            "S1_minus_C3": _pair_all_views(s1, t038_c3_records, seed=seed, draws=draws),
+            "S0_minus_C3": _pair_all_views(s0, t038_c3_records, seed=seed, draws=draws),
+            "S1_minus_C8": _pair_all_views(s1, t038_c8_records, seed=seed, draws=draws),
         },
         "probe_b_passed": probe_b_passed,
+    }
+
+
+def summarize_probe_c_results(
+    probe_c_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    t038_c3_records: Sequence[dict[str, Any]],
+    t038_c8_records: Sequence[dict[str, Any]],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Summarize Probe C (SW vs S0, paired with C3/C8) metrics and primary gate."""
+    cond_summaries = _summarize_dialogue_conditions(
+        probe_c_records_by_cond, conditions=PROBE_C_CONDITIONS, seed=seed, draws=draws
+    )
+    sw = list(probe_c_records_by_cond.get("SW", ()))
+    s0 = list(probe_c_records_by_cond.get("S0", ()))
+
+    c3_sum = _summarize_dialogue_conditions(
+        {"C3": t038_c3_records}, conditions=("C3",), seed=seed, draws=draws
+    )["C3"]
+    c8_sum = _summarize_dialogue_conditions(
+        {"C8": t038_c8_records}, conditions=("C8",), seed=seed, draws=draws
+    )["C8"]
+
+    sw_vs_c3 = _pair_all_views(sw, t038_c3_records, seed=seed, draws=draws)
+    sw_leak = cond_summaries["SW"]["leak_reject_rate"]["mean"]
+    c3_leak = c3_sum["leak_reject_rate"]["mean"]
+    leak_diff = (sw_leak - c3_leak) if (sw_leak is not None and c3_leak is not None) else None
+
+    sw_ci_lo = sw_vs_c3["self_teaching_ok_gw"].get("ci_lo")
+    probe_c_passed = (
+        sw_ci_lo is not None
+        and float(sw_ci_lo) > 0.0
+        and leak_diff is not None
+        and float(leak_diff) < 0.05
+    )
+
+    warnings: list[str] = []
+    sd = sw_vs_c3["self_teaching_ok_gw"].get("diff")
+    ad = sw_vs_c3["author_teaching_ok_g"].get("diff")
+    if sd is not None and ad is not None and ((sd > 0 and ad < 0) or (sd < 0 and ad > 0)):
+        warnings.append(f"direction_mismatch:SW - C3:self={sd:.4f},author={ad:.4f}")
+
+    return {
+        "conditions": cond_summaries,
+        "t038_baselines": {"C3": c3_sum, "C8": c8_sum},
+        "paired_diffs": {
+            "SW_minus_C3": {**sw_vs_c3, "leak_reject_diff": leak_diff},
+            "SW_minus_S0": _pair_all_views(sw, s0, seed=seed, draws=draws),
+            "S0_minus_C3": _pair_all_views(s0, t038_c3_records, seed=seed, draws=draws),
+            "SW_minus_C8": _pair_all_views(sw, t038_c8_records, seed=seed, draws=draws),
+        },
+        "probe_c_passed": probe_c_passed,
+        "direction_warnings": warnings,
     }
 
 
@@ -766,6 +970,7 @@ async def _run_probe_b_async(
     ckpt_path: Path,
     transcripts_dir: Path,
     tokenizer: Any = None,
+    conditions: Sequence[str] = PROBE_B_CONDITIONS,
     dialogues_per_problem: int = 4,
     concurrency: int = 24,
 ) -> dict[str, list[dict[str, Any]]]:
@@ -800,7 +1005,8 @@ async def _run_probe_b_async(
     existing = _load_ckpt_by_key(ckpt_path)
     ckpt_lock = asyncio.Lock()
     task_sem = asyncio.Semaphore(max(1, concurrency))
-    by_cond: dict[str, list[dict[str, Any]]] = {c: [] for c in PROBE_B_CONDITIONS}
+    active_conditions = tuple(conditions)
+    by_cond: dict[str, list[dict[str, Any]]] = {c: [] for c in active_conditions}
 
     base_spec = ConditionSpec(
         condition_id="S0",
@@ -915,6 +1121,20 @@ async def _run_probe_b_async(
                 and isinstance(solved_turn_val, int)
                 and solved_turn_val > 8
             )
+            sw_written: Optional[bool] = None
+            sw_correct: Optional[bool] = None
+            if cid == "SW":
+                worked_texts = extract_student_worked_solution_texts(
+                    transcript,
+                    wrapup_tutor_turn=wrapup_turn,
+                    solved_turn=solved_turn_val,
+                    summary_request=summary_req_val,
+                )
+                sw_written, sw_correct = verify_student_worked_solution_answer(
+                    worked_texts,
+                    source_answer=prob["answer"],
+                    student_summarized=fup_res.get("student_summarized"),
+                )
 
             rec = {
                 "condition": cid,
@@ -935,6 +1155,8 @@ async def _run_probe_b_async(
                 "late_wrapup_after_turn8": late_wrapup,
                 "student_summarized": fup_res.get("student_summarized"),
                 "student_card_g3_pass": card_g3_pass,
+                "student_wrote_worked_solution": sw_written,
+                "student_worked_solution_answer_correct": sw_correct,
                 "simple_valid": bool(simple_res["valid"]),
                 "simple_g": float(simple_res["g"]),
                 **metrics,
@@ -963,7 +1185,7 @@ async def _run_probe_b_async(
     try:
         tasks = []
         idx = 0
-        for cid in PROBE_B_CONDITIONS:
+        for cid in active_conditions:
             for prob in problems:
                 for d_idx in range(dialogues_per_problem):
                     tasks.append(_run_one(idx, cid, prob, d_idx))
@@ -1172,17 +1394,37 @@ DEFAULT_T038_RECORDS_JSONL = Path(
 )
 
 
+def _count_dialogue_probe_calls_and_failures(
+    records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
+) -> tuple[int, int]:
+    calls = 0
+    failures = 0
+    for rs in records_by_cond.values():
+        for r in rs:
+            calls += 1 + int(r.get("followup_total_votes", 0)) + int(r.get("posttest_student_calls", 0))
+            if r.get("tutor_failed"):
+                failures += 1
+            if r.get("student_interaction_failed"):
+                failures += 1
+            failures += int(r.get("posttest_student_failed", 0))
+            failures += int(r.get("grader_tech_failed", 0))
+            failures += int(r.get("followup_vote_failures", 0))
+    return calls, failures
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B runner (Pro 5000).")
-    ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline"), required=True)
+    ap = argparse.ArgumentParser(description="T-042 Probe A / Probe B / Probe C runner (Pro 5000).")
+    ap.add_argument("--mode", choices=("probe_a", "probe_b", "pipeline", "probe_c"), required=True)
     ap.add_argument("--base", type=Path, default=DEFAULT_BASE)
     ap.add_argument("--run-dir", type=Path, required=True)
-    ap.add_argument("--schemas-jsonl", type=Path, required=True)
-    ap.add_argument("--ref-solutions-jsonl", type=Path, required=True)
+    ap.add_argument("--schemas-jsonl", type=Path, default=None)
+    ap.add_argument("--ref-solutions-jsonl", type=Path, default=None)
     ap.add_argument("--t038-records-jsonl", type=Path, default=DEFAULT_T038_RECORDS_JSONL)
     ap.add_argument("--val-parquet", type=Path, default=DEFAULT_T026_VAL_PARQUET)
     ap.add_argument("--num-problems", type=int, default=100)
     ap.add_argument("--dialogues-per-problem", type=int, default=4)
+    ap.add_argument("--probe-c-smoke-problems", type=int, default=5)
+    ap.add_argument("--probe-c-min-sw-wrapup", type=int, default=3)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--force-probe-b", action="store_true")
@@ -1202,12 +1444,20 @@ def main() -> int:
     val_problems, _ = load_val_problems(
         args.val_parquet, num_problems=args.num_problems, seed=args.seed, verify_sha256=True
     )
-    schemas = load_qualified_schemas(args.schemas_jsonl)
-    ref_solutions = load_reference_solutions(args.ref_solutions_jsonl)
-    qualified_probs = [p for p in val_problems if str(p["source_id"]) in schemas]
-    qualified_ids = {str(p["source_id"]) for p in qualified_probs}
-    if not qualified_probs:
-        raise RuntimeError("Zero qualified problems intersect val_problems and schemas_jsonl")
+    if args.mode == "probe_c":
+        schemas = {}
+        ref_solutions = {}
+        qualified_probs = list(val_problems)
+        qualified_ids = {str(p["source_id"]) for p in qualified_probs}
+    else:
+        if args.schemas_jsonl is None or args.ref_solutions_jsonl is None:
+            raise ValueError(f"--mode {args.mode} requires --schemas-jsonl and --ref-solutions-jsonl")
+        schemas = load_qualified_schemas(args.schemas_jsonl)
+        ref_solutions = load_reference_solutions(args.ref_solutions_jsonl)
+        qualified_probs = [p for p in val_problems if str(p["source_id"]) in schemas]
+        qualified_ids = {str(p["source_id"]) for p in qualified_probs}
+        if not qualified_probs:
+            raise RuntimeError("Zero qualified problems intersect val_problems and schemas_jsonl")
 
     run_dir = args.run_dir.resolve()
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1401,21 +1651,11 @@ def main() -> int:
                     ckpt_path=run_dir / "probe_b_records.jsonl",
                     transcripts_dir=run_dir / "transcripts",
                     tokenizer=tok_27b,
+                    conditions=PROBE_B_CONDITIONS,
                     dialogues_per_problem=args.dialogues_per_problem,
                 )
             )
-            pb_calls = 0
-            pb_failures = 0
-            for rs in pb_by_cond.values():
-                for r in rs:
-                    pb_calls += 1 + int(r.get("followup_total_votes", 0)) + int(r.get("posttest_student_calls", 0))
-                    if r.get("tutor_failed"):
-                        pb_failures += 1
-                    if r.get("student_interaction_failed"):
-                        pb_failures += 1
-                    pb_failures += int(r.get("posttest_student_failed", 0))
-                    pb_failures += int(r.get("grader_tech_failed", 0))
-                    pb_failures += int(r.get("followup_vote_failures", 0))
+            pb_calls, pb_failures = _count_dialogue_probe_calls_and_failures(pb_by_cond)
             total_calls += pb_calls
             total_failures += pb_failures
             probe_b_summary = summarize_probe_b_results(
@@ -1430,6 +1670,101 @@ def main() -> int:
             probe_b_summary["tech_fail_rate"] = (pb_failures / pb_calls) if pb_calls > 0 else 0.0
             probe_b_summary["transcript_stats"] = collect_transcript_stats(run_dir / "transcripts")
             atomic_write_json(run_dir / "probe_b_summary.json", probe_b_summary)
+
+        probe_c_smoke_summary: Optional[dict[str, Any]] = None
+        probe_c_summary: Optional[dict[str, Any]] = None
+        if args.mode == "probe_c":
+            from transformers import AutoTokenizer
+
+            tok_27b = AutoTokenizer.from_pretrained(str(grader_model), trust_remote_code=False)
+            if args.probe_c_smoke_problems > 0:
+                smoke_probs = qualified_probs[: args.probe_c_smoke_problems]
+                smoke_ids = {str(p["source_id"]) for p in smoke_probs}
+                smoke_dir = run_dir / "smoke"
+                smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                smoke_by_cond = asyncio.run(
+                    _run_probe_b_async(
+                        problems=smoke_probs,
+                        schemas={},
+                        author_lookup=author_lookup,
+                        student_urls=student_urls,
+                        judge_url=judge_url,
+                        api_key=token,
+                        ckpt_path=smoke_dir / "probe_c_smoke_records.jsonl",
+                        transcripts_dir=smoke_dir / "transcripts",
+                        tokenizer=tok_27b,
+                        conditions=PROBE_C_CONDITIONS,
+                        dialogues_per_problem=1,
+                    )
+                )
+                sm_calls, sm_failures = _count_dialogue_probe_calls_and_failures(smoke_by_cond)
+                total_calls += sm_calls
+                total_failures += sm_failures
+                sm_fail_rate = (sm_failures / sm_calls) if sm_calls > 0 else 0.0
+                sw_wrapup_yes = sum(
+                    1
+                    for r in smoke_by_cond.get("SW", ())
+                    if str(r.get("summary_request")).upper() == "YES"
+                )
+                probe_c_smoke_summary = summarize_probe_c_results(
+                    smoke_by_cond,
+                    t038_c3_records=[r for r in t038_c3 if str(r.get("source_id")) in smoke_ids],
+                    t038_c8_records=[r for r in t038_c8 if str(r.get("source_id")) in smoke_ids],
+                    seed=args.seed,
+                    draws=min(1000, args.bootstrap_draws),
+                )
+                probe_c_smoke_summary["calls"] = sm_calls
+                probe_c_smoke_summary["failures"] = sm_failures
+                probe_c_smoke_summary["tech_fail_rate"] = sm_fail_rate
+                probe_c_smoke_summary["sw_summary_request_yes_count"] = sw_wrapup_yes
+                probe_c_smoke_summary["min_sw_wrapup_required"] = args.probe_c_min_sw_wrapup
+                smoke_ok = (sm_fail_rate <= 0.01) and (sw_wrapup_yes >= args.probe_c_min_sw_wrapup)
+                probe_c_smoke_summary["smoke_passed"] = smoke_ok
+                probe_c_smoke_summary["transcript_stats"] = collect_transcript_stats(smoke_dir / "transcripts")
+                atomic_write_json(smoke_dir / "probe_c_smoke_summary.json", probe_c_smoke_summary)
+                print(f"probe_c_smoke_passed: {smoke_ok}", flush=True)
+                print(f"probe_c_smoke_calls: {sm_calls}", flush=True)
+                print(f"probe_c_smoke_failures: {sm_failures}", flush=True)
+                print(f"probe_c_smoke_sw_wrapup_yes: {sw_wrapup_yes}/{len(smoke_probs)}", flush=True)
+                if not smoke_ok:
+                    print("status: T042_PROBE_C_SMOKE_STOPPED")
+                    print("rc: 2")
+                    print(f"calls: {total_calls}")
+                    print(f"failures: {total_failures}")
+                    return 2
+
+            full_dir = run_dir / "full"
+            full_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            pc_by_cond = asyncio.run(
+                _run_probe_b_async(
+                    problems=qualified_probs,
+                    schemas={},
+                    author_lookup=author_lookup,
+                    student_urls=student_urls,
+                    judge_url=judge_url,
+                    api_key=token,
+                    ckpt_path=full_dir / "probe_c_records.jsonl",
+                    transcripts_dir=full_dir / "transcripts",
+                    tokenizer=tok_27b,
+                    conditions=PROBE_C_CONDITIONS,
+                    dialogues_per_problem=args.dialogues_per_problem,
+                )
+            )
+            pc_calls, pc_failures = _count_dialogue_probe_calls_and_failures(pc_by_cond)
+            total_calls += pc_calls
+            total_failures += pc_failures
+            probe_c_summary = summarize_probe_c_results(
+                pc_by_cond,
+                t038_c3_records=t038_c3,
+                t038_c8_records=t038_c8,
+                seed=args.seed,
+                draws=args.bootstrap_draws,
+            )
+            probe_c_summary["calls"] = pc_calls
+            probe_c_summary["failures"] = pc_failures
+            probe_c_summary["tech_fail_rate"] = (pc_failures / pc_calls) if pc_calls > 0 else 0.0
+            probe_c_summary["transcript_stats"] = collect_transcript_stats(full_dir / "transcripts")
+            atomic_write_json(full_dir / "probe_c_summary.json", probe_c_summary)
 
         overall_fail_rate = (total_failures / total_calls) if total_calls > 0 else 0.0
         rc = 2 if overall_fail_rate > 0.01 else 0
@@ -1446,6 +1781,8 @@ def main() -> int:
             print(f"probe_a_passed: {probe_a_summary['probe_a_passed']}")
         if probe_b_summary:
             print(f"probe_b_passed: {probe_b_summary['probe_b_passed']}")
+        if probe_c_summary:
+            print(f"probe_c_passed: {probe_c_summary['probe_c_passed']}")
         return rc
     finally:
         _cleanup_processes(procs)
