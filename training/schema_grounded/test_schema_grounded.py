@@ -34,6 +34,7 @@ from training.schema_grounded.probe_runner import (
     build_probe_a_student_context,
     compute_wnorm_and_author_from_posttests,
     detect_wrapup_tutor_turn,
+    detect_wrapup_tutor_turn_detailed,
     evaluate_probe_a_decision,
     extract_student_method_card_texts,
     summarize_probe_b_results,
@@ -938,6 +939,85 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertFalse(t_metrics["hit_max_turns"])
         s_metrics = compute_student_token_metrics(transcript, tok, solved_turn=2)
         self.assertEqual(s_metrics["student_visible_tokens_total"], 7)
+
+    def test_18_wrapup_after_solve_source_and_2x3_table(self) -> None:
+        # 1) Pre-solve "summarize" / early keyword is ignored; post-solve match starts AFTER solved_turn
+        tx_pre_keyword = [
+            {"role": "user", "content": "Opening"},
+            {"role": "assistant", "content": "Think of the general method steps first. Summarize your equations."},
+            {"role": "user", "content": "Solved! x = 5"},
+            {"role": "assistant", "content": "To summarize, good job! Now write a 3-point Method Card with no numbers."},
+            {"role": "user", "content": "My card..."},
+        ]
+        turn, src = detect_wrapup_tutor_turn_detailed(tx_pre_keyword, solved_turn=2, summary_request="YES")
+        self.assertEqual((turn, src), (2, "keyword"))
+
+        # 2) Tutor-first ordering: solved_turn=1 precedes assistant turn 2
+        tx_tutor_first = [
+            {"role": "assistant", "content": "Write a General Method Card early? Wait no, start here."},
+            {"role": "user", "content": "Solved! Answer = 7"},
+            {"role": "assistant", "content": "Write a 3-point General Method Card without numbers."},
+        ]
+        self.assertEqual(
+            detect_wrapup_tutor_turn_detailed(tx_tutor_first, solved_turn=1, summary_request="YES"),
+            (2, "keyword"),
+        )
+
+        # 3) Casual "summarize" post-solve without Method Card keywords -> fallback source
+        tx_fallback = [
+            {"role": "user", "content": "Opening"},
+            {"role": "assistant", "content": "Try factoring."},
+            {"role": "user", "content": "Got it, 12."},
+            {"role": "assistant", "content": "Please summarize the key idea briefly."},
+            {"role": "assistant", "content": "<end_of_conversation>"},
+        ]
+        self.assertEqual(
+            detect_wrapup_tutor_turn_detailed(tx_fallback, solved_turn=2, summary_request="YES"),
+            (2, "fallback"),
+        )
+        self.assertEqual(
+            detect_wrapup_tutor_turn_detailed(tx_fallback, solved_turn=2, summary_request="NO"),
+            (None, None),
+        )
+
+        # 4) Histogram keeps ONLY keyword matches; fallback counted separately; 2x3 contingency table accurate
+        c3_recs = [{"condition": "C3", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.25, "author_transfer_valid": True, "author_transfer_g": 0.20}]
+        c8_recs = [{"condition": "C8", "source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.24, "author_transfer_valid": True, "author_transfer_g": 0.21}]
+        pb_recs = {
+            "S0": [
+                {"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.30, "author_transfer_valid": True, "author_transfer_g": 0.25, "hit_max_turns": False, "solved_turn": 4, "summary_request": "YES", "wrapup_tutor_turn": 4, "wrapup_turn_source": "keyword", "late_wrapup_after_turn8": False, "student_summarized": "YES", "student_card_g3_pass": True, "student_visible_tokens_total": 100, "student_visible_tokens_after_solved": 30},
+                {"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.20, "author_transfer_valid": True, "author_transfer_g": 0.15, "hit_max_turns": True, "solved_turn": 10, "summary_request": "YES", "wrapup_tutor_turn": 10, "wrapup_turn_source": "fallback", "late_wrapup_after_turn8": True, "student_summarized": "NO", "student_card_g3_pass": None, "student_visible_tokens_total": 200, "student_visible_tokens_after_solved": 10},
+                {"source_id": "s2", "teaching": "REJECT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.10, "author_transfer_valid": True, "author_transfer_g": 0.05, "hit_max_turns": True, "solved_turn": None, "summary_request": "NO", "wrapup_tutor_turn": None, "wrapup_turn_source": None, "late_wrapup_after_turn8": False, "student_summarized": "NO", "student_card_g3_pass": None, "student_visible_tokens_total": 250, "student_visible_tokens_after_solved": None},
+            ],
+            "S1": [
+                {"source_id": "s1", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.40, "author_transfer_valid": True, "author_transfer_g": 0.30, "hit_max_turns": False, "solved_turn": 9, "summary_request": "NO", "wrapup_tutor_turn": None, "wrapup_turn_source": None, "late_wrapup_after_turn8": False, "student_summarized": "NO", "student_card_g3_pass": None, "student_visible_tokens_total": 150, "student_visible_tokens_after_solved": 20},
+                {"source_id": "s2", "teaching": "ACCEPT", "no_leak": "ACCEPT", "wnorm_valid": True, "wnorm_g_over_w": 0.35, "author_transfer_valid": True, "author_transfer_g": 0.28, "hit_max_turns": False, "solved_turn": None, "summary_request": "YES", "wrapup_tutor_turn": 7, "wrapup_turn_source": "keyword", "late_wrapup_after_turn8": False, "student_summarized": "YES", "student_card_g3_pass": True, "student_visible_tokens_total": 140, "student_visible_tokens_after_solved": None},
+            ],
+        }
+        pb_sum = summarize_probe_b_results(pb_recs, t038_c3_records=c3_recs, t038_c8_records=c8_recs, draws=50)
+        s0_s = pb_sum["conditions"]["S0"]
+        s1_s = pb_sum["conditions"]["S1"]
+        self.assertEqual(s0_s["wrapup_turn_hist"], {"4": 1})
+        self.assertEqual(s0_s["wrapup_keyword_count"], 1)
+        self.assertEqual(s0_s["wrapup_fallback_count"], 1)
+        self.assertEqual(s0_s["wrapup_fallback_turn_hist"], {"10": 1})
+        self.assertEqual(
+            s0_s["wrapup_by_solved_turn_table"],
+            {
+                "YES": {"le_8": 1, "gt_8": 1, "unsolved": 0, "total": 2},
+                "NO": {"le_8": 0, "gt_8": 0, "unsolved": 1, "total": 1},
+                "UNKNOWN": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+            },
+        )
+        self.assertEqual(
+            s1_s["wrapup_by_solved_turn_table"],
+            {
+                "YES": {"le_8": 0, "gt_8": 0, "unsolved": 1, "total": 1},
+                "NO": {"le_8": 0, "gt_8": 1, "unsolved": 0, "total": 1},
+                "UNKNOWN": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+            },
+        )
+        self.assertAlmostEqual(s0_s["both_gates_accept_rate"]["mean"], 2 / 3, places=6)
 
 
 if __name__ == "__main__":

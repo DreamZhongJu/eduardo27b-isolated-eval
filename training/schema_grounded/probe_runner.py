@@ -179,9 +179,49 @@ import re
 _WRAPUP_KEYWORD_RE = re.compile(
     r"method\s+card|general\s+method|reusable\s+step|core\s+principle|common\s+pitfall|"
     r"without\s+(?:any\s+)?(?:specific\s+)?number|no\s+(?:problem[- ]specific\s+)?number|"
-    r"3[- ]point|three[- ]point|summarize\b|summary\b",
+    r"3[- ]point|three[- ]point|summary\s+card|general\s+summary",
     re.IGNORECASE,
 )
+
+
+def detect_wrapup_tutor_turn_detailed(
+    transcript: Sequence[Mapping[str, str]],
+    *,
+    solved_turn: Optional[int],
+    summary_request: Any,
+) -> tuple[Optional[int], Optional[str]]:
+    """Return (1-based Teacher Turn index, source) for wrap-up Method Card prompt.
+
+    Searches assistant (tutor) messages strictly AFTER the ``solved_turn``-th user
+    (student) message. Returns ``(turn_idx, "keyword")`` on keyword match,
+    ``(fallback_turn_idx, "fallback")`` when ``summary_request == "YES"`` without
+    a keyword hit, or ``(None, None)`` otherwise.
+    """
+    if str(summary_request).upper() != "YES":
+        return None, None
+
+    total_teacher_turns = sum(1 for m in transcript if m.get("role") == "assistant")
+    if total_teacher_turns == 0:
+        return None, None
+
+    has_solved = isinstance(solved_turn, int) and not isinstance(solved_turn, bool) and solved_turn >= 1
+    after_solved = not has_solved
+    s_idx = 0
+    t_idx = 0
+    for m in transcript:
+        role = m.get("role")
+        if role == "user":
+            s_idx += 1
+            if has_solved and s_idx >= int(solved_turn):  # type: ignore[arg-type]
+                after_solved = True
+        elif role == "assistant":
+            t_idx += 1
+            if after_solved and _WRAPUP_KEYWORD_RE.search(str(m.get("content") or "")):
+                return t_idx, "keyword"
+
+    if has_solved and 1 <= int(solved_turn) <= total_teacher_turns:  # type: ignore[arg-type]
+        return int(solved_turn), "fallback"  # type: ignore[arg-type]
+    return total_teacher_turns, "fallback"
 
 
 def detect_wrapup_tutor_turn(
@@ -191,22 +231,12 @@ def detect_wrapup_tutor_turn(
     summary_request: Any,
 ) -> Optional[int]:
     """Return 1-based Teacher Turn index where wrap-up Method Card prompt was sent."""
-    if str(summary_request).upper() != "YES":
-        return None
-    teacher_utts = [
-        str(m.get("content") or "")
-        for m in transcript
-        if m.get("role") == "assistant"
-    ]
-    if not teacher_utts:
-        return None
-    start_idx = max(1, int(solved_turn)) if isinstance(solved_turn, int) and solved_turn >= 1 else 1
-    for t_idx in range(start_idx, len(teacher_utts) + 1):
-        if _WRAPUP_KEYWORD_RE.search(teacher_utts[t_idx - 1]):
-            return t_idx
-    if isinstance(solved_turn, int) and 1 <= solved_turn <= len(teacher_utts):
-        return solved_turn
-    return len(teacher_utts)
+    turn_idx, _ = detect_wrapup_tutor_turn_detailed(
+        transcript,
+        solved_turn=solved_turn,
+        summary_request=summary_request,
+    )
+    return turn_idx
 
 
 def extract_student_method_card_texts(
@@ -290,12 +320,15 @@ def evaluate_probe_a_decision(
     t038_c3_records: Sequence[dict[str, Any]],
     qualified_source_ids: set[str],
     total_dev_problems: int,
+    seed_verified_problems: Optional[int] = None,
     seed: int = 42,
     draws: int = 10000,
 ) -> dict[str, Any]:
     """Compute Probe A paired diffs vs T-038 C3 (all dialogues) and PA-2 - PA-3."""
     c3_filtered = [r for r in t038_c3_records if str(r.get("source_id")) in qualified_source_ids]
     excluded_count = max(0, total_dev_problems - len(qualified_source_ids))
+    seed_total = int(seed_verified_problems) if seed_verified_problems is not None else total_dev_problems
+    excluded_from_seed = max(0, seed_total - len(qualified_source_ids))
 
     cond_summaries: dict[str, Any] = {}
     for cid in PROBE_A_CONDITIONS:
@@ -365,8 +398,10 @@ def evaluate_probe_a_decision(
 
     return {
         "total_dev_problems": total_dev_problems,
+        "seed_verified_problems": seed_total,
         "qualified_problems": len(qualified_source_ids),
         "excluded_unqualified_problems": excluded_count,
+        "excluded_from_seed_verified": excluded_from_seed,
         "conditions": cond_summaries,
         "t038_c3_baseline": c3_summary,
         "paired_diffs": {
@@ -387,6 +422,11 @@ def _card_g3_pass_rate(r: dict[str, Any]) -> Optional[tuple[float, float]]:
     return (1.0 if bool(val) else 0.0, 1.0)
 
 
+def _both_gates_accept(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    ok = r.get("teaching") == "ACCEPT" and r.get("no_leak") == "ACCEPT"
+    return (1.0 if ok else 0.0, 1.0)
+
+
 def summarize_probe_b_results(
     probe_b_records_by_cond: Mapping[str, Sequence[dict[str, Any]]],
     *,
@@ -402,12 +442,40 @@ def summarize_probe_b_results(
         no_hit = [r for r in rs if not r.get("hit_max_turns")]
         hit = [r for r in rs if r.get("hit_max_turns")]
         wrapup_turn_hist: dict[str, int] = {}
+        wrapup_fallback_turn_hist: dict[str, int] = {}
+        wrapup_keyword_count = 0
+        wrapup_fallback_count = 0
+        wrapup_table: dict[str, dict[str, int]] = {
+            "YES": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+            "NO": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+            "UNKNOWN": {"le_8": 0, "gt_8": 0, "unsolved": 0, "total": 0},
+        }
         for r in rs:
             wt = r.get("wrapup_tutor_turn")
             if wt is not None:
                 key = str(int(wt))
-                wrapup_turn_hist[key] = wrapup_turn_hist.get(key, 0) + 1
+                if r.get("wrapup_turn_source") == "fallback":
+                    wrapup_fallback_count += 1
+                    wrapup_fallback_turn_hist[key] = wrapup_fallback_turn_hist.get(key, 0) + 1
+                else:
+                    wrapup_keyword_count += 1
+                    wrapup_turn_hist[key] = wrapup_turn_hist.get(key, 0) + 1
+            sr_raw = r.get("summary_request")
+            sr_up = str(sr_raw).strip().upper() if sr_raw is not None else "UNKNOWN"
+            row_key = sr_up if sr_up in ("YES", "NO") else "UNKNOWN"
+            st = r.get("solved_turn")
+            if st is None:
+                col_key = "unsolved"
+            elif isinstance(st, int) and not isinstance(st, bool) and st <= 8:
+                col_key = "le_8"
+            elif isinstance(st, int) and not isinstance(st, bool) and st > 8:
+                col_key = "gt_8"
+            else:
+                col_key = "unsolved"
+            wrapup_table[row_key][col_key] += 1
+            wrapup_table[row_key]["total"] += 1
         wrapup_turn_hist = dict(sorted(wrapup_turn_hist.items(), key=lambda kv: int(kv[0])))
+        wrapup_fallback_turn_hist = dict(sorted(wrapup_fallback_turn_hist.items(), key=lambda kv: int(kv[0])))
         solved_gt8_count = sum(
             1
             for r in rs
@@ -423,9 +491,14 @@ def summarize_probe_b_results(
             "teaching_reject_rate": cluster_bootstrap_metric(rs, _teach_reject, seed=seed, draws=draws),
             "leak_reject_rate": cluster_bootstrap_metric(rs, _leak_reject, seed=seed, draws=draws),
             "both_reject_rate": cluster_bootstrap_metric(rs, _both_reject, seed=seed, draws=draws),
+            "both_gates_accept_rate": cluster_bootstrap_metric(rs, _both_gates_accept, seed=seed, draws=draws),
             "hit_10_turns_rate": cluster_bootstrap_metric(rs, _hit_max_turns, seed=seed, draws=draws),
             "wrapup_triggered_rate": cluster_bootstrap_metric(rs, _summary_req_yes, seed=seed, draws=draws),
             "wrapup_turn_hist": wrapup_turn_hist,
+            "wrapup_keyword_count": wrapup_keyword_count,
+            "wrapup_fallback_count": wrapup_fallback_count,
+            "wrapup_fallback_turn_hist": wrapup_fallback_turn_hist,
+            "wrapup_by_solved_turn_table": wrapup_table,
             "solved_gt8_count": solved_gt8_count,
             "late_wrapup_after_turn8_count": late_wrapup_gt8_count,
             "student_summarized_rate": cluster_bootstrap_metric(rs, _student_sum_yes, seed=seed, draws=draws),
@@ -830,7 +903,7 @@ async def _run_probe_b_async(
                 )
             solved_turn_val = fup_res.get("solved_turn")
             summary_req_val = fup_res.get("summary_request")
-            wrapup_turn = detect_wrapup_tutor_turn(
+            wrapup_turn, wrapup_source = detect_wrapup_tutor_turn_detailed(
                 transcript,
                 solved_turn=solved_turn_val,
                 summary_request=summary_req_val,
@@ -856,6 +929,7 @@ async def _run_probe_b_async(
                 "followup_type": fup_res.get("followup_type"),
                 "summary_request": summary_req_val,
                 "wrapup_tutor_turn": wrapup_turn,
+                "wrapup_turn_source": wrapup_source,
                 "late_wrapup_after_turn8": late_wrapup,
                 "student_summarized": fup_res.get("student_summarized"),
                 "student_card_g3_pass": card_g3_pass,
@@ -1067,18 +1141,26 @@ def main() -> int:
                     ckpt_path=run_dir / "probe_a_records.jsonl",
                 )
             )
+            pa_calls = 0
+            pa_failures = 0
             for rs in pa_by_cond.values():
                 for r in rs:
-                    total_calls += int(r.get("student_calls", 0))
-                    total_failures += int(r.get("student_failed", 0)) + int(r.get("grader_tech_failed", 0))
+                    pa_calls += int(r.get("student_calls", 0))
+                    pa_failures += int(r.get("student_failed", 0)) + int(r.get("grader_tech_failed", 0))
+            total_calls += pa_calls
+            total_failures += pa_failures
             probe_a_summary = evaluate_probe_a_decision(
                 pa_by_cond,
                 t038_c3_records=t038_c3,
                 qualified_source_ids=qualified_ids,
                 total_dev_problems=len(val_problems),
+                seed_verified_problems=len(ref_solutions),
                 seed=args.seed,
                 draws=args.bootstrap_draws,
             )
+            probe_a_summary["calls"] = pa_calls
+            probe_a_summary["failures"] = pa_failures
+            probe_a_summary["tech_fail_rate"] = (pa_failures / pa_calls) if pa_calls > 0 else 0.0
             atomic_write_json(run_dir / "probe_a_summary.json", probe_a_summary)
 
         tech_fail_rate_a = (total_failures / total_calls) if total_calls > 0 else 0.0
@@ -1107,16 +1189,20 @@ def main() -> int:
                     dialogues_per_problem=args.dialogues_per_problem,
                 )
             )
+            pb_calls = 0
+            pb_failures = 0
             for rs in pb_by_cond.values():
                 for r in rs:
-                    total_calls += 1 + int(r.get("followup_total_votes", 0))
+                    pb_calls += 1 + int(r.get("followup_total_votes", 0)) + int(r.get("posttest_student_calls", 0))
                     if r.get("tutor_failed"):
-                        total_failures += 1
+                        pb_failures += 1
                     if r.get("student_interaction_failed"):
-                        total_failures += 1
-                    total_failures += int(r.get("posttest_student_failed", 0))
-                    total_failures += int(r.get("grader_tech_failed", 0))
-                    total_failures += int(r.get("followup_vote_failures", 0))
+                        pb_failures += 1
+                    pb_failures += int(r.get("posttest_student_failed", 0))
+                    pb_failures += int(r.get("grader_tech_failed", 0))
+                    pb_failures += int(r.get("followup_vote_failures", 0))
+            total_calls += pb_calls
+            total_failures += pb_failures
             probe_b_summary = summarize_probe_b_results(
                 pb_by_cond,
                 t038_c3_records=t038_c3,
@@ -1124,6 +1210,9 @@ def main() -> int:
                 seed=args.seed,
                 draws=args.bootstrap_draws,
             )
+            probe_b_summary["calls"] = pb_calls
+            probe_b_summary["failures"] = pb_failures
+            probe_b_summary["tech_fail_rate"] = (pb_failures / pb_calls) if pb_calls > 0 else 0.0
             probe_b_summary["transcript_stats"] = collect_transcript_stats(run_dir / "transcripts")
             atomic_write_json(run_dir / "probe_b_summary.json", probe_b_summary)
 

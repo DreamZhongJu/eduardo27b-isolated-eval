@@ -490,6 +490,51 @@ def load_source_pool_for_extraction(
     return items
 
 
+def build_extraction_items_from_val_and_ref_solutions(
+    val_parquet: Path,
+    ref_solutions_jsonl: Path,
+    *,
+    num_problems: int = 100,
+    seed: int = 42,
+    min_verified: int = 94,
+) -> list[dict[str, Any]]:
+    """Join T-038 val_parquet problems with verified self-solve reference solutions."""
+    from training.headroom_test.headroom_runner import load_val_problems
+
+    ref_solutions: dict[str, str] = {}
+    with ref_solutions_jsonl.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            row = json.loads(raw)
+            pid = str(row.get("problem_id") or row.get("source_id") or "")
+            sol = str(row.get("ground_truth_solution") or row.get("solution") or "").strip()
+            if pid and sol:
+                ref_solutions[pid] = sol
+
+    val_probs, _ = load_val_problems(
+        val_parquet, num_problems=num_problems, seed=seed, verify_sha256=True
+    )
+    items = [
+        {
+            "problem_id": str(p["source_id"]),
+            "split": "dev",
+            "source_problem": str(p["problem"]),
+            "ground_truth_solution": ref_solutions[str(p["source_id"])],
+            "ground_truth_answer": str(p["answer"]),
+        }
+        for p in val_probs
+        if str(p["source_id"]) in ref_solutions
+    ]
+    if len(items) < min_verified:
+        raise RuntimeError(
+            f"Verified dev intersection {len(items)} < min_verified {min_verified}"
+        )
+    items.sort(key=lambda r: r["problem_id"])
+    return items
+
+
 def select_4x_tp2_gpu_pairs(free_gpus: Sequence[int]) -> list[tuple[int, int]]:
     """Verify 8 free GPUs and return 4 TP=2 GPU pairs."""
     free_set = set(free_gpus)
@@ -575,7 +620,12 @@ async def _run_4x_async(
 def main() -> int:
     ap = argparse.ArgumentParser(description="T-042 4x TP=2 Qwen3.6-27B Schema extractor.")
     ap.add_argument("--base", type=Path, default=DEFAULT_BASE)
-    ap.add_argument("--input-jsonl", type=Path, required=True)
+    ap.add_argument("--input-jsonl", type=Path, default=None)
+    ap.add_argument("--val-parquet", type=Path, default=None)
+    ap.add_argument("--ref-solutions-jsonl", type=Path, default=None)
+    ap.add_argument("--num-problems", type=int, default=100)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--min-verified", type=int, default=94)
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--out-jsonl", type=Path, default=None)
     ap.add_argument("--manifest-out", type=Path, default=None)
@@ -625,11 +675,25 @@ def main() -> int:
     )
     verify_model_dir("judge_27b", grader_model)
 
-    items = load_source_pool_for_extraction(
-        args.input_jsonl,
-        splits=[s.strip() for s in args.splits.split(",") if s.strip()],
-        max_problems=args.max_problems,
-    )
+    if args.input_jsonl is not None:
+        items = load_source_pool_for_extraction(
+            args.input_jsonl,
+            splits=[s.strip() for s in args.splits.split(",") if s.strip()],
+            max_problems=args.max_problems,
+        )
+    elif args.ref_solutions_jsonl is not None:
+        from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
+
+        vp = args.val_parquet if args.val_parquet is not None else DEFAULT_T026_VAL_PARQUET
+        items = build_extraction_items_from_val_and_ref_solutions(
+            vp,
+            args.ref_solutions_jsonl,
+            num_problems=args.num_problems,
+            seed=args.seed,
+            min_verified=args.min_verified,
+        )
+    else:
+        raise ValueError("Provide either --input-jsonl or --ref-solutions-jsonl")
     buckets = shard_items_deterministic(items, num_shards=4)
 
     first = snapshot_gpus()
