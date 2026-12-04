@@ -198,6 +198,9 @@ class TestDiskInventory(unittest.TestCase):
             cache = root / "cache_missing"
 
             _write_bytes_file(base / "envs" / "pro5000-fast" / "bin" / "python", 2048)
+            _write_bytes_file(base / "envs" / "old-env" / "bin" / "python", 2048)
+            _write_bytes_file(base / "runs" / "stage3_formal_20261121_144311" / "exports" / "step_100" / "m.bin", 2048)
+            _write_bytes_file(base / "data" / "routeA_t026" / "train.jsonl", 2048)
             _write_bytes_file(base / "runs" / "t017_agroup" / "checkpoints" / "global_step_20" / "w.pt", 2048)
 
             # Force immediate timeout inside measure_subtree when walking global_step_20.
@@ -220,8 +223,11 @@ class TestDiskInventory(unittest.TestCase):
 
             by_path = {item["path"]: item for item in res["items"]}
             self.assertIn(str(base / "envs" / "pro5000-fast"), by_path)
-            self.assertEqual(by_path[str(base / "envs" / "pro5000-fast")]["category"], "要用户定")
+            self.assertEqual(by_path[str(base / "envs" / "pro5000-fast")]["category"], "留")
+            self.assertEqual(by_path[str(base / "envs" / "old-env")]["category"], "要用户定")
             self.assertNotIn(str(base / "envs" / "pro5000-fast" / "bin"), by_path)
+            self.assertEqual(by_path[str(base / "runs" / "stage3_formal_20261121_144311")]["category"], "留")
+            self.assertEqual(by_path[str(base / "data" / "routeA_t026")]["category"], "留")
 
             gs20 = by_path[str(base / "runs" / "t017_agroup" / "checkpoints" / "global_step_20")]
             self.assertTrue(gs20["timed_out"])

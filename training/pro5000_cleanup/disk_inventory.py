@@ -208,6 +208,7 @@ def infer_task_id(path: str) -> str:
 
     # Known project naming aliases (check routea2 before routea).
     alias_rules: Tuple[Tuple[str, str], ...] = (
+        ("stage3_formal_20261121_144311", "T-017"),
         ("routea2", "T-035"),
         ("route_a2", "T-035"),
         ("a2_train", "T-035"),
@@ -360,14 +361,22 @@ def check_hardlist(
     if "t026_archive" in parts_l or base_l == "t026_archive":
         return ("hardlist_3_t026_archive", "硬名单 #3：T-026 第 100 步 fp32 检查点（t026_archive）")
 
-    # #6: Whole directories for T-038, T-042.
+    # #6: Whole directories for T-038, T-042, and T-017 (stage3_formal_20261121_144311).
     task_id = infer_task_id(rel_p)
+    if "stage3_formal_20261121_144311" in parts_l or base_l == "stage3_formal_20261121_144311":
+        return ("hardlist_6_t017", "硬名单（12-04 增补）：复现-A（T-017）运行目录与 exports/step_100")
     if task_id == "T-038" and not in_cache:
         return ("hardlist_6_t038", "硬名单 #6：T-038 运行目录整目录保留")
     if task_id == "T-042" and not in_cache:
         return ("hardlist_6_t042", "硬名单 #6：T-042 运行目录整目录保留（PA-4 要用）")
 
-    # #4: Data & reference solutions.
+    # Active environment pro5000-fast (12-04 hardlist addition).
+    if "envs" in parts_l and base_l == "pro5000-fast":
+        return ("hardlist_env_pro5000_fast", "硬名单（12-04 增补）：在用环境 envs/pro5000-fast")
+
+    # #4: Data & reference solutions (including all subdirs under $BASE/data/).
+    if root_kind == "base" and len(parts_l) >= 2 and parts_l[0] == "data":
+        return ("hardlist_4_data", f"硬名单 #4（12-04 增补）：$BASE/data 下受保护数据目录（{base}）")
     for data_tok in HARDLIST_DATA_NAMES:
         if base_l == data_tok or data_tok in parts_l:
             return ("hardlist_4_data", f"硬名单 #4：受保护数据/参考解（{data_tok}）")
@@ -438,8 +447,10 @@ def should_expand_dir(
             "hardlist_4_data",
             "hardlist_4_ref_solutions",
             "hardlist_5_record",
+            "hardlist_6_t017",
             "hardlist_6_t038",
             "hardlist_6_t042",
+            "hardlist_env_pro5000_fast",
         }:
             return False
 
@@ -538,7 +549,7 @@ def classify_leaf(
                 "可从镜像重新下载",
                 "",
             )
-        if base_l in REBUILDABLE_CACHE_NAMES or any(c in parts_l for c in ("vllm", "torch", "triton", ".triton", "pip", "uv", "__pycache__")):
+        if base_l in REBUILDABLE_CACHE_NAMES or any(c in parts_l for c in ("vllm", "torch", "triton", ".triton", "pip", "uv", "__pycache__")) or ".triton" in path.lower():
             return (
                 "建议删",
                 task_id,
@@ -793,8 +804,10 @@ def scan_inventory(
                 "hardlist_4_data",
                 "hardlist_4_ref_solutions",
                 "hardlist_5_record",
+                "hardlist_6_t017",
                 "hardlist_6_t038",
                 "hardlist_6_t042",
+                "hardlist_env_pro5000_fast",
             }
         ) and base_l not in REBUILDABLE_CACHE_NAMES and not is_intermediate_ckpt_name(base_l)
 
