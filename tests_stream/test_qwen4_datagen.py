@@ -925,6 +925,18 @@ class Qwen4DatagenTest(unittest.TestCase):
                 return "\\boxed{999}", None
             return f"\\boxed{{{idx + 10}}}", None
 
+        import threading
+
+        self.assertEqual(
+            sc._last_boxed_only(r"Earlier \boxed{1}. Final \boxed{\frac{2}{4}}."),
+            r"\boxed{\frac{2}{4}}",
+        )
+        self.assertEqual(sc._remove_boxed(r"\boxed{\frac{2}{4}}"), r"\frac{2}{4}")
+
+        def main_thread_rule(pred: str, ref: str) -> bool:
+            self.assertIs(threading.current_thread(), threading.main_thread())
+            return ref in pred
+
         sum_pass, rc_pass = sc.run_spotcheck(
             export_paths=[export_path],
             judge_base="http://127.0.0.1:9002/v1",
@@ -937,7 +949,7 @@ class Qwen4DatagenTest(unittest.TestCase):
             rule_only=True,
             min_agree_rate=0.95,
             solver_fn=fake_solver_ok,
-            rule_fn=lambda pred, ref: ref in pred,
+            rule_fn=main_thread_rule,
         )
         self.assertEqual(rc_pass, 0)
         self.assertTrue(sum_pass["passed"])
@@ -985,6 +997,26 @@ class Qwen4DatagenTest(unittest.TestCase):
         self.assertEqual(rc_fail, 2)
         self.assertFalse(sum_fail["passed"])
         self.assertAlmostEqual(sum_fail["rule_match_rate"], 0.90, places=6)
+
+        def boom_rule(pred: str, ref: str) -> bool:
+            raise ValueError("signal only works in main thread")
+
+        sum_err, rc_err = sc.run_spotcheck(
+            export_paths=[export_path],
+            judge_base="http://127.0.0.1:9002/v1",
+            judge_model="judge-local",
+            out_dir=self.root / "spot_err",
+            sample_n=2,
+            seed=42,
+            max_tokens=30000,
+            max_attempts=2,
+            rule_only=True,
+            min_agree_rate=0.95,
+            solver_fn=lambda q: r"\boxed{10}",
+            rule_fn=boom_rule,
+        )
+        self.assertEqual(rc_err, 2)
+        self.assertEqual(sum_err["tech_failed"], 2)
 
         # 3. cpu_post_stage1_checks + check_gpus_idle(target_gpus=[4,5])
         cal_items = [

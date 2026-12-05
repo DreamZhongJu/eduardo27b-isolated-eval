@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import random
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from stream_train import pipeline as p
@@ -32,6 +33,57 @@ def strip_think_tags(text: str) -> str:
     return text.strip()
 
 
+def _last_boxed_only(text: str) -> Optional[str]:
+    """Return the last \\boxed{...} substring using balanced braces, or None."""
+    idx = text.rfind("\\boxed")
+    if idx < 0:
+        idx = text.rfind("\\fbox")
+    if idx < 0:
+        return None
+    brace_start = text.find("{", idx)
+    if brace_start < 0:
+        return None
+    depth = 0
+    for pos in range(brace_start, len(text)):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[idx : pos + 1]
+    return None
+
+
+def _remove_boxed(boxed: str) -> str:
+    if boxed.startswith("\\boxed{") and boxed.endswith("}"):
+        return boxed[len("\\boxed{") : -1]
+    if boxed.startswith("\\fbox{") and boxed.endswith("}"):
+        return boxed[len("\\fbox{") : -1]
+    brace_start = boxed.find("{")
+    if brace_start >= 0 and boxed.endswith("}"):
+        return boxed[brace_start + 1 : -1]
+    return boxed
+
+
+def _mv_parse(parse_fn: Any, expr: str) -> Any:
+    if threading.current_thread() is threading.main_thread():
+        return parse_fn(expr)
+    try:
+        return parse_fn(expr, parsing_timeout=None)
+    except TypeError:
+        return parse_fn(expr)
+
+
+def _mv_verify(verify_fn: Any, gold: Any, pred: Any) -> bool:
+    if threading.current_thread() is threading.main_thread():
+        return bool(verify_fn(gold, pred))
+    try:
+        return bool(verify_fn(gold, pred, timeout_seconds=None))
+    except TypeError:
+        return bool(verify_fn(gold, pred))
+
+
 def has_extractable_answer(raw_content: str) -> bool:
     if not isinstance(raw_content, str) or not raw_content.strip():
         return False
@@ -45,18 +97,36 @@ def has_extractable_answer(raw_content: str) -> bool:
     try:
         from math_verify import parse  # type: ignore
 
-        return len(parse(visible)) > 0
+        return len(_mv_parse(parse, visible)) > 0
     except ImportError:
         return True
 
 
 def rule_grade_answer(pred_text: str, ref_answer: str) -> bool:
-    """Check pred_text against ref_answer strictly using math-verify==0.8.0."""
+    """Check pred_text against ref_answer strictly using math-verify==0.8.0 (prefers final \\boxed{})."""
     from math_verify import parse, verify  # type: ignore
 
-    parsed_ref = parse(f"\\boxed{{{ref_answer}}}") if "\\boxed" not in ref_answer else parse(ref_answer)
-    parsed_pred = parse(pred_text)
-    return bool(verify(parsed_ref, parsed_pred))
+    ref_s = str(ref_answer or "").strip()
+    pred_s = str(pred_text or "").strip()
+    boxed = _last_boxed_only(pred_s)
+    pred_inner = _remove_boxed(boxed).strip() if boxed else pred_s
+    ref_boxed = _last_boxed_only(ref_s)
+    ref_inner = _remove_boxed(ref_boxed).strip() if ref_boxed else ref_s
+    if pred_inner and ref_inner and pred_inner == ref_inner:
+        return True
+
+    gold_input = f"\\boxed{{{ref_inner}}}" if ref_inner else ref_s
+    pred_input = boxed if boxed else pred_s
+
+    parsed_ref = _mv_parse(parse, gold_input)
+    if not parsed_ref and ref_inner:
+        parsed_ref = _mv_parse(parse, ref_inner)
+    parsed_pred = _mv_parse(parse, pred_input)
+    if not parsed_pred and boxed and pred_inner:
+        parsed_pred = _mv_parse(parse, pred_inner)
+    if not parsed_ref or not parsed_pred:
+        return False
+    return _mv_verify(verify, parsed_ref, parsed_pred)
 
 
 def solve_one_27b(
@@ -174,7 +244,7 @@ def run_spotcheck(
             return "", "no_extractable_answer"
         return strip_think_tags(text), None
 
-    def _check_one(row: Dict[str, Any]) -> Dict[str, Any]:
+    def _solve_one_item(row: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
         c = row["candidate"]
         src = row.get("source") or {}
         cid = str(c["candidate_id"])
@@ -192,7 +262,7 @@ def run_spotcheck(
             try:
                 vis, fail_reason = _call_solver_once(c["question"])
             except Exception as exc:
-                return {
+                return row, {
                     "source_id": sid,
                     "candidate_id": cid,
                     "direction_band": band,
@@ -204,7 +274,7 @@ def run_spotcheck(
                     "error": type(exc).__name__,
                     "rule_match": False,
                     "hybrid_match": False,
-                }
+                }, ""
             if fail_reason is None:
                 sol_27b = vis
                 solved = True
@@ -212,7 +282,7 @@ def run_spotcheck(
             attempt_reasons.append(fail_reason)
 
         if not solved:
-            return {
+            return row, {
                 "source_id": sid,
                 "candidate_id": cid,
                 "direction_band": band,
@@ -223,33 +293,9 @@ def run_spotcheck(
                 "attempt_reasons": attempt_reasons,
                 "rule_match": None,
                 "hybrid_match": None,
-            }
+            }, ""
 
-        r_ok = False
-        try:
-            r_ok = bool(rule_fn(sol_27b, c["answer"]))
-        except Exception:
-            r_ok = False
-        h_ok = r_ok
-        if (not h_ok) and use_equiv:
-            try:
-                h_ok = bool(equiv(c["question"], c["answer"], sol_27b))
-            except Exception as exc:
-                return {
-                    "source_id": sid,
-                    "candidate_id": cid,
-                    "direction_band": band,
-                    "answer_form": ans_form,
-                    "tech_failed": True,
-                    "unsolved": False,
-                    "attempts_used": attempts_used,
-                    "attempt_reasons": attempt_reasons,
-                    "error": f"equiv:{type(exc).__name__}",
-                    "rule_match": False,
-                    "hybrid_match": False,
-                }
-
-        return {
+        return row, {
             "source_id": sid,
             "candidate_id": cid,
             "direction_band": band,
@@ -258,12 +304,39 @@ def run_spotcheck(
             "unsolved": False,
             "attempts_used": attempts_used,
             "attempt_reasons": attempt_reasons,
-            "rule_match": r_ok,
-            "hybrid_match": h_ok,
-        }
+            "rule_match": False,
+            "hybrid_match": False,
+        }, sol_27b
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=14) as pool:
-        results = list(pool.map(_check_one, sampled))
+        solved_items = list(pool.map(_solve_one_item, sampled))
+
+    # Grade solved outputs on the main thread so math-verify==0.8.0 signal timeouts work cleanly.
+    results: List[Dict[str, Any]] = []
+    for row, rec, sol_27b in solved_items:
+        if rec["tech_failed"] or rec["unsolved"]:
+            results.append(rec)
+            continue
+        c = row["candidate"]
+        try:
+            r_ok = bool(rule_fn(sol_27b, c["answer"]))
+        except Exception as exc:
+            rec["tech_failed"] = True
+            rec["error"] = f"rule:{type(exc).__name__}"
+            results.append(rec)
+            continue
+        h_ok = r_ok
+        if (not h_ok) and use_equiv:
+            try:
+                h_ok = bool(equiv(c["question"], c["answer"], sol_27b))
+            except Exception as exc:
+                rec["tech_failed"] = True
+                rec["error"] = f"equiv:{type(exc).__name__}"
+                results.append(rec)
+                continue
+        rec["rule_match"] = r_ok
+        rec["hybrid_match"] = h_ok
+        results.append(rec)
 
     total = len(results)
     tech_failed = sum(1 for r in results if r["tech_failed"])

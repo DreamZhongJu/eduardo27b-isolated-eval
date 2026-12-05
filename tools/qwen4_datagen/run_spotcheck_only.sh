@@ -188,6 +188,10 @@ print(f"pro5000_fast_math_verify: {mv}")
 print(f"pro5000_fast_latex2sympy2_extended: {lx}")
 assert mv == "0.8.0", f"Expected math-verify==0.8.0, got {mv}"
 assert lx == "1.10.2", f"Expected latex2sympy2_extended==1.10.2, got {lx}"
+from tools.qwen4_datagen.spotcheck_27b import rule_grade_answer
+assert rule_grade_answer(r"Step x = 1. Therefore \boxed{\frac{2}{4}}.", r"\frac{1}{2}")
+assert not rule_grade_answer(r"\boxed{99}", "42")
+print("pro5000_fast_rule_grade_smoke_ok: True")
 PY
 "${PY_EXE}" -B -m unittest discover -s "${CODE_ROOT}/tests_stream" -p "test_qwen4_datagen.py"
 "${PY_EXE}" -B -m unittest "${CODE_ROOT}/tests_stream/test_pipeline.py" "${CODE_ROOT}/tests_stream/test_api_window.py"
