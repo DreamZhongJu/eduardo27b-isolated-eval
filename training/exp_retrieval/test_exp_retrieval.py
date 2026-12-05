@@ -59,7 +59,7 @@ from training.exp_retrieval.prune_library import (
 )
 from training.exp_retrieval.rollout import rollout_c3_with_retrieval
 from training.exp_retrieval.stage1_runner import _print_machine_summary
-from training.exp_retrieval.stage2_runner import summarize_stage2_results
+from training.exp_retrieval.stage2_runner import make_async_retriever, summarize_stage2_results
 
 
 class _FakeChoiceMsg:
@@ -504,7 +504,7 @@ class TestExpRetrievalStage0(unittest.TestCase):
                 ExperienceEntry("train:99", 0, 1, "s99_1", "", "a99_1", 0.8),
                 ExperienceEntry("train:20", 0, 2, "s20_2", "stu", "a20_2", 0.7),
                 ExperienceEntry("train:99", 0, 2, "s99_2", "stu", "a99_2", 0.8),
-                ExperienceEntry("train:100", 0, 1, "s100_1", "", "a100_1", 0.9),
+                ExperienceEntry("train:100", 0, 1, "s100_1", "", "a100_1", 0.8),
             ]
             src_embs = np.eye(5, dtype=np.float32)
             save_experience_library(
@@ -625,6 +625,40 @@ class TestExpRetrievalStage0(unittest.TestCase):
         self.assertAlmostEqual(rt["k0_rate"], 0.25, places=6)
         self.assertAlmostEqual(rt["top1_sim_mean_among_hits"], 0.80, places=6)
         self.assertEqual(rt["retrieved_unique_train_problems"], 4)
+
+    def test_11_retrieve_async_across_multiple_asyncio_run_calls(self) -> None:
+        class _FakeEncoder:
+            def encode(self, texts):
+                return np.array([[1.0, 0.0, 0.0]] * len(texts), dtype=np.float32)
+
+        class _FakeReranker:
+            def score(self, q, docs):
+                return [1.0 for _ in docs]
+
+        entries = [
+            ExperienceEntry("tr_1", 0, 1, "st1", "", "act1", 0.8),
+            ExperienceEntry("tr_2", 0, 1, "st2", "", "act2", 0.8),
+        ]
+        lib_embs = np.array([[0.8, 0.6, 0.0], [0.8, 0.6, 0.0]], dtype=np.float32)
+        retrieve_async = make_async_retriever(
+            encoder=_FakeEncoder(),
+            lib_entries=entries,
+            lib_embs=lib_embs,
+            reranker=_FakeReranker(),
+            beta_std=0.0,
+            tau_novelty=0.95,
+        )
+
+        async def _call_once():
+            return await retrieve_async("synthetic query")
+
+        # Must succeed across two separate asyncio.run() event loops (smoke -> full)
+        sel1, tel1 = asyncio.run(_call_once())
+        sel2, tel2 = asyncio.run(_call_once())
+        self.assertEqual(len(sel1), 2)
+        self.assertEqual(len(sel2), 2)
+        self.assertEqual(tel1["n_returned"], 2)
+        self.assertEqual(tel2["n_returned"], 2)
 
 
 if __name__ == "__main__":

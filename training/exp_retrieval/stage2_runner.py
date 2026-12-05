@@ -32,6 +32,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Mapping, Optional, Sequence
 
@@ -124,6 +125,40 @@ from training.schema_grounded.probe_runner import (
 )
 
 DEFAULT_STAGE2_RUN_DIR = DEFAULT_BASE / "runs" / "t044_retrieval_dev100"
+
+
+def make_async_retriever(
+    *,
+    encoder: Any,
+    lib_entries: Sequence[Any],
+    lib_embs: Any,
+    reranker: Any,
+    beta_std: float = DEFAULT_BETA_STD,
+    tau_novelty: float = DEFAULT_TAU_NOVELTY,
+):
+    """Create a thread-locked async retrieval callable safe across multiple asyncio.run() calls."""
+    lock = threading.Lock()
+
+    async def _retrieve_async(query_text: str):
+        def _sync_work():
+            with lock:
+                q_emb = encoder.encode([query_text])[0]
+                return retrieve_from_arrays(
+                    query_text=query_text,
+                    query_emb=q_emb,
+                    entries=lib_entries,
+                    lib_embs=lib_embs,
+                    rerank_fn=reranker.score,
+                    coarse_top_n=COARSE_TOP_N,
+                    alpha=ALPHA_REWARD,
+                    beta_std=beta_std,
+                    tau_novelty=tau_novelty,
+                    top_k=RERANK_TOP_K,
+                )
+
+        return await asyncio.to_thread(_sync_work)
+
+    return _retrieve_async
 
 
 def _gw_both_gates_ok(r: Mapping[str, Any]) -> Optional[tuple[float, float]]:
@@ -831,25 +866,14 @@ def main() -> int:
             )
             return 2
 
-        retrieval_lock = asyncio.Lock()
-
-        async def _retrieve_async(query_text: str):
-            async with retrieval_lock:
-                def _sync_work():
-                    q_emb = encoder.encode([query_text])[0]
-                    return retrieve_from_arrays(
-                        query_text=query_text,
-                        query_emb=q_emb,
-                        entries=lib_entries,
-                        lib_embs=lib_embs,
-                        rerank_fn=reranker.score,
-                        coarse_top_n=COARSE_TOP_N,
-                        alpha=ALPHA_REWARD,
-                        beta_std=args.beta_std,
-                        tau_novelty=args.tau_novelty,
-                        top_k=RERANK_TOP_K,
-                    )
-                return await asyncio.to_thread(_sync_work)
+        _retrieve_async = make_async_retriever(
+            encoder=encoder,
+            lib_entries=lib_entries,
+            lib_embs=lib_embs,
+            reranker=reranker,
+            beta_std=args.beta_std,
+            tau_novelty=args.tau_novelty,
+        )
 
         from transformers import AutoTokenizer
 
