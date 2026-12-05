@@ -21,8 +21,11 @@ for _p in (CODE_ROOT, PRO5000_DIR):
 
 from training.context_mining.analysis import (
     run_full_analysis,
+    run_within_condition_robustness_checks,
+    within_problem_condition_median_split,
     within_problem_median_split,
     within_problem_ols_regression,
+    within_problem_ols_with_condition_dummies,
 )
 from training.context_mining.features import (
     STUDENT_OPENING_PREFIX,
@@ -587,6 +590,94 @@ class TestContextMining(unittest.TestCase):
                 )
             self.assertEqual(rc_b, 2)
             self.assertEqual(sum_b["status"], "T047_STOP_GRADING_FAIL_OVER_1PCT")
+
+    def test_08_within_condition_robustness_checks(self) -> None:
+        # Synthetic data with strong condition offset (C3 vs SW) AND true within-(problem,cond) effect:
+        # y = base_p + cond_eff_c + 0.05 * x_after - 0.03 * x_before - 0.02 * turns
+        rows: list[dict[str, Any]] = []
+        cond_eff = {"C3": 0.0, "C3_PRIME": 0.02, "SW": 0.15}
+        for sid, base in (("p1", 0.10), ("p2", 0.40), ("p3", 0.70)):
+            for cid, ceff in cond_eff.items():
+                # 4 dialogues per (p, c) cell so each cell splits cleanly 2 vs 2
+                cell_pts = [
+                    (10, 50, 2),
+                    (20, 40, 3),
+                    (100, 10, 5),
+                    (120, 5, 6),
+                ]
+                for idx, (tb, ta, st) in enumerate(cell_pts):
+                    # Shift tb across conditions so cross-condition raw split would be confounded if pooled
+                    tb_shifted = tb + (200 if cid == "SW" else 0)
+                    gw = base + ceff - 0.002 * tb_shifted + 0.003 * ta - 0.02 * st
+                    rows.append(
+                        {
+                            "source_id": sid,
+                            "condition": cid,
+                            "dialogue_idx": idx,
+                            "final_turn_correct": True,
+                            "student_turns": st,
+                            "student_tokens_total": tb_shifted + 30 + ta,
+                            "first_correct_turn": max(1, st - 1),
+                            "tokens_before_correct": tb_shifted,
+                            "tokens_at_correct_turn": 30,
+                            "tokens_after_correct": ta,
+                            "wrong_answers_count": idx % 2,
+                            "wnorm_valid": True,
+                            "wnorm_g_over_w": gw,
+                            "author_transfer_valid": True,
+                            "author_transfer_g": gw - 0.03,
+                            "no_leak": "OK",
+                            "teaching": "OK",
+                        }
+                    )
+
+        # Add a single-dialogue (p1, R2) cell that must be skipped by <2 gate
+        rows.append(
+            {
+                "source_id": "p1",
+                "condition": "R2",
+                "dialogue_idx": 0,
+                "final_turn_correct": True,
+                "student_turns": 2,
+                "student_tokens_total": 40,
+                "first_correct_turn": 1,
+                "tokens_before_correct": 5,
+                "tokens_at_correct_turn": 30,
+                "tokens_after_correct": 5,
+                "wrong_answers_count": 0,
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.99,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.99,
+                "no_leak": "OK",
+                "teaching": "OK",
+            }
+        )
+
+        checks = run_within_condition_robustness_checks(rows, seed=42, draws=200)
+        c1 = checks["within_problem_condition_split_all"]["self_all"]
+        self.assertEqual(c1["n_cells"], 9)
+        self.assertEqual(c1["n_skipped_lt2"], 1)
+        self.assertGreater(c1["diff"], 0.0)
+        self.assertGreater(c1["ci_lo"], 0.0)
+
+        c3 = checks["within_problem_condition_split_c3_c3prime"]["self_all"]
+        self.assertEqual(c3["n_cells"], 6)
+        self.assertGreater(c3["diff"], 0.0)
+
+        # Two-way FE OLS with condition dummies recovers exact slopes despite cond_eff & tb_shifted!
+        reg = within_problem_ols_with_condition_dummies(
+            rows,
+            feature_keys=("tokens_before_correct", "tokens_after_correct", "student_turns"),
+            cell="self_all",
+            only_final_correct=True,
+            seed=42,
+            draws=200,
+        )
+        self.assertAlmostEqual(reg["r2_within"], 1.0, places=8)
+        self.assertAlmostEqual(reg["coefficients"]["tokens_before_correct"]["slope_per_raw_unit"], -0.002, places=7)
+        self.assertAlmostEqual(reg["coefficients"]["tokens_after_correct"]["slope_per_raw_unit"], 0.003, places=7)
+        self.assertAlmostEqual(reg["coefficients"]["student_turns"]["slope_per_raw_unit"], -0.02, places=7)
 
 
 if __name__ == "__main__":

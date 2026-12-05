@@ -27,6 +27,7 @@ from training.context_mining.analysis import (
     SOLVED_FULL_REGRESSION_FEATURES,
     SOLVED_UNIVARIATE_FEATURES,
     run_full_analysis,
+    run_within_condition_robustness_checks,
 )
 from training.context_mining.features import (
     CachedMathGrader,
@@ -430,6 +431,115 @@ def run_pipeline(
     return 0, summary
 
 
+def run_within_condition_check_from_features(
+    *,
+    run_dir: Path,
+    seed: int = 42,
+    bootstrap_draws: int = 10000,
+) -> tuple[int, dict[str, Any]]:
+    """Run T-047 Inbox #2 within-condition robustness checks directly on dialogue_features.jsonl."""
+    t0 = time.monotonic()
+    feat_path = run_dir / "dialogue_features.jsonl"
+    if not feat_path.is_file():
+        raise FileNotFoundError(f"Missing dialogue_features.jsonl at {feat_path}")
+
+    rows: list[dict[str, Any]] = []
+    with feat_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if raw:
+                rows.append(json.loads(raw))
+
+    checks = run_within_condition_robustness_checks(
+        rows,
+        seed=seed,
+        draws=bootstrap_draws,
+    )
+    elapsed = float(time.monotonic() - t0)
+    summary = {
+        "status": "T047_WITHIN_COND_CHECK_DONE",
+        "rc": 0,
+        "calls": 0,
+        "failures": 0,
+        "total_dialogues": len(rows),
+        "checks": checks,
+        "elapsed_sec": elapsed,
+    }
+    atomic_write_json(run_dir / "within_condition_summary.json", summary)
+
+    print("\n=== T-047 INBOX #2 CHECK 1: WITHIN (PROBLEM, CONDITION) MEDIAN SPLIT (all conditions) ===", flush=True)
+    c1 = checks["within_problem_condition_split_all"]
+    for cell in SCORE_CELLS:
+        obj = c1[cell]
+        print(
+            f"  {cell}: cell_diff={_fmt_num(obj['diff'], True)}{_fmt_ci(obj['ci_lo'], obj['ci_hi'])} "
+            f"prob_eq_diff={_fmt_num(obj['problem_equal_diff'], True)}{_fmt_ci(obj['problem_equal_ci_lo'], obj['problem_equal_ci_hi'])} "
+            f"cells={obj['n_cells']} probs={obj['n_problems']} dlgs={obj['n_dialogues']} "
+            f"(low={obj['n_low']}, high={obj['n_high']})",
+            flush=True,
+        )
+
+    print("\n=== T-047 INBOX #2 CHECK 2: JOINT OLS + CONDITION DUMMIES (final_turn_correct==True) ===", flush=True)
+    c2 = checks["multivariate_with_condition_dummies_final_correct"]
+    for cell in SCORE_CELLS:
+        reg = c2[cell]
+        parts = []
+        for fk in ("student_turns", "tokens_before_correct", "tokens_after_correct", "tokens_at_correct_turn", "first_correct_turn", "wrong_answers_count"):
+            co = reg["coefficients"].get(fk, {})
+            parts.append(f"{fk}={_fmt_num(co.get('beta_per_1sd'), True)}{_fmt_ci(co.get('ci_lo'), co.get('ci_hi'))}")
+        print(
+            f"  [{cell}] p={reg['n_problems']} n={reg['n_dialogues']} dummies={reg.get('n_condition_dummies')} "
+            f"r2={_fmt_num(reg.get('r2_within'))}: " + " | ".join(parts),
+            flush=True,
+        )
+
+    print("\n=== T-047 INBOX #2 CHECK 2B: JOINT OLS + CONDITION DUMMIES (all_dialogues) ===", flush=True)
+    c2_all = checks["multivariate_with_condition_dummies_all_dialogues"]
+    for cell in SCORE_CELLS:
+        reg = c2_all[cell]
+        parts = []
+        for fk in ALL_DIALOGUE_FEATURES:
+            co = reg["coefficients"].get(fk, {})
+            parts.append(f"{fk}={_fmt_num(co.get('beta_per_1sd'), True)}{_fmt_ci(co.get('ci_lo'), co.get('ci_hi'))}")
+        print(
+            f"  [{cell}] p={reg['n_problems']} n={reg['n_dialogues']} dummies={reg.get('n_condition_dummies')} "
+            f"r2={_fmt_num(reg.get('r2_within'))}: " + " | ".join(parts),
+            flush=True,
+        )
+
+    print("\n=== T-047 INBOX #2 CHECK 3: WITHIN (PROBLEM, CONDITION) MEDIAN SPLIT (C3 + C3_PRIME ONLY) ===", flush=True)
+    c3 = checks["within_problem_condition_split_c3_c3prime"]
+    for cell in SCORE_CELLS:
+        obj = c3[cell]
+        print(
+            f"  {cell}: cell_diff={_fmt_num(obj['diff'], True)}{_fmt_ci(obj['ci_lo'], obj['ci_hi'])} "
+            f"prob_eq_diff={_fmt_num(obj['problem_equal_diff'], True)}{_fmt_ci(obj['problem_equal_ci_lo'], obj['problem_equal_ci_hi'])} "
+            f"cells={obj['n_cells']} probs={obj['n_problems']} dlgs={obj['n_dialogues']} "
+            f"(low={obj['n_low']}, high={obj['n_high']})",
+            flush=True,
+        )
+
+    _print_machine_summary(
+        {
+            "status": "T047_WITHIN_COND_CHECK_DONE",
+            "rc": 0,
+            "calls": 0,
+            "failures": 0,
+            "total_dialogues": len(rows),
+            "check1_self_all_diff": _fmt_num(c1["self_all"]["diff"], True),
+            "check1_self_all_ci": _fmt_ci(c1["self_all"]["ci_lo"], c1["self_all"]["ci_hi"]),
+            "check1_author_all_diff": _fmt_num(c1["author_all"]["diff"], True),
+            "check1_author_all_ci": _fmt_ci(c1["author_all"]["ci_lo"], c1["author_all"]["ci_hi"]),
+            "check3_c3_self_all_diff": _fmt_num(c3["self_all"]["diff"], True),
+            "check3_c3_self_all_ci": _fmt_ci(c3["self_all"]["ci_lo"], c3["self_all"]["ci_hi"]),
+            "check3_c3_author_all_diff": _fmt_num(c3["author_all"]["diff"], True),
+            "check3_c3_author_all_ci": _fmt_ci(c3["author_all"]["ci_lo"], c3["author_all"]["ci_hi"]),
+            "elapsed_sec": f"{elapsed:.2f}",
+        }
+    )
+    return 0, summary
+
+
 def main() -> int:
     from training.routeA_reward.stage2_dev_sim import (
         DEFAULT_BASE,
@@ -447,8 +557,17 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--bootstrap-draws", type=int, default=10000)
     ap.add_argument("--skip-pkg-check", action="store_true")
+    ap.add_argument("--within-condition-check", action="store_true")
     args = ap.parse_args()
     os.umask(0o077)
+
+    if args.within_condition_check:
+        rc, _ = run_within_condition_check_from_features(
+            run_dir=args.run_dir.resolve(),
+            seed=args.seed,
+            bootstrap_draws=args.bootstrap_draws,
+        )
+        return rc
 
     base = args.base.resolve()
     runs_root = args.runs_root.resolve() if args.runs_root else (base / "runs")

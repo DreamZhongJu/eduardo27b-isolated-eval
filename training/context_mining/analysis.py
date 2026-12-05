@@ -429,6 +429,354 @@ def within_problem_ols_regression(
     }
 
 
+def within_problem_condition_median_split(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    feature_key: str = "tokens_before_correct",
+    cell: str,
+    only_final_correct: bool = True,
+    allowed_conditions: Optional[Sequence[str]] = None,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Within each (problem, condition) cell, split at cell median of ``feature_key`` and compute (low - high)."""
+    cond_filter = set(allowed_conditions) if allowed_conditions is not None else None
+    grouped: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    for r in rows:
+        cid = str(r.get("condition") or "")
+        if cond_filter is not None and cid not in cond_filter:
+            continue
+        if only_final_correct and not bool(r.get("final_turn_correct")):
+            continue
+        gw = extract_cell_gw(r, cell)
+        feat = _to_numeric_feature(r.get(feature_key))
+        if gw is None or feat is None:
+            continue
+        grouped.setdefault((str(r["source_id"]), cid), []).append((feat, gw))
+
+    by_problem_diffs: dict[str, list[float]] = {}
+    by_problem_lows: dict[str, list[float]] = {}
+    by_problem_highs: dict[str, list[float]] = {}
+    n_cells = 0
+    n_low_total = 0
+    n_high_total = 0
+    n_skipped_lt2 = 0
+    n_skipped_constant = 0
+
+    for (sid, _cid) in sorted(grouped.keys()):
+        pairs = grouped[(sid, _cid)]
+        if len(pairs) < 2:
+            n_skipped_lt2 += 1
+            continue
+        xs = [p[0] for p in pairs]
+        if min(xs) >= max(xs):
+            n_skipped_constant += 1
+            continue
+
+        med = float(statistics.median(xs))
+        low = [p for p in pairs if p[0] <= med]
+        high = [p for p in pairs if p[0] > med]
+        if not high:
+            low = [p for p in pairs if p[0] < med]
+            high = [p for p in pairs if p[0] >= med]
+        if not low or not high:
+            n_skipped_constant += 1
+            continue
+
+        mean_low = sum(p[1] for p in low) / len(low)
+        mean_high = sum(p[1] for p in high) / len(high)
+        by_problem_diffs.setdefault(sid, []).append(mean_low - mean_high)
+        by_problem_lows.setdefault(sid, []).append(mean_low)
+        by_problem_highs.setdefault(sid, []).append(mean_high)
+        n_cells += 1
+        n_low_total += len(low)
+        n_high_total += len(high)
+
+    pids = sorted(by_problem_diffs.keys())
+    k = len(pids)
+    if k == 0:
+        return {
+            "feature": feature_key,
+            "cell": cell,
+            "allowed_conditions": list(allowed_conditions) if allowed_conditions is not None else None,
+            "diff": None,
+            "ci_lo": None,
+            "ci_hi": None,
+            "problem_equal_diff": None,
+            "problem_equal_ci_lo": None,
+            "problem_equal_ci_hi": None,
+            "mean_low": None,
+            "mean_high": None,
+            "n_cells": 0,
+            "n_problems": 0,
+            "n_dialogues": 0,
+            "n_low": 0,
+            "n_high": 0,
+            "n_skipped_lt2": n_skipped_lt2,
+            "n_skipped_constant": n_skipped_constant,
+        }
+
+    # Cell-equal-weight point estimate & problem-level cluster bootstrap
+    all_cell_diffs = [d for sid in pids for d in by_problem_diffs[sid]]
+    all_cell_lows = [v for sid in pids for v in by_problem_lows[sid]]
+    all_cell_highs = [v for sid in pids for v in by_problem_highs[sid]]
+    prob_means = [sum(by_problem_diffs[sid]) / len(by_problem_diffs[sid]) for sid in pids]
+    prob_cell_sums = [sum(by_problem_diffs[sid]) for sid in pids]
+    prob_cell_counts = [len(by_problem_diffs[sid]) for sid in pids]
+
+    rng = random.Random(seed)
+    boot_cell: list[float] = []
+    boot_prob: list[float] = []
+    for _ in range(draws):
+        idxs = rng.choices(range(k), k=k)
+        c_sum = sum(prob_cell_sums[i] for i in idxs)
+        c_cnt = sum(prob_cell_counts[i] for i in idxs)
+        boot_cell.append(c_sum / c_cnt)
+        boot_prob.append(sum(prob_means[i] for i in idxs) / k)
+    boot_cell.sort()
+    boot_prob.sort()
+
+    return {
+        "feature": feature_key,
+        "cell": cell,
+        "allowed_conditions": list(allowed_conditions) if allowed_conditions is not None else None,
+        "diff": float(sum(all_cell_diffs) / len(all_cell_diffs)),
+        "ci_lo": float(_percentile(boot_cell, 0.025)),
+        "ci_hi": float(_percentile(boot_cell, 0.975)),
+        "problem_equal_diff": float(sum(prob_means) / k),
+        "problem_equal_ci_lo": float(_percentile(boot_prob, 0.025)),
+        "problem_equal_ci_hi": float(_percentile(boot_prob, 0.975)),
+        "mean_low": float(sum(all_cell_lows) / len(all_cell_lows)),
+        "mean_high": float(sum(all_cell_highs) / len(all_cell_highs)),
+        "n_cells": n_cells,
+        "n_problems": k,
+        "n_dialogues": n_low_total + n_high_total,
+        "n_low": n_low_total,
+        "n_high": n_high_total,
+        "n_skipped_lt2": n_skipped_lt2,
+        "n_skipped_constant": n_skipped_constant,
+    }
+
+
+def within_problem_ols_with_condition_dummies(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    feature_keys: Sequence[str],
+    cell: str,
+    only_final_correct: bool = True,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Two-way FE (problem + condition dummies) OLS slope per 1 within-problem SD."""
+    raw_items: list[tuple[str, str, list[float], float]] = []
+    for r in rows:
+        if only_final_correct and not bool(r.get("final_turn_correct")):
+            continue
+        gw = extract_cell_gw(r, cell)
+        if gw is None:
+            continue
+        vals: list[float] = []
+        missing = False
+        for fk in feature_keys:
+            v = _to_numeric_feature(r.get(fk))
+            if v is None:
+                missing = True
+                break
+            vals.append(v)
+        if missing:
+            continue
+        raw_items.append((str(r["source_id"]), str(r["condition"]), vals, gw))
+
+    grouped: dict[str, list[tuple[str, list[float], float]]] = {}
+    for sid, cid, vals, gw in raw_items:
+        grouped.setdefault(sid, []).append((cid, vals, gw))
+
+    kept_sids = [sid for sid in sorted(grouped.keys()) if len(grouped[sid]) >= 2]
+    all_conds = sorted({cid for sid in kept_sids for cid, _, _ in grouped[sid]})
+    dummy_conds = all_conds[1:]  # Drop reference condition all_conds[0]
+    cond_to_didx = {c: idx for idx, c in enumerate(dummy_conds)}
+    n_feat = len(feature_keys)
+    n_dummy = len(dummy_conds)
+
+    prob_arrays: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for sid in kept_sids:
+        items = grouped[sid]
+        x_mat = np.array([it[1] for it in items], dtype=np.float64)
+        d_mat = np.zeros((len(items), n_dummy), dtype=np.float64)
+        for row_i, (cid, _, _) in enumerate(items):
+            if cid in cond_to_didx:
+                d_mat[row_i, cond_to_didx[cid]] = 1.0
+        y_vec = np.array([it[2] for it in items], dtype=np.float64)
+        x_dm = x_mat - x_mat.mean(axis=0, keepdims=True)
+        d_dm = d_mat - d_mat.mean(axis=0, keepdims=True)
+        y_dm = y_vec - y_vec.mean()
+        prob_arrays.append((x_dm, d_dm, y_dm))
+
+    k = len(prob_arrays)
+    if k == 0:
+        return {
+            "features": list(feature_keys),
+            "conditions": all_conds,
+            "ref_condition": all_conds[0] if all_conds else None,
+            "cell": cell,
+            "only_final_correct": only_final_correct,
+            "n_problems": 0,
+            "n_dialogues": 0,
+            "r2_within": None,
+            "coefficients": {},
+        }
+
+    all_x_dm = np.vstack([p[0] for p in prob_arrays])
+    all_d_dm = np.vstack([p[1] for p in prob_arrays])
+    all_y_dm = np.concatenate([p[2] for p in prob_arrays])
+    n_dlg = int(all_y_dm.shape[0])
+
+    sds = np.sqrt(np.mean(all_x_dm ** 2, axis=0))
+    active_indices = [i for i, sd in enumerate(sds) if float(sd) > 1e-12]
+    if not active_indices:
+        return {
+            "features": list(feature_keys),
+            "conditions": all_conds,
+            "ref_condition": all_conds[0] if all_conds else None,
+            "cell": cell,
+            "only_final_correct": only_final_correct,
+            "n_problems": k,
+            "n_dialogues": n_dlg,
+            "r2_within": 0.0,
+            "coefficients": {},
+        }
+
+    active_sds = sds[active_indices]
+    z_all = all_x_dm[:, active_indices] / active_sds
+    w_all = np.hstack([z_all, all_d_dm]) if n_dummy > 0 else z_all
+    beta_full, _, _, _ = np.linalg.lstsq(w_all, all_y_dm, rcond=None)
+    ss_tot = float(np.sum(all_y_dm ** 2))
+    resid = all_y_dm - w_all @ beta_full
+    ss_res = float(np.sum(resid ** 2))
+    r2_within = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-15 else 0.0
+
+    n_active = len(active_indices)
+    xtx_list: list[np.ndarray] = []
+    xty_list: list[np.ndarray] = []
+    for x_dm, d_dm, y_dm in prob_arrays:
+        z_p = x_dm[:, active_indices] / active_sds
+        w_p = np.hstack([z_p, d_dm]) if n_dummy > 0 else z_p
+        xtx_list.append(w_p.T @ w_p)
+        xty_list.append(w_p.T @ y_dm)
+    xtx_stack = np.stack(xtx_list, axis=0)
+    xty_stack = np.stack(xty_list, axis=0)
+
+    rng = random.Random(seed)
+    boot_betas: list[list[float]] = [[] for _ in range(n_active)]
+    for _ in range(draws):
+        idxs = rng.choices(range(k), k=k)
+        wtw_b = xtx_stack[idxs].sum(axis=0)
+        wty_b = xty_stack[idxs].sum(axis=0)
+        b_hat, _, _, _ = np.linalg.lstsq(wtw_b, wty_b, rcond=None)
+        for j in range(n_active):
+            boot_betas[j].append(float(b_hat[j]))
+
+    coeffs: dict[str, dict[str, Any]] = {}
+    active_pos_map = {orig_i: pos for pos, orig_i in enumerate(active_indices)}
+    for orig_i, fk in enumerate(feature_keys):
+        sd_val = float(sds[orig_i])
+        if orig_i not in active_pos_map:
+            coeffs[fk] = {
+                "beta_per_1sd": None,
+                "ci_lo": None,
+                "ci_hi": None,
+                "sd_within": sd_val,
+                "slope_per_raw_unit": None,
+            }
+            continue
+        pos = active_pos_map[orig_i]
+        b_val = float(beta_full[pos])
+        b_sorted = sorted(boot_betas[pos])
+        coeffs[fk] = {
+            "beta_per_1sd": b_val,
+            "ci_lo": float(_percentile(b_sorted, 0.025)),
+            "ci_hi": float(_percentile(b_sorted, 0.975)),
+            "sd_within": sd_val,
+            "slope_per_raw_unit": float(b_val / sd_val) if sd_val > 0 else None,
+        }
+
+    return {
+        "features": list(feature_keys),
+        "conditions": all_conds,
+        "ref_condition": all_conds[0] if all_conds else None,
+        "n_condition_dummies": n_dummy,
+        "cell": cell,
+        "only_final_correct": only_final_correct,
+        "n_problems": k,
+        "n_dialogues": n_dlg,
+        "r2_within": r2_within,
+        "coefficients": coeffs,
+    }
+
+
+def run_within_condition_robustness_checks(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    """Run T-047 Inbox #2 checks: (1) within-(problem,cond) split, (2) FE+cond dummies OLS, (3) C3+C3' only."""
+    check1 = {
+        cell: within_problem_condition_median_split(
+            rows,
+            feature_key="tokens_before_correct",
+            cell=cell,
+            only_final_correct=True,
+            allowed_conditions=None,
+            seed=seed,
+            draws=draws,
+        )
+        for cell in SCORE_CELLS
+    }
+    check2_solved = {
+        cell: within_problem_ols_with_condition_dummies(
+            rows,
+            feature_keys=SOLVED_FULL_REGRESSION_FEATURES,
+            cell=cell,
+            only_final_correct=True,
+            seed=seed,
+            draws=draws,
+        )
+        for cell in SCORE_CELLS
+    }
+    check2_all = {
+        cell: within_problem_ols_with_condition_dummies(
+            rows,
+            feature_keys=ALL_DIALOGUE_FEATURES,
+            cell=cell,
+            only_final_correct=False,
+            seed=seed,
+            draws=draws,
+        )
+        for cell in SCORE_CELLS
+    }
+    check3 = {
+        cell: within_problem_condition_median_split(
+            rows,
+            feature_key="tokens_before_correct",
+            cell=cell,
+            only_final_correct=True,
+            allowed_conditions=("C3", "C3_PRIME"),
+            seed=seed,
+            draws=draws,
+        )
+        for cell in SCORE_CELLS
+    }
+    return {
+        "bootstrap_seed": seed,
+        "bootstrap_draws": draws,
+        "within_problem_condition_split_all": check1,
+        "multivariate_with_condition_dummies_final_correct": check2_solved,
+        "multivariate_with_condition_dummies_all_dialogues": check2_all,
+        "within_problem_condition_split_c3_c3prime": check3,
+    }
+
+
 def _safe_mean(vals: Sequence[float]) -> Optional[float]:
     return float(sum(vals) / len(vals)) if vals else None
 
