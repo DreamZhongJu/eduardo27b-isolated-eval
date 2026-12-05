@@ -15,43 +15,65 @@ DEFAULT_MODEL_ID = "Qwen/Qwen4-35B-A3B"
 DEFAULT_MODEL_DIR = Path("/dev/shm/zhujie_a_group/Qwen4-35B-A3B")
 
 
-def check_gpus_idle(*, required_count: int = 8, max_used_mib: int = 500) -> Dict[str, Any]:
-    """Verify all GPUs are idle by memory.used < 500 MiB and 0 compute apps (handles GPU 6 util bug)."""
+def check_gpus_idle(
+    *,
+    required_count: int = 8,
+    max_used_mib: int = 500,
+    target_gpus: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Verify target GPUs (or all GPUs) are idle by memory.used < 500 MiB and 0 compute apps."""
     out_mem = subprocess.check_output(
         [
             "nvidia-smi",
-            "--query-gpu=index,memory.used,utilization.gpu",
+            "--query-gpu=index,gpu_uuid,memory.used,utilization.gpu",
             "--format=csv,noheader,nounits",
         ],
         text=True,
     )
     gpus: List[Dict[str, int]] = []
-    busy_gpus: List[int] = []
+    uuid_to_idx: Dict[str, int] = {}
+    mem_by_idx: Dict[int, int] = {}
     for line in out_mem.strip().splitlines():
         if not line.strip():
             continue
         parts = [p.strip() for p in line.split(",")]
-        idx, mem_mib, util = int(parts[0]), int(parts[1]), int(parts[2])
+        idx, uuid, mem_mib, util = int(parts[0]), parts[1], int(parts[2]), int(parts[3])
+        uuid_to_idx[uuid] = idx
+        mem_by_idx[idx] = mem_mib
         gpus.append({"index": idx, "memory_used_mib": mem_mib, "utilization_gpu": util})
-        if mem_mib >= max_used_mib:
-            busy_gpus.append(idx)
+
+    targets = sorted(set(target_gpus)) if target_gpus is not None else sorted(mem_by_idx.keys())
+    missing_targets = [idx for idx in targets if idx not in mem_by_idx]
+    busy_gpus = [idx for idx in targets if mem_by_idx.get(idx, 999999) >= max_used_mib]
 
     out_apps = subprocess.check_output(
         [
             "nvidia-smi",
-            "--query-compute-apps=pid,used_memory",
+            "--query-compute-apps=gpu_uuid,pid,used_memory",
             "--format=csv,noheader,nounits",
         ],
         text=True,
     )
     app_lines = [ln.strip() for ln in out_apps.strip().splitlines() if ln.strip()]
+    target_apps = 0
+    for ln in app_lines:
+        parts = [p.strip() for p in ln.split(",")]
+        gidx = uuid_to_idx.get(parts[0])
+        if target_gpus is None or (gidx is not None and gidx in targets):
+            target_apps += 1
 
-    ok = len(gpus) >= required_count and not busy_gpus and not app_lines
+    ok = (
+        len(gpus) >= (len(targets) if target_gpus is not None else required_count)
+        and not missing_targets
+        and not busy_gpus
+        and target_apps == 0
+    )
     return {
         "ok": ok,
         "gpu_count": len(gpus),
+        "target_gpus": targets if target_gpus is not None else None,
         "busy_gpus": busy_gpus,
-        "compute_apps": len(app_lines),
+        "compute_apps": target_apps,
         "gpus": gpus,
     }
 
@@ -342,6 +364,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_chk = sub.add_parser("check")
     c_chk.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     c_chk.add_argument("--min-ram-gib", type=float, default=105.0)
+    c_chk.add_argument("--gpus", default=None)
 
     c_dl = sub.add_parser("download")
     c_dl.add_argument("--model-id", default=DEFAULT_MODEL_ID)
@@ -356,7 +379,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "check":
-        g = check_gpus_idle()
+        t_gpus = [int(x.strip()) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
+        g = check_gpus_idle(target_gpus=t_gpus)
         r = check_host_resources(model_dir=args.model_dir, min_ram_avail_gib=args.min_ram_gib)
         print(json.dumps({"gpu_check": g, "host_check": r}, ensure_ascii=False))
         return 0 if (g["ok"] and r["ok"]) else 2

@@ -198,6 +198,8 @@ def load_t023_dev_items(t023_dir: Path) -> List[Dict[str, Any]]:
                             "agnes_verdict": arec.get("verdict"),  # True / False / None
                             "hybrid_verdict": bool(grec["hybrid_correct"]),
                             "rule_verdict": bool(grec["rule_correct"]),
+                            "judge_27b_verdict": grec.get("judge_27b_verdict"),
+                            "judge_27b_status": grec.get("judge_27b_status"),
                         }
                     )
     return items

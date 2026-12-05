@@ -777,5 +777,252 @@ class Qwen4DatagenTest(unittest.TestCase):
         self.assertEqual(bd["by_answer_form"]["integer"], 1)
         self.assertEqual(bd["by_answer_form"]["fraction"], 1)
 
+
+    def test_10_inbox10_and_11_truncation_guard_spotcheck_and_cpu_checks(self) -> None:
+        from unittest import mock
+        from tools.qwen4_datagen import spotcheck_27b as sc
+        from tools.qwen4_datagen import cpu_post_stage1_checks as cpuc
+        from tools.qwen4_datagen import qwen4_model_setup as ms
+
+        # 1. Truncated generate output (finish_reason='length') must NEVER enter JSON parsing or candidate pipeline
+        valid_but_truncated = {
+            "id": "cmp_trunc",
+            "model": "qwen4-35b-a3b",
+            "usage": {"completion_tokens": 24576},
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "construction_status": "proposed",
+                                "question": "Q",
+                                "answer": "42",
+                                "solution": "S",
+                                "notes": "N",
+                            }
+                        )
+                    },
+                }
+            ],
+        }
+        with mock.patch.object(p, "request_json", return_value=(valid_but_truncated, [200])), mock.patch.object(
+            p, "parse_json_response", wraps=p.parse_json_response
+        ) as spy_parse:
+            with self.assertRaises(p.UnknownOutcome) as ctx:
+                p.api_message(
+                    "http://127.0.0.1:9000/v1", "k", "qwen4-35b-a3b", "prompt", thinking=True, temperature=0.6, limit=24576
+                )
+            self.assertEqual(str(ctx.exception), "incomplete_response")
+            spy_parse.assert_not_called()
+
+        # Verify generate()'s explicit assert triggers if a caller/mock returns finish_reason='length'
+        with mock.patch.object(
+            p,
+            "api_message",
+            return_value=(
+                {
+                    "construction_status": "proposed",
+                    "question": "Q",
+                    "answer": "1",
+                    "solution": "S",
+                    "notes": "N",
+                },
+                {"finish_reason": "length", "raw_response": valid_but_truncated},
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                p.generate(
+                    None,
+                    None,
+                    {"source": {"source_id": "s1", "origin": "self_generated"}, "proposal": 1, "feedback": []},
+                    {"api_base": "http://127.0.0.1:9000/v1", "api_model": "qwen4-35b-a3b"},
+                    "k",
+                )
+
+        # Verify end-to-end in cli.run_one(): truncated generate ends in state='unknown' and creates 0 review/student/grade jobs
+        from stream_train.store import Store
+
+        db = self.root / "trunc_guard.sqlite"
+        store = Store(db)
+        src_obj = {
+            "source_id": "src_trunc_1",
+            "source_row_index": 0,
+            "source_split": "train",
+            "problem": "src q",
+            "answer": "10",
+            "direction_band": "mixed",
+        }
+        jid = p.job_id("generate", [src_obj["source_id"], 1])
+        store.enqueue(jid, "generate", {"source": src_obj, "proposal": 1, "feedback": []})
+        cfg = {
+            "namespace": "test-trunc",
+            "api_base": "http://127.0.0.1:9000/v1",
+            "api_model": "qwen4-35b-a3b",
+            "student_base": "http://127.0.0.1:9001/v1",
+            "student_model": "qwen3-8b",
+        }
+        with mock.patch.object(p, "request_json", return_value=(valid_but_truncated, [200])), mock.patch.object(
+            p, "parse_json_response"
+        ) as spy_parse2:
+            self.assertTrue(cli.run_one(store, cfg, "k", ["generate"]))
+            spy_parse2.assert_not_called()
+        with store.connect() as conn:
+            gen_row = conn.execute("SELECT state, result FROM jobs WHERE id=?", (jid,)).fetchone()
+            self.assertEqual(gen_row[0], "unknown")
+            self.assertEqual(json.loads(gen_row[1])["reason"], "incomplete_response")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs WHERE kind='review'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs WHERE kind='student'").fetchone()[0], 0)
+
+        # 2. spotcheck_27b: verify solve_one_27b payload + retry once on truncation / missing answer,
+        # unsolved excluded from denominator, rule_only >= 0.95 gate, zero leaked text in summary/mismatches
+        captured_bodies = []
+
+        def fake_req(url, body, key, timeout=1800):
+            captured_bodies.append(body)
+            return {"choices": [{"finish_reason": "length", "message": {"content": "cut off"}}]}, [200]
+
+        with mock.patch.object(p, "request_json", side_effect=fake_req):
+            vis0, reason0 = sc.solve_one_27b("Q", judge_base="http://127.0.0.1:9002/v1", judge_model="judge-local", max_tokens=30000)
+        self.assertEqual(vis0, "")
+        self.assertEqual(reason0, "truncated:length")
+        self.assertEqual(captured_bodies[0]["max_tokens"], 30000)
+        self.assertTrue(captured_bodies[0]["chat_template_kwargs"]["enable_thinking"])
+
+        export_path = self.root / "spot_export.jsonl"
+        rows = []
+        for i in range(21):
+            rows.append(
+                {
+                    "complete": True,
+                    "source": {
+                        "source_id": f"sid_{i}",
+                        "direction_band": "easier" if i < 7 else ("mixed" if i < 14 else "harder"),
+                    },
+                    "candidate": {
+                        "candidate_id": f"cid_{i}",
+                        "origin": "self_generated",
+                        "question": f"SENTINEL_QUESTION_{i}",
+                        "answer": str(i + 10),
+                    },
+                }
+            )
+        export_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        attempts_seen = {}
+
+        def fake_solver_ok(question):
+            idx = int(question.split("_")[-1])
+            attempts_seen[idx] = attempts_seen.get(idx, 0) + 1
+            att = attempts_seen[idx]
+            if idx == 0:
+                if att == 1:
+                    return "", "truncated:length"
+                return "\\boxed{10}", None
+            if idx == 1:
+                return "", "no_extractable_answer"
+            if idx == 2:
+                return "\\boxed{999}", None
+            return f"\\boxed{{{idx + 10}}}", None
+
+        sum_pass, rc_pass = sc.run_spotcheck(
+            export_paths=[export_path],
+            judge_base="http://127.0.0.1:9002/v1",
+            judge_model="judge-local",
+            out_dir=self.root / "spot_pass",
+            sample_n=50,
+            seed=42,
+            max_tokens=30000,
+            max_attempts=2,
+            rule_only=True,
+            min_agree_rate=0.95,
+            solver_fn=fake_solver_ok,
+            rule_fn=lambda pred, ref: ref in pred,
+        )
+        self.assertEqual(rc_pass, 0)
+        self.assertTrue(sum_pass["passed"])
+        self.assertEqual(sum_pass["sampled_count"], 21)
+        self.assertEqual(sum_pass["solved_count"], 20)
+        self.assertEqual(sum_pass["solved_on_attempt_1"], 19)
+        self.assertEqual(sum_pass["solved_on_attempt_2"], 1)
+        self.assertEqual(sum_pass["unsolved_count"], 1)
+        self.assertEqual(sum_pass["rule_match"], 19)
+        self.assertAlmostEqual(sum_pass["rule_match_rate"], 0.95, places=6)
+        self.assertEqual(len(sum_pass["mismatches"]), 1)
+        self.assertEqual(
+            set(sum_pass["mismatches"][0].keys()),
+            {"candidate_id", "source_id", "direction_band", "answer_form", "attempts_used"},
+        )
+        self.assertEqual(sum_pass["mismatches"][0]["candidate_id"], "cid_2")
+        summary_text = (self.root / "spot_pass" / "spotcheck_27b_summary.json").read_text(encoding="utf-8")
+        self.assertNotIn("SENTINEL_QUESTION", summary_text)
+
+        # Fail when solved agreement < 0.95 (add a 2nd mismatch -> 18/20 = 0.90)
+        attempts_seen.clear()
+
+        def fake_solver_fail(question):
+            idx = int(question.split("_")[-1])
+            if idx == 1:
+                return "", "no_extractable_answer"
+            if idx in (2, 3):
+                return "\\boxed{999}", None
+            return f"\\boxed{{{idx + 10}}}", None
+
+        sum_fail, rc_fail = sc.run_spotcheck(
+            export_paths=[export_path],
+            judge_base="http://127.0.0.1:9002/v1",
+            judge_model="judge-local",
+            out_dir=self.root / "spot_fail",
+            sample_n=50,
+            seed=42,
+            max_tokens=30000,
+            max_attempts=2,
+            rule_only=True,
+            min_agree_rate=0.95,
+            solver_fn=fake_solver_fail,
+            rule_fn=lambda pred, ref: ref in pred,
+        )
+        self.assertEqual(rc_fail, 2)
+        self.assertFalse(sum_fail["passed"])
+        self.assertAlmostEqual(sum_fail["rule_match_rate"], 0.90, places=6)
+
+        # 3. cpu_post_stage1_checks + check_gpus_idle(target_gpus=[4,5])
+        cal_items = [
+            {"item_key": "k0", "rule_verdict": True, "hybrid_verdict": True, "judge_27b_verdict": False, "agnes_verdict": False, "answer": "42"},
+            {"item_key": "k1", "rule_verdict": True, "hybrid_verdict": True, "judge_27b_verdict": True, "agnes_verdict": False, "answer": "\\frac{1}{2}"},
+            {"item_key": "k2", "rule_verdict": True, "hybrid_verdict": True, "judge_27b_verdict": True, "agnes_verdict": True, "answer": "7"},
+        ]
+        rec_p = self.root / "cal_rec.jsonl"
+        rec_p.write_text(
+            "\n".join(json.dumps({"item_key": k, "decision": "incorrect"}) for k in ("k0", "k1", "k2")) + "\n",
+            encoding="utf-8",
+        )
+        ct = cpuc.cross_tab_rule_true_qwen4_false(items=cal_items, receipts_path=rec_p)
+        self.assertEqual(ct["rule_true_qwen4_false_count"], 3)
+        self.assertEqual(ct["both_27b_and_agnes_false"], 1)
+        self.assertEqual(ct["both_27b_and_agnes_true"], 1)
+        self.assertEqual(ct["cross_27b_x_agnes"]["27b=False|agnes=False"], 1)
+        self.assertEqual(ct["cross_27b_x_agnes"]["27b=True|agnes=False"], 1)
+
+        loop_tokens = ([10, 20, 30, 40, 50] * 400)[:2000]
+        loop_stats = cpuc.compute_tail_repetition_stats(loop_tokens, tail_n=2000)
+        self.assertTrue(loop_stats["is_looping"])
+        self.assertGreater(loop_stats["ngram_50_repeated_token_coverage_ratio"], 0.9)
+        self.assertGreater(loop_stats["ngram_20_dup_occurrence_ratio"], 0.9)
+
+        clean_tokens = list(range(2000))
+        clean_stats = cpuc.compute_tail_repetition_stats(clean_tokens, tail_n=2000)
+        self.assertFalse(clean_stats["is_looping"])
+        self.assertEqual(clean_stats["ngram_50_repeated_token_coverage_ratio"], 0.0)
+
+        fake_smi = "\n".join(
+            f"{idx}, GPU-UUID-{idx}, {20000 if idx < 4 else 0}, {50 if idx < 4 else 0}"
+            for idx in range(8)
+        )
+        with mock.patch("subprocess.check_output", side_effect=[fake_smi, ""]):
+            rep = ms.check_gpus_idle(target_gpus=[4, 5])
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["target_gpus"], [4, 5])
+
 if __name__ == "__main__":
     unittest.main()

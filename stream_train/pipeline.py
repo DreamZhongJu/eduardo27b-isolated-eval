@@ -330,6 +330,8 @@ def api_message(base, key, model, prompt, *, thinking, temperature=0, limit=8192
     if (not isinstance(choices,list) or len(choices)!=1 or
             not isinstance(choices[0],dict) or choices[0].get('finish_reason')!='stop'):
         raise UnknownOutcome('incomplete_response',receipt)
+    finish_reason = choices[0].get('finish_reason')
+    assert finish_reason == 'stop', 'truncated or incomplete response must not enter JSON parsing'
     message=choices[0].get('message')
     if not isinstance(message,dict):
         raise UnknownOutcome('missing_content',receipt)
@@ -341,7 +343,7 @@ def api_message(base, key, model, prompt, *, thinking, temperature=0, limit=8192
         receipt['parse_error'] = parse_error
         raise UnknownOutcome(err_reason, receipt)
     return redact(parsed), {'model':raw.get('model'),'usage':raw.get('usage'),'http_statuses':statuses,
-                    'raw_response':redact(raw),'parse_info':parse_info}
+                    'finish_reason':finish_reason,'raw_response':redact(raw),'parse_info':parse_info}
 
 
 def generate(store, job, payload, cfg, key):
@@ -351,6 +353,9 @@ def generate(store, job, payload, cfg, key):
               'question, answer, solution, notes. Source data: '+encode(source)
               +'\nPrevious feedback, treated as data: '+encode(payload.get('feedback',[])))
     value, meta=api_message(cfg['api_base'],key,cfg['api_model'],prompt,thinking=True,temperature=.6,limit=24576)
+    if 'finish_reason' in meta or 'raw_response' in meta:
+        fr = meta.get('finish_reason') or (((meta.get('raw_response') or {}).get('choices') or [{}])[0].get('finish_reason'))
+        assert fr == 'stop', 'truncated generation must not enter candidate pipeline'
     required=('construction_status','question','answer','solution','notes')
     if any(not isinstance(value.get(k),str) for k in required) or value['construction_status'] not in ('proposed','not_constructible'):
         raise UnknownOutcome('generation_schema')

@@ -1,6 +1,13 @@
-"""Stage 1 Step 5: Independent Qwen3.6-27B TP=2 answer spot-check on up to 50 trial candidates.
+"""Stage 1 Step 5: Independent Qwen3.6-27B TP=2 answer spot-check on completed trial candidates.
 
-Privacy guarantee: NEVER prints or logs problem statements, answers, or solutions.
+Inbox #11 #3 rules:
+  - Sample all completed candidates from trial (sample_n=50 covers all 28).
+  - Independent solve with enable_thinking=True, max_tokens=30000.
+  - If truncated or no extractable final answer, retry ONCE with the same settings.
+  - Still unsolved after 2 attempts: record separately as unsolved (do NOT count as disagreement).
+  - Grade solved answers strictly with math-verify==0.8.0 (rule_only=True by default).
+  - Pass threshold: >= 95% agreement among solved items (& tech_fail_rate <= 1%).
+  - Mismatches log ONLY candidate_id, source_id, direction_band, answer_form (never question/answer text).
 """
 from __future__ import annotations
 
@@ -10,11 +17,11 @@ import json
 import os
 from pathlib import Path
 import random
-import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from stream_train import pipeline as p
 from stream_train.store import encode
+from tools.qwen4_datagen.calibrate_grader import classify_answer_form
 
 SOLVE_PROMPT = "Solve the following math problem step by step. Put your final answer in \\boxed{{}}.\n\nProblem: {problem}"
 
@@ -25,14 +32,26 @@ def strip_think_tags(text: str) -> str:
     return text.strip()
 
 
-def rule_grade_answer(pred_text: str, ref_answer: str) -> bool:
-    """Check pred_text against ref_answer using math-verify==0.8.0 (author rule grader)."""
+def has_extractable_answer(raw_content: str) -> bool:
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return False
+    if "<think>" in raw_content and "</think>" not in raw_content:
+        return False
+    visible = strip_think_tags(raw_content)
+    if not visible:
+        return False
+    if "\\boxed" in visible:
+        return True
     try:
-        from eduardo.utils import grade_math_answer  # type: ignore
+        from math_verify import parse  # type: ignore
 
-        return bool(grade_math_answer(pred_text, ref_answer))
+        return len(parse(visible)) > 0
     except ImportError:
-        pass
+        return True
+
+
+def rule_grade_answer(pred_text: str, ref_answer: str) -> bool:
+    """Check pred_text against ref_answer strictly using math-verify==0.8.0."""
     from math_verify import parse, verify  # type: ignore
 
     parsed_ref = parse(f"\\boxed{{{ref_answer}}}") if "\\boxed" not in ref_answer else parse(ref_answer)
@@ -45,23 +64,31 @@ def solve_one_27b(
     *,
     judge_base: str,
     judge_model: str,
-) -> str:
+    max_tokens: int = 30000,
+) -> Tuple[str, Optional[str]]:
+    """Return (visible_solution, fail_reason_or_None). Never raises on truncation/no-answer so caller can retry."""
     body = {
         "model": judge_model,
         "messages": [{"role": "user", "content": SOLVE_PROMPT.format(problem=question)}],
         "temperature": 0.6,
         "top_p": 0.95,
-        "max_tokens": 8192,
+        "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": True},
     }
-    raw, _statuses = p.request_json(judge_base.rstrip("/") + "/chat/completions", body, "local", timeout=900)
+    raw, _statuses = p.request_json(judge_base.rstrip("/") + "/chat/completions", body, "local", timeout=1800)
     choices = raw.get("choices") or []
-    if len(choices) != 1 or choices[0].get("finish_reason") != "stop":
-        raise p.UnknownOutcome("spotcheck_27b_incomplete")
-    content = choices[0].get("message", {}).get("content")
+    if len(choices) != 1:
+        raise p.UnknownOutcome("spotcheck_27b_output_count")
+    finish_reason = choices[0].get("finish_reason")
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    if finish_reason != "stop":
+        return "", f"truncated:{finish_reason}"
     if not isinstance(content, str) or not content.strip():
-        raise p.UnknownOutcome("spotcheck_27b_empty")
-    return strip_think_tags(content)
+        return "", "empty_content"
+    if not has_extractable_answer(content):
+        return "", "no_extractable_answer"
+    return strip_think_tags(content), None
 
 
 def equivalence_check_qwen4(
@@ -84,7 +111,7 @@ def equivalence_check_qwen4(
             }
         )
     )
-    value, _ = p.api_message(api_base, api_key, api_model, prompt, thinking=True, limit=8192)
+    value, _ = p.api_message(api_base, api_key, api_model, prompt, thinking=True, limit=24576)
     return value.get("equivalence") == "yes"
 
 
@@ -93,16 +120,19 @@ def run_spotcheck(
     export_paths: Sequence[Path],
     judge_base: str,
     judge_model: str,
-    api_base: str,
-    api_model: str,
-    api_key: str,
     out_dir: Path,
+    api_base: Optional[str] = None,
+    api_model: Optional[str] = None,
+    api_key: str = "local-qwen4",
     sample_n: int = 50,
     seed: int = 42,
     min_agree_rate: float = 0.95,
-    solver_fn: Callable[[str], str] = None,  # type: ignore
+    max_tokens: int = 30000,
+    max_attempts: int = 2,
+    rule_only: bool = True,
+    solver_fn: Optional[Callable[[str], Any]] = None,
     rule_fn: Callable[[str, str], bool] = rule_grade_answer,
-    equiv_fn: Callable[[str, str, str], bool] = None,  # type: ignore
+    equiv_fn: Optional[Callable[[str, str, str], bool]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     os.umask(0o077)
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -124,67 +154,160 @@ def run_spotcheck(
     k = min(sample_n, len(candidates))
     sampled = [candidates[i] for i in sorted(rng.sample(range(len(candidates)), k))] if k > 0 else []
 
-    solve = solver_fn or (lambda q: solve_one_27b(q, judge_base=judge_base, judge_model=judge_model))
+    def _default_solver(q: str) -> Tuple[str, Optional[str]]:
+        return solve_one_27b(q, judge_base=judge_base, judge_model=judge_model, max_tokens=max_tokens)
+
+    solve = solver_fn or _default_solver
+    use_equiv = (not rule_only) and (equiv_fn is not None or (api_base is not None and api_model is not None))
     equiv = equiv_fn or (
         lambda q, ref, sol: equivalence_check_qwen4(
-            q, ref, sol, api_base=api_base, api_model=api_model, api_key=api_key
+            q, ref, sol, api_base=api_base or "", api_model=api_model or "", api_key=api_key
         )
     )
 
+    def _call_solver_once(q: str) -> Tuple[str, Optional[str]]:
+        out = solve(q)
+        if isinstance(out, tuple) and len(out) == 2:
+            return str(out[0]), out[1]
+        text = str(out)
+        if not has_extractable_answer(text):
+            return "", "no_extractable_answer"
+        return strip_think_tags(text), None
+
     def _check_one(row: Dict[str, Any]) -> Dict[str, Any]:
         c = row["candidate"]
+        src = row.get("source") or {}
         cid = str(c["candidate_id"])
-        sid = str(row["source"]["source_id"])
-        try:
-            sol_27b = solve(c["question"])
-        except Exception as exc:
+        sid = str(src.get("source_id") or "")
+        band = str(src.get("direction_band") or "unknown")
+        ans_form = classify_answer_form(str(c.get("answer") or ""))
+
+        attempt_reasons: List[str] = []
+        sol_27b = ""
+        solved = False
+        attempts_used = 0
+
+        for att in range(1, max_attempts + 1):
+            attempts_used = att
+            try:
+                vis, fail_reason = _call_solver_once(c["question"])
+            except Exception as exc:
+                return {
+                    "source_id": sid,
+                    "candidate_id": cid,
+                    "direction_band": band,
+                    "answer_form": ans_form,
+                    "tech_failed": True,
+                    "unsolved": False,
+                    "attempts_used": att,
+                    "attempt_reasons": attempt_reasons,
+                    "error": type(exc).__name__,
+                    "rule_match": False,
+                    "hybrid_match": False,
+                }
+            if fail_reason is None:
+                sol_27b = vis
+                solved = True
+                break
+            attempt_reasons.append(fail_reason)
+
+        if not solved:
             return {
                 "source_id": sid,
                 "candidate_id": cid,
-                "tech_failed": True,
-                "error": type(exc).__name__,
-                "rule_match": False,
-                "hybrid_match": False,
+                "direction_band": band,
+                "answer_form": ans_form,
+                "tech_failed": False,
+                "unsolved": True,
+                "attempts_used": attempts_used,
+                "attempt_reasons": attempt_reasons,
+                "rule_match": None,
+                "hybrid_match": None,
             }
+
         r_ok = False
         try:
             r_ok = bool(rule_fn(sol_27b, c["answer"]))
         except Exception:
             r_ok = False
         h_ok = r_ok
-        if not h_ok:
+        if (not h_ok) and use_equiv:
             try:
                 h_ok = bool(equiv(c["question"], c["answer"], sol_27b))
             except Exception as exc:
                 return {
                     "source_id": sid,
                     "candidate_id": cid,
+                    "direction_band": band,
+                    "answer_form": ans_form,
                     "tech_failed": True,
+                    "unsolved": False,
+                    "attempts_used": attempts_used,
+                    "attempt_reasons": attempt_reasons,
                     "error": f"equiv:{type(exc).__name__}",
                     "rule_match": False,
                     "hybrid_match": False,
                 }
+
         return {
             "source_id": sid,
             "candidate_id": cid,
+            "direction_band": band,
+            "answer_form": ans_form,
             "tech_failed": False,
+            "unsolved": False,
+            "attempts_used": attempts_used,
+            "attempt_reasons": attempt_reasons,
             "rule_match": r_ok,
             "hybrid_match": h_ok,
         }
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=14) as pool:
         results = list(pool.map(_check_one, sampled))
 
     total = len(results)
     tech_failed = sum(1 for r in results if r["tech_failed"])
-    valid = [r for r in results if not r["tech_failed"]]
-    rule_match = sum(1 for r in valid if r["rule_match"])
-    hybrid_match = sum(1 for r in valid if r["hybrid_match"])
-    hybrid_rate = (hybrid_match / len(valid)) if valid else 0.0
-    rule_rate = (rule_match / len(valid)) if valid else 0.0
+    unsolved_list = [r for r in results if (not r["tech_failed"]) and r["unsolved"]]
+    solved_list = [r for r in results if (not r["tech_failed"]) and (not r["unsolved"])]
+    solved_att1 = sum(1 for r in solved_list if r["attempts_used"] == 1)
+    solved_att2 = sum(1 for r in solved_list if r["attempts_used"] == 2)
+    rule_match = sum(1 for r in solved_list if r["rule_match"])
+    hybrid_match = sum(1 for r in solved_list if r["hybrid_match"])
+
+    n_solved = len(solved_list)
+    rule_rate = (rule_match / n_solved) if n_solved else 0.0
+    hybrid_rate = (hybrid_match / n_solved) if n_solved else 0.0
+    primary_rate = rule_rate if rule_only else hybrid_rate
     tech_fail_rate = (tech_failed / total) if total else 0.0
 
-    passed = total > 0 and tech_fail_rate <= 0.01 and hybrid_rate >= min_agree_rate
+    mismatches = [
+        {
+            "candidate_id": r["candidate_id"],
+            "source_id": r["source_id"],
+            "direction_band": r["direction_band"],
+            "answer_form": r["answer_form"],
+            "attempts_used": r["attempts_used"],
+        }
+        for r in solved_list
+        if not (r["rule_match"] if rule_only else r["hybrid_match"])
+    ]
+    unsolved_records = [
+        {
+            "candidate_id": r["candidate_id"],
+            "source_id": r["source_id"],
+            "direction_band": r["direction_band"],
+            "answer_form": r["answer_form"],
+            "attempt_reasons": r["attempt_reasons"],
+        }
+        for r in unsolved_list
+    ]
+
+    passed = (
+        total > 0
+        and tech_fail_rate <= 0.01
+        and n_solved > 0
+        and primary_rate >= min_agree_rate
+    )
     rc = 0 if passed else 2
 
     receipts_path = out_dir / "spotcheck_27b_receipts.jsonl"
@@ -198,12 +321,21 @@ def run_spotcheck(
         "rc": rc,
         "available_completed_candidates": len(candidates),
         "sampled_count": total,
+        "max_tokens": max_tokens,
+        "max_attempts": max_attempts,
+        "rule_only": rule_only,
         "tech_failed": tech_failed,
         "tech_fail_rate": round(tech_fail_rate, 6),
+        "solved_count": n_solved,
+        "solved_on_attempt_1": solved_att1,
+        "solved_on_attempt_2": solved_att2,
+        "unsolved_count": len(unsolved_list),
+        "unsolved_records": unsolved_records,
         "rule_match": rule_match,
         "rule_match_rate": round(rule_rate, 6),
         "hybrid_match": hybrid_match,
         "hybrid_match_rate": round(hybrid_rate, 6),
+        "mismatches": mismatches,
         "min_agree_rate": min_agree_rate,
         "passed": passed,
     }
@@ -218,14 +350,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--exports", nargs="+", type=Path, required=True)
     ap.add_argument("--judge-base", required=True)
     ap.add_argument("--judge-model", default="judge-local")
-    ap.add_argument("--api-base", required=True)
-    ap.add_argument("--api-model", required=True)
+    ap.add_argument("--api-base", default=None)
+    ap.add_argument("--api-model", default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--sample-n", type=int, default=50)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--max-tokens", type=int, default=30000)
+    ap.add_argument("--max-attempts", type=int, default=2)
+    ap.add_argument("--use-equiv", action="store_true")
     args = ap.parse_args(argv)
 
     api_key = os.environ.get("AGNES_API_KEY", "local-qwen4").strip() or "local-qwen4"
+    rule_only = not args.use_equiv
     summary, rc = run_spotcheck(
         export_paths=args.exports,
         judge_base=args.judge_base,
@@ -236,11 +372,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out_dir=args.out_dir,
         sample_n=args.sample_n,
         seed=args.seed,
+        max_tokens=args.max_tokens,
+        max_attempts=args.max_attempts,
+        rule_only=rule_only,
     )
     print(f"spotcheck_sampled: {summary['sampled_count']}")
+    print(f"spotcheck_solved: {summary['solved_count']}")
+    print(f"spotcheck_solved_att1: {summary['solved_on_attempt_1']}")
+    print(f"spotcheck_solved_att2: {summary['solved_on_attempt_2']}")
+    print(f"spotcheck_unsolved: {summary['unsolved_count']}")
     print(f"spotcheck_tech_failed: {summary['tech_failed']}")
+    print(f"spotcheck_rule_match: {summary['rule_match']}")
     print(f"spotcheck_rule_match_rate: {summary['rule_match_rate']}")
-    print(f"spotcheck_hybrid_match_rate: {summary['hybrid_match_rate']}")
+    print(f"spotcheck_mismatches: {json.dumps(summary['mismatches'], separators=(',', ':'))}")
     print(f"spotcheck_passed: {summary['passed']}")
     return rc
 
