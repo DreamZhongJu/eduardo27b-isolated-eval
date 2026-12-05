@@ -51,8 +51,15 @@ from training.exp_retrieval.experience_repo import (
     save_experience_library,
     select_admitted_dialogues,
 )
+from training.exp_retrieval.prune_library import (
+    assert_no_excluded_ids_in_library,
+    assert_query_embed_matches_library,
+    extract_t041_excluded_train_ids,
+    prune_experience_library,
+)
 from training.exp_retrieval.rollout import rollout_c3_with_retrieval
 from training.exp_retrieval.stage1_runner import _print_machine_summary
+from training.exp_retrieval.stage2_runner import summarize_stage2_results
 
 
 class _FakeChoiceMsg:
@@ -442,6 +449,182 @@ class TestExpRetrievalStage0(unittest.TestCase):
             for fname in ("entries.jsonl", "embeddings.npy", "index_meta.json"):
                 mode = (lib_dir / fname).stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600)
+
+    def test_08_t041_excluded_ids_cannot_enter_pruned_library(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage1_dir = root / "stage1"
+            src_lib_dir = stage1_dir / "experience_library"
+            pruned_dir = root / "stage2" / "experience_library_pruned"
+
+            # Synthetic T-041 matched_ids_private.json matching overlap_check.py schema
+            matched_obj = {
+                "selfbuilt": {
+                    "D_our_train": {
+                        "orig": [
+                            {
+                                "item_id": "sb_1",
+                                "source_id": "sb_1",
+                                "matched_refs": [
+                                    {"row_refs": [["train:10", "orig"]]},
+                                    {"row_refs": [["train:20", "orig"]]},
+                                ],
+                            }
+                        ],
+                        "variant_all": [],
+                    }
+                },
+                "author494": {
+                    "D_our_train": {
+                        "orig": [
+                            {
+                                "item_id": "row_0",
+                                "source_id": "a4_0",
+                                "matched_refs": [{"row_refs": [["train:30", "orig"]]}],
+                            }
+                        ],
+                        "variant_all": [],
+                    }
+                },
+            }
+            matched_path = root / "matched_ids_private.json"
+            matched_path.write_text(json.dumps(matched_obj), encoding="utf-8")
+
+            excluded_parsed, _ = extract_t041_excluded_train_ids(matched_path)
+            self.assertEqual(excluded_parsed, {"train:10", "train:20", "train:30"})
+
+            # Stage 1 selected 800 has train:10 and train:20; library has train:20 (2 entries) & train:99 (3 entries)
+            stage1_dir.mkdir(parents=True, exist_ok=True)
+            (stage1_dir / "selected_train_ids.json").write_text(
+                json.dumps({"seed": 42, "source_ids": ["train:10", "train:20", "train:99", "train:100"]}),
+                encoding="utf-8",
+            )
+            src_entries = [
+                ExperienceEntry("train:20", 0, 1, "s20_1", "", "a20_1", 0.7),
+                ExperienceEntry("train:99", 0, 1, "s99_1", "", "a99_1", 0.8),
+                ExperienceEntry("train:20", 0, 2, "s20_2", "stu", "a20_2", 0.7),
+                ExperienceEntry("train:99", 0, 2, "s99_2", "stu", "a99_2", 0.8),
+                ExperienceEntry("train:100", 0, 1, "s100_1", "", "a100_1", 0.9),
+            ]
+            src_embs = np.eye(5, dtype=np.float32)
+            save_experience_library(
+                src_lib_dir,
+                src_entries,
+                src_embs,
+                {"embedding_model": "BAAI/bge-m3", "n_entries": 5},
+            )
+
+            pruned_entries, pruned_embs, pruned_meta, excl, audit = prune_experience_library(
+                stage1_dir=stage1_dir,
+                pruned_lib_dir=pruned_dir,
+                matched_ids_path=matched_path,
+                audit_out_path=root / "prune_audit.json",
+            )
+            self.assertEqual(excl, {"train:10", "train:20", "train:30"})
+            self.assertEqual(audit["in_800_selected_count"], 2)
+            self.assertEqual(audit["in_library_problems_count"], 1)
+            self.assertEqual(audit["entries_removed_count"], 2)
+            self.assertEqual(audit["entries_remaining_count"], 3)
+            self.assertEqual(audit["unique_problems_remaining_count"], 2)
+            self.assertEqual([e.source_id for e in pruned_entries], ["train:99", "train:99", "train:100"])
+            self.assertEqual(pruned_embs.shape, (3, 5))
+            self.assertEqual(pruned_meta["n_entries"], 3)
+
+            # Original Stage 1 library remains completely intact
+            orig_entries, _, _ = load_experience_library(src_lib_dir)
+            self.assertEqual(len(orig_entries), 5)
+
+            # Assertion rejects excluded IDs if injected into any library
+            with self.assertRaises(AssertionError):
+                assert_no_excluded_ids_in_library(src_entries, excl)
+
+            # Pre-sampling filter also prevents excluded IDs from entering sample
+            train_pool = [
+                {"source_id": "train:10", "problem": "Unique alpha problem one two three"},
+                {"source_id": "train:20", "problem": "Unique beta problem four five six"},
+                {"source_id": "train:99", "problem": "Unique gamma problem seven eight nine"},
+                {"source_id": "train:100", "problem": "Unique delta problem ten eleven twelve"},
+            ]
+            picked, s_stats = sample_clean_train_problems(
+                train_pool,
+                [{"source_id": "dev:0", "problem": "Completely disjoint dev problem xyz"}],
+                n_samples=2,
+                seed=42,
+                excluded_source_ids=excl,
+            )
+            self.assertEqual(s_stats["excluded_pre_count"], 2)
+            self.assertEqual({r["source_id"] for r in picked}, {"train:99", "train:100"})
+
+    def test_09_query_embed_model_must_match_library(self) -> None:
+        assert_query_embed_matches_library("BAAI/bge-m3", "BAAI/bge-m3")
+        with self.assertRaises(AssertionError):
+            assert_query_embed_matches_library("jinaai/jina-embeddings-v3", "BAAI/bge-m3")
+
+    def test_10_stage2_summary_metrics_and_retrieval_telemetry(self) -> None:
+        r_recs = []
+        c3_recs = []
+        c7_recs = []
+        for pid in range(10):
+            sid = f"dev_{pid}"
+            r_recs.append(
+                {
+                    "source_id": sid,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.40,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.30,
+                    "no_leak": "OK",
+                    "teaching": "OK",
+                    "num_turns": 4,
+                    "hit_max_turns": False,
+                    "visible_tokens_total": 200,
+                    "retrieval_turn_stats": [
+                        {"tutor_turn": 1, "n_returned": 2, "top1_sim": 0.80, "retrieved_source_ids": ["tr_1", "tr_2"]},
+                        {"tutor_turn": 2, "n_returned": 1, "top1_sim": 0.70, "retrieved_source_ids": ["tr_3"]},
+                        {"tutor_turn": 3, "n_returned": 0, "top1_sim": None, "retrieved_source_ids": []},
+                        {"tutor_turn": 4, "n_returned": 2, "top1_sim": 0.90, "retrieved_source_ids": ["tr_1", "tr_4"]},
+                    ],
+                }
+            )
+            c3_recs.append(
+                {
+                    "source_id": sid,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.25,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.20,
+                    "no_leak": "OK",
+                    "teaching": "OK",
+                    "num_turns": 5,
+                    "hit_max_turns": False,
+                    "visible_tokens_total": 250,
+                }
+            )
+            c7_recs.append(
+                {
+                    "source_id": sid,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.20,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.18,
+                    "no_leak": "OK",
+                    "teaching": "OK",
+                    "num_turns": 6,
+                    "hit_max_turns": True,
+                    "visible_tokens_total": 300,
+                }
+            )
+        res = summarize_stage2_results(r_records=r_recs, c3_records=c3_recs, c7_records=c7_recs, seed=42, draws=200)
+        self.assertTrue(res["primary_gate"]["primary_passed"])
+        self.assertFalse(res["primary_gate"]["self_passed_but_author_negative"])
+        self.assertAlmostEqual(res["primary_gate"]["self_teaching_ok_gw_diff"], 0.15, places=6)
+        rt = res["retrieval_telemetry"]
+        self.assertEqual(rt["total_tutor_turns"], 40)
+        self.assertAlmostEqual(rt["k2_rate"], 0.50, places=6)
+        self.assertAlmostEqual(rt["k1_rate"], 0.25, places=6)
+        self.assertAlmostEqual(rt["k0_rate"], 0.25, places=6)
+        self.assertAlmostEqual(rt["top1_sim_mean_among_hits"], 0.80, places=6)
+        self.assertEqual(rt["retrieved_unique_train_problems"], 4)
 
 
 if __name__ == "__main__":

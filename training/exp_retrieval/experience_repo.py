@@ -350,11 +350,12 @@ class HFEmbeddingEncoder:
         self._torch = torch
 
         dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
+        primary_trust_remote = primary_model != FALLBACK_EMBED_MODEL
         try:
             self._tokenizer = None
             self._model = AutoModel.from_pretrained(
                 primary_model,
-                trust_remote_code=True,
+                trust_remote_code=primary_trust_remote,
                 torch_dtype=dtype,
             ).to(device)
             self._model.eval()
@@ -365,7 +366,9 @@ class HFEmbeddingEncoder:
                 except TypeError:
                     _ = self._model.encode(["warmup"])
             else:
-                self._tokenizer = AutoTokenizer.from_pretrained(primary_model, trust_remote_code=True)
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    primary_model, trust_remote_code=primary_trust_remote
+                )
                 _enc = self._tokenizer(["warmup"], return_tensors="pt").to(device)
                 with torch.no_grad():
                     _ = self._model(**_enc)

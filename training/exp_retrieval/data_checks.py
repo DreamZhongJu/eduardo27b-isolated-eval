@@ -137,20 +137,26 @@ def sample_clean_train_problems(
     n_samples: int = 800,
     seed: int = 42,
     jaccard_threshold: float = 0.8,
+    excluded_source_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Sample ``n_samples`` train problems without replacement while filtering dev overlap.
+    """Sample ``n_samples`` train problems without replacement while filtering dev & excluded overlap.
 
     Anti-leakage check 1:
+      - Pre-excludes any train problem whose ``source_id`` is in ``excluded_source_ids`` (e.g. T-041).
       - Rejects any train problem whose ``source_id`` appears in ``dev_rows``.
       - Rejects any train problem with normalized exact match or character 5-gram
         Jaccard >= ``jaccard_threshold`` against any problem in ``dev_rows``.
       - Replaces rejected items sequentially from the same seeded permutation.
       - Asserts zero ID overlap and max Jaccard < ``jaccard_threshold`` in final set.
     """
+    excl_ids = {str(x) for x in (excluded_source_ids or set())}
+    filtered_pool = [dict(r) for r in train_rows if str(r["source_id"]) not in excl_ids]
+    excluded_pre_count = len(train_rows) - len(filtered_pool)
+
     if n_samples <= 0:
         raise ValueError(f"n_samples must be positive, got {n_samples}")
-    if len(train_rows) < n_samples:
-        raise ValueError(f"Insufficient train rows ({len(train_rows)}) for n_samples={n_samples}")
+    if len(filtered_pool) < n_samples:
+        raise ValueError(f"Insufficient train rows ({len(filtered_pool)}) for n_samples={n_samples}")
 
     dev_ids = {str(r["source_id"]) for r in dev_rows}
     dev_norms: list[str] = []
@@ -181,7 +187,7 @@ def sample_clean_train_problems(
         return False, "clean", max_jacc
 
     rng = random.Random(seed)
-    perm = [dict(r) for r in rng.sample(list(train_rows), len(train_rows))]
+    perm = [dict(r) for r in rng.sample(filtered_pool, len(filtered_pool))]
 
     selected: list[dict[str, Any]] = []
     removed_initial_id = 0
@@ -223,6 +229,7 @@ def sample_clean_train_problems(
         "seed": int(seed),
         "requested_samples": int(n_samples),
         "train_pool_size": len(train_rows),
+        "excluded_pre_count": excluded_pre_count,
         "dev_pool_size": len(dev_rows),
         "jaccard_threshold": float(jaccard_threshold),
         "initial_removed_id_overlap": removed_initial_id,
