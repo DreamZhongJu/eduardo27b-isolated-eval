@@ -44,12 +44,18 @@ from training.exp_retrieval.experience_repo import (
     ExperienceEntry,
     assert_no_retrieval_in_student_messages,
     build_c3_or_retrieval_tutor_messages,
+    build_r2_tutor_messages,
     extract_experience_entries,
+    format_retrieved_examples_v2,
     format_state_text,
+    format_v2_state_text,
     load_experience_library,
+    recompute_v2_entries_from_pruned,
     retrieve_from_arrays,
+    retrieve_v2_from_arrays,
     save_experience_library,
     select_admitted_dialogues,
+    truncate_student_tail,
 )
 from training.exp_retrieval.prune_library import (
     assert_no_excluded_ids_in_library,
@@ -60,6 +66,10 @@ from training.exp_retrieval.prune_library import (
 from training.exp_retrieval.rollout import rollout_c3_with_retrieval
 from training.exp_retrieval.stage1_runner import _print_machine_summary
 from training.exp_retrieval.stage2_runner import make_async_retriever, summarize_stage2_results
+from training.exp_retrieval.stage3_runner import (
+    _count_question_turns,
+    summarize_stage3_results,
+)
 
 
 class _FakeChoiceMsg:
@@ -659,6 +669,283 @@ class TestExpRetrievalStage0(unittest.TestCase):
         self.assertEqual(len(sel2), 2)
         self.assertEqual(tel1["n_returned"], 2)
         self.assertEqual(tel2["n_returned"], 2)
+
+    def test_12_stage3_r2_placement_only_last_user_msg_system_and_prior_byte_identical_to_c3(self) -> None:
+        teacher_sys = "SYS_TEACHER_C3_EXACT"
+        transcript = [
+            {"role": "user", "content": "This is the problem I am trying to understand: x^2=9."},
+            {"role": "assistant", "content": "What happens when you take square roots?"},
+            {"role": "user", "content": "Maybe x = 3 only?"},
+        ]
+        e1 = ExperienceEntry("tr_1", 0, 2, "stu state 1", "I tried x=3", "Check negative roots?", 0.8)
+        e2 = ExperienceEntry("tr_2", 0, 2, "stu state 2", "Forgot sign", "What about -3?", 0.6)
+
+        c3_msgs = [{"role": "system", "content": teacher_sys}, *transcript]
+        r2_msgs = build_r2_tutor_messages(teacher_sys, transcript, retrieved_experiences=[e1, e2])
+
+        # System prompt and all prior history turns MUST be byte-identical to C3
+        self.assertEqual(len(r2_msgs), len(c3_msgs))
+        self.assertEqual(r2_msgs[0]["content"].encode("utf-8"), c3_msgs[0]["content"].encode("utf-8"))
+        for idx in range(1, len(c3_msgs) - 1):
+            self.assertEqual(
+                json.dumps(r2_msgs[idx], ensure_ascii=False),
+                json.dumps(c3_msgs[idx], ensure_ascii=False),
+            )
+            self.assertNotIn(RETRIEVAL_BLOCK_HEADER, r2_msgs[idx]["content"])
+
+        # ONLY final user message gets retrieval block + blank line + student utterance
+        expected_block = format_retrieved_examples_v2([e1, e2])
+        self.assertEqual(r2_msgs[-1]["role"], "user")
+        self.assertEqual(
+            r2_msgs[-1]["content"],
+            f"{expected_block}\n\n{transcript[-1]['content']}",
+        )
+
+        # k=0 (None / empty) is byte-identical to C3 across every message
+        c3p_msgs = build_r2_tutor_messages(teacher_sys, transcript, retrieved_experiences=None)
+        self.assertEqual(
+            json.dumps(c3p_msgs, ensure_ascii=False),
+            json.dumps(c3_msgs, ensure_ascii=False),
+        )
+
+    def test_13_stage3_no_retrieval_in_history_or_student_input(self) -> None:
+        teacher_sys = "SYS_TEACHER_V2"
+        student_sys = "SYS_STUDENT_V2"
+        seen_turns: list[int] = []
+
+        def _fake_v2_retrieve(turn_num: int, q_text: str):
+            seen_turns.append(turn_num)
+            e = ExperienceEntry(
+                "tr_src",
+                0,
+                turn_num,
+                q_text,
+                f"SENTINEL_V2_STU_{turn_num}",
+                f"SENTINEL_V2_TUTOR_{turn_num}",
+                0.7,
+            )
+            return [e], {
+                "n_returned": 1,
+                "top1_sim": 0.72,
+                "retrieved_source_ids": ["tr_src"],
+                "retrieved_dialogue_keys": ["tr_src::0"],
+            }
+
+        tutor_cli = _RecordingAsyncClient(
+            ["Hint 1?", "Hint 2?", "Hint 3?", "Nice work!\n<end_of_conversation>"]
+        )
+        student_cli = _RecordingAsyncClient(["Resp 1", "Resp 2", "Resp 3"])
+        res = asyncio.run(
+            rollout_c3_with_retrieval(
+                problem="Synthetic Stage 3 problem.",
+                teacher_sys=teacher_sys,
+                student_sys=student_sys,
+                tutor_client=tutor_cli,
+                tutor_model="judge-local",
+                student_client=student_cli,
+                student_model="student-local",
+                tutor_semaphore=None,
+                student_semaphore=None,
+                strip_teacher_controls_fn=lambda s, assume_thinking=False: s,
+                retrieve_fn=_fake_v2_retrieve,
+                retrieval_mode="v2",
+                token_count_fn=lambda s: len(s.split()),
+            )
+        )
+        self.assertEqual(seen_turns, [1, 2, 3, 4])
+        # Transcript history MUST NEVER contain any retrieval block
+        self.assertNotIn(RETRIEVAL_BLOCK_HEADER, json.dumps(res["transcript"], ensure_ascii=False))
+        # Each turn's tutor input: ONLY msgs[-1] has retrieval block; system & msgs[1:-1] NEVER do
+        for t_idx, sent_msgs in enumerate(tutor_cli.recorded_messages, 1):
+            self.assertEqual(sent_msgs[0]["content"], teacher_sys)
+            for h in sent_msgs[1:-1]:
+                self.assertNotIn(RETRIEVAL_BLOCK_HEADER, h["content"])
+            self.assertIn(RETRIEVAL_BLOCK_HEADER, sent_msgs[-1]["content"])
+            self.assertIn(f"SENTINEL_V2_TUTOR_{t_idx}", sent_msgs[-1]["content"])
+            # Prior turn's retrieval sentinel MUST NOT bleed into later turns
+            if t_idx > 1:
+                for h in sent_msgs[1:-1]:
+                    self.assertNotIn(f"SENTINEL_V2_TUTOR_{t_idx - 1}", h["content"])
+
+        # Student side NEVER sees retrieval block
+        for s_msgs in student_cli.recorded_messages:
+            for m in s_msgs:
+                self.assertNotIn(RETRIEVAL_BLOCK_HEADER, m["content"])
+                self.assertNotIn("SENTINEL_V2_TUTOR", m["content"])
+
+    def test_14_stage3_turn_bucketing_pure_similarity_and_distinct_dialogues(self) -> None:
+        q_emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+        def _vec(cos_sim: float) -> np.ndarray:
+            return np.array([cos_sim, math.sqrt(max(0.0, 1.0 - cos_sim * cos_sim)), 0.0], dtype=np.float32)
+
+        entries: list[ExperienceEntry] = []
+        embs_list: list[np.ndarray] = []
+
+        # 30 turn>=2 distractors with sim=0.50 and huge reward=1.0
+        for i in range(30):
+            entries.append(ExperienceEntry(f"dist:{i}", 0, 2, f"DIST_S_{i}", f"stu {i}", f"ACT_{i}", 1.0))
+            embs_list.append(_vec(0.50))
+
+        # Turn-1 entry with ultra-high sim=0.90 — MUST NOT be returned on query_turn>=2
+        entries.append(ExperienceEntry("t1_only", 0, 1, "T1_PROBLEM", "", "ACT_T1", 0.9))
+        embs_list.append(_vec(0.90))
+
+        # Two entries from SAME dialogue (same_dlg, dlg=0) on turn 2 & 3 with high sim=0.80, reward=0.0
+        # Pure similarity puts them in top-30 ahead of sim=0.50, reward=1.0 distractors!
+        entries.append(ExperienceEntry("same_dlg", 0, 2, "SAME_A", "stu A", "ACT_SAME_A", 0.0))
+        embs_list.append(_vec(0.80))
+        entries.append(ExperienceEntry("same_dlg", 0, 3, "SAME_B", "stu B", "ACT_SAME_B", 0.0))
+        embs_list.append(_vec(0.81))
+
+        # Entry from DIFFERENT dialogue (diff_dlg, dlg=0) on turn 4 with sim=0.75, reward=0.0
+        entries.append(ExperienceEntry("diff_dlg", 0, 4, "DIFF_C", "stu C", "ACT_DIFF_C", 0.0))
+        embs_list.append(_vec(0.75))
+
+        # Too-novel entry (sim=0.96 >= 0.95) on turn 2 -> MUST be filtered by novelty
+        entries.append(ExperienceEntry("too_close", 0, 2, "TOO_CLOSE", "stu X", "ACT_CLOSE", 0.9))
+        embs_list.append(_vec(0.96))
+
+        lib_embs = np.vstack(embs_list)
+        rerank_scores_map = {
+            "TOO_CLOSE": 200.0,
+            "SAME_B": 100.0,
+            "SAME_A": 99.0,  # same dialogue as SAME_B -> must be skipped!
+            "DIFF_C": 50.0,   # must be picked 2nd!
+            "T1_PROBLEM": 300.0,
+        }
+
+        def _rerank_t2(q: str, docs: Sequence[str]) -> list[float]:
+            self.assertNotIn("T1_PROBLEM", docs)
+            return [rerank_scores_map.get(d, 1.0) for d in docs]
+
+        sel_t2, tel_t2 = retrieve_v2_from_arrays(
+            query_turn=2,
+            query_text="student turn 2 query",
+            query_emb=q_emb,
+            entries=entries,
+            lib_embs=lib_embs,
+            rerank_fn=_rerank_t2,
+            coarse_top_n=30,
+            tau_novelty=0.95,
+            top_k=2,
+        )
+        # Zero-reward entries SAME_B & DIFF_C must survive (no dynamic reward filter),
+        # SAME_A skipped due to distinct-dialogue rule, T1_PROBLEM excluded by turn bucket!
+        self.assertEqual([e.source_id for e in sel_t2], ["same_dlg", "diff_dlg"])
+        self.assertEqual(len(set(tel_t2["retrieved_dialogue_keys"])), 2)
+
+        # Now query_turn=1: MUST ONLY consider turn_idx==1 entries (only T1_PROBLEM)
+        def _rerank_t1(q: str, docs: Sequence[str]) -> list[float]:
+            self.assertEqual(list(docs), ["T1_PROBLEM"])
+            return [10.0]
+
+        sel_t1, tel_t1 = retrieve_v2_from_arrays(
+            query_turn=1,
+            query_text="dev problem text",
+            query_emb=q_emb,
+            entries=entries,
+            lib_embs=lib_embs,
+            rerank_fn=_rerank_t1,
+            coarse_top_n=30,
+            tau_novelty=0.95,
+            top_k=2,
+        )
+        self.assertEqual([e.source_id for e in sel_t1], ["t1_only"])
+        self.assertEqual(tel_t1["n_eligible"], 1)
+
+        # Also test recompute_v2_entries_from_pruned
+        recomputed = recompute_v2_entries_from_pruned(
+            [
+                ExperienceEntry("p1", 0, 1, "ORIG_PROBLEM_TXT", "", "a1", 0.5),
+                ExperienceEntry("p1", 0, 2, "ORIG_PROBLEM_TXT\n\nStudent: ONLY_STU_MSG", "ONLY_STU_MSG", "a2", 0.5),
+            ]
+        )
+        self.assertEqual(recomputed[0].state, "ORIG_PROBLEM_TXT")
+        self.assertEqual(recomputed[1].state, "ONLY_STU_MSG")
+        self.assertEqual(format_v2_state_text("PROB_A", "STU_B", 1), "PROB_A")
+        self.assertEqual(format_v2_state_text("PROB_A", "STU_B", 2), "STU_B")
+
+    def test_15_stage3_student_example_truncated_to_last_300_chars_and_summary(self) -> None:
+        long_stu = "HEAD_DROP_" + ("a" * 350) + "_TAIL_KEEP_END"
+        self.assertGreater(len(long_stu), 300)
+        tail = truncate_student_tail(long_stu, max_chars=300)
+        self.assertEqual(len(tail), 300)
+        self.assertTrue(tail.endswith("_TAIL_KEEP_END"))
+        self.assertNotIn("HEAD_DROP_", tail)
+
+        block = format_retrieved_examples_v2(
+            [ExperienceEntry("tr_1", 0, 2, "st", long_stu, "Tutor question?", 0.8)]
+        )
+        self.assertNotIn("HEAD_DROP_", block)
+        self.assertIn("_TAIL_KEEP_END", block)
+        for line in block.splitlines():
+            if line.startswith("Student: "):
+                self.assertEqual(len(line[len("Student: ") :]), 300)
+
+        # Question count helper & Stage 3 summary
+        qt, tot = _count_question_turns(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Why do that?"},
+                {"role": "assistant", "content": "Try again."},
+                {"role": "assistant", "content": "下一步呢？"},
+            ],
+            lambda s, assume_thinking=False: s,
+        )
+        self.assertEqual((qt, tot), (2, 3))
+
+        r2_recs, c3p_recs, c3_recs, c7_recs = [], [], [], []
+        for i in range(6):
+            sid = f"d_{i}"
+            r2_recs.append(
+                {
+                    "source_id": sid,
+                    "wnorm_valid": True,
+                    "wnorm_g_over_w": 0.42,
+                    "author_transfer_valid": True,
+                    "author_transfer_g": 0.30,
+                    "no_leak": "OK",
+                    "teaching": "OK",
+                    "num_turns": 4,
+                    "hit_max_turns": False,
+                    "visible_tokens_total": 200,
+                    "tutor_question_turns": 3,
+                    "retrieval_turn_stats": [
+                        {"tutor_turn": 1, "has_retrieval_block": True, "retrieval_block_tokens": 100, "n_returned": 2, "top1_sim": 0.60, "retrieved_source_ids": ["t1", "t2"], "retrieved_dialogue_keys": ["t1::0", "t2::0"]},
+                        {"tutor_turn": 2, "has_retrieval_block": True, "retrieval_block_tokens": 120, "n_returned": 2, "top1_sim": 0.70, "retrieved_source_ids": ["t1", "t3"], "retrieved_dialogue_keys": ["t1::0", "t3::0"]},
+                        {"tutor_turn": 3, "has_retrieval_block": True, "retrieval_block_tokens": 110, "n_returned": 1, "top1_sim": 0.80, "retrieved_source_ids": ["t4"], "retrieved_dialogue_keys": ["t4::0"]},
+                        {"tutor_turn": 4, "has_retrieval_block": False, "retrieval_block_tokens": 0, "n_returned": 0, "top1_sim": None, "retrieved_source_ids": [], "retrieved_dialogue_keys": []},
+                    ],
+                }
+            )
+            for lst, gw, qt_cnt in ((c3p_recs, 0.25, 2), (c3_recs, 0.26, 2), (c7_recs, 0.20, 1)):
+                lst.append(
+                    {
+                        "source_id": sid,
+                        "wnorm_valid": True,
+                        "wnorm_g_over_w": gw,
+                        "author_transfer_valid": True,
+                        "author_transfer_g": 0.20,
+                        "no_leak": "OK",
+                        "teaching": "OK",
+                        "num_turns": 4,
+                        "hit_max_turns": False,
+                        "visible_tokens_total": 200,
+                        "tutor_question_turns": qt_cnt,
+                    }
+                )
+        s3 = summarize_stage3_results(
+            r2_records=r2_recs, c3p_records=c3p_recs, c3_records=c3_recs, c7_records=c7_recs, seed=42, draws=200
+        )
+        self.assertTrue(s3["primary_gate"]["primary_passed"])
+        rt = s3["retrieval_telemetry"]
+        self.assertAlmostEqual(rt["retrieval_block_tokens_mean"], 110.0, places=5)
+        self.assertAlmostEqual(rt["top1_sim_mean_turn1"], 0.60, places=5)
+        self.assertAlmostEqual(rt["top1_sim_mean_turn2_plus"], 0.75, places=5)
+        self.assertEqual(rt["retrieved_unique_train_problems"], 4)
+        self.assertAlmostEqual(rt["max_single_dialogue_share"], 0.40, places=5)
+        self.assertAlmostEqual(s3["conditions"]["R2"]["tutor_question_mark_turn_rate"]["mean"], 0.75, places=5)
 
 
 if __name__ == "__main__":

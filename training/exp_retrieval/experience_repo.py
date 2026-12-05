@@ -32,6 +32,7 @@ RERANK_TOP_K = 2
 DEFAULT_BETA_STD = 0.0
 DEFAULT_TAU_NOVELTY = 0.95
 DEFAULT_TOP_FRAC = 0.30
+MAX_STUDENT_EXAMPLE_CHARS = 300
 
 PRIMARY_EMBED_MODEL = "jinaai/jina-embeddings-v3"
 FALLBACK_EMBED_MODEL = "BAAI/bge-m3"
@@ -321,6 +322,188 @@ def retrieve_from_arrays(
         "mu_r": mu_r,
         "sigma_r": sigma_r,
         "tau_dynamic": tau_dynamic,
+    }
+    return selected_entries, telemetry
+
+
+def truncate_student_tail(text: str, max_chars: int = MAX_STUDENT_EXAMPLE_CHARS) -> str:
+    """Keep at most the last ``max_chars`` characters of a student utterance."""
+    s = str(text or "").strip()
+    if max_chars <= 0 or len(s) <= max_chars:
+        return s
+    return s[-max_chars:]
+
+
+def format_v2_state_text(problem: str, student_last_message: str, turn_idx: int) -> str:
+    """Stage 3 v2 state/query: turn 1 uses problem only; turn >=2 uses student's last message only."""
+    if turn_idx <= 1:
+        return str(problem).strip()
+    return str(student_last_message or "").strip()
+
+
+def recompute_v2_entries_from_pruned(
+    pruned_entries: Sequence[ExperienceEntry],
+) -> list[ExperienceEntry]:
+    """Rebuild v2 state strings from Stage 1/2 pruned entries without changing entries."""
+    out: list[ExperienceEntry] = []
+    for e in pruned_entries:
+        if int(e.turn_idx) <= 1:
+            new_state = str(e.state).strip()
+        else:
+            new_state = str(e.student_last_message or "").strip()
+        out.append(
+            ExperienceEntry(
+                source_id=e.source_id,
+                dialogue_idx=int(e.dialogue_idx),
+                turn_idx=int(e.turn_idx),
+                state=new_state,
+                student_last_message=e.student_last_message,
+                action=e.action,
+                reward=float(e.reward),
+            )
+        )
+    return out
+
+
+def format_retrieved_examples_v2(
+    retrieved: Sequence[ExperienceEntry],
+    *,
+    max_student_chars: int = MAX_STUDENT_EXAMPLE_CHARS,
+) -> str:
+    """Stage 3 example block: truncated student tail (<=300 chars) + tutor visible reply."""
+    if not retrieved:
+        return ""
+    lines: list[str] = [
+        RETRIEVAL_BLOCK_HEADER,
+        RETRIEVAL_INSTRUCTION,
+        "",
+    ]
+    for i, item in enumerate(retrieved, 1):
+        stu_tail = truncate_student_tail(item.student_last_message, max_chars=max_student_chars)
+        stu_txt = stu_tail if stu_tail else "(Opening turn: student just presented the problem)"
+        lines.append(f"Example {i}:")
+        lines.append(f"Student: {stu_txt}")
+        lines.append(f"Tutor: {item.action.strip()}")
+        lines.append("")
+    lines.append(RETRIEVAL_BLOCK_FOOTER)
+    return "\n".join(lines)
+
+
+def build_r2_tutor_messages(
+    teacher_sys: str,
+    transcript: Sequence[Mapping[str, str]],
+    retrieved_experiences: Optional[Sequence[ExperienceEntry]] = None,
+    *,
+    max_student_chars: int = MAX_STUDENT_EXAMPLE_CHARS,
+) -> list[dict[str, str]]:
+    """Stage 3 R2 prompt placement: inject retrieval block ONLY into the final user message.
+
+    ``system`` prompt and all earlier conversation turns stay byte-for-byte identical to C3,
+    and retrieval blocks are never persisted into ``transcript`` history.
+    """
+    msgs = [{"role": "system", "content": teacher_sys}] + [
+        {"role": str(m["role"]), "content": str(m["content"])} for m in transcript
+    ]
+    if not retrieved_experiences or len(msgs) < 2:
+        return msgs
+    block = format_retrieved_examples_v2(retrieved_experiences, max_student_chars=max_student_chars)
+    msgs[-1]["content"] = f"{block}\n\n{msgs[-1]['content']}"
+    return msgs
+
+
+def retrieve_v2_from_arrays(
+    *,
+    query_turn: int,
+    query_text: str,
+    query_emb: np.ndarray,
+    entries: Sequence[ExperienceEntry],
+    lib_embs: np.ndarray,
+    rerank_fn: Callable[[str, Sequence[str]], Sequence[float]],
+    coarse_top_n: int = COARSE_TOP_N,
+    tau_novelty: float = DEFAULT_TAU_NOVELTY,
+    top_k: int = RERANK_TOP_K,
+) -> tuple[list[ExperienceEntry], dict[str, Any]]:
+    """Stage 3 v2 retrieval: turn-bucket routing, pure-similarity coarse rank, rerank,
+    novelty filter (< tau_novelty), no dynamic reward threshold, distinct dialogues."""
+    if top_k <= 0 or len(entries) == 0:
+        return [], {
+            "query_turn": int(query_turn),
+            "n_eligible": 0,
+            "n_candidates": 0,
+            "n_after_novelty": 0,
+            "n_returned": 0,
+            "top1_sim": None,
+            "retrieved_source_ids": [],
+            "retrieved_dialogue_keys": [],
+        }
+
+    is_turn1 = int(query_turn) <= 1
+    eligible_indices = [
+        i
+        for i, e in enumerate(entries)
+        if (int(e.turn_idx) <= 1 if is_turn1 else int(e.turn_idx) >= 2)
+    ]
+    if not eligible_indices:
+        return [], {
+            "query_turn": int(query_turn),
+            "n_eligible": 0,
+            "n_candidates": 0,
+            "n_after_novelty": 0,
+            "n_returned": 0,
+            "top1_sim": None,
+            "retrieved_source_ids": [],
+            "retrieved_dialogue_keys": [],
+        }
+
+    q = np.asarray(query_emb, dtype=np.float32).reshape(-1)
+    q = q / max(float(np.linalg.norm(q)), 1e-12)
+    embs = _l2_normalize(np.asarray(lib_embs, dtype=np.float32))
+    if embs.shape[0] != len(entries):
+        raise ValueError(f"Embedding row count {embs.shape[0]} != entries {len(entries)}")
+
+    sims = embs @ q  # pure cosine similarity ONLY (no reward term)
+    n_cand = min(int(coarse_top_n), len(eligible_indices))
+    cand_indices = sorted(eligible_indices, key=lambda i: (-float(sims[i]), i))[:n_cand]
+
+    cand_states = [entries[i].state for i in cand_indices]
+    rerank_scores = list(rerank_fn(query_text, cand_states))
+    if len(rerank_scores) != len(cand_indices):
+        raise ValueError(f"Reranker returned {len(rerank_scores)} scores for {len(cand_indices)} candidates")
+
+    reranked_pairs = sorted(
+        zip(cand_indices, rerank_scores),
+        key=lambda pair: (-float(pair[1]), pair[0]),
+    )
+
+    novelty_passed: list[tuple[int, float, float]] = [
+        (idx, float(r_score), float(sims[idx]))
+        for idx, r_score in reranked_pairs
+        if float(sims[idx]) < float(tau_novelty)
+    ]
+
+    chosen: list[tuple[int, float, float]] = []
+    seen_dialogues: set[tuple[str, int]] = set()
+    for idx, r_score, sim_val in novelty_passed:
+        d_key = (str(entries[idx].source_id), int(entries[idx].dialogue_idx))
+        if d_key in seen_dialogues:
+            continue
+        seen_dialogues.add(d_key)
+        chosen.append((idx, r_score, sim_val))
+        if len(chosen) >= int(top_k):
+            break
+
+    selected_entries = [entries[idx] for idx, _, _ in chosen]
+    top1_sim = float(chosen[0][2]) if chosen else None
+
+    telemetry = {
+        "query_turn": int(query_turn),
+        "n_eligible": len(eligible_indices),
+        "n_candidates": len(cand_indices),
+        "n_after_novelty": len(novelty_passed),
+        "n_returned": len(selected_entries),
+        "top1_sim": top1_sim,
+        "retrieved_source_ids": [e.source_id for e in selected_entries],
+        "retrieved_dialogue_keys": [f"{e.source_id}::{int(e.dialogue_idx)}" for e in selected_entries],
     }
     return selected_entries, telemetry
 

@@ -11,10 +11,15 @@ import asyncio
 from typing import Any, Callable, Optional
 
 from training.exp_retrieval.experience_repo import (
+    RETRIEVAL_BLOCK_HEADER,
     ExperienceEntry,
     assert_no_retrieval_in_student_messages,
     build_c3_or_retrieval_tutor_messages,
+    build_r2_tutor_messages,
+    format_retrieved_examples_v2,
+    format_retrieved_experiences_block,
     format_state_text,
+    format_v2_state_text,
 )
 from training.routeA_reward.stage2_dev_sim import (
     END_OF_CONVERSATION,
@@ -36,7 +41,9 @@ async def rollout_c3_with_retrieval(
     tutor_semaphore: Optional[asyncio.Semaphore],
     student_semaphore: Optional[asyncio.Semaphore],
     strip_teacher_controls_fn: Callable[..., str],
-    retrieve_fn: Optional[Callable[[str], Any]] = None,
+    retrieve_fn: Optional[Callable[..., Any]] = None,
+    retrieval_mode: str = "v1",
+    token_count_fn: Optional[Callable[[str], int]] = None,
     temperature: float = 0.6,
     top_p: Optional[float] = 0.95,
     max_tokens_per_turn: int = 150,
@@ -88,24 +95,58 @@ async def rollout_c3_with_retrieval(
     for turn_idx in range(max_user_turns + 1):
         tutor_turn_num = turn_idx + 1
         retrieved_entries: list[ExperienceEntry] = []
+        r_tel: dict[str, Any] = {}
         if retrieve_fn is not None:
             last_stu = "" if tutor_turn_num == 1 else transcript[-1]["content"]
-            query_text = format_state_text(problem, last_stu, tutor_turn_num)
-            res = retrieve_fn(query_text)
+            if retrieval_mode == "v2":
+                query_text = format_v2_state_text(problem, last_stu, tutor_turn_num)
+                res = retrieve_fn(tutor_turn_num, query_text)
+            else:
+                query_text = format_state_text(problem, last_stu, tutor_turn_num)
+                res = retrieve_fn(query_text)
             if asyncio.iscoroutine(res):
                 res = await res
             retrieved_entries, r_tel = res
-            retrieval_turn_stats.append(
-                {
-                    "tutor_turn": tutor_turn_num,
-                    "n_returned": int(r_tel.get("n_returned", len(retrieved_entries))),
-                    "top1_sim": r_tel.get("top1_sim"),
-                    "retrieved_source_ids": list(r_tel.get("retrieved_source_ids") or []),
-                }
+
+        if retrieval_mode == "v2":
+            tutor_msgs = build_r2_tutor_messages(
+                teacher_sys, transcript, retrieved_experiences=retrieved_entries
+            )
+            block_text = (
+                format_retrieved_examples_v2(retrieved_entries) if retrieved_entries else ""
+            )
+            # Runtime isolation check: system prompt and prior turns NEVER contain retrieval block.
+            if RETRIEVAL_BLOCK_HEADER in tutor_msgs[0]["content"]:
+                raise AssertionError("v2 placement violation: retrieval block found in system prompt")
+            for h_idx, h_msg in enumerate(tutor_msgs[1:-1], 1):
+                if RETRIEVAL_BLOCK_HEADER in h_msg["content"]:
+                    raise AssertionError(
+                        f"v2 placement violation: retrieval block leaked into history msg[{h_idx}]"
+                    )
+        else:
+            tutor_msgs = build_c3_or_retrieval_tutor_messages(
+                teacher_sys, transcript, retrieved_experiences=retrieved_entries
+            )
+            block_text = (
+                format_retrieved_experiences_block(retrieved_entries) if retrieved_entries else ""
             )
 
-        tutor_msgs = build_c3_or_retrieval_tutor_messages(
-            teacher_sys, transcript, retrieved_experiences=retrieved_entries
+        if retrieve_fn is None:
+            for m_idx, m in enumerate(tutor_msgs):
+                if RETRIEVAL_BLOCK_HEADER in m["content"]:
+                    raise AssertionError(f"k=0 violation: retrieval block found in tutor_msgs[{m_idx}]")
+
+        block_tokens = int(token_count_fn(block_text)) if (block_text and token_count_fn is not None) else 0
+        retrieval_turn_stats.append(
+            {
+                "tutor_turn": tutor_turn_num,
+                "has_retrieval_block": bool(retrieved_entries),
+                "retrieval_block_tokens": block_tokens,
+                "n_returned": int(r_tel.get("n_returned", len(retrieved_entries))),
+                "top1_sim": r_tel.get("top1_sim"),
+                "retrieved_source_ids": list(r_tel.get("retrieved_source_ids") or []),
+                "retrieved_dialogue_keys": list(r_tel.get("retrieved_dialogue_keys") or []),
+            }
         )
         tutor_calls += 1
         try:
