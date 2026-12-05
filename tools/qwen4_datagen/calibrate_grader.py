@@ -19,6 +19,28 @@ from stream_train import pipeline as p
 from stream_train.store import encode
 
 
+def _classify_protocol_error(exc: Exception) -> str:
+    reason = str(exc) if isinstance(exc, p.UnknownOutcome) else type(exc).__name__
+    if reason != "unparseable_content" or not isinstance(exc, p.UnknownOutcome) or not exc.receipt:
+        return reason
+    try:
+        content = exc.receipt["raw_response"]["choices"][0]["message"]["content"]
+    except Exception:
+        return reason
+    s = content.strip()
+    if s.startswith("```"):
+        return "unparseable:markdown_fence"
+    try:
+        json.loads(s)
+    except json.JSONDecodeError as je:
+        if "escape" in je.msg.lower():
+            return "unparseable:invalid_escape"
+        if "{" in s and "}" in s and not s.startswith("{"):
+            return "unparseable:prose_prefix"
+        return f"unparseable:json_{je.msg.split()[0].lower()}"
+    return reason
+
+
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -247,7 +269,8 @@ def run_calibration(
                 )
             except Exception as exc:
                 outcome = cli.api_outcome(exc)
-                window.report(lease, outcome)
+                # During calibration, do not latch-abort on 'protocol' so we measure true error rate across all 2,848 items.
+                window.report(lease, "neutral" if outcome == "protocol" else outcome)
                 window.release()
                 with write_lock:
                     stats["api_calls"] += 1
@@ -258,7 +281,7 @@ def run_calibration(
                         "basis": "tech_failed",
                         "api_called": True,
                         "tech_failed": True,
-                        "error_reason": str(exc) if isinstance(exc, p.UnknownOutcome) else type(exc).__name__,
+                        "error_reason": _classify_protocol_error(exc),
                         "agnes_verdict": it["agnes_verdict"],
                         "hybrid_verdict": it["hybrid_verdict"],
                     }
@@ -301,9 +324,12 @@ def run_calibration(
     confusion_hybrid: Counter = Counter()
     truncated_input_count = 0
     qwen_unknown_count = 0
+    error_breakdown: Counter = Counter()
 
     for it in items:
         rec = results_map[it["item_key"]]
+        if rec.get("tech_failed"):
+            error_breakdown[rec.get("error_reason") or "unknown"] += 1
         if rec["basis"] == "truncated_output":
             truncated_input_count += 1
         q_raw = rec["decision"]
@@ -350,6 +376,7 @@ def run_calibration(
         "qwen4_unknown_count": qwen_unknown_count,
         "window_max_limit": window.max_limit,
         "window_stop_reason": window.stop_reason,
+        "error_breakdown": dict(sorted(error_breakdown.items())),
         "vs_agnes_unk_as_false": {
             "n": len(pairs_agnes_unk_false),
             "agreement": round(agree_agnes, 6),
@@ -413,6 +440,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"calib_agreement_hybrid: {summary['vs_t023_hybrid']['agreement']}")
     print(f"calib_kappa_hybrid: {summary['vs_t023_hybrid']['kappa']}")
     print(f"calib_confusion_agnes: {json.dumps(summary['confusion_vs_agnes'], separators=(',', ':'))}")
+    print(f"calib_error_breakdown: {json.dumps(summary['error_breakdown'], separators=(',', ':'))}")
     print(f"calib_passed: {summary['passed']}")
     return 0 if summary["passed"] else 2
 

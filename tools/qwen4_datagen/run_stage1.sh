@@ -329,6 +329,7 @@ PY
   echo "QWEN4_READY proxy_port=${Q4_PROXY_P}"
 
   # Step 3: Calibration on 2,848 T-023 dev responses (also smoke-tests thinking toggle)
+  rm -rf "${RUN_DIR}/calibration"
   if ! "${PY_EXE}" -B "${SCRIPT_DIR}/calibrate_grader.py" \
     --base "${BASE}" \
     --api-base "http://127.0.0.1:${Q4_PROXY_P}/v1" \
@@ -428,8 +429,4 @@ PY
   STATUS="T046_STAGE1_DONE"
   FINAL_RC=0
 
-SUMMARY_WRITTEN=1
-stop_all
-wait_gpus_free "0,1,2,3,4,5,6,7" || true
-write_summary
 exit "${FINAL_RC}"
