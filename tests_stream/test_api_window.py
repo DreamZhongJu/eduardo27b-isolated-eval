@@ -28,17 +28,17 @@ class APIWindowTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_success_grows_one_at_a_time_to_five(self):
+    def test_success_grows_one_at_a_time_to_32(self):
         window = cli.AdaptiveAPIWindow()
         limits = []
-        for _ in range(6):
+        for _ in range(33):
             lease = window.acquire()
             window.report(lease, 'success')
             window.release()
             limits.append(window.limit)
-        self.assertEqual(limits, [2, 3, 4, 5, 5, 5])
+        self.assertEqual(limits, list(range(2, 33)) + [32, 32])
         with self.assertRaises(ValueError):
-            cli.AdaptiveAPIWindow(maximum=6)
+            cli.AdaptiveAPIWindow(maximum=33)
 
     def test_429_halves_and_stale_success_does_not_cancel_backoff(self):
         window = cli.AdaptiveAPIWindow(cooldown_base=.1, cooldown_cap=.1)
@@ -225,7 +225,7 @@ class APIWindowTest(unittest.TestCase):
                                  api_window=window))
         self.assertEqual(window.limit, 1)
 
-    def test_api_concurrency_never_exceeds_five(self):
+    def test_api_concurrency_never_exceeds_limit(self):
         for i in range(5):self.store.enqueue(f'g-{i}', 'generate', {})
         window = cli.AdaptiveAPIWindow()
         guard = threading.Lock()

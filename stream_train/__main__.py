@@ -17,11 +17,12 @@ from .store import Store, encode
 
 class AdaptiveAPIWindow:
     """In-process AIMD request window; account-wide coordination is external."""
-    def __init__(self, *, maximum=5, cooldown_base=1.0, cooldown_cap=60.0):
-        if not 1 <= maximum <= 5 or cooldown_base < 0 or cooldown_cap < cooldown_base:
+    def __init__(self, *, maximum=32, cooldown_base=0.2, cooldown_cap=5.0):
+        if not 1 <= maximum <= 32 or cooldown_base < 0 or cooldown_cap < cooldown_base:
             raise ValueError('invalid API window settings')
         self.maximum = maximum
         self.limit = 1
+        self.max_limit = 1
         self.inflight = 0
         self.failures = 0
         self.blocked_until = 0.0
@@ -82,6 +83,8 @@ class AdaptiveAPIWindow:
                         time.monotonic() >= self.blocked_until):
                     # An older success must not cancel a newer backoff.
                     self.limit = min(self.maximum, self.limit + 1)
+                    if self.limit > self.max_limit:
+                        self.max_limit = self.limit
                     self.failures = 0
             self.condition.notify_all()
 
@@ -133,16 +136,16 @@ def config(path):
     if any(not isinstance(c.get(k),str) or not c[k].strip() for k in required):
         raise ValueError('missing configuration value')
     api=urlsplit(c['api_base'])
-    if api.scheme!='https' or api.hostname!='api.agnes-ai.cn' or api.username or api.password:
-        raise ValueError('only the authorized Agnes HTTPS endpoint is allowed')
+    if api.scheme not in ('http','https') or api.hostname not in ('127.0.0.1','localhost','::1') or api.username or api.password:
+        raise ValueError('API endpoint must be local to the target server')
     if urlsplit(c['student_base']).hostname not in ('127.0.0.1','localhost','::1'):
         raise ValueError('student endpoint must be local to the target server')
     if c.get('samples_per_candidate',16)!=16: raise ValueError('expected 16 samples')
-    if c.get('api_workers',5)!=5: raise ValueError('API worker count must be 5')
+    if c.get('api_workers',32)!=32: raise ValueError('API worker count must be 32')
     code={name:hashlib.sha256((Path(__file__).parent/name).read_bytes()).hexdigest()
           for name in ('__main__.py','pipeline.py','store.py')}
     cfg={k:c[k] for k in required}
-    cfg.update({'samples_per_candidate':16,'api_workers':5,
+    cfg.update({'samples_per_candidate':16,'api_workers':32,
                 'student_sampling':p.PARAMS,'student_prompt':p.STUDENT_PROMPT,'code_sha256':code,
                 'generation_skill_sha256':hashlib.sha256(p.SKILL.encode()).hexdigest()})
     return cfg
@@ -223,15 +226,15 @@ def loop(store,cfg,key,kinds,workers,once,api_window=None):
                 finally:
                     api_window.release()
             if once:return
-            if not found:time.sleep(2)
+            if not found:time.sleep(0.5)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures=[pool.submit(worker) for _ in range(workers)]
         for f in futures:f.result()
     if api_window is not None and api_window.stop_reason is not None:
         messages = {
-            'auth': 'Agnes 认证失败（401/403）',
-            'model': 'Agnes 返回的模型与冻结配置不一致',
-            'protocol': 'Agnes 连续三次响应或协议格式异常',
+            'auth': 'API 认证失败（401/403）',
+            'model': 'API 返回的模型与冻结配置不一致',
+            'protocol': 'API 连续三次响应或协议格式异常',
         }
         print(messages[api_window.stop_reason] + '：生产者已停止，未领取作业仍为 pending。',
               file=sys.stderr)
@@ -290,7 +293,7 @@ def main():
     with lock.open('a') as f:
         # A distinct server/account consumer must coordinate externally.
         fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        ok=loop(store,cfg,key,['generate','review','equivalence','grade'],5,args.once,
+        ok=loop(store,cfg,key,['generate','review','equivalence','grade'],32,args.once,
                 api_window=AdaptiveAPIWindow())
         if not ok:raise SystemExit(2)
 

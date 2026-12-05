@@ -98,7 +98,7 @@ def request_json(url, body, key, *, timeout=900):
 def api_message(base, key, model, prompt, *, thinking, temperature=0, limit=8192):
     body = {'model':model, 'messages':[{'role':'user','content':prompt}],
             'temperature':temperature, 'max_tokens':limit,
-            'chat_template_kwargs': {'enable_thinking':True} if thinking else {}}
+            'chat_template_kwargs': {'enable_thinking': bool(thinking)}}
     raw, statuses = request_json(base.rstrip('/')+'/chat/completions', body, key)
     def redact(value):
         if isinstance(value,str):return value.replace(key,'[REDACTED]')

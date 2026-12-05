@@ -1,0 +1,396 @@
+"""Unit tests for T-046 Qwen4 datagen (Stage 0 #6 all 5 required checks + pipeline tools)."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import inspect
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from stream_train import __main__ as cli
+from stream_train import pipeline as p
+
+from tools.qwen4_datagen.calibrate_grader import run_calibration
+from tools.qwen4_datagen.dedup import is_pair_overlap
+from tools.qwen4_datagen.gap_and_inputs import run_gap_analysis
+from tools.qwen4_datagen.merge_and_dedup import merge_and_dedup_exports
+from tools.qwen4_datagen.runner import run_queues
+from tools.qwen4_datagen.spotcheck_27b import run_spotcheck
+
+EXPECTED_SKILL_SHA256 = "fb632995bb456165685fa9d0c6b1dbe4c3519fa7c3b2f7080c5b512d27cd40b4"
+
+
+class Qwen4DatagenTest(unittest.TestCase):
+    def setUp(self) -> None:
+        ram = Path('/dev/shm')
+        td = str(ram) if ram.is_dir() and os.access(ram, os.W_OK) else None
+        self.tmp = tempfile.TemporaryDirectory(dir=td)
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_1_config_accepts_only_local_endpoints(self) -> None:
+        cfg_path = self.root / "cfg.json"
+        base_cfg = {
+            "namespace": "ns-test",
+            "api_base": "http://127.0.0.1:9001/v1",
+            "api_model": "qwen4-35b-a3b",
+            "student_base": "http://localhost:9002/v1",
+            "student_model": "student-8b",
+        }
+        for local_url in ("http://127.0.0.1:9001/v1", "http://localhost:9001/v1", "http://[::1]:9001/v1"):
+            c = dict(base_cfg, api_base=local_url)
+            cfg_path.write_text(json.dumps(c), encoding="utf-8")
+            parsed = cli.config(cfg_path)
+            self.assertEqual(parsed["api_workers"], 32)
+            self.assertEqual(parsed["samples_per_candidate"], 16)
+
+        for bad_url in (
+            "https://api.agnes-ai.cn/v1",
+            "https://example.com/v1",
+            "http://10.0.0.5:8000/v1",
+            "http://user:pass@127.0.0.1:8000/v1",
+        ):
+            c = dict(base_cfg, api_base=bad_url)
+            cfg_path.write_text(json.dumps(c), encoding="utf-8")
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_url}"):
+                cli.config(cfg_path)
+
+    def test_2_window_32_cooldown_02_to_5_and_idle_sleep_05(self) -> None:
+        win = cli.AdaptiveAPIWindow()
+        self.assertEqual(win.maximum, 32)
+        self.assertEqual(win.limit, 1)
+        self.assertEqual(win.cooldown_base, 0.2)
+        self.assertEqual(win.cooldown_cap, 5.0)
+
+        for expected in range(2, 33):
+            lease = win.acquire()
+            win.report(lease, "success")
+            win.release()
+            self.assertEqual(win.limit, expected)
+            self.assertEqual(win.max_limit, expected)
+
+        l1 = win.acquire()
+        with patch("time.monotonic", return_value=100.0):
+            win.report(l1, "congestion")
+        win.release()
+        self.assertEqual(win.limit, 16)
+        self.assertAlmostEqual(win.blocked_until, 100.2, places=6)
+
+        for _ in range(10):
+            win.blocked_until = 0.0
+            l2 = win.acquire()
+            with patch("time.monotonic", return_value=200.0):
+                win.report(l2, "congestion")
+            win.release()
+        self.assertAlmostEqual(win.blocked_until, 205.0, places=6)
+
+        loop_src = inspect.getsource(cli.loop)
+        self.assertIn("time.sleep(0.5)", loop_src)
+        self.assertNotIn("time.sleep(2)", loop_src)
+
+    def test_3_protocol_skill_params_timeouts_unchanged_and_thinking_toggle(self) -> None:
+        self.assertEqual(hashlib.sha256(p.SKILL.encode()).hexdigest(), EXPECTED_SKILL_SHA256)
+        self.assertEqual(p.PARAMS["temperature"], 0.6)
+        self.assertEqual(p.PARAMS["top_p"], 0.9)
+        self.assertEqual(p.PARAMS["top_k"], 50)
+        self.assertEqual(p.PARAMS["max_tokens"], 4096)
+        self.assertEqual(inspect.signature(p.request_json).parameters["timeout"].default, 900)
+        self.assertIn("timeout=1800", inspect.getsource(p.student))
+        self.assertEqual(p.next_proposal({"source_id": "s1"}, 6, []), [])
+        self.assertEqual(len(p.next_proposal({"source_id": "s1"}, 5, [])), 1)
+
+        seen_bodies = []
+
+        def fake_req(url, body, key, *, timeout=900):
+            seen_bodies.append(body)
+            return {
+                "model": body["model"],
+                "choices": [{"finish_reason": "stop", "message": {"content": "{\"ok\": true}"}}],
+                "usage": {"total_tokens": 10},
+            }, [200]
+
+        with patch.object(p, "request_json", side_effect=fake_req):
+            p.api_message("http://127.0.0.1:9000/v1", "k", "qwen4-35b-a3b", "hi", thinking=True)
+            p.api_message("http://127.0.0.1:9000/v1", "k", "qwen4-35b-a3b", "hi", thinking=False)
+        self.assertEqual(seen_bodies[0]["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(seen_bodies[1]["chat_template_kwargs"], {"enable_thinking": False})
+
+    def _make_synthetic_corpus(self, *, inject_val_overlap: bool = False):
+        s_dir = self.root / "synth"
+        s_dir.mkdir(parents=True, exist_ok=True)
+        train_rows = []
+        t031_rows = []
+        t023_rows = []
+
+        for idx in range(4):
+            sid = f"src-{idx}"
+            prob = f"SENTINEL_PROB_{idx}: Solve x + {idx + 1} = 10 over real numbers with unique alpha_{idx}."
+            ans = f"SENTINEL_ANS_{idx}"
+            train_rows.append({"source_id": sid, "source_row_index": idx, "problem": prob, "answer": ans})
+            t031_rows.append({"source_id": sid, "n_correct_hybrid": 8, "n_scored": 16})
+            if idx == 0:
+                vars_list = []
+            elif idx == 1:
+                vars_list = [{"variant_id": "v1", "problem": "existing easy var 1", "n_correct_hybrid": 14, "n_scored": 16}]
+            else:
+                vars_list = [
+                    {"variant_id": "ve", "problem": "existing easy var 2", "n_correct_hybrid": 14, "n_scored": 16},
+                    {"variant_id": "vm", "problem": "existing mid var 2", "n_correct_hybrid": 8, "n_scored": 16},
+                    {"variant_id": "vh", "problem": "existing hard var 2", "n_correct_hybrid": 1, "n_scored": 16},
+                ]
+            t023_rows.append({
+                "source_id": sid,
+                "split": "train",
+                "source_problem": prob,
+                "source_answer": ans,
+                "variants": vars_list,
+            })
+
+        val_sid = "src-0" if inject_val_overlap else "val-0"
+        val_prob = "SENTINEL_PROB_VAL: Compute 3^4 + 2^5 in modular arithmetic."
+        val_rows = [{"source_id": val_sid, "problem": val_prob, "answer": "113", "variants": [{"problem": "val variant 0 alpha"}]}]
+
+        train_p = s_dir / "train.jsonl"
+        val_p = s_dir / "val.jsonl"
+        t031_p = s_dir / "t031.jsonl"
+        t023_p = s_dir / "t023.jsonl"
+        t041_p = s_dir / "matched.json"
+
+        train_p.write_text("\n".join(json.dumps(r) for r in train_rows) + "\n", encoding="utf-8")
+        val_p.write_text("\n".join(json.dumps(r) for r in val_rows) + "\n", encoding="utf-8")
+        t031_p.write_text("\n".join(json.dumps(r) for r in t031_rows) + "\n", encoding="utf-8")
+        t023_p.write_text("\n".join(json.dumps(r) for r in t023_rows) + "\n", encoding="utf-8")
+        t041_p.write_text(
+            json.dumps({"selfbuilt": {"D_our_train": {"orig": [{"matched_refs": [{"row_refs": [["src-3", "orig"]]}]}]}}}),
+            encoding="utf-8",
+        )
+        return train_p, val_p, t041_p, t031_p, t023_p
+
+    def test_4_and_5_gap_leakage_dedup_and_zero_text_privacy(self) -> None:
+        tp, vp, m41, t31, t23 = self._make_synthetic_corpus(inject_val_overlap=True)
+        with self.assertRaises(AssertionError):
+            run_gap_analysis(
+                train_path=tp, val_path=vp, t041_matched_ids_path=m41,
+                t031_pretest_path=t31, t023_measured_path=t23,
+                out_dir=self.root / "bad_gaps",
+                expected_t031_prefix=None, expected_t023_prefix=None,
+            )
+
+        tp, vp, m41, t31, t23 = self._make_synthetic_corpus(inject_val_overlap=False)
+        gap_dir = self.root / "gaps"
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            summary = run_gap_analysis(
+                train_path=tp, val_path=vp, t041_matched_ids_path=m41,
+                t031_pretest_path=t31, t023_measured_path=t23,
+                out_dir=gap_dir,
+                expected_t031_prefix=None, expected_t023_prefix=None,
+                trial_per_band=1, trial_seed=42,
+            )
+        self.assertEqual(summary["remaining_pool_sources"], 3)
+        self.assertEqual(summary["missing_direction_count_hist"], {"missing_0": 1, "missing_1": 0, "missing_2": 1, "missing_3": 1})
+        self.assertEqual(summary["gaps_by_band"], {"easier": 1, "mixed": 2, "harder": 2})
+
+        easier_txt = (gap_dir / "inputs" / "sources_easier.jsonl").read_text(encoding="utf-8")
+        easier_rec = json.loads(easier_txt.splitlines()[0])
+        self.assertEqual(easier_rec["paper_transfers"], [])
+        self.assertEqual(easier_rec["direction_band"], "easier")
+        self.assertEqual(os.stat(gap_dir / "inputs" / "sources_easier.jsonl").st_mode & 0o777, 0o600)
+
+        gaps_json_txt = (gap_dir / "gaps_summary.json").read_text(encoding="utf-8")
+        for blob in (gaps_json_txt, out_buf.getvalue()):
+            self.assertNotIn("SENTINEL_PROB", blob)
+            self.assertNotIn("SENTINEL_ANS", blob)
+
+        bundle_dir = self.root / "t021_bundle"
+        bundle_dir.mkdir()
+        test_q = "Find all integers n such that n^2 + 3n + 7 is divisible by 11 and distinct prime p."
+        (bundle_dir / "selfbuilt_eval_inputs_1489.jsonl").write_text(
+            json.dumps({"source_id": "tb1", "problem": test_q, "transfer_problem": "Another selfbuilt test problem alpha beta gamma."}) + "\n",
+            encoding="utf-8",
+        )
+        author_p = self.root / "author494.jsonl"
+        author_p.write_text(
+            json.dumps({"source_id": "a1", "problem": "Author test original problem zeta theta.", "transfer_problem": "Author test transfer problem omega."}) + "\n",
+            encoding="utf-8",
+        )
+
+        exp_easy = self.root / "exp_easy.jsonl"
+        exp_mix = self.root / "exp_mix.jsonl"
+        exp_hard = self.root / "exp_hard.jsonl"
+
+        def make_exp_row(sid, cid, q, ans="42", corr=12):
+            return json.dumps({
+                "source": {"source_id": sid, "source_row_index": 0},
+                "candidate": {"candidate_id": cid, "origin": "self_generated", "question": q, "answer": ans},
+                "complete": True, "correct": corr, "known_n": 16,
+            })
+
+        near_test_q = "Find all integers n such that n^2 + 3n + 7 is divisible by 11 and distinct prime q."
+        self.assertTrue(is_pair_overlap(test_q, near_test_q))
+
+        exp_easy.write_text(
+            make_exp_row("src-0", "train-0-proposal-1-c1", "Clean novel easy math question SENTINEL_ROLLOUT_999 unique one.", corr=14) + "\n"
+            + make_exp_row("src-0", "train-0-proposal-2-c1", near_test_q, corr=13) + "\n",
+            encoding="utf-8",
+        )
+        exp_mix.write_text(
+            make_exp_row("src-1", "train-1-proposal-1-c1", "existing easy var 1", corr=8) + "\n"
+            + make_exp_row("src-0", "train-0-proposal-1-c1", "Clean novel mixed math question completely distinct second.", corr=8) + "\n",
+            encoding="utf-8",
+        )
+        exp_hard.write_text(
+            make_exp_row("src-0", "train-0-proposal-1-c1", "Clean novel harder math question completely distinct third.", corr=2) + "\n",
+            encoding="utf-8",
+        )
+
+        merged_out = self.root / "merged.jsonl"
+        merged_sum = self.root / "merge_summary.json"
+        msum = merge_and_dedup_exports(
+            export_paths={"easier": exp_easy, "mixed": exp_mix, "harder": exp_hard},
+            bundle_dir=bundle_dir,
+            author494_parquet=author_p,
+            val_path=vp,
+            t031_pretest_path=t31,
+            t023_measured_path=t23,
+            pool_source_ids={"src-0", "src-1", "src-2"},
+            out_jsonl=merged_out,
+            summary_json=merged_sum,
+            input_paths={
+                "easier": gap_dir / "inputs" / "sources_easier.jsonl",
+                "mixed": gap_dir / "inputs" / "sources_mixed.jsonl",
+                "harder": gap_dir / "inputs" / "sources_harder.jsonl",
+            },
+        )
+        self.assertEqual(msum["accepted_total"], 3)
+        self.assertEqual(msum["excluded_test_dev_total"], 1)
+        self.assertEqual(msum["excluded_same_source_total"], 1)
+        self.assertEqual(msum["unfilled_direction_gaps"], 2)
+        merged_rows = [json.loads(ln) for ln in merged_out.read_text(encoding="utf-8").splitlines()]
+        cids = [r["candidate"]["candidate_id"] for r in merged_rows]
+        self.assertEqual(cids, [
+            "easier-qwen4-train-0-proposal-1-c1",
+            "mixed-qwen4-train-0-proposal-1-c1",
+            "harder-qwen4-train-0-proposal-1-c1",
+        ])
+        msum_txt = merged_sum.read_text(encoding="utf-8")
+        self.assertNotIn("SENTINEL", msum_txt)
+
+    def test_5_calibration_runner_and_spotcheck_privacy_and_gates(self) -> None:
+        items = [
+            {
+                "item_key": f"k{i}",
+                "source_id": f"s{i}",
+                "variant_id": "v1",
+                "rollout_index": i,
+                "question": f"SENTINEL_PROB_CAL_{i}",
+                "answer": f"SENTINEL_ANS_CAL_{i}",
+                "student_text": f"SENTINEL_ROLLOUT_CAL_{i} \boxed{{{i}}}",
+                "finish_reason": "stop",
+                "agnes_verdict": (i % 2 == 0),
+                "hybrid_verdict": (i % 2 == 0),
+                "rule_verdict": False,
+            }
+            for i in range(10)
+        ]
+
+        def fake_cal_api(base, key, model, prompt, *, thinking, temperature=0, limit=8192):
+            self.assertFalse(thinking)
+            idx = int(prompt.split("SENTINEL_PROB_CAL_")[1].split('"')[0])
+            dec = "correct" if idx % 2 == 0 else "incorrect"
+            return {"final_answer_complete": "yes", "decision": dec, "student_final_answer": str(idx), "reason": "ok"}, {}
+
+        cal_sum = run_calibration(
+            items=items, api_base="http://127.0.0.1:9000/v1", api_model="qwen4-35b-a3b",
+            api_key="k", out_dir=self.root / "cal", workers=4, api_caller=fake_cal_api,
+        )
+        self.assertTrue(cal_sum["passed"])
+        self.assertEqual(cal_sum["vs_agnes_unk_as_false"]["agreement"], 1.0)
+        self.assertNotIn("SENTINEL", (self.root / "cal" / "calibration_summary.json").read_text(encoding="utf-8"))
+
+        inp_e = self.root / "in_e.jsonl"
+        inp_m = self.root / "in_m.jsonl"
+        inp_h = self.root / "in_h.jsonl"
+        for b, ip in (("easier", inp_e), ("mixed", inp_m), ("harder", inp_h)):
+            ip.write_text(
+                json.dumps({
+                    "source_id": f"src-{b}",
+                    "source_row_index": 0,
+                    "source_split": "train",
+                    "problem": f"SENTINEL_PROB_RUN_{b}",
+                    "answer": "7",
+                    "direction_band": b,
+                    "paper_transfers": [],
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+        def fake_request_json(url, body, key, *, timeout=900):
+            if body["model"] == "student-8b":
+                return {
+                    "model": "student-8b",
+                    "choices": [{"finish_reason": "stop", "message": {"content": "SENTINEL_ROLLOUT_STU \boxed{7}"}}],
+                    "usage": {"completion_tokens": 5},
+                }, [200]
+            prompt = body["messages"][0]["content"]
+            if prompt.startswith("Create one mathematics transfer question."):
+                obj = {"construction_status": "proposed", "question": "SENTINEL_CAND_Q", "answer": "7", "solution": "7", "notes": "n"}
+            elif prompt.startswith("Independently solve the candidate."):
+                obj = {"solvability": "solvable", "independent_answer": "7", "independent_solution": "7", "core_relation": "related", "direct_repeat": "no", "explanation": "ok"}
+            else:
+                obj = {"final_answer_complete": "yes", "decision": "correct", "student_final_answer": "7", "reason": "ok"}
+            return {
+                "model": body["model"],
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(obj)}}],
+                "usage": {"completion_tokens": 10},
+            }, [200]
+
+        with patch.object(p, "request_json", side_effect=fake_request_json):
+            rsum, r_rc = run_queues(
+                band_inputs={"easier": inp_e, "mixed": inp_m, "harder": inp_h},
+                run_dir=self.root / "trial_run",
+                api_base="http://127.0.0.1:9000/v1",
+                api_model="qwen4-35b-a3b",
+                student_base="http://127.0.0.1:9001/v1",
+                student_model="student-8b",
+                api_key="local-qwen4",
+                api_workers=32,
+                student_workers=8,
+                sample_gpu_telemetry=False,
+                lock_path=self.root / 'api.lock',
+            )
+        self.assertEqual(r_rc, 0)
+        self.assertEqual(rsum["total_tech_failures"], 0)
+        self.assertEqual(rsum["by_band"]["easier"]["complete_candidates"], 1)
+        self.assertNotIn("SENTINEL", (self.root / "trial_run" / "runner_summary.json").read_text(encoding="utf-8"))
+
+        sc_sum, sc_rc = run_spotcheck(
+            export_paths=[
+                self.root / "trial_run" / "easier" / "export_easier.jsonl",
+                self.root / "trial_run" / "mixed" / "export_mixed.jsonl",
+                self.root / "trial_run" / "harder" / "export_harder.jsonl",
+            ],
+            judge_base="http://127.0.0.1:9002/v1",
+            judge_model="judge-local",
+            api_base="http://127.0.0.1:9000/v1",
+            api_model="qwen4-35b-a3b",
+            api_key="local-qwen4",
+            out_dir=self.root / "spot",
+            solver_fn=lambda q: "\boxed{7}",
+            rule_fn=lambda pred, ref: ref in pred,
+            equiv_fn=lambda q, ref, sol: True,
+        )
+        self.assertEqual(sc_rc, 0)
+        self.assertEqual(sc_sum["hybrid_match_rate"], 1.0)
+        self.assertNotIn("SENTINEL", (self.root / "spot" / "spotcheck_27b_summary.json").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

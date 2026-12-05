@@ -73,13 +73,15 @@ class PipelineTests(unittest.TestCase):
             state,result=db.execute('select state,result from jobs').fetchone()
         self.assertEqual(state,'done');self.assertEqual(json.loads(result)['decision'],'incorrect')
 
-    def test_config_accepts_only_authorized_api_and_local_student(self):
+    def test_config_accepts_only_local_api_and_local_student(self):
         path=self.root/'config.json'
-        config={'namespace':'x','api_base':'https://api.agnes-ai.cn/v1',
-                'api_model':'agnes-3.0-flash','student_base':'http://127.0.0.1:8000/v1',
+        config={'namespace':'x','api_base':'http://127.0.0.1:9000/v1',
+                'api_model':'qwen4-35b-a3b','student_base':'http://127.0.0.1:8000/v1',
                 'student_model':'student-8b'}
-        path.write_text(json.dumps(config));self.assertEqual(cli.config(path)['api_workers'],5)
-        config['student_base']='https://remote.example/v1';path.write_text(json.dumps(config))
+        path.write_text(json.dumps(config));self.assertEqual(cli.config(path)['api_workers'],32)
+        bad=dict(config,api_base='https://api.agnes-ai.cn/v1');path.write_text(json.dumps(bad))
+        with self.assertRaises(ValueError):cli.config(path)
+        bad2=dict(config,student_base='https://remote.example/v1');path.write_text(json.dumps(bad2))
         with self.assertRaises(ValueError):cli.config(path)
 
     def test_historical_hold_blocks_all_tasks_for_source(self):
