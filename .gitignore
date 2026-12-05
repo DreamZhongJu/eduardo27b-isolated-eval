@@ -36,6 +36,13 @@
 !/training/routeA2_train/*.md
 !/training/routeA2_train/*.zip
 !/training/routeA2_train/*.sha256
+!/training/qwen4_gate_t048/
+/training/qwen4_gate_t048/*
+!/training/qwen4_gate_t048/*.py
+!/training/qwen4_gate_t048/*.sh
+!/training/qwen4_gate_t048/*.md
+!/training/qwen4_gate_t048/*.zip
+!/training/qwen4_gate_t048/*.sha256
 # Canonical evaluation tree; root names are tracked compatibility symlinks.
 !/evaluation/
 /evaluation/*
