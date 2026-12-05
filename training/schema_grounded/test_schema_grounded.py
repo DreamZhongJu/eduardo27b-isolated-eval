@@ -29,6 +29,17 @@ from training.headroom_test.analysis import (
 from training.routeA2_train.stage2_dev_sim import SimpleVariant
 from training.routeA_reward.stage2_dev_sim import parse_gpu_snapshot, select_free_gpus
 from training.schema_grounded.preflight_t042 import inspect_t023_reference_solution_coverage
+from training.schema_grounded.method_split import (
+    analyze_sw2_turns_7_8_feedback_root_cause,
+    build_method_split_label_messages,
+    compute_cohen_kappa_and_agreement,
+    filter_records_by_kept_variants,
+    paired_bootstrap_group_diff,
+    parse_method_split_response,
+    prepare_dev94_label_items,
+    summarize_method_split_analysis,
+    validate_method_split_input,
+)
 from training.schema_grounded.probe_runner import (
     TURN_STATUS_PREFIX_RE,
     analyze_posttest_answer_overlap,
@@ -1981,6 +1992,155 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertEqual(s_res["sw2_turn_bucket_feedback_and_rewrite"]["le_6"]["paired_both_passes"]["pass1_wrong_pass2_right"], 1)
         self.assertAlmostEqual(s_res["pa7"]["paired_diffs"]["PA7_minus_SW_all_written"]["dialogue_weighted"]["self_all_gw"]["diff"], 0.30, places=6)
         self.assertAlmostEqual(s_res["pa7"]["paired_diffs"]["PA7_minus_PA3"]["problem_equal_weight"]["self_all_gw"]["diff"], -0.10, places=6)
+
+    def test_26_method_split_input_guard_kappa_unfiltered_repro_and_variant_filter(self) -> None:
+        from training.headroom_test.analysis import _author_gw_all, _gw_all, compute_dialogue_wnorm_gw
+
+        # 1. Strict 3-field input guard (ZERO variant_answer / posttest / transcript allowed)
+        clean_msgs = build_method_split_label_messages(
+            source_problem="SRC_PROB",
+            reference_solution="REF_SOL",
+            variant_problem="VAR_PROB",
+        )
+        joined = "\n".join(m["content"] for m in clean_msgs)
+        self.assertIn("SRC_PROB", joined)
+        self.assertIn("REF_SOL", joined)
+        self.assertIn("VAR_PROB", joined)
+        self.assertIn("SAME", clean_msgs[0]["content"])
+        self.assertIn("CHANGED", clean_msgs[0]["content"])
+        for bad_key in ("variant_answer", "answer", "simple_per_variant_outcomes", "wnorm_g_over_w", "transcript"):
+            with self.assertRaises(ValueError):
+                validate_method_split_input(
+                    {
+                        "source_problem": "SRC",
+                        "reference_solution": "REF",
+                        "variant_problem": "VAR",
+                        bad_key: "LEAK",
+                    }
+                )
+
+        # 2. JSON & fallback parsing
+        lbl, rsn, st = parse_method_split_response('{"reasoning": "Only \\sqrt{2} changed.", "label": "SAME"}')
+        self.assertEqual((lbl, st), ("SAME", "json_repaired"))
+        self.assertIn("changed", rsn or "")
+        lbl2, _, st2 = parse_method_split_response('Analysis first "label": "CHANGED" tail')
+        self.assertEqual((lbl2, st2), ("CHANGED", "regex_json_label"))
+        lbl3, _, st3 = parse_method_split_response("Truncated without label")
+        self.assertIsNone(lbl3)
+        self.assertEqual(st3, "unparsed")
+
+        # 3. Cohen's kappa exact math
+        k_perf = compute_cohen_kappa_and_agreement(["SAME", "CHANGED", "SAME"], ["SAME", "CHANGED", "SAME"])
+        self.assertAlmostEqual(k_perf["kappa"], 1.0, places=9)
+        self.assertAlmostEqual(k_perf["agreement_rate"], 1.0, places=9)
+        # Known 2x2 table: SS=20, SC=5, CS=10, CC=15 (N=50 -> p0=0.70, p_a_s=0.50, p_b_s=0.60, pe=0.50 -> k=0.40)
+        la = ["SAME"] * 25 + ["CHANGED"] * 25
+        lb = ["SAME"] * 20 + ["CHANGED"] * 5 + ["SAME"] * 10 + ["CHANGED"] * 15
+        k_known = compute_cohen_kappa_and_agreement(la, lb)
+        self.assertAlmostEqual(k_known["agreement_rate"], 0.70, places=9)
+        self.assertAlmostEqual(k_known["kappa"], 0.40, places=9)
+
+        # 4. Variant filter preserves exact G/W when unfiltered and recomputes cleanly when filtered
+        v0 = {"variant_id": "v0", "problem": "V0", "answer": "42", "n_correct_hybrid": 8, "p_pre": 0.5, "b": 0.0, "ladder_rank": 0}
+        v1 = {"variant_id": "v1", "problem": "V1", "answer": "99", "n_correct_hybrid": 4, "p_pre": 0.25, "b": 1.0, "ladder_rank": 1}
+        prob1 = {"source_id": "p1", "problem": "P1", "answer": "42", "variants": [v0, v1]}
+        prob2 = {
+            "source_id": "p2",
+            "problem": "P2",
+            "answer": "7",
+            "variants": [{"variant_id": "v0", "problem": "V2_0", "answer": "8", "n_correct_hybrid": 8, "p_pre": 0.5, "b": 0.0, "ladder_rank": 0}],
+        }
+        sv0 = SimpleVariant("v0", "V0", "42", 0.5, 8, 0.0)
+        sv1 = SimpleVariant("v1", "V1", "99", 0.25, 4, 1.0)
+        gw_full = compute_dialogue_wnorm_gw([sv0, sv1], [1.0, 0.0])["g_over_w"]
+        gw_v0_only = compute_dialogue_wnorm_gw([sv0], [1.0])["g_over_w"]
+        gw_v1_only = compute_dialogue_wnorm_gw([sv1], [0.0])["g_over_w"]
+
+        pa3_recs = [
+            {"condition": "PA-3", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": gw_full, "simple_per_variant_outcomes": [[1] * 16, [0] * 16], "author_transfer_valid": True, "author_transfer_g": 0.50},
+            {"condition": "PA-3", "source_id": "p2", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.10, "simple_per_variant_outcomes": [[1] * 8 + [0] * 8], "author_transfer_valid": True, "author_transfer_g": 0.10},
+        ]
+        c3_recs = [
+            {"condition": "C3", "source_id": "p1", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.0, "simple_per_variant_outcomes": [[1] * 8 + [0] * 8, [0] * 4 + [0] * 12], "author_transfer_valid": True, "author_transfer_g": 0.10},
+            {"condition": "C3", "source_id": "p2", "dialogue_idx": 0, "teaching": "OK", "no_leak": "OK", "wnorm_valid": True, "wnorm_g_over_w": 0.0, "simple_per_variant_outcomes": [[1] * 8 + [0] * 8], "author_transfer_valid": True, "author_transfer_g": 0.10},
+        ]
+        #Wait check c3 p1 outcome matching gw=0.0: v1 needs 4/16=0.25!
+        c3_recs[0]["simple_per_variant_outcomes"] = [[1] * 8 + [0] * 8, [1] * 4 + [0] * 12]
+
+        prob_by_sid = {"p1": prob1, "p2": prob2}
+        all_idx = {"p1": [0, 1], "p2": [0]}
+        unfilt_pa3 = filter_records_by_kept_variants(pa3_recs, track="self_built", prob_by_sid=prob_by_sid, kept_indices_by_sid=all_idx)
+        self.assertAlmostEqual(unfilt_pa3[0]["wnorm_g_over_w"], gw_full, places=12)
+
+        only_v0 = filter_records_by_kept_variants(pa3_recs, track="self_built", prob_by_sid=prob_by_sid, kept_indices_by_sid={"p1": [0]})
+        self.assertEqual(len(only_v0), 1)
+        self.assertAlmostEqual(only_v0[0]["wnorm_g_over_w"], gw_v0_only, places=12)
+        only_v1 = filter_records_by_kept_variants(pa3_recs, track="self_built", prob_by_sid=prob_by_sid, kept_indices_by_sid={"p1": [1]})
+        self.assertAlmostEqual(only_v1[0]["wnorm_g_over_w"], gw_v1_only, places=12)
+
+        # 5. Full summary pipeline + paired group diff
+        auth_lookup = {
+            "p1": {"transfer_problem": "AT1", "transfer_answer": "42", "pre_solve_rate_transfer_problem": 0.25},
+            "p2": {"transfer_problem": "AT2", "transfer_answer": "99", "pre_solve_rate_transfer_problem": 0.25},
+        }
+        items, meta = prepare_dev94_label_items(
+            val_problems=[prob1, prob2],
+            ref_solutions_by_sid={"p1": "S1", "p2": "S2"},
+            author_lookup=auth_lookup,
+            verify_fn=lambda a, b: a.strip() == b.strip(),
+        )
+        self.assertEqual(meta["self_built_variants"], 3)
+        self.assertEqual(meta["author_variants"], 2)
+
+        desired_lbl = {
+            "self_built::p1::v0": "SAME",
+            "self_built::p1::v1": "CHANGED",
+            "self_built::p2::v0": "SAME",
+            "author::p1::author_transfer": "SAME",
+            "author::p2::author_transfer": "CHANGED",
+        }
+        label_recs = [
+            {**it, "pass1_label": desired_lbl[it["key"]], "pass2_label": desired_lbl[it["key"]], "pass3_used": False, "final_label": desired_lbl[it["key"]], "calls": 2, "tech_failed": 0}
+            for it in items
+        ]
+        sw_recs = list(c3_recs)
+        for r in sw_recs:
+            r["condition"] = "SW"
+        sw2_recs = list(c3_recs)
+        for r in sw2_recs:
+            r["condition"] = "SW-2"
+        pa7_recs = [dict(pa3_recs[0], condition="PA-7")]
+
+        ms_sum = summarize_method_split_analysis(
+            label_records=label_recs,
+            label_meta=meta,
+            prob_by_sid=prob_by_sid,
+            dev94_sids=["p1", "p2"],
+            pa3_records=pa3_recs,
+            c3_records=c3_recs,
+            sw_records=sw_recs,
+            sw2_records=sw2_recs,
+            pa7_records=pa7_recs,
+            seed=42,
+            draws=50,
+        )
+        self.assertAlmostEqual(ms_sum["labeling_consistency"]["overall"]["kappa"], 1.0, places=9)
+        self.assertEqual(ms_sum["crosstabs"]["answer_same_as_source_crosstab"]["self_built"]["answer_same"]["SAME"], 1)
+        self.assertFalse(ms_sum["crosstabs"]["self_built_modification_type"]["has_modification_type"])
+        pa3_sb = ms_sum["split_comparisons"]["PA3_minus_C3"]["self_all_gw"]
+        self.assertAlmostEqual(pa3_sb["SAME_minus_CHANGED"]["diff_same_minus_changed"], (gw_v0_only / 2.0) - gw_v1_only, places=6)
+        pa3_au = ms_sum["split_comparisons"]["PA3_minus_C3"]["author_all_g"]
+        self.assertAlmostEqual(pa3_au["SAME"]["diff"], 0.40, places=6)
+        self.assertAlmostEqual(pa3_au["CHANGED"]["diff"], 0.00, places=6)
+        self.assertAlmostEqual(pa3_au["SAME_minus_CHANGED"]["diff_same_minus_changed"], 0.40, places=6)
+
+        # Inbox #15 audit check
+        audit78 = analyze_sw2_turns_7_8_feedback_root_cause(
+            [{"source_id": "p1", "dialogue_idx": 0, "solved_turn": 7, "wrapup_tutor_turn": 7, "sw2_student_rewrote": True, "sw2_feedback_keyword_hit": True, "sw2_feedback_continuation_fallback": False}],
+            sw2_transcripts_by_key={("p1", 0): [{"role": "assistant", "content": f"t{i}"} if i % 2 else {"role": "user", "content": f"u{i}"} for i in range(1, 14)] + [{"role": "assistant", "content": "wu7"}, {"role": "user", "content": "pass1"}, {"role": "assistant", "content": "fb8"}]},
+        )
+        self.assertEqual(audit78["total_7_to_8"], 1)
+        self.assertEqual(audit78["rewrote"]["inspect_no_eoc"], 1)
 
 
 if __name__ == "__main__":
