@@ -265,9 +265,97 @@ def _author_rule_summary(entries: list[dict[str, Any]], sb_dir: Path) -> dict[st
     return out
 
 
+def _resolve_source_id_filter(args: argparse.Namespace) -> set[str] | None:
+    raw_ids = getattr(args, "include_source_ids", None)
+    if raw_ids is not None:
+        return {str(x).strip() for x in raw_ids if str(x).strip()}
+    path_str = getattr(args, "source_ids_file", None)
+    if not path_str:
+        return None
+    raw = Path(path_str).read_text(encoding="utf-8").strip()
+    if not raw:
+        return set()
+    if raw.startswith("["):
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            raise ValueError("--source-ids-file JSON must be a list of source_ids")
+        return {str(x).strip() for x in data if str(x).strip()}
+    return {ln.strip() for ln in raw.splitlines() if ln.strip()}
+
+
+def _boot_cols_subset_safe(mat: np.ndarray, seed: int) -> dict[str, Any]:
+    """Exact s3.boot_cols when all tiers present; NaN-safe only if a subset tier is empty."""
+    col_counts = [int(np.sum(~np.isnan(mat[:, j]))) for j in range(mat.shape[1])]
+    if mat.shape[0] > 0 and all(c > 0 for c in col_counts):
+        return s3.boot_cols(mat, seed)
+    if mat.shape[0] == 0 or all(c == 0 for c in col_counts):
+        return {
+            "n": col_counts,
+            "cols": [None for _ in col_counts],
+            "cols_ci": [[None, None] for _ in col_counts],
+            "avg": None,
+            "avg_ci": [None, None],
+            "avg_p_gt0": None,
+        }
+    n = mat.shape[0]
+    rng = np.random.default_rng(seed)
+    valid_j = [j for j, c in enumerate(col_counts) if c > 0]
+    obs_cols = [float(np.nanmean(mat[:, j])) if col_counts[j] > 0 else None for j in range(mat.shape[1])]
+    draws = s3.DRAWS
+    cols = np.full((draws, mat.shape[1]), np.nan)
+    chunk = max(1, 2_000_000 // max(1, n * mat.shape[1]))
+    off = 0
+    while off < draws:
+        cur = min(chunk, draws - off)
+        idx = rng.integers(0, n, size=(cur, n))
+        sub = mat[idx]
+        cnt = np.sum(~np.isnan(sub), axis=1)
+        cols[off : off + cur] = np.nansum(sub, axis=1) / np.where(cnt == 0, np.nan, cnt)
+        off += cur
+    avg = np.nanmean(cols[:, valid_j], axis=1)
+
+    def _ci_safe(x: np.ndarray) -> list[float | None]:
+        fin = x[~np.isnan(x)]
+        if fin.size == 0:
+            return [None, None]
+        lo, hi = np.percentile(fin, [2.5, 97.5])
+        return [float(lo), float(hi)]
+
+    obs_valid = [obs_cols[j] for j in valid_j if obs_cols[j] is not None]
+    fin_avg = avg[~np.isnan(avg)]
+    return {
+        "n": col_counts,
+        "cols": obs_cols,
+        "cols_ci": [_ci_safe(cols[:, j]) if col_counts[j] > 0 else [None, None] for j in range(mat.shape[1])],
+        "avg": float(np.mean(obs_valid)) if obs_valid else None,
+        "avg_ci": _ci_safe(avg),
+        "avg_p_gt0": float(np.mean(fin_avg > 0)) if fin_avg.size > 0 else None,
+    }
+
+
 def selfbuilt(args: argparse.Namespace) -> dict[str, Any]:
     loaded = M["ib"].load_and_verify_bundle(Path(args.bundle_dir))
+    source_id_filter = _resolve_source_id_filter(args)
     entries = loaded["eligible"]
+    if source_id_filter is not None:
+        entries = [e for e in entries if str(e["source_id"]) in source_id_filter]
+        loaded = dict(loaded)
+        loaded["eligible"] = entries
+        if not entries:
+            return {
+                "n_entries": 0,
+                "n_sources": 0,
+                "subset_filtered": True,
+                "graded": {a: 0 for a in ("a2", "route_a", "a_group", "base")},
+                "raw_main": {},
+                "r1_paired": {},
+                "arms": {},
+                "t021_reproduced": None,
+                "t033_sb_reproduced": None,
+                "diags": {},
+                "a2_summary": {},
+                "a2_author_rule": None,
+            }
     arm_dirs = {
         "a2": Path(args.a2_sb_dir),
         "route_a": Path(args.t033_sb_dir),
@@ -300,6 +388,9 @@ def selfbuilt(args: argparse.Namespace) -> dict[str, Any]:
     def r1_paired(base_c: str, target_c: str) -> dict[str, Any]:
         out = {}
         for grp in [f"orig_{t}" for t in TIERS] + list(TIERS):
+            if source_id_filter is not None and not any(r["group"] == grp for r in rows):
+                out[grp] = {"n_paired": 0, "n_unpaired": 0, "stats": None}
+                continue
             res = pg.evaluate_group(
                 rows=rows, group=grp, base_condition=base_c, target_condition=target_c,
                 unknown_as_wrong=True, filter_high_pre=False, draws=DRAWS, seed=SEED,
@@ -326,7 +417,11 @@ def selfbuilt(args: argparse.Namespace) -> dict[str, Any]:
     def raw_paired(x: str, y: str) -> dict[str, Any]:
         d_tr = post[x]["trans"] - post[y]["trans"]
         d_or = post[x]["orig"] - post[y]["orig"]
-        tr = s3.boot_cols(d_tr, s3.np_seed("sb_raw_trans", x, y))
+        tr = (
+            s3.boot_cols(d_tr, s3.np_seed("sb_raw_trans", x, y))
+            if source_id_filter is None
+            else _boot_cols_subset_safe(d_tr, s3.np_seed("sb_raw_trans", x, y))
+        )
         orm = np.nanmean(d_or, axis=1)
         orm = orm[~np.isnan(orm)]
         om = boot_mean(list(orm), s3.np_seed("sb_raw_orig", x, y))
@@ -343,6 +438,9 @@ def selfbuilt(args: argparse.Namespace) -> dict[str, Any]:
         for t in ("trans", "orig"):
             for j, tier in enumerate(TIERS):
                 ok = ~np.isnan(post[a][t][:, j])
+                if source_id_filter is not None and not np.any(ok):
+                    out[f"{t}_{tier}"] = {"n": 0}
+                    continue
                 pr, po, cl = pre[t][ok, j], post[a][t][ok, j], ctl[t][ok, j]
                 r1 = [sb4.normalized_gain(float(p), float(q)) for p, q in zip(pr, po)]
                 r4 = [sb4.normalized_gain(float(p), float(q)) for p, q in zip(pr, cl)]
@@ -356,30 +454,42 @@ def selfbuilt(args: argparse.Namespace) -> dict[str, Any]:
                     "noise_r4_pre_to_ctl": boot_mean(r4, s3.np_seed("arm_r4", a, t, tier)),
                 }
         tr = post[a]["trans"] - pre["trans"]
-        tr_bt = s3.boot_cols(tr, np_seed("arm_tr3", a))
+        tr_bt = (
+            s3.boot_cols(tr, np_seed("arm_tr3", a))
+            if source_id_filter is None
+            else _boot_cols_subset_safe(tr, np_seed("arm_tr3", a))
+        )
         orm = np.nanmean(post[a]["orig"] - pre["orig"], axis=1)
         orm = orm[~np.isnan(orm)]
         out["trans_3tier_avg_raw"] = tr_bt["avg"]
         out["trans_3tier_avg_raw_ci"] = tr_bt["avg_ci"]
         out["orig_merged_raw"] = boot_mean(list(orm), np_seed("arm_orig_merged", a))
         ctl_tr = np.where(np.isnan(post[a]["trans"]), np.nan, ctl["trans"] - pre["trans"])
-        out["trans_3tier_avg_noise_raw"] = float(np.mean(np.nanmean(ctl_tr, axis=0)))
+        if source_id_filter is None:
+            out["trans_3tier_avg_noise_raw"] = float(np.mean(np.nanmean(ctl_tr, axis=0)))
+        else:
+            col_means = [float(np.nanmean(ctl_tr[:, j])) for j in range(ctl_tr.shape[1]) if np.any(~np.isnan(ctl_tr[:, j]))]
+            out["trans_3tier_avg_noise_raw"] = float(np.mean(col_means)) if col_means else None
         return out
 
     raw_main = {f"{x}-{y}": raw_paired(x, y) for x, y in SELFBUILT_COMPS}
     r1_all = {f"{x}-{y}": r1_paired(y, x) for x, y in SELFBUILT_COMPS}
 
-    t021_ok = True
-    chk = r1_all["a_group-base"]
-    for grp, want in s3.T021_PUBLISHED.items():
-        st = chk[grp]["stats"]
-        t021_ok = t021_ok and _match_triplet((st["diff_mean"], st["diff_ci_low"], st["diff_ci_high"]), want)
+    if source_id_filter is None:
+        t021_ok: bool | None = True
+        chk = r1_all["a_group-base"]
+        for grp, want in s3.T021_PUBLISHED.items():
+            st = chk[grp]["stats"]
+            t021_ok = bool(t021_ok) and _match_triplet((st["diff_mean"], st["diff_ci_low"], st["diff_ci_high"]), want)
 
-    ra_ag = raw_main["route_a-a_group"]
-    t033_sb_ok = _match_triplet(
-        (ra_ag["trans_3tier_avg"], ra_ag["trans_3tier_avg_ci"][0], ra_ag["trans_3tier_avg_ci"][1]),
-        T033_SB_RAW_TRANS,
-    )
+        ra_ag = raw_main["route_a-a_group"]
+        t033_sb_ok: bool | None = _match_triplet(
+            (ra_ag["trans_3tier_avg"], ra_ag["trans_3tier_avg_ci"][0], ra_ag["trans_3tier_avg_ci"][1]),
+            T033_SB_RAW_TRANS,
+        )
+    else:
+        t021_ok = None
+        t033_sb_ok = None
 
     diags = {}
     for a, d in arm_dirs.items():
@@ -390,7 +500,7 @@ def selfbuilt(args: argparse.Namespace) -> dict[str, Any]:
     a2_summary = json.loads(a2_sum_p.read_text(encoding="utf-8")) if a2_sum_p.is_file() else {}
     a2_ar = _author_rule_summary(entries, arm_dirs["a2"])
 
-    return {
+    res_dict: dict[str, Any] = {
         "n_entries": len(entries),
         "graded": {a: len(c) for a, c in counts.items()},
         "raw_main": raw_main,
@@ -402,6 +512,10 @@ def selfbuilt(args: argparse.Namespace) -> dict[str, Any]:
         "a2_summary": a2_summary,
         "a2_author_rule": a2_ar,
     }
+    if source_id_filter is not None:
+        res_dict["subset_filtered"] = True
+        res_dict["n_sources"] = len(sids)
+    return res_dict
 
 
 # ---------------------------------------------------------------- Author 494
@@ -875,6 +989,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--routea-dir", default=None)
     ap.add_argument("--agroup-json", default=None)
     ap.add_argument("--t018-csv", default=None)
+    ap.add_argument("--source-ids-file", default=None)
+    ap.add_argument("--selfbuilt-only", action="store_true")
     args = ap.parse_args(argv)
 
     base = Path(args.base)
@@ -884,15 +1000,47 @@ def main(argv: list[str] | None = None) -> int:
     args.t021_dir = args.t021_dir or str(runs / "t021_stage2_full_20261123_154130")
     args.t019_csv = args.t019_csv or str(base / "t019_counts" / "base4b_counts.csv")
     args.a2_sb_dir = args.a2_sb_dir or str(find_a2_selfbuilt_dir(base))
-    args.a2_author494_dir = args.a2_author494_dir or str(find_a2_author494_dir(base))
-    if not args.routea_dir:
-        args.routea_dir = str(sp.find_routea_dir(base))
-
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=False)
     s3.load_frozen(Path(args.v3_dir))
 
     sb_res = selfbuilt(args)
+    if args.selfbuilt_only:
+        rep_sb = {
+            "dirs": {
+                "a2_sb_dir": Path(args.a2_sb_dir).name,
+                "t033_sb_dir": Path(args.t033_sb_dir).name,
+                "t021_dir": Path(args.t021_dir).name,
+            },
+            "selfbuilt": sb_res,
+            "inputs": {
+                "t019_csv_sha256": sp.sha256_file(Path(args.t019_csv)),
+                "paired_gain_py_sha256": sp.sha256_file(HERE.parent / "paired_gain" / "paired_gain.py"),
+                "summarize_base4b_py_sha256": sp.sha256_file(Path(M["sb4"].__file__)),
+                "source_ids_filtered": bool(args.source_ids_file),
+                "draws": DRAWS,
+                "seed": SEED,
+            },
+        }
+        (out_dir / "t040_step4_report.json").write_text(json.dumps(rep_sb, indent=2, ensure_ascii=False), encoding="utf-8")
+        sb_lines = [
+            "status: T040_STEP4_SELFBUILT_ONLY_DONE",
+            "rc: 0",
+            "calls: 0",
+            "failures: 0",
+            f"n_entries: {sb_res['n_entries']}",
+            f"n_sources: {sb_res.get('n_sources', 'all')}",
+        ]
+        for comp, r in sb_res["raw_main"].items():
+            sb_lines.append(f"sb_main_raw_trans_3tier_{comp}: {f4(r['trans_3tier_avg'])} {ci(r['trans_3tier_avg_ci'])}")
+            sb_lines.append(f"sb_raw_orig_merged_{comp}: {f4(r['orig_merged']['mean'])} {ci(r['orig_merged']['ci'])} n={r['orig_merged']['n']}")
+        (out_dir / "t040_step4_summary.txt").write_text("\n".join(sb_lines) + "\n", encoding="utf-8")
+        print("\n".join(sb_lines))
+        return 0
+
+    args.a2_author494_dir = args.a2_author494_dir or str(find_a2_author494_dir(base))
+    if not args.routea_dir:
+        args.routea_dir = str(sp.find_routea_dir(base))
     a4_res = author494(args, base)
     rep = {
         "dirs": {
