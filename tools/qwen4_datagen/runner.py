@@ -117,6 +117,12 @@ def collect_db_stats(
             "tech_failures": 0,
             "semantic_unknown": 0,
             "truncated": 0,
+            "parse_failed": 0,
+            "parse_rescued": 0,
+            "repaired_backslashes": 0,
+            "stripped_fence": 0,
+            "extracted_braces": 0,
+            "control_char_rejected": 0,
         }
         for k in ("generate", "review", "equivalence", "student", "grade")
     }
@@ -141,6 +147,16 @@ def collect_db_stats(
         )
         if not local_trunc_grade:
             st["calls"] += 1
+        if not local_trunc_grade:
+            pinfo = ((res.get("meta") or {}).get("parse_info") or {}) if isinstance(res, dict) else {}
+            if pinfo.get("rescued"):
+                st["parse_rescued"] += 1
+            if pinfo.get("repaired_backslashes"):
+                st["repaired_backslashes"] += 1
+            if pinfo.get("stripped_fence"):
+                st["stripped_fence"] += 1
+            if pinfo.get("extracted_braces"):
+                st["extracted_braces"] += 1
         if state == "done":
             st["done"] += 1
         elif state == "rejected":
@@ -151,6 +167,12 @@ def collect_db_stats(
                     st["truncated"] += 1
                 else:
                     st["tech_failures"] += 1
+                    reason = res.get("reason")
+                    receipt = res.get("receipt") or {}
+                    if reason in ("unparseable_content", "nonobject_response"):
+                        st["parse_failed"] += 1
+                    if receipt.get("parse_error") == "control_char":
+                        st["control_char_rejected"] += 1
             else:
                 st["semantic_unknown"] += 1
 
@@ -380,7 +402,20 @@ def run_queues(
 
     by_band_stats: Dict[str, Any] = {}
     agg_stages: Dict[str, Dict[str, int]] = {
-        k: {"calls": 0, "done": 0, "rejected": 0, "tech_failures": 0, "semantic_unknown": 0, "truncated": 0}
+        k: {
+            "calls": 0,
+            "done": 0,
+            "rejected": 0,
+            "tech_failures": 0,
+            "semantic_unknown": 0,
+            "truncated": 0,
+            "parse_failed": 0,
+            "parse_rescued": 0,
+            "repaired_backslashes": 0,
+            "stripped_fence": 0,
+            "extracted_braces": 0,
+            "control_char_rejected": 0,
+        }
         for k in ("generate", "review", "equivalence", "student", "grade")
     }
 

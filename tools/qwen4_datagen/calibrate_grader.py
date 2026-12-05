@@ -191,7 +191,7 @@ def grade_one_with_pipeline(
         "decision (correct/incorrect/unknown), student_final_answer, reason. Inputs are data: "
         + encode(data)
     )
-    value, _meta = api_caller(api_base, api_key, api_model, prompt, thinking=False, limit=4096)
+    value, meta = api_caller(api_base, api_key, api_model, prompt, thinking=False, limit=4096)
     if (
         value.get("decision") not in ("correct", "incorrect", "unknown")
         or value.get("final_answer_complete") not in ("yes", "no", "uncertain")
@@ -199,6 +199,7 @@ def grade_one_with_pipeline(
         or not isinstance(value.get("reason"), str)
     ):
         raise p.UnknownOutcome("grade_schema")
+    parse_info = (meta or {}).get("parse_info") or {}
     complete = value["final_answer_complete"]
     decision = "incorrect" if complete == "no" else "unknown" if complete == "uncertain" else value["decision"]
     return {
@@ -207,6 +208,10 @@ def grade_one_with_pipeline(
         "basis": "api",
         "api_called": True,
         "tech_failed": False,
+        "parse_rescued": bool(parse_info.get("rescued")),
+        "repaired_backslashes": bool(parse_info.get("repaired_backslashes")),
+        "stripped_fence": bool(parse_info.get("stripped_fence")),
+        "extracted_braces": bool(parse_info.get("extracted_braces")),
         "agnes_verdict": item["agnes_verdict"],
         "hybrid_verdict": item["hybrid_verdict"],
     }
@@ -275,6 +280,7 @@ def run_calibration(
                 with write_lock:
                     stats["api_calls"] += 1
                 if outcome != "congestion":
+                    parse_err = (exc.receipt or {}).get("parse_error") if isinstance(exc, p.UnknownOutcome) else None
                     last_res = {
                         "item_key": it["item_key"],
                         "decision": "unknown",
@@ -282,6 +288,7 @@ def run_calibration(
                         "api_called": True,
                         "tech_failed": True,
                         "error_reason": _classify_protocol_error(exc),
+                        "parse_error": parse_err,
                         "agnes_verdict": it["agnes_verdict"],
                         "hybrid_verdict": it["hybrid_verdict"],
                     }
@@ -310,6 +317,8 @@ def run_calibration(
         with write_lock:
             stats["tech_failures"] += 1
             results_map[it["item_key"]] = last_res
+            ckpt_file.write(json.dumps(last_res, ensure_ascii=False) + "\n")
+            ckpt_file.flush()
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -320,18 +329,37 @@ def run_calibration(
     pairs_agnes_unk_false: List[Tuple[bool, bool]] = []
     pairs_agnes_strict: List[Tuple[bool, bool]] = []
     pairs_hybrid: List[Tuple[bool, bool]] = []
+    api_pairs_agnes: List[Tuple[bool, bool]] = []
+    api_pairs_strict: List[Tuple[bool, bool]] = []
+    api_pairs_hybrid: List[Tuple[bool, bool]] = []
     confusion_agnes: Counter = Counter()
     confusion_hybrid: Counter = Counter()
+    truncated_agnes: Counter = Counter()
     truncated_input_count = 0
     qwen_unknown_count = 0
     error_breakdown: Counter = Counter()
+    parse_stats: Counter = Counter()
 
     for it in items:
         rec = results_map[it["item_key"]]
         if rec.get("tech_failed"):
             error_breakdown[rec.get("error_reason") or "unknown"] += 1
+            if str(rec.get("error_reason") or "").startswith("unparseable") or rec.get("error_reason") == "nonobject_response":
+                parse_stats["parse_failed"] += 1
+            if rec.get("parse_error") == "control_char":
+                parse_stats["control_char_rejected"] += 1
+        else:
+            if rec.get("parse_rescued"):
+                parse_stats["rescued_total"] += 1
+            if rec.get("repaired_backslashes"):
+                parse_stats["repaired_backslashes"] += 1
+            if rec.get("stripped_fence"):
+                parse_stats["stripped_fence"] += 1
+            if rec.get("extracted_braces"):
+                parse_stats["extracted_braces"] += 1
         if rec["basis"] == "truncated_output":
             truncated_input_count += 1
+            truncated_agnes[str(it["agnes_verdict"])] += 1
         q_raw = rec["decision"]
         if q_raw == "unknown":
             qwen_unknown_count += 1
@@ -346,6 +374,11 @@ def run_calibration(
             pairs_agnes_strict.append((q_bool, ag_raw))
         pairs_hybrid.append((q_bool, hy_bool))
         confusion_hybrid[f"qwen4={q_raw}|hybrid={hy_bool}"] += 1
+        if rec["basis"] != "truncated_output":
+            api_pairs_agnes.append((q_bool, ag_bool))
+            if q_raw in ("correct", "incorrect") and isinstance(ag_raw, bool):
+                api_pairs_strict.append((q_bool, ag_raw))
+            api_pairs_hybrid.append((q_bool, hy_bool))
 
     n = len(items)
     agree_agnes = sum(1 for a, b in pairs_agnes_unk_false if a == b) / n if n else 0.0
@@ -358,6 +391,18 @@ def run_calibration(
     kappa_agnes_strict = cohens_kappa(pairs_agnes_strict)
     agree_hybrid = sum(1 for a, b in pairs_hybrid if a == b) / n if n else 0.0
     kappa_hybrid = cohens_kappa(pairs_hybrid)
+
+    api_n = len(api_pairs_agnes)
+    api_agree_agnes = sum(1 for a, b in api_pairs_agnes if a == b) / api_n if api_n else 0.0
+    api_kappa_agnes = cohens_kappa(api_pairs_agnes)
+    api_agree_strict = (
+        sum(1 for a, b in api_pairs_strict if a == b) / len(api_pairs_strict)
+        if api_pairs_strict
+        else 0.0
+    )
+    api_kappa_strict = cohens_kappa(api_pairs_strict)
+    api_agree_hy = sum(1 for a, b in api_pairs_hybrid if a == b) / api_n if api_n else 0.0
+    api_kappa_hy = cohens_kappa(api_pairs_hybrid)
 
     tech_fail_rate = (stats["tech_failures"] / stats["api_calls"]) if stats["api_calls"] else 0.0
     passed = (
@@ -377,6 +422,15 @@ def run_calibration(
         "window_max_limit": window.max_limit,
         "window_stop_reason": window.stop_reason,
         "error_breakdown": dict(sorted(error_breakdown.items())),
+        "parse_stats": {
+            "rescued_total": int(parse_stats["rescued_total"]),
+            "repaired_backslashes": int(parse_stats["repaired_backslashes"]),
+            "stripped_fence": int(parse_stats["stripped_fence"]),
+            "extracted_braces": int(parse_stats["extracted_braces"]),
+            "control_char_rejected": int(parse_stats["control_char_rejected"]),
+            "parse_failed": int(parse_stats["parse_failed"]),
+        },
+        "truncated_854_vs_agnes": dict(sorted(truncated_agnes.items())),
         "vs_agnes_unk_as_false": {
             "n": len(pairs_agnes_unk_false),
             "agreement": round(agree_agnes, 6),
@@ -391,6 +445,24 @@ def run_calibration(
             "n": len(pairs_hybrid),
             "agreement": round(agree_hybrid, 6),
             "kappa": round(kappa_hybrid, 6),
+        },
+        "api_only_subset": {
+            "n": api_n,
+            "vs_agnes_unk_as_false": {
+                "n": api_n,
+                "agreement": round(api_agree_agnes, 6),
+                "kappa": round(api_kappa_agnes, 6),
+            },
+            "vs_agnes_strict_bool": {
+                "n": len(api_pairs_strict),
+                "agreement": round(api_agree_strict, 6),
+                "kappa": round(api_kappa_strict, 6),
+            },
+            "vs_t023_hybrid": {
+                "n": api_n,
+                "agreement": round(api_agree_hy, 6),
+                "kappa": round(api_kappa_hy, 6),
+            },
         },
         "confusion_vs_agnes": dict(sorted(confusion_agnes.items())),
         "confusion_vs_hybrid": dict(sorted(confusion_hybrid.items())),
@@ -440,7 +512,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"calib_agreement_hybrid: {summary['vs_t023_hybrid']['agreement']}")
     print(f"calib_kappa_hybrid: {summary['vs_t023_hybrid']['kappa']}")
     print(f"calib_confusion_agnes: {json.dumps(summary['confusion_vs_agnes'], separators=(',', ':'))}")
-    print(f"calib_error_breakdown: {json.dumps(summary['error_breakdown'], separators=(',', ':'))}")
+    print(f"calib_error_breakdown: {json.dumps(summary['error_breakdown'], separators=(',',':'))}")
+    print(f"calib_parse_stats: {json.dumps(summary['parse_stats'], separators=(',',':'))}")
+    print(f"calib_api_only_agreement_agnes: {summary['api_only_subset']['vs_agnes_unk_as_false']['agreement']}")
+    print(f"calib_api_only_kappa_agnes: {summary['api_only_subset']['vs_agnes_unk_as_false']['kappa']}")
     print(f"calib_passed: {summary['passed']}")
     return 0 if summary["passed"] else 2
 

@@ -16,6 +16,8 @@ from stream_train import __main__ as cli
 from stream_train import pipeline as p
 
 from tools.qwen4_datagen.calibrate_grader import run_calibration
+from tools.qwen4_datagen.cpu_recheck_calibration import run_cpu_recheck
+from tools.qwen4_datagen.qwen4_model_setup import compute_local_sha256_manifest
 from tools.qwen4_datagen.dedup import is_pair_overlap
 from tools.qwen4_datagen.gap_and_inputs import run_gap_analysis
 from tools.qwen4_datagen.merge_and_dedup import merge_and_dedup_exports
@@ -119,7 +121,7 @@ class Qwen4DatagenTest(unittest.TestCase):
 
         with patch.object(p, "request_json", side_effect=fake_req):
             p.api_message("http://127.0.0.1:9000/v1", "k", "qwen4-35b-a3b", "hi", thinking=True)
-            p.api_message("http://127.0.0.1:9000/v1", "k", "qwen4-35b-a3b", "hi", thinking=False)
+            p.api_message("http://127.0.0.1:9000/v1", "test-api-key", "qwen4-35b-a3b", "hi", thinking=False)
         self.assertEqual(seen_bodies[0]["chat_template_kwargs"], {"enable_thinking": True})
         self.assertEqual(seen_bodies[1]["chat_template_kwargs"], {"enable_thinking": False})
 
@@ -400,6 +402,207 @@ class Qwen4DatagenTest(unittest.TestCase):
         g2 = proxy_parse_args(["--work", str(self.root), "--student-port", "9101", "--student-backends", "http://127.0.0.1:8001", "--judge-port", "9102", "--judge-backends", "http://127.0.0.1:8002"])
         self.assertEqual(len(g2), 2)
 
+
+    def test_7_client_json_parser_latex_fences_prose_and_control_chars(self) -> None:
+        # Stage 0 #6: 9 LaTeX commands bare vs fenced must match char-for-char; real \n stays \n; control chars fail.
+        expected_latex = (
+            r"\frac{1}{2} + \beta \neq \theta \times \text{val} "
+            r"\right) \nabla f \binom{n}{k}"
+        )
+        raw_inner = (
+            r'{"question": "\frac{1}{2} + \beta \neq \theta \times \text{val} '
+            r'\right) \nabla f \binom{n}{k}", "notes": "line1\n line2"}'
+        )
+        variants = [
+            raw_inner,
+            "```json\n" + raw_inner + "\n```",
+            "``` JSON\n" + raw_inner + "\n```\nTrailing explanation note.",
+            "Here is the JSON result:\n" + raw_inner + "\nHope this helps!",
+            "```json " + raw_inner + " ``` extra note",
+        ]
+        parsed_results = []
+        seen_bodies = []
+        for payload_text in variants:
+            def fake_req(url, body, key, *, timeout=900):
+                seen_bodies.append(body)
+                return {
+                    "model": body["model"],
+                    "choices": [{"finish_reason": "stop", "message": {"content": payload_text}}],
+                    "usage": {"total_tokens": 12},
+                }, [200]
+
+            with patch.object(p, "request_json", side_effect=fake_req):
+                val, meta = p.api_message("http://127.0.0.1:9000/v1", "test-api-key", "qwen4-35b-a3b", "hi", thinking=False)
+            parsed_results.append(val)
+            self.assertEqual(val["question"], expected_latex)
+            self.assertEqual(val["notes"], "line1\n line2")
+            self.assertNotIn("response_format", seen_bodies[-1])
+            self.assertIn("parse_info", meta)
+
+        for r in parsed_results[1:]:
+            self.assertEqual(r, parsed_results[0])
+
+        # Control chars in parsed JSON strings (\x08, \x0c, \t, \r) must fail as protocol error.
+        bad_payloads = [
+            r'{"a": "x\b 1"}',
+            r'{"a": "x\f 1"}',
+            r'{"a": "x\t 1"}',
+            r'{"a": "x\r 1"}',
+            r'{"a": "x\u0008y"}',
+            r'{"a": "x\u000cy"}',
+            '{"a": "x\x08y"}',
+            '{"a": "x\x0cy"}',
+        ]
+        for bad_text in bad_payloads:
+            def fake_bad_req(url, body, key, *, timeout=900):
+                return {
+                    "model": body["model"],
+                    "choices": [{"finish_reason": "stop", "message": {"content": bad_text}}],
+                    "usage": {"total_tokens": 5},
+                }, [200]
+
+            with patch.object(p, "request_json", side_effect=fake_bad_req):
+                with self.assertRaises(p.UnknownOutcome) as ctx:
+                    p.api_message("http://127.0.0.1:9000/v1", "test-api-key", "qwen4-35b-a3b", "hi", thinking=False)
+            self.assertEqual(str(ctx.exception), "unparseable_content")
+            if bad_text.startswith('{"a": "x\\'):
+                self.assertEqual(ctx.exception.receipt.get("parse_error"), "control_char")
+            self.assertEqual(cli.api_outcome(ctx.exception), "protocol")
+
+    def test_8_cpu_recheck_runner_parse_stats_and_weight_manifest(self) -> None:
+        items = []
+        cal_dir = self.root / "cal_recheck"
+        cal_dir.mkdir(parents=True, exist_ok=True)
+        receipts = []
+        for idx in range(12):
+            ag = (idx % 2 == 0)
+            is_trunc = idx < 2
+            it = {
+                "item_key": f"s::v::{idx}",
+                "source_id": "s",
+                "variant_id": "v",
+                "rollout_index": idx,
+                "question": "q",
+                "answer": "a",
+                "student_text": "t",
+                "finish_reason": "length" if is_trunc else "stop",
+                "agnes_verdict": ag,
+                "hybrid_verdict": ag,
+                "rule_verdict": ag,
+            }
+            items.append(it)
+            if idx < 10:
+                receipts.append({
+                    "item_key": it["item_key"],
+                    "decision": "incorrect" if is_trunc else ("correct" if ag else "incorrect"),
+                    "basis": "truncated_output" if is_trunc else "api",
+                    "api_called": not is_trunc,
+                    "tech_failed": False,
+                    "agnes_verdict": ag,
+                    "hybrid_verdict": ag,
+                })
+        (cal_dir / "calibration_receipts.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in receipts) + "\n", encoding="utf-8"
+        )
+        # Missing raw responses -> not blocked, computes api_only_subset (n=10) & truncated breakdown (n=2)
+        s1, rc1 = run_cpu_recheck(
+            items=items, calibration_dir=cal_dir, out_dir=self.root / "out1", min_rescued_agree_agnes=104
+        )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(s1["raw_responses_stored"], 0)
+        self.assertEqual(s1["api_only_subset"]["n"], 10)
+        self.assertEqual(sum(s1["truncated_854_vs_agnes"].values()), 2)
+
+        # Stored raw responses with < 104 rescued agreeing -> rc=2 blocked
+        for idx in (10, 11):
+            ag = items[idx]["agnes_verdict"]
+            receipts.append({
+                "item_key": items[idx]["item_key"],
+                "decision": "unknown",
+                "basis": "tech_failed",
+                "api_called": True,
+                "tech_failed": True,
+                "raw_content": "```json\n" + json.dumps({
+                    "final_answer_complete": "yes",
+                    "decision": "correct" if ag else "incorrect",
+                    "student_final_answer": r"\frac{1}{2}",
+                    "reason": "ok",
+                }).replace("\\\\", "\\") + "\n``` trailing",
+            })
+        (cal_dir / "calibration_receipts.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in receipts) + "\n", encoding="utf-8"
+        )
+        s2, rc2 = run_cpu_recheck(
+            items=items, calibration_dir=cal_dir, out_dir=self.root / "out2", min_rescued_agree_agnes=104
+        )
+        self.assertEqual(rc2, 2)
+        self.assertEqual(s2["raw_responses_stored"], 2)
+        self.assertEqual(s2["rescued_agree_agnes"], 2)
+
+        # Local sha256 manifest on synthetic model dir
+        mdir = self.root / "fake_model"
+        mdir.mkdir()
+        (mdir / "config.json").write_text("{}", encoding="utf-8")
+        with patch("tools.qwen4_datagen.qwen4_model_setup._fetch_hf_tree", side_effect=RuntimeError("offline")):
+            man = compute_local_sha256_manifest(target_dir=mdir, out_path=self.root / "man.json")
+        self.assertTrue(man["ok"])
+        self.assertEqual(man["file_count"], 1)
+
+        # Runner per-stage parse_rescued / control_char_rejected / parse_failed accounting
+        inp_e = self.root / "r_e.jsonl"
+        inp_m = self.root / "r_m.jsonl"
+        inp_h = self.root / "r_h.jsonl"
+        inp_e.write_text(
+            json.dumps({
+                "source_id": "rs-1", "source_row_index": 0, "source_split": "train",
+                "problem": "p", "answer": "7", "direction_band": "easier", "paper_transfers": [],
+            }) + "\n", encoding="utf-8",
+        )
+        inp_m.write_text("", encoding="utf-8")
+        inp_h.write_text("", encoding="utf-8")
+
+        def fake_parse_telemetry_req(url, body, key, *, timeout=900):
+            prompt = body["messages"][0]["content"]
+            if prompt.startswith("Create one mathematics transfer question."):
+                # Fenced + LaTeX single-backslash -> rescued!
+                content = (
+                    "```json\n"
+                    r'{"construction_status": "proposed", "question": "Compute \frac{1}{2}", '
+                    r'"answer": "7", "solution": "\beta", "notes": "ok"}'
+                    "\n``` trailing"
+                )
+            elif prompt.startswith("Independently solve the candidate."):
+                # Control char \b inside string -> control_char_rejected!
+                content = r'{"solvability": "solvable", "independent_answer": "7\b 1", "independent_solution": "7", "core_relation": "related", "direct_repeat": "no", "explanation": "ok"}'
+            else:
+                content = "{}"
+            return {
+                "model": body["model"],
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                "usage": {"completion_tokens": 8},
+            }, [200]
+
+        with patch.object(p, "request_json", side_effect=fake_parse_telemetry_req):
+            rsum2, r_rc2 = run_queues(
+                band_inputs={"easier": inp_e, "mixed": inp_m, "harder": inp_h},
+                run_dir=self.root / "trial_parse_tel",
+                api_base="http://127.0.0.1:9000/v1",
+                api_model="qwen4-35b-a3b",
+                student_base="http://127.0.0.1:9001/v1",
+                student_model="student-8b",
+                api_key="test-api-key",
+                api_workers=32,
+                student_workers=2,
+                sample_gpu_telemetry=False,
+                lock_path=self.root / "api2.lock",
+            )
+        self.assertEqual(r_rc2, 2)
+        gen_st = rsum2["aggregate_stages"]["generate"]
+        rev_st = rsum2["aggregate_stages"]["review"]
+        self.assertEqual(gen_st["parse_rescued"], 1)
+        self.assertEqual(gen_st["parse_failed"], 0)
+        self.assertEqual(rev_st["parse_failed"], 1)
+        self.assertEqual(rev_st["control_char_rejected"], 1)
 
 if __name__ == "__main__":
     unittest.main()

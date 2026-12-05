@@ -41,6 +41,7 @@ QWEN4_PROXY_PID=""
 STUDENT_PIDS=()
 STUDENT_PROXY_PID=""
 JUDGE27B_PID=""
+SHA256_PID=""
 
 kill_pids() {
   local pid
@@ -65,7 +66,8 @@ stop_students() {
 
 stop_all() {
   stop_students
-  kill_pids "${JUDGE27B_PID}" "${QWEN4_PROXY_PID}" "${QWEN4_PIDS[@]}" || true
+  kill_pids "${SHA256_PID}" "${JUDGE27B_PID}" "${QWEN4_PROXY_PID}" "${QWEN4_PIDS[@]}" || true
+  SHA256_PID=""
   JUDGE27B_PID=""
   QWEN4_PROXY_PID=""
   QWEN4_PIDS=()
@@ -101,6 +103,14 @@ if calib:
     ag = calib["vs_agnes_unk_as_false"]
     print(f"calib_agreement_agnes: {ag['agreement']}")
     print(f"calib_kappa_agnes: {ag['kappa']}")
+    api_sub = calib.get("api_only_subset", {}).get("vs_agnes_unk_as_false")
+    if api_sub:
+        print(f"calib_api_only_agreement_agnes: {api_sub['agreement']}")
+        print(f"calib_api_only_kappa_agnes: {api_sub['kappa']}")
+    ps = calib.get("parse_stats")
+    if ps:
+        print(f"calib_parse_rescued: {ps.get('rescued_total', 0)}")
+        print(f"calib_control_char_rejected: {ps.get('control_char_rejected', 0)}")
 if trial:
     print(f"trial_elapsed_s: {trial['elapsed_seconds']}")
     print(f"trial_window_max: {trial['api_window_max_limit']}")
@@ -111,6 +121,10 @@ if trial:
         print(f"stage_{k}_tech_failures: {st['tech_failures']}")
         if "truncation_rate" in st:
             print(f"stage_{k}_truncation_rate: {st['truncation_rate']}")
+        if k != "student":
+            print(f"stage_{k}_parse_failed: {st.get('parse_failed', 0)}")
+            print(f"stage_{k}_parse_rescued: {st.get('parse_rescued', 0)}")
+            print(f"stage_{k}_control_char_rejected: {st.get('control_char_rejected', 0)}")
 if spot:
     print(f"spotcheck_hybrid_match_rate: {spot['hybrid_match_rate']}")
 
@@ -246,6 +260,19 @@ PY
       --trial-seed 42
   fi
 
+  # Step 1b (CPU-only): re-parse any stored prior calibration raw responses before touching GPUs
+  if [[ -d "${RUN_DIR}/calibration" ]]; then
+    rm -rf "${RUN_DIR}/calibration_cpu_recheck"
+    if ! "${PY_EXE}" -B "${SCRIPT_DIR}/cpu_recheck_calibration.py" \
+      --base "${BASE}" \
+      --calibration-dir "${RUN_DIR}/calibration" \
+      --out-dir "${RUN_DIR}/calibration_cpu_recheck" \
+      --min-rescued-agree-agnes 104; then
+      echo "T046_STAGE1_STOP_CPU_RECHECK 2" > "${STATUS_FILE}"
+      exit 2
+    fi
+  fi
+
   # Step 2a: Create isolated vllm-qwen4 venv (never touches pro5000-fast)
   if [[ ! -x "${QWEN4_PY}" ]]; then
     BASE_PY="$(readlink -f "${PY_EXE}")"
@@ -323,10 +350,21 @@ PY
     >"${RUN_DIR}/logs/qwen4_proxy.log" 2>&1 &
   QWEN4_PROXY_PID="$!"
 
+  # Run 55-file local SHA-256 verification concurrently with Qwen4 server startup
+  "${PY_EXE}" -B "${SCRIPT_DIR}/qwen4_model_setup.py" sha256-manifest \
+    --model-dir "${QWEN4_MODEL_DIR}" \
+    --out "${RUN_DIR}/qwen4_weights_sha256.json" &
+  SHA256_PID="$!"
+
   wait_url "http://127.0.0.1:${Q4_P0}/v1/models" 900 "${QWEN4_PIDS[0]}"
   wait_url "http://127.0.0.1:${Q4_P1}/v1/models" 900 "${QWEN4_PIDS[1]}"
   wait_url "http://127.0.0.1:${Q4_PROXY_P}/v1/models" 60 "${QWEN4_PROXY_PID}"
   echo "QWEN4_READY proxy_port=${Q4_PROXY_P}"
+  if ! wait "${SHA256_PID}"; then
+    echo "T046_STAGE1_WEIGHT_SHA256_FAIL 2" > "${STATUS_FILE}"
+    exit 2
+  fi
+  SHA256_PID=""
 
   # Step 3: Calibration on 2,848 T-023 dev responses (also smoke-tests thinking toggle)
   rm -rf "${RUN_DIR}/calibration"
@@ -376,6 +414,7 @@ PY
   wait_url "http://127.0.0.1:${STU_PROXY_P}/v1/models" 60 "${STUDENT_PROXY_PID}"
   echo "STUDENT_READY proxy_port=${STU_PROXY_P}"
 
+  rm -rf "${RUN_DIR}/trial" "${RUN_DIR}/spotcheck_27b"
   if ! "${PY_EXE}" -B "${SCRIPT_DIR}/runner.py" \
     --base "${BASE}" \
     --run-dir "${RUN_DIR}/trial" \

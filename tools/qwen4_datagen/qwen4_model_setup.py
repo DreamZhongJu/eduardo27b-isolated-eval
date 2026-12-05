@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.request
 
 DEFAULT_MODEL_ID = "Qwen/Qwen4-35B-A3B"
@@ -188,6 +188,134 @@ def download_and_verify_qwen4(
     }
 
 
+def _probe_remote_sha256(endpoint: str, model_id: str, rel: str) -> Optional[Tuple[str, str]]:
+    """Best-effort lookup of official sha256 from hf-mirror via HEAD X-Linked-Etag or raw LFS pointer."""
+    base = endpoint.rstrip("/")
+    resolve_url = f"{base}/{model_id}/resolve/main/{rel}"
+    try:
+        req = urllib.request.Request(resolve_url, method="HEAD", headers={"User-Agent": "t046-qwen4-setup/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            etag = (resp.headers.get("X-Linked-Etag") or resp.headers.get("ETag") or "").strip().strip('"').lower()
+            if len(etag) == 64 and all(c in "0123456789abcdef" for c in etag):
+                return etag, "x_linked_etag"
+    except Exception:
+        pass
+    raw_url = f"{base}/{model_id}/raw/main/{rel}"
+    try:
+        req = urllib.request.Request(raw_url, headers={"User-Agent": "t046-qwen4-setup/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            chunk = resp.read(512).decode("utf-8", errors="ignore")
+            if "oid sha256:" in chunk:
+                for line in chunk.splitlines():
+                    if line.startswith("oid sha256:"):
+                        cand = line.split("oid sha256:", 1)[1].strip().lower()
+                        if len(cand) == 64 and all(c in "0123456789abcdef" for c in cand):
+                            return cand, "lfs_pointer"
+    except Exception:
+        pass
+    return None
+
+
+def compute_local_sha256_manifest(
+    *,
+    model_id: str = DEFAULT_MODEL_ID,
+    target_dir: Path = DEFAULT_MODEL_DIR,
+    endpoint: str = "https://hf-mirror.com",
+    out_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Compute local SHA-256 of all weight files and compare against hf-mirror official SHA-256 if obtainable."""
+    if not target_dir.is_dir():
+        raise FileNotFoundError(f"Missing model dir: {target_dir}")
+
+    tree_by_path: Dict[str, Dict[str, Any]] = {}
+    tree_source = "local_walk"
+    try:
+        tree = _fetch_hf_tree(endpoint, model_id)
+        for e in tree:
+            if e.get("type") == "file" and e.get("path"):
+                tree_by_path[str(e["path"])] = e
+        if tree_by_path:
+            tree_source = "hf_tree"
+    except Exception:
+        tree_by_path = {}
+
+    if tree_by_path:
+        rel_paths = sorted(tree_by_path.keys())
+    else:
+        rel_paths = sorted(
+            str(p.relative_to(target_dir)).replace("\\", "/")
+            for p in target_dir.rglob("*")
+            if p.is_file()
+            and not p.is_symlink()
+            and not any(part.startswith(".") for part in p.relative_to(target_dir).parts)
+        )
+
+    files_out: List[Dict[str, Any]] = []
+    mismatches: List[str] = []
+    remote_sources: Dict[str, int] = {}
+    total_bytes = 0
+    remote_verified = 0
+
+    for rel in rel_paths:
+        local_path = target_dir / rel
+        if not local_path.is_file():
+            mismatches.append(f"missing:{rel}")
+            continue
+        sz = local_path.stat().st_size
+        total_bytes += sz
+        actual_sha = _sha256_file(local_path)
+
+        entry = tree_by_path.get(rel) or {}
+        remote_sha: Optional[str] = None
+        remote_src: Optional[str] = None
+        if isinstance(entry.get("lfs"), dict) and entry["lfs"].get("sha256"):
+            remote_sha = str(entry["lfs"]["sha256"]).lower()
+            remote_src = "lfs_tree"
+        else:
+            probed = _probe_remote_sha256(endpoint, model_id, rel)
+            if probed is not None:
+                remote_sha, remote_src = probed
+
+        if remote_sha is not None:
+            if actual_sha != remote_sha:
+                mismatches.append(f"sha256:{rel}:{actual_sha[:12]}!={remote_sha[:12]}")
+            else:
+                remote_verified += 1
+                remote_sources[remote_src or "remote"] = remote_sources.get(remote_src or "remote", 0) + 1
+
+        files_out.append(
+            {
+                "path": rel,
+                "size": sz,
+                "sha256": actual_sha,
+                "remote_sha256": remote_sha,
+                "remote_source": remote_src,
+            }
+        )
+
+    if mismatches:
+        raise RuntimeError(f"Weight sha256 verification failed ({len(mismatches)}): {mismatches[:5]}")
+
+    manifest = {
+        "ok": True,
+        "model_id": model_id,
+        "target_dir": str(target_dir),
+        "endpoint": endpoint,
+        "tree_source": tree_source,
+        "file_count": len(files_out),
+        "total_bytes": total_bytes,
+        "remote_verified_count": remote_verified,
+        "remote_sources": remote_sources,
+        "files": files_out,
+    }
+    if out_path is not None:
+        os.umask(0o077)
+        out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(out_path, 0o600)
+    return manifest
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Preflight & Qwen4 model setup on Pro 5000.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -200,12 +328,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_dl.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     c_dl.add_argument("--endpoint", default="https://hf-mirror.com")
 
+    c_sha = sub.add_parser("sha256-manifest")
+    c_sha.add_argument("--model-id", default=DEFAULT_MODEL_ID)
+    c_sha.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
+    c_sha.add_argument("--endpoint", default="https://hf-mirror.com")
+    c_sha.add_argument("--out", type=Path, required=True)
+
     args = ap.parse_args(argv)
     if args.cmd == "check":
         g = check_gpus_idle()
         r = check_host_resources(model_dir=args.model_dir, min_ram_avail_gib=args.min_ram_gib)
         print(json.dumps({"gpu_check": g, "host_check": r}, ensure_ascii=False))
         return 0 if (g["ok"] and r["ok"]) else 2
+    if args.cmd == "sha256-manifest":
+        man = compute_local_sha256_manifest(
+            model_id=args.model_id,
+            target_dir=args.model_dir,
+            endpoint=args.endpoint,
+            out_path=args.out,
+        )
+        summary = {k: v for k, v in man.items() if k != "files"}
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
     res = download_and_verify_qwen4(
         model_id=args.model_id,
         target_dir=args.model_dir,

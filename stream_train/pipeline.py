@@ -95,6 +95,155 @@ def request_json(url, body, key, *, timeout=900):
         'raw_response':data.decode('utf-8','replace').replace(key,'[REDACTED]')})
 
 
+_VALID_JSON_1CHAR_ESCAPES = frozenset({'"', "/", "b", "f", "n", "r", "t"})
+_HEX4_ESCAPE_RE = re.compile(r"u[0-9a-fA-F]{4}")
+_TWO_LETTERS_RE = re.compile(r"[A-Za-z]{2,}")
+_FORBIDDEN_CONTROL_CHARS = ("\f", "\b", "\t", "\r")
+
+
+def repair_latex_json_backslashes(raw: str) -> str:
+    r"""Escape LaTeX single-backslash commands and invalid JSON escapes prior to json.loads.
+
+    Rules:
+      - Already-escaped ``\\`` pairs are left untouched (e.g. ``\\frac`` stays ``\\frac``).
+      - ``\uXXXX`` (4 hex digits) is preserved as a valid JSON unicode escape.
+      - Any ``\`` followed by 2+ ASCII letters (``\frac``, ``\binom``, ``\times``,
+        ``\theta``, ``\tan``, ``\nabla``, ``\neq``, ``\right``, ``\rho``, etc.)
+        is treated as a LaTeX command and escaped to ``\\``.
+      - Single-char JSON escapes not followed by another letter (e.g. ``\n ``, ``\n1``,
+        trailing ``\n``, ``\"``, ``\/``) are preserved.
+      - All other invalid single-backslash escapes are escaped to ``\\``.
+    """
+    out = []
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\\\")
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt == "\\":
+            out.append("\\\\")
+            i += 2
+        elif _HEX4_ESCAPE_RE.match(raw, i + 1):
+            out.append(raw[i : i + 6])
+            i += 6
+        elif _TWO_LETTERS_RE.match(raw, i + 1):
+            out.append("\\\\")
+            i += 1
+        elif nxt in _VALID_JSON_1CHAR_ESCAPES:
+            out.append(raw[i : i + 2])
+            i += 2
+        else:
+            out.append("\\\\")
+            i += 1
+    return "".join(out)
+
+
+def _has_forbidden_control_chars(value) -> bool:
+    if isinstance(value, str):
+        return any((ord(ch) < 32 and ch != "\n") or ord(ch) == 127 for ch in value)
+    if isinstance(value, list):
+        return any(_has_forbidden_control_chars(item) for item in value)
+    if isinstance(value, dict):
+        return any(
+            _has_forbidden_control_chars(k) or _has_forbidden_control_chars(v)
+            for k, v in value.items()
+        )
+    return False
+
+
+def _strip_markdown_fence(text: str):
+    if "```" not in text:
+        return text, False
+    for pat in (
+        r"(?:^|\n)[ \t]*```[^\n{]*\r?\n(.*?)\r?\n[ \t]*```",
+        r"(?:^|\n)[ \t]*```[ \t]*(?:[A-Za-z0-9_+-]+)?[ \t]*\r?\n?(.*?)[ \t]*```",
+    ):
+        for m in re.finditer(pat, text, re.S):
+            inner = m.group(1).strip()
+            if "{" in inner:
+                return inner, True
+    m_open = re.match(r"^\s*```[^\n{]*\r?\n(.*)", text, re.S)
+    if m_open and "{" in m_open.group(1):
+        return m_open.group(1).strip(), True
+    return text, False
+
+
+def _extract_first_json_object(text: str):
+    start = text.find("{")
+    if start < 0:
+        return None, False
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    extracted = (start > 0) or (i + 1 < len(text))
+                    return text[start : i + 1], extracted
+    return None, False
+
+
+def _passes_strict_v7_parser(raw_text: str) -> bool:
+    t = raw_text.strip()
+    m = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", t, re.S | re.I)
+    if m:
+        t = m.group(1)
+    try:
+        parsed = json.loads(t)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and not _has_forbidden_control_chars(parsed)
+
+
+def parse_json_response(raw_text: str):
+    text = raw_text.strip()
+    old_ok = _passes_strict_v7_parser(text)
+    stripped, stripped_fence = _strip_markdown_fence(text)
+    obj_text, extracted_braces = _extract_first_json_object(stripped)
+    if obj_text is None and stripped_fence:
+        obj_text, extracted_braces = _extract_first_json_object(text)
+    candidate = obj_text if obj_text is not None else stripped
+    repaired = repair_latex_json_backslashes(candidate)
+    repaired_backslashes = repaired != candidate
+    try:
+        parsed = json.loads(repaired)
+    except ValueError:
+        return None, "unparseable_content", "json_decode_error", None
+    if not isinstance(parsed, dict):
+        return None, "nonobject_response", "nonobject_response", None
+    if _has_forbidden_control_chars(parsed):
+        return None, "unparseable_content", "control_char", None
+    parse_info = {
+        "stripped_fence": stripped_fence,
+        "extracted_braces": extracted_braces,
+        "repaired_backslashes": repaired_backslashes,
+        "rescued": (not old_ok),
+    }
+    return parsed, None, None, parse_info
+
+
 def api_message(base, key, model, prompt, *, thinking, temperature=0, limit=8192):
     body = {'model':model, 'messages':[{'role':'user','content':prompt}],
             'temperature':temperature, 'max_tokens':limit,
@@ -120,14 +269,12 @@ def api_message(base, key, model, prompt, *, thinking, temperature=0, limit=8192
     text=message.get('content')
     if not isinstance(text,str):
         raise UnknownOutcome('missing_content',receipt)
-    text=text.strip()
-    match=re.fullmatch(r'```(?:json)?\s*\n(.*?)\n```',text,re.S|re.I)
-    if match: text=match.group(1)
-    try: parsed=json.loads(text)
-    except ValueError: raise UnknownOutcome('unparseable_content',receipt) from None
-    if not isinstance(parsed,dict): raise UnknownOutcome('nonobject_response',receipt)
+    parsed, err_reason, parse_error, parse_info = parse_json_response(text)
+    if err_reason is not None:
+        receipt['parse_error'] = parse_error
+        raise UnknownOutcome(err_reason, receipt)
     return redact(parsed), {'model':raw.get('model'),'usage':raw.get('usage'),'http_statuses':statuses,
-                    'raw_response':redact(raw)}
+                    'raw_response':redact(raw),'parse_info':parse_info}
 
 
 def generate(store, job, payload, cfg, key):
