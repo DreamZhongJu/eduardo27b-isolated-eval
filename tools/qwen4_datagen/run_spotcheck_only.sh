@@ -189,8 +189,8 @@ print(f"pro5000_fast_latex2sympy2_extended: {lx}")
 assert mv == "0.8.0", f"Expected math-verify==0.8.0, got {mv}"
 assert lx == "1.10.2", f"Expected latex2sympy2_extended==1.10.2, got {lx}"
 PY
-"${PY_EXE}" -B -m unittest discover -s "${CODE_ROOT}/tests_stream" -p "test_qwen4_datagen.py" 2>&1 | tail -n 5
-"${PY_EXE}" -B -m unittest "${CODE_ROOT}/tests_stream/test_pipeline.py" "${CODE_ROOT}/tests_stream/test_api_window.py" 2>&1 | tail -n 5
+"${PY_EXE}" -B -m unittest discover -s "${CODE_ROOT}/tests_stream" -p "test_qwen4_datagen.py"
+"${PY_EXE}" -B -m unittest "${CODE_ROOT}/tests_stream/test_pipeline.py" "${CODE_ROOT}/tests_stream/test_api_window.py"
 
 # 1. Verify target 2 GPUs are idle and host RAM is sufficient
 if ! "${PY_EXE}" -B "${SCRIPT_DIR}/qwen4_model_setup.py" check --gpus "${SPOTCHECK_GPUS}" --min-ram-gib 40 --model-dir "${JUDGE27B_MODEL_DIR}"; then

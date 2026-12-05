@@ -296,7 +296,7 @@ class Qwen4DatagenTest(unittest.TestCase):
                 "rollout_index": i,
                 "question": f"SENTINEL_PROB_CAL_{i}",
                 "answer": f"SENTINEL_ANS_CAL_{i}",
-                "student_text": f"SENTINEL_ROLLOUT_CAL_{i} \boxed{{{i}}}",
+                "student_text": f"SENTINEL_ROLLOUT_CAL_{i} \\boxed{{{i}}}",
                 "finish_reason": "stop",
                 "agnes_verdict": (i % 2 == 0),
                 "hybrid_verdict": (i % 2 == 0),
@@ -340,7 +340,7 @@ class Qwen4DatagenTest(unittest.TestCase):
             if body["model"] == "student-8b":
                 return {
                     "model": "student-8b",
-                    "choices": [{"finish_reason": "stop", "message": {"content": "SENTINEL_ROLLOUT_STU \boxed{7}"}}],
+                    "choices": [{"finish_reason": "stop", "message": {"content": r"SENTINEL_ROLLOUT_STU \boxed{7}"}}],
                     "usage": {"completion_tokens": 5},
                 }, [200]
             prompt = body["messages"][0]["content"]
@@ -387,7 +387,7 @@ class Qwen4DatagenTest(unittest.TestCase):
             api_model="qwen4-35b-a3b",
             api_key="local-qwen4",
             out_dir=self.root / "spot",
-            solver_fn=lambda q: "\boxed{7}",
+            solver_fn=lambda q: r"\boxed{7}",
             rule_fn=lambda pred, ref: ref in pred,
             equiv_fn=lambda q, ref, sol: True,
         )
@@ -698,7 +698,7 @@ class Qwen4DatagenTest(unittest.TestCase):
             cli.run_one(st, cfg, "test-api-key", ["generate"])
             cli.run_one(st, cfg, "test-api-key", ["review"])
             cli.run_one(st, cfg, "test-api-key", ["equivalence"])
-            st.enqueue("gr1", "grade", {"candidate": {"question": "Q", "answer": "2"}, "student": {"text": "\boxed{2}", "finish_reason": "stop"}})
+            st.enqueue("gr1", "grade", {"candidate": {"question": "Q", "answer": "2"}, "student": {"text": r"\boxed{2}", "finish_reason": "stop"}})
             cli.run_one(st, cfg, "test-api-key", ["grade"])
         self.assertEqual([lim for _, lim in seen_limits], [24576, 24576, 24576, 4096])
 
