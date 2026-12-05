@@ -17,6 +17,7 @@ from stream_train import pipeline as p
 
 from tools.qwen4_datagen.calibrate_grader import run_calibration
 from tools.qwen4_datagen.cpu_recheck_calibration import run_cpu_recheck
+from tools.qwen4_datagen.cpu_recheck_trial_rewrites import audit_trial_rewrites
 from tools.qwen4_datagen.qwen4_model_setup import compute_local_sha256_manifest
 from tools.qwen4_datagen.dedup import is_pair_overlap
 from tools.qwen4_datagen.gap_and_inputs import run_gap_analysis
@@ -513,7 +514,7 @@ class Qwen4DatagenTest(unittest.TestCase):
         self.assertEqual(s1["api_only_subset"]["n"], 10)
         self.assertEqual(sum(s1["truncated_854_vs_agnes"].values()), 2)
 
-        # Stored raw responses with < 104 rescued agreeing -> rc=2 blocked
+        # Stored raw responses where reparsed verdict disagrees with hybrid -> blocked (rc=2)
         for idx in (10, 11):
             ag = items[idx]["agnes_verdict"]
             receipts.append({
@@ -524,7 +525,7 @@ class Qwen4DatagenTest(unittest.TestCase):
                 "tech_failed": True,
                 "raw_content": "```json\n" + json.dumps({
                     "final_answer_complete": "yes",
-                    "decision": "correct" if ag else "incorrect",
+                    "decision": "incorrect" if ag else "correct",
                     "student_final_answer": r"\frac{1}{2}",
                     "reason": "ok",
                 }).replace("\\\\", "\\") + "\n``` trailing",
@@ -537,7 +538,7 @@ class Qwen4DatagenTest(unittest.TestCase):
         )
         self.assertEqual(rc2, 2)
         self.assertEqual(s2["raw_responses_stored"], 2)
-        self.assertEqual(s2["rescued_agree_agnes"], 2)
+        self.assertEqual(s2["rescued_count"], 2)
 
         # Local sha256 manifest verifies against tree lfs.oid (ignoring xetHash) & handles offline fallback
         mdir = self.root / "fake_model"
@@ -623,6 +624,158 @@ class Qwen4DatagenTest(unittest.TestCase):
         self.assertEqual(gen_st["parse_failed"], 0)
         self.assertEqual(rev_st["parse_failed"], 1)
         self.assertEqual(rev_st["control_char_rejected"], 1)
+
+    def test_9_inbox8_and_9_whitelist_strict_first_limits_hybrid_and_rewrite_audit(self) -> None:
+        # 1) Inbox #8 #4: \nThe -> real newline; whitelisted LaTeX + \b/\f -> LaTeX; clean valid JSON untouched
+        def _call_msg(txt: str):
+            def fake_req(url, body, key, *, timeout=900):
+                return {
+                    "model": body["model"],
+                    "choices": [{"finish_reason": "stop", "message": {"content": txt}}],
+                    "usage": {"completion_tokens": 10},
+                }, [200]
+            with patch.object(p, "request_json", side_effect=fake_req):
+                return p.api_message("http://127.0.0.1:9000/v1", "test-api-key", "qwen4-35b-a3b", "hi", thinking=False)
+
+        v_nl, m_nl = _call_msg(r'{"s": "\nThe answer"}')
+        self.assertEqual(v_nl["s"], "\nThe answer")
+        self.assertFalse(m_nl["parse_info"]["used_repair"])
+        self.assertFalse(m_nl["parse_info"]["repaired_backslashes"])
+
+        # All 10 commands required by Inbox #8 #4
+        v_ltx, _ = _call_msg(
+            r'{"s": "\neq \nabla \nu \theta \times \text{a} \right) \frac{1}{2} \beta \binom{n}{k}"}'
+        )
+        self.assertEqual(
+            v_ltx["s"],
+            r"\neq \nabla \nu \theta \times \text{a} \right) \frac{1}{2} \beta \binom{n}{k}",
+        )
+
+        # Clean valid JSON matches json.loads verbatim and does not invoke repair
+        clean_raw = r'{"s": "Line 1.\nThe answer is \\frac{1}{2} and \\neq 0."}'
+        v_clean, m_clean = _call_msg(clean_raw)
+        self.assertEqual(v_clean, json.loads(clean_raw))
+        self.assertFalse(m_clean["parse_info"]["used_repair"])
+
+        # Exact reproduction example from Inbox #8: both \nThe and \neq are right
+        v_mix, m_mix = _call_msg(r'{"s": "Step 1.\nThe value is $x\neq 2$."}')
+        self.assertEqual(v_mix["s"], "Step 1.\nThe value is $x\\neq 2$.")
+        self.assertTrue(m_mix["parse_info"]["used_repair"])
+
+        # Non-whitelisted \t+word or \r+word stays control char -> rejected
+        for bad in (r'{"a": "x\tword"}', r'{"a": "x\rword"}'):
+            with self.assertRaises(p.UnknownOutcome) as ctx:
+                _call_msg(bad)
+            self.assertEqual(ctx.exception.receipt.get("parse_error"), "control_char")
+
+        # 2) Inbox #9: generate/review/equivalence pass limit=24576; grade keeps 4096; api_message default stays 8192
+        self.assertEqual(inspect.signature(p.api_message).parameters["limit"].default, 8192)
+        seen_limits = []
+
+        def fake_stage_req(url, body, key, *, timeout=900):
+            seen_limits.append((body["messages"][0]["content"][:18], body["max_tokens"]))
+            prompt = body["messages"][0]["content"]
+            if prompt.startswith("Create one"):
+                obj = {"construction_status": "proposed", "question": "Q", "answer": "2", "solution": "2", "notes": "n"}
+            elif prompt.startswith("Independently solve"):
+                obj = {"solvability": "solvable", "independent_answer": "3", "independent_solution": "3", "core_relation": "related", "direct_repeat": "no", "explanation": "ok"}
+            elif prompt.startswith("Compare these two"):
+                obj = {"equivalence": "yes", "reason": "ok"}
+            else:
+                obj = {"final_answer_complete": "yes", "decision": "correct", "student_final_answer": "2", "reason": "ok"}
+            return {
+                "model": body["model"],
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(obj)}}],
+                "usage": {"completion_tokens": 9000 if prompt.startswith("Create one") else 200},
+            }, [200]
+
+        from stream_train.store import Store
+        st = Store(self.root / "lim.sqlite")
+        cfg = {"api_base": "http://127.0.0.1:9000/v1", "api_model": "qwen4-35b-a3b", "namespace": "ns", "student_base": "http://127.0.0.1:9001/v1", "student_model": "s8"}
+        src_obj = {"source_id": "s1", "source_row_index": 0, "source_split": "train", "problem": "p", "answer": "2", "direction_band": "easier"}
+        st.enqueue("g1", "generate", {"source": src_obj, "proposal": 1, "feedback": []})
+        with patch.object(p, "request_json", side_effect=fake_stage_req):
+            cli.run_one(st, cfg, "test-api-key", ["generate"])
+            cli.run_one(st, cfg, "test-api-key", ["review"])
+            cli.run_one(st, cfg, "test-api-key", ["equivalence"])
+            st.enqueue("gr1", "grade", {"candidate": {"question": "Q", "answer": "2"}, "student": {"text": "\boxed{2}", "finish_reason": "stop"}})
+            cli.run_one(st, cfg, "test-api-key", ["grade"])
+        self.assertEqual([lim for _, lim in seen_limits], [24576, 24576, 24576, 4096])
+
+        # Verify token distribution helper on runner.py + rewrite audit on sqlite
+        from tools.qwen4_datagen.runner import _token_dist_stats
+        td = _token_dist_stats([100, 200, 9000, 12000])
+        self.assertEqual(td["completion_tokens_gt_8192"], 2)
+        self.assertEqual(td["completion_tokens_max"], 12000)
+
+        tdir = self.root / "rw_trial"
+        (tdir / "easier").mkdir(parents=True)
+        st2 = Store(tdir / "easier" / "queue.sqlite")
+        st2.enqueue("g_nl", "generate", {"source": src_obj, "proposal": 1})
+        st2.claim(["generate"])
+        st2.finish("g_nl", {"meta": {"parse_info": {"repaired_backslashes": True}, "raw_response": {"choices": [{"message": {"content": r'{"a": "Line1\nThe"}'}}]}}})
+        st2.enqueue("r_ltx", "review", {"source": src_obj})
+        st2.claim(["review"])
+        st2.finish("r_ltx", {"meta": {"parse_info": {"repaired_backslashes": True}, "raw_response": {"choices": [{"message": {"content": r'{"a": "Step\nLet $x\neq 1$."}'}}]}}})
+        rw = audit_trial_rewrites(tdir, self.root / "rw_out")
+        self.assertEqual(rw["per_stage"]["generate"]["records_only_newline_or_tab_word"], 1)
+        self.assertEqual(rw["per_stage"]["review"]["records_both_latex_and_newline_or_tab_word"], 1)
+        self.assertEqual(rw["per_stage"]["review"]["occurrences_latex_or_invalid_escape"], 1)
+        self.assertEqual(rw["per_stage"]["review"]["occurrences_newline_word_corrupted"], 1)
+
+        # 3) Hybrid disagreement breakdown & gate vs Agnes reference
+        items = []
+        ans_forms = ["42", r"\frac{3}{4}", "[1, 5)", "12 cm", r"\sqrt{2}"]
+        for idx in range(200):
+            hy = (idx % 2 == 0)
+            rule = hy and (idx % 4 == 0)
+            items.append({
+                "item_key": f"s::v::{idx}",
+                "source_id": "s",
+                "variant_id": "v",
+                "rollout_index": idx,
+                "question": "q",
+                "answer": ans_forms[idx % len(ans_forms)],
+                "student_text": "t",
+                "finish_reason": "stop",
+                "agnes_verdict": not hy,  # Agnes opposite; hybrid gate must still PASS!
+                "hybrid_verdict": hy,
+                "rule_verdict": rule,
+            })
+
+        def fake_cal_hy(api_base, api_key, api_model, prompt, *, thinking=False, limit=4096):
+            # Disagree on idx 0 (rule_true_qwen4_false, integer) and idx 1 (both_false_qwen4_true, fraction)
+            idx = int(prompt.split("s::v::")[1].split('"')[0]) if "s::v::" in prompt else 0
+            return {"final_answer_complete": "yes", "decision": "correct" if idx % 2 == 0 else "incorrect", "student_final_answer": "1", "reason": "ok"}, {}
+
+        # Inject item_key in student_text for deterministic idx extraction cleanly
+        for idx, it in enumerate(items):
+            it["student_text"] = f"ID={idx} \\boxed{{1}}"
+
+        def fake_cal_hy2(api_base, api_key, api_model, prompt, *, thinking=False, limit=4096):
+            idx = int(prompt.split("ID=")[1].split()[0])
+            hy = (idx % 2 == 0)
+            if idx == 0:
+                dec = "incorrect"  # rule_true_qwen4_false (42 -> integer)
+            elif idx == 1:
+                dec = "correct"    # both_false_qwen4_true (\frac{3}{4} -> fraction)
+            else:
+                dec = "correct" if hy else "incorrect"
+            return {"final_answer_complete": "yes", "decision": dec, "student_final_answer": "1", "reason": "ok"}, {}
+
+        csum = run_calibration(
+            items=items, api_base="http://127.0.0.1:9000/v1", api_model="qwen4-35b-a3b",
+            api_key="test-api-key", out_dir=self.root / "cal_hy", workers=4, api_caller=fake_cal_hy2,
+        )
+        self.assertTrue(csum["passed"])
+        self.assertEqual(csum["gate_target"], "t023_hybrid")
+        bd = csum["hybrid_disagreement_breakdown"]
+        self.assertEqual(bd["total_disagreements"], 2)
+        self.assertEqual(bd["rule_true_qwen4_false_count"], 1)
+        self.assertEqual(bd["by_hybrid_source"]["rule_true_qwen4_false"], 1)
+        self.assertEqual(bd["by_hybrid_source"]["both_false_qwen4_true"], 1)
+        self.assertEqual(bd["by_answer_form"]["integer"], 1)
+        self.assertEqual(bd["by_answer_form"]["fraction"], 1)
 
 if __name__ == "__main__":
     unittest.main()

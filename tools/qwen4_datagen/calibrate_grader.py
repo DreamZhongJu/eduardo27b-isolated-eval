@@ -10,6 +10,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -39,6 +40,48 @@ def _classify_protocol_error(exc: Exception) -> str:
             return "unparseable:prose_prefix"
         return f"unparseable:json_{je.msg.split()[0].lower()}"
     return reason
+
+
+
+_UNIT_TEXT_RE = re.compile(
+    r"(?:\\circ|\^\s*\\circ|%|\\%|\\\$|\\text\s*\{\s*(?:cm|mm|m|km|kg|g|mg|s|sec|min|hr|hrs|hour|hours|day|days|year|years|dollar|dollars|cent|cents|deg|degree|degrees|mph|km/h|m/s|hz)\b)",
+    re.I,
+)
+_UNIT_TRAILING_RE = re.compile(
+    r"^\s*[+-]?\d+(?:\.\d+)?\s*(?:degrees?|cents?|dollars?|minutes?|hours?|seconds?|meters?|cm|mm|km|kg|mph)\s*$",
+    re.I,
+)
+_INT_RE = re.compile(r"^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)$")
+_FRAC_RE = re.compile(
+    r"^[+-]?(?:(?:\d+\s*)?\\(?:d|t|c)?frac\s*\{[^{}]+\}\s*\{[^{}]+\}|\d+\s*/\s*\d+)$"
+)
+
+
+def classify_answer_form(ref_answer: str) -> str:
+    """Classify reference answer into integer / fraction / interval_or_set / with_units / other (no text logged)."""
+    s = (ref_answer or "").strip()
+    if s.startswith("$$") and s.endswith("$$") and len(s) >= 4:
+        s = s[2:-2].strip()
+    elif s.startswith("$") and s.endswith("$") and len(s) >= 2:
+        s = s[1:-1].strip()
+    if s.startswith("\\boxed{") and s.endswith("}"):
+        s = s[len("\\boxed{") : -1].strip()
+    s = s.strip()
+    if not s:
+        return "other"
+    if _UNIT_TEXT_RE.search(s) or _UNIT_TRAILING_RE.match(s):
+        return "with_units"
+    if _INT_RE.match(s):
+        return "integer"
+    if _FRAC_RE.match(s):
+        return "fraction"
+    if (
+        any(tok in s for tok in ("\\cup", "\\cap", "\\in", "\\infty", "\\{", "\\}"))
+        or (len(s) >= 5 and s[0] in "([{" and s[-1] in ")]}" and "," in s)
+        or ("," in s and not _INT_RE.match(s))
+    ):
+        return "interval_or_set"
+    return "other"
 
 
 def sha256_hex(text: str) -> str:
@@ -329,6 +372,9 @@ def run_calibration(
     pairs_agnes_unk_false: List[Tuple[bool, bool]] = []
     pairs_agnes_strict: List[Tuple[bool, bool]] = []
     pairs_hybrid: List[Tuple[bool, bool]] = []
+    disagree_by_source: Counter = Counter()
+    disagree_by_form: Counter = Counter()
+    disagree_cross: Dict[str, Counter] = {}
     api_pairs_agnes: List[Tuple[bool, bool]] = []
     api_pairs_strict: List[Tuple[bool, bool]] = []
     api_pairs_hybrid: List[Tuple[bool, bool]] = []
@@ -374,6 +420,20 @@ def run_calibration(
             pairs_agnes_strict.append((q_bool, ag_raw))
         pairs_hybrid.append((q_bool, hy_bool))
         confusion_hybrid[f"qwen4={q_raw}|hybrid={hy_bool}"] += 1
+        if q_bool != hy_bool:
+            rule_bool = bool(it["rule_verdict"])
+            if rule_bool and hy_bool and not q_bool:
+                src_cat = "rule_true_qwen4_false"
+            elif (not rule_bool) and hy_bool and not q_bool:
+                src_cat = "rule_false_27b_true_qwen4_false"
+            elif (not rule_bool) and (not hy_bool) and q_bool:
+                src_cat = "both_false_qwen4_true"
+            else:
+                src_cat = "other"
+            form_cat = classify_answer_form(it.get("answer", ""))
+            disagree_by_source[src_cat] += 1
+            disagree_by_form[form_cat] += 1
+            disagree_cross.setdefault(src_cat, Counter())[form_cat] += 1
         if rec["basis"] != "truncated_output":
             api_pairs_agnes.append((q_bool, ag_bool))
             if q_raw in ("correct", "incorrect") and isinstance(ag_raw, bool):
@@ -405,11 +465,12 @@ def run_calibration(
     api_kappa_hy = cohens_kappa(api_pairs_hybrid)
 
     tech_fail_rate = (stats["tech_failures"] / stats["api_calls"]) if stats["api_calls"] else 0.0
+    # Inbox #7: calibration gate is against stored T-023 hybrid verdict (unknown treated as False); Agnes is reference-only.
     passed = (
         n > 0
         and tech_fail_rate <= 0.01
-        and agree_agnes >= min_agreement
-        and kappa_agnes >= min_kappa
+        and agree_hybrid >= min_agreement
+        and kappa_hybrid >= min_kappa
     )
 
     summary = {
@@ -466,6 +527,16 @@ def run_calibration(
         },
         "confusion_vs_agnes": dict(sorted(confusion_agnes.items())),
         "confusion_vs_hybrid": dict(sorted(confusion_hybrid.items())),
+        "hybrid_disagreement_breakdown": {
+            "total_disagreements": int(sum(disagree_by_source.values())),
+            "rule_true_qwen4_false_count": int(disagree_by_source["rule_true_qwen4_false"]),
+            "by_hybrid_source": dict(sorted(disagree_by_source.items())),
+            "by_answer_form": dict(sorted(disagree_by_form.items())),
+            "cross_tab": {
+                k: dict(sorted(v.items())) for k, v in sorted(disagree_cross.items())
+            },
+        },
+        "gate_target": "t023_hybrid",
         "passed": passed,
         "min_agreement": min_agreement,
         "min_kappa": min_kappa,
@@ -516,6 +587,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"calib_parse_stats: {json.dumps(summary['parse_stats'], separators=(',',':'))}")
     print(f"calib_api_only_agreement_agnes: {summary['api_only_subset']['vs_agnes_unk_as_false']['agreement']}")
     print(f"calib_api_only_kappa_agnes: {summary['api_only_subset']['vs_agnes_unk_as_false']['kappa']}")
+    print(f"calib_hybrid_rule_true_qwen4_false: {summary['hybrid_disagreement_breakdown']['rule_true_qwen4_false_count']}")
+    print(f"calib_hybrid_disagree_by_source: {json.dumps(summary['hybrid_disagreement_breakdown']['by_hybrid_source'], separators=(',', ':'))}")
+    print(f"calib_hybrid_disagree_by_form: {json.dumps(summary['hybrid_disagreement_breakdown']['by_answer_form'], separators=(',', ':'))}")
     print(f"calib_passed: {summary['passed']}")
     return 0 if summary["passed"] else 2
 

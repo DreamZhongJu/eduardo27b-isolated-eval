@@ -15,6 +15,7 @@ import concurrent.futures
 import fcntl
 import json
 import os
+import statistics
 from pathlib import Path
 import subprocess
 import threading
@@ -84,6 +85,37 @@ def _summarize_gpu_samples(samples: Sequence[Dict[int, Tuple[int, int]]]) -> Dic
     return out
 
 
+def _percentile(values: List[int], q: float) -> Optional[float]:
+    if not values:
+        return None
+    s = sorted(values)
+    if len(s) == 1:
+        return float(s[0])
+    pos = (len(s) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    frac = pos - lo
+    return round(s[lo] + (s[hi] - s[lo]) * frac, 2)
+
+
+def _token_dist_stats(values: List[int]) -> Dict[str, Any]:
+    if not values:
+        return {
+            "completion_tokens_count": 0,
+            "completion_tokens_median": None,
+            "completion_tokens_p90": None,
+            "completion_tokens_max": None,
+            "completion_tokens_gt_8192": 0,
+        }
+    return {
+        "completion_tokens_count": len(values),
+        "completion_tokens_median": round(float(statistics.median(values)), 2),
+        "completion_tokens_p90": _percentile(values, 0.90),
+        "completion_tokens_max": int(max(values)),
+        "completion_tokens_gt_8192": int(sum(1 for v in values if v > 8192)),
+    }
+
+
 def _db_active_count(store: Store) -> int:
     with store.connect() as db:
         row = db.execute(
@@ -127,6 +159,9 @@ def collect_db_stats(
         for k in ("generate", "review", "equivalence", "student", "grade")
     }
     sources_with_generate: set = set()
+    token_samples: Dict[str, List[int]] = {
+        k: [] for k in ("generate", "review", "equivalence", "student", "grade")
+    }
     with store.connect() as db:
         rows = db.execute("SELECT kind, payload, state, result FROM jobs").fetchall()
     for kind, payload_s, state, result_s in rows:
@@ -147,6 +182,16 @@ def collect_db_stats(
         )
         if not local_trunc_grade:
             st["calls"] += 1
+            if isinstance(res, dict):
+                usage = None
+                if kind == "student":
+                    usage = res.get("usage")
+                elif "error_type" in res:
+                    usage = ((res.get("receipt") or {}).get("raw_response") or {}).get("usage")
+                else:
+                    usage = (res.get("meta") or {}).get("usage")
+                if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), (int, float)):
+                    token_samples[kind].append(int(usage["completion_tokens"]))
         if not local_trunc_grade:
             pinfo = ((res.get("meta") or {}).get("parse_info") or {}) if isinstance(res, dict) else {}
             if pinfo.get("rescued"):
@@ -201,6 +246,8 @@ def collect_db_stats(
     for k in ("generate", "review", "equivalence"):
         c = stage_stats[k]["calls"]
         stage_stats[k]["truncation_rate"] = round(stage_stats[k]["truncated"] / c, 6) if c else 0.0
+    for k in stage_stats:
+        stage_stats[k].update(_token_dist_stats(token_samples[k]))
 
     n_src = len(sources_with_generate)
     return {
@@ -225,6 +272,7 @@ def collect_db_stats(
         "direction_hit_rate": round(measured_band_hist[band] / complete_total, 6)
         if complete_total
         else None,
+        "_raw_token_samples": token_samples,
     }
 
 
@@ -419,6 +467,9 @@ def run_queues(
         for k in ("generate", "review", "equivalence", "student", "grade")
     }
 
+    agg_token_samples: Dict[str, List[int]] = {
+        k: [] for k in ("generate", "review", "equivalence", "student", "grade")
+    }
     for band in active_bands:
         epath = export_paths[band]
         if epath.exists():
@@ -426,6 +477,9 @@ def run_queues(
         cli.export(stores[band], epath)
         os.chmod(epath, 0o600)
         bs = collect_db_stats(band, stores[band], epath, b_orig_by_sid)
+        raw_toks = bs.pop("_raw_token_samples", {})
+        for k, vals in raw_toks.items():
+            agg_token_samples[k].extend(vals)
         by_band_stats[band] = bs
         for k in agg_stages:
             for fld in agg_stages[k]:
@@ -434,6 +488,8 @@ def run_queues(
     for k in ("generate", "review", "equivalence"):
         c = agg_stages[k]["calls"]
         agg_stages[k]["truncation_rate"] = round(agg_stages[k]["truncated"] / c, 6) if c else 0.0
+    for k in agg_stages:
+        agg_stages[k].update(_token_dist_stats(agg_token_samples[k]))
 
     total_calls = sum(agg_stages[k]["calls"] for k in agg_stages)
     total_tech_failures = sum(agg_stages[k]["tech_failures"] for k in agg_stages)

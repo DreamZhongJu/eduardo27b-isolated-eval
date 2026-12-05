@@ -170,7 +170,33 @@ def run_cpu_recheck(
             rescued_agree_agnes += 1
 
     missing_raw_count = len(failed_or_missing) - stored_raw_count
-    blocked = stored_raw_count > 0 and rescued_agree_agnes < min_rescued_agree_agnes
+    reparsed_hy_pairs = list(api_pairs_hy)  # placeholder if stored_raw_count == 0
+    if stored_raw_count > 0:
+        reparsed_hy_pairs = []
+        reparsed_by_key = {}
+        for entry in failed_or_missing:
+            it = entry["item"]
+            raw_content = _extract_raw_content(entry["rec"])
+            q_bool = False
+            if raw_content is not None:
+                parsed, err_reason, _pe, _info = p.parse_json_response(raw_content)
+                if err_reason is None and isinstance(parsed, dict) and parsed.get("final_answer_complete") == "yes" and parsed.get("decision") == "correct":
+                    q_bool = True
+            reparsed_by_key[it["item_key"]] = q_bool
+        for it in items:
+            if it["finish_reason"] == "length":
+                q_b = False
+            elif it["item_key"] in reparsed_by_key:
+                q_b = reparsed_by_key[it["item_key"]]
+            else:
+                r = by_key.get(it["item_key"])
+                q_b = (r is not None and r.get("decision") == "correct")
+            reparsed_hy_pairs.append((q_b, bool(it["hybrid_verdict"])))
+        re_hy_acc = sum(1 for a, b in reparsed_hy_pairs if a == b) / len(reparsed_hy_pairs)
+        re_hy_kap = cohens_kappa(reparsed_hy_pairs)
+        blocked = (re_hy_acc < 0.985) or (re_hy_kap < 0.97)
+    else:
+        blocked = False
     rc = 2 if blocked else 0
 
     summary = {

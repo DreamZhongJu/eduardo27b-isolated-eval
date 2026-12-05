@@ -100,6 +100,9 @@ print(f"rc: {rc}")
 print(f"calls: {calls}")
 print(f"failures: {failures}")
 if calib:
+    hy = calib["vs_t023_hybrid"]
+    print(f"calib_agreement_hybrid: {hy['agreement']}")
+    print(f"calib_kappa_hybrid: {hy['kappa']}")
     ag = calib["vs_agnes_unk_as_false"]
     print(f"calib_agreement_agnes: {ag['agreement']}")
     print(f"calib_kappa_agnes: {ag['kappa']}")
@@ -121,6 +124,11 @@ if trial:
         print(f"stage_{k}_tech_failures: {st['tech_failures']}")
         if "truncation_rate" in st:
             print(f"stage_{k}_truncation_rate: {st['truncation_rate']}")
+        if k in ("generate", "review", "equivalence"):
+            print(f"stage_{k}_tok_median: {st.get('completion_tokens_median')}")
+            print(f"stage_{k}_tok_p90: {st.get('completion_tokens_p90')}")
+            print(f"stage_{k}_tok_max: {st.get('completion_tokens_max')}")
+            print(f"stage_{k}_tok_gt_8192: {st.get('completion_tokens_gt_8192', 0)}")
         if k != "student":
             print(f"stage_{k}_parse_failed: {st.get('parse_failed', 0)}")
             print(f"stage_{k}_parse_rescued: {st.get('parse_rescued', 0)}")
@@ -414,6 +422,9 @@ PY
   wait_url "http://127.0.0.1:${STU_PROXY_P}/v1/models" 60 "${STUDENT_PROXY_PID}"
   echo "STUDENT_READY proxy_port=${STU_PROXY_P}"
 
+  if [[ -d "${RUN_DIR}/trial" && ! -f "${RUN_DIR}/trial_rewrite_recheck/rewrite_recheck_summary.json" ]]; then
+    "${PY_EXE}" -B "${SCRIPT_DIR}/cpu_recheck_trial_rewrites.py"       --trial-dir "${RUN_DIR}/trial"       --out-dir "${RUN_DIR}/trial_rewrite_recheck" || true
+  fi
   rm -rf "${RUN_DIR}/trial" "${RUN_DIR}/spotcheck_27b"
   if ! "${PY_EXE}" -B "${SCRIPT_DIR}/runner.py" \
     --base "${BASE}" \
