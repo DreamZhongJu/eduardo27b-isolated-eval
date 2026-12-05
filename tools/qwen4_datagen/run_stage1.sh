@@ -70,7 +70,25 @@ stop_all() {
   QWEN4_PROXY_PID=""
   QWEN4_PIDS=()
 }
-trap stop_all EXIT INT TERM
+SUMMARY_WRITTEN=0
+on_exit() {
+  local rc=$?
+  set +e
+  if [[ -f "${STATUS_FILE:-}" ]]; then
+    read -r STATUS FINAL_RC < "${STATUS_FILE}"
+  elif [[ "${rc}" -ne 0 ]]; then
+    FINAL_RC="${rc}"
+  fi
+  stop_all
+  if [[ "${STATUS}" != "T046_STAGE1_PREFLIGHT_RESOURCE_FAIL" ]]; then
+    wait_gpus_free "0,1,2,3,4,5,6,7" || true
+  fi
+  if [[ "${SUMMARY_WRITTEN}" -eq 0 ]]; then
+    SUMMARY_WRITTEN=1
+    write_summary || true
+  fi
+}
+trap on_exit EXIT INT TERM
 
 pick_ports() {
   "${PY_EXE}" -B - "$1" <<'PY'
@@ -144,7 +162,6 @@ STATUS="T046_STAGE1_FAILED"
 FINAL_RC=1
 : > "${LOG}"
 exec > >(tee -a "${LOG}") 2>&1
-run_body() {
   echo "[t046_stage1] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) run_dir=${RUN_DIR}"
   if [[ -f "${CODE_ROOT}/SHA256SUMS" ]]; then
     (cd "${CODE_ROOT}" && sha256sum -c SHA256SUMS >/dev/null && echo "T046_KIT_SHA256SUMS_OK")
@@ -357,23 +374,10 @@ PY
   fi
 
   echo "T046_STAGE1_DONE 0" > "${STATUS_FILE}"
-}
-set +e
-( set -e; run_body )
-BODY_RC=$?
-set -e
-if [[ -f "${STATUS_FILE}" ]]; then
-  read -r STATUS FINAL_RC < "${STATUS_FILE}"
-elif [[ "${BODY_RC}" -ne 0 ]]; then
-  FINAL_RC="${BODY_RC}"
-fi
+  STATUS="T046_STAGE1_DONE"
+  FINAL_RC=0
 
-stop_all
-if [[ "${STATUS}" != "T046_STAGE1_PREFLIGHT_RESOURCE_FAIL" ]]; then
-  wait_gpus_free "0,1,2,3,4,5,6,7" || true
-fi
-
-# Print final machine summary
+write_summary() {
 "${PY_EXE}" -B - "${RUN_DIR}" "${STATUS}" "${FINAL_RC}" <<'PY' 2>&1 | tee -a "${LOG}"
 import json, subprocess, sys
 from pathlib import Path
@@ -422,4 +426,9 @@ gpus_mem = subprocess.check_output(
 ).strip().replace("\n", " | ")
 print(f"gpus_after_release: {gpus_mem}")
 PY
+}
+SUMMARY_WRITTEN=1
+stop_all
+wait_gpus_free "0,1,2,3,4,5,6,7" || true
+write_summary
 exit "${FINAL_RC}"

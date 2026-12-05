@@ -89,7 +89,6 @@ STATUS="T046_STAGE2_FAILED"
 FINAL_RC=1
 : > "${LOG}"
 exec > >(tee -a "${LOG}") 2>&1
-run_body() {
   "${PY_EXE}" -B "${SCRIPT_DIR}/qwen4_model_setup.py" check --model-dir "${QWEN4_MODEL_DIR}"
   read -r Q4_P0 Q4_P1 Q4_PROXY_P STU_P0 STU_P1 STU_P2 STU_P3 STU_PROXY_P <<<"$(pick_ports 8)"
   EXTRA_Q4_FLAGS=()
@@ -159,15 +158,7 @@ run_body() {
     --summary-json "${RUN_DIR}/full_merged/merge_summary.json"
 
   echo "T046_STAGE2_DONE 0" > "${STATUS_FILE}"
-}
-set +e
-( set -e; run_body )
-BODY_RC=$?
-set -e
-if [[ -f "${STATUS_FILE}" ]]; then
-  read -r STATUS FINAL_RC < "${STATUS_FILE}"
-elif [[ "${BODY_RC}" -ne 0 ]]; then
-  FINAL_RC="${BODY_RC}"
-fi
+  STATUS="T046_STAGE2_DONE"
+  FINAL_RC=0
 stop_all
 exit "${FINAL_RC}"
