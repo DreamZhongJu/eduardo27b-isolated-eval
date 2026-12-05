@@ -142,8 +142,9 @@ STATUS_FILE="${RUN_DIR}/.stage1_status"
 rm -f "${STATUS_FILE}"
 STATUS="T046_STAGE1_FAILED"
 FINAL_RC=1
-
-{
+: > "${LOG}"
+exec > >(tee -a "${LOG}") 2>&1
+run_body() {
   echo "[t046_stage1] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) run_dir=${RUN_DIR}"
   if [[ -f "${CODE_ROOT}/SHA256SUMS" ]]; then
     (cd "${CODE_ROOT}" && sha256sum -c SHA256SUMS >/dev/null && echo "T046_KIT_SHA256SUMS_OK")
@@ -240,12 +241,14 @@ PY
       --trust-remote-code \
       --enable-prefix-caching \
       --reasoning-parser qwen4 \
+      --moe-backend triton \
+      --disable-flashinfer-autotune \
       "${EXTRA_Q4_FLAGS[@]}" \
       >"${RUN_DIR}/logs/vllm_qwen4_${pair_idx}.log" 2>&1 &
     QWEN4_PIDS+=("$!")
   done
 
-  "${PY_EXE}" -B "${SCRIPT_DIR}/serving_proxy.py" \
+  "${QWEN4_PY}" -B "${SCRIPT_DIR}/serving_proxy.py" \
     --host 127.0.0.1 --port "${Q4_PROXY_P}" \
     --backends "http://127.0.0.1:${Q4_P0}" "http://127.0.0.1:${Q4_P1}" \
     --log-jsonl "${RUN_DIR}/logs/qwen4_proxy.jsonl" \
@@ -291,7 +294,7 @@ PY
     STUDENT_PIDS+=("$!")
   done
 
-  "${PY_EXE}" -B "${SCRIPT_DIR}/serving_proxy.py" \
+  "${QWEN4_PY}" -B "${SCRIPT_DIR}/serving_proxy.py" \
     --host 127.0.0.1 --port "${STU_PROXY_P}" \
     --backends "${STU_BACKENDS[@]}" \
     --log-jsonl "${RUN_DIR}/logs/student_proxy.jsonl" \
@@ -354,13 +357,21 @@ PY
   fi
 
   echo "T046_STAGE1_DONE 0" > "${STATUS_FILE}"
-} 2>&1 | tee "${LOG}" || true
+}
+set +e
+( set -e; run_body )
+BODY_RC=$?
+set -e
 if [[ -f "${STATUS_FILE}" ]]; then
   read -r STATUS FINAL_RC < "${STATUS_FILE}"
+elif [[ "${BODY_RC}" -ne 0 ]]; then
+  FINAL_RC="${BODY_RC}"
 fi
 
 stop_all
-wait_gpus_free "0,1,2,3,4,5,6,7" || true
+if [[ "${STATUS}" != "T046_STAGE1_PREFLIGHT_RESOURCE_FAIL" ]]; then
+  wait_gpus_free "0,1,2,3,4,5,6,7" || true
+fi
 
 # Print final machine summary
 "${PY_EXE}" -B - "${RUN_DIR}" "${STATUS}" "${FINAL_RC}" <<'PY' 2>&1 | tee -a "${LOG}"

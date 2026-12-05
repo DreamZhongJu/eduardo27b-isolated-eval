@@ -240,33 +240,31 @@ class ProxyGroup:
                 self.log_file.write(json.dumps(row, separators=(',', ':')) + '\n')
 
 
-async def serve(student_port: int, student_backends: list[str], judge_port: int, judge_backends: list[str], work: Path):
+async def serve(groups: list[tuple[str, int, list[str], Path]]):
     import aiohttp
     from aiohttp import web
 
     connector = aiohttp.TCPConnector(limit=1024, limit_per_host=512)
-    timeout = aiohttp.ClientTimeout(total=600)
+    timeout = aiohttp.ClientTimeout(total=2000)
     session = aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=False)
 
-    student_group = ProxyGroup(student_backends, work / 'proxy-student.jsonl')
-    judge_group = ProxyGroup(judge_backends, work / 'proxy-judge.jsonl')
-    student_group.session = session
-    judge_group.session = session
+    proxy_groups = []
+    for host, port, backends, log_path in groups:
+        grp = ProxyGroup(backends, log_path)
+        grp.session = session
+        proxy_groups.append((host, port, grp))
 
-    async def start_site(port, handler):
+    async def start_site(host, port, handler):
         app = web.Application(client_max_size=64 * 1024 * 1024)
         app.router.add_route('*', '/{tail:.*}', handler)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        site = web.TCPSite(runner, '127.0.0.1', port, backlog=512)
+        site = web.TCPSite(runner, host, port, backlog=512)
         await site.start()
         return runner
 
-    runners = [
-        await start_site(student_port, student_group.handle),
-        await start_site(judge_port, judge_group.handle),
-    ]
-    print(f'SERVING_PROXY_READY student={student_port}->{student_backends} judge={judge_port}->{judge_backends}', flush=True)
+    runners = [await start_site(host, port, grp.handle) for host, port, grp in proxy_groups]
+    print('SERVING_PROXY_READY ' + ' '.join(f'{port}->{grp.backends}' for _, port, grp in proxy_groups), flush=True)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -278,20 +276,38 @@ async def serve(student_port: int, student_backends: list[str], judge_port: int,
         for r in runners:
             await r.cleanup()
         await session.close()
-        student_group.log_file.close()
-        judge_group.log_file.close()
+        for _, _, grp in proxy_groups:
+            grp.log_file.close()
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=None)
+    parser.add_argument('--backends', nargs='+', default=None)
+    parser.add_argument('--log-jsonl', type=Path, default=None)
+    parser.add_argument('--work', type=Path, default=None)
+    parser.add_argument('--student-port', type=int, default=None)
+    parser.add_argument('--student-backends', nargs='+', default=None)
+    parser.add_argument('--judge-port', type=int, default=None)
+    parser.add_argument('--judge-backends', nargs='+', default=None)
+    args = parser.parse_args(argv)
+    if args.port is not None:
+        if not args.backends or args.log_jsonl is None:
+            parser.error('--port requires --backends and --log-jsonl')
+        return [(args.host, args.port, args.backends, args.log_jsonl)]
+    if args.work is not None and args.student_port is not None and args.student_backends and args.judge_port is not None and args.judge_backends:
+        return [
+            (args.host, args.student_port, args.student_backends, args.work / 'proxy-student.jsonl'),
+            (args.host, args.judge_port, args.judge_backends, args.work / 'proxy-judge.jsonl'),
+        ]
+    parser.error('Provide either (--port --backends --log-jsonl) or (--work --student-port --student-backends --judge-port --judge-backends)')
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--work', type=Path, required=True)
-    parser.add_argument('--student-port', type=int, required=True)
-    parser.add_argument('--student-backends', nargs='+', required=True)
-    parser.add_argument('--judge-port', type=int, required=True)
-    parser.add_argument('--judge-backends', nargs='+', required=True)
-    args = parser.parse_args()
     os.umask(0o077)
-    asyncio.run(serve(args.student_port, args.student_backends, args.judge_port, args.judge_backends, args.work))
+    groups = parse_args()
+    asyncio.run(serve(groups))
 
 
 if __name__ == '__main__':

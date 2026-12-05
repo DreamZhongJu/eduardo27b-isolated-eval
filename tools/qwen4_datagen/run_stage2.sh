@@ -87,7 +87,9 @@ STATUS_FILE="${RUN_DIR}/.stage2_status"
 rm -f "${STATUS_FILE}"
 STATUS="T046_STAGE2_FAILED"
 FINAL_RC=1
-{
+: > "${LOG}"
+exec > >(tee -a "${LOG}") 2>&1
+run_body() {
   "${PY_EXE}" -B "${SCRIPT_DIR}/qwen4_model_setup.py" check --model-dir "${QWEN4_MODEL_DIR}"
   read -r Q4_P0 Q4_P1 Q4_PROXY_P STU_P0 STU_P1 STU_P2 STU_P3 STU_PROXY_P <<<"$(pick_ports 8)"
   EXTRA_Q4_FLAGS=()
@@ -101,11 +103,11 @@ FINAL_RC=1
       --model "${QWEN4_MODEL_DIR}" --served-model-name "qwen4-35b-a3b" \
       --host 127.0.0.1 --port "${PORT}" --dtype bfloat16 --gpu-memory-utilization 0.90 \
       --max-model-len 32768 --max-num-seqs 256 --tensor-parallel-size 2 \
-      --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 "${EXTRA_Q4_FLAGS[@]}" \
+      --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4_FLAGS[@]}" \
       >"${RUN_DIR}/logs/s2_vllm_qwen4_${pair_idx}.log" 2>&1 &
     QWEN4_PIDS+=("$!")
   done
-  "${PY_EXE}" -B "${SCRIPT_DIR}/serving_proxy.py" --host 127.0.0.1 --port "${Q4_PROXY_P}" \
+  "${QWEN4_PY}" -B "${SCRIPT_DIR}/serving_proxy.py" --host 127.0.0.1 --port "${Q4_PROXY_P}" \
     --backends "http://127.0.0.1:${Q4_P0}" "http://127.0.0.1:${Q4_P1}" \
     --log-jsonl "${RUN_DIR}/logs/s2_qwen4_proxy.jsonl" >"${RUN_DIR}/logs/s2_qwen4_proxy.log" 2>&1 &
   QWEN4_PROXY_PID="$!"
@@ -123,7 +125,7 @@ FINAL_RC=1
       >"${RUN_DIR}/logs/s2_vllm_student_${s_idx}.log" 2>&1 &
     STUDENT_PIDS+=("$!")
   done
-  "${PY_EXE}" -B "${SCRIPT_DIR}/serving_proxy.py" --host 127.0.0.1 --port "${STU_PROXY_P}" \
+  "${QWEN4_PY}" -B "${SCRIPT_DIR}/serving_proxy.py" --host 127.0.0.1 --port "${STU_PROXY_P}" \
     --backends "${STU_BACKENDS[@]}" --log-jsonl "${RUN_DIR}/logs/s2_student_proxy.jsonl" \
     >"${RUN_DIR}/logs/s2_student_proxy.log" 2>&1 &
   STUDENT_PROXY_PID="$!"
@@ -157,9 +159,15 @@ FINAL_RC=1
     --summary-json "${RUN_DIR}/full_merged/merge_summary.json"
 
   echo "T046_STAGE2_DONE 0" > "${STATUS_FILE}"
-} 2>&1 | tee "${LOG}" || true
+}
+set +e
+( set -e; run_body )
+BODY_RC=$?
+set -e
 if [[ -f "${STATUS_FILE}" ]]; then
   read -r STATUS FINAL_RC < "${STATUS_FILE}"
+elif [[ "${BODY_RC}" -ne 0 ]]; then
+  FINAL_RC="${BODY_RC}"
 fi
 stop_all
 exit "${FINAL_RC}"

@@ -20,6 +20,7 @@ from tools.qwen4_datagen.dedup import is_pair_overlap
 from tools.qwen4_datagen.gap_and_inputs import run_gap_analysis
 from tools.qwen4_datagen.merge_and_dedup import merge_and_dedup_exports
 from tools.qwen4_datagen.runner import run_queues
+from tools.qwen4_datagen.serving_proxy import parse_args as proxy_parse_args
 from tools.qwen4_datagen.spotcheck_27b import run_spotcheck
 
 EXPECTED_SKILL_SHA256 = "fb632995bb456165685fa9d0c6b1dbe4c3519fa7c3b2f7080c5b512d27cd40b4"
@@ -390,6 +391,14 @@ class Qwen4DatagenTest(unittest.TestCase):
         self.assertEqual(sc_rc, 0)
         self.assertEqual(sc_sum["hybrid_match_rate"], 1.0)
         self.assertNotIn("SENTINEL", (self.root / "spot" / "spotcheck_27b_summary.json").read_text(encoding="utf-8"))
+
+
+    def test_6_serving_proxy_cli_modes(self) -> None:
+        g1 = proxy_parse_args(["--host", "127.0.0.1", "--port", "9100", "--backends", "http://127.0.0.1:9001", "http://127.0.0.1:9002", "--log-jsonl", str(self.root / "p.jsonl")])
+        self.assertEqual(len(g1), 1)
+        self.assertEqual(g1[0][1], 9100)
+        g2 = proxy_parse_args(["--work", str(self.root), "--student-port", "9101", "--student-backends", "http://127.0.0.1:8001", "--judge-port", "9102", "--judge-backends", "http://127.0.0.1:8002"])
+        self.assertEqual(len(g2), 2)
 
 
 if __name__ == "__main__":
