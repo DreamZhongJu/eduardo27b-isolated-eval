@@ -1056,5 +1056,141 @@ class Qwen4DatagenTest(unittest.TestCase):
         self.assertTrue(rep["ok"])
         self.assertEqual(rep["target_gpus"], [4, 5])
 
+
+    def test_11_inbox12_and_13_hybrid_regrade_five_mismatches(self) -> None:
+        import importlib.util
+        import sys
+        import types
+        from unittest import mock
+        from tools.qwen4_datagen import spotcheck_regrade_hybrid as srh
+
+        hg_path = srh.resolve_hybrid_grader_path()
+        self.assertTrue(hg_path.is_file())
+
+        # Tampered file must fail sha256 check
+        bad_hg = self.root / "bad_hybrid.py"
+        bad_hg.write_text("# tampered\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            srh.load_t024_hybrid_grader_module(bad_hg)
+
+        # Build 28 export rows (23 matched earlier + 5 mismatched earlier)
+        export_path = self.root / "regrade_export.jsonl"
+        rows = []
+        mismatches = []
+        for i in range(28):
+            cid = f"cid_{i}"
+            sid = f"sid_{i}"
+            band = "easier" if i < 9 else ("mixed" if i < 19 else "harder")
+            form = "interval_or_set" if i < 4 else ("other" if i == 4 else "integer")
+            rows.append(
+                {
+                    "complete": True,
+                    "source": {"source_id": sid, "direction_band": band},
+                    "candidate": {
+                        "candidate_id": cid,
+                        "origin": "self_generated",
+                        "question": f"SENTINEL_REGRADE_Q_{i}" if i < 5 else f"SENTINEL_UNTOUCHED_Q_{i}",
+                        "answer": f"SENTINEL_ANS_{i}",
+                    },
+                }
+            )
+            if i < 5:
+                mismatches.append(
+                    {
+                        "candidate_id": cid,
+                        "source_id": sid,
+                        "direction_band": band,
+                        "answer_form": form,
+                        "attempts_used": 1,
+                    }
+                )
+        export_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        prior_sum_path = self.root / "prior_spotcheck_27b_summary.json"
+        prior_sum_path.write_text(
+            json.dumps(
+                {
+                    "sampled_count": 28,
+                    "rule_match": 23,
+                    "mismatches": mismatches,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Provide offline eduardo.utils stub only when running without EduardoRL on PYTHONPATH (e.g. cu04)
+        extra_mods = {}
+        if importlib.util.find_spec("eduardo") is None:
+            edu_pkg = types.ModuleType("eduardo")
+            edu_utils = types.ModuleType("eduardo.utils")
+            edu_utils.grade_math_answer = lambda sol, ref: {"acc": 0.0, "incorrect_format": 0}
+            edu_pkg.utils = edu_utils
+            extra_mods = {"eduardo": edu_pkg, "eduardo.utils": edu_utils}
+
+        with mock.patch.dict(sys.modules, extra_mods):
+            solved_questions = []
+
+            def fake_solve_5(q: str):
+                solved_questions.append(q)
+                idx = int(q.split("_")[-1])
+                return rf"Steps... \boxed{{{idx}}}", None
+
+            # Case 1: 4 of 5 agree under LLM equiv -> 23 + 4 = 27/28 -> PASS (rc=0)
+            async def fake_llm_4of5(messages):
+                user_msg = messages[1]["content"]
+                # Only item 4 fails equivalence; items 0..3 agree
+                verdict = False if "SENTINEL_REGRADE_Q_4" in user_msg else True
+                return json.dumps({"correct": verdict}), "stop"
+
+            sum_ok, rc_ok = srh.run_regrade(
+                prior_summary_path=prior_sum_path,
+                export_paths=[export_path],
+                judge_base="http://127.0.0.1:9002/v1",
+                judge_model="judge-local",
+                out_dir=self.root / "regrade_ok",
+                hybrid_grader_path=hg_path,
+                solver_fn=fake_solve_5,
+                llm_caller=fake_llm_4of5,
+                rule_grader=lambda sol, ref: {"acc": 0.0, "incorrect_format": 0},
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(sum_ok["passed"])
+            self.assertEqual(len(solved_questions), 5)
+            self.assertTrue(all("UNTOUCHED" not in q for q in solved_questions))
+            self.assertEqual(sum_ok["prior_rule_match"], 23)
+            self.assertEqual(sum_ok["regraded_count"], 5)
+            self.assertEqual(sum_ok["regraded_agreed"], 4)
+            self.assertEqual(sum_ok["combined_hybrid_match"], 27)
+            self.assertAlmostEqual(sum_ok["combined_hybrid_rate"], 27 / 28, places=6)
+            self.assertEqual(len(sum_ok["remaining_mismatches"]), 1)
+            rem = sum_ok["remaining_mismatches"][0]
+            self.assertEqual(rem["candidate_id"], "cid_4")
+            self.assertEqual(
+                set(rem.keys()),
+                {"candidate_id", "source_id", "direction_band", "answer_form", "grade_status", "grade_source", "is_unknown"},
+            )
+            summary_txt = (self.root / "regrade_ok" / "spotcheck_regrade_summary.json").read_text(encoding="utf-8")
+            self.assertNotIn("SENTINEL", summary_txt)
+
+            # Case 2: only 3 of 5 agree -> 23 + 3 = 26/28 (< 27) -> STOP (rc=2)
+            async def fake_llm_3of5(messages):
+                user_msg = messages[1]["content"]
+                verdict = False if ("SENTINEL_REGRADE_Q_3" in user_msg or "SENTINEL_REGRADE_Q_4" in user_msg) else True
+                return json.dumps({"correct": verdict}), "stop"
+
+            sum_stop, rc_stop = srh.run_regrade(
+                prior_summary_path=prior_sum_path,
+                export_paths=[export_path],
+                judge_base="http://127.0.0.1:9002/v1",
+                judge_model="judge-local",
+                out_dir=self.root / "regrade_stop",
+                hybrid_grader_path=hg_path,
+                solver_fn=fake_solve_5,
+                llm_caller=fake_llm_3of5,
+                rule_grader=lambda sol, ref: {"acc": 0.0, "incorrect_format": 0},
+            )
+            self.assertEqual(rc_stop, 2)
+            self.assertFalse(sum_stop["passed"])
+            self.assertEqual(sum_stop["combined_hybrid_match"], 26)
+
 if __name__ == "__main__":
     unittest.main()
