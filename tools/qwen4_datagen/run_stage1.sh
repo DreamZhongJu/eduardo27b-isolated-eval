@@ -185,14 +185,16 @@ PY
       "${QWEN4_PY}" -m ensurepip --upgrade
     fi
   fi
-  "${QWEN4_PY}" -m pip install -i https://mirrors.aliyun.com/pypi/simple -U pip wheel setuptools
-  "${QWEN4_PY}" -m pip install -i https://mirrors.aliyun.com/pypi/simple -U "transformers>=5.26.0" tiktoken huggingface_hub aiohttp
-  if ! "${QWEN4_PY}" -B -c "from vllm.model_executor.models import ModelRegistry; assert 'Qwen4MoeForConditionalGeneration' in ModelRegistry.get_supported_archs()" 2>/dev/null; then
-    if ! "${QWEN4_PY}" -m pip install -i https://mirrors.aliyun.com/pypi/simple -U vllm; then
-      true
-    fi
+  if ! "${QWEN4_PY}" -B -c "import huggingface_hub, aiohttp, tiktoken; from vllm.model_executor.models import ModelRegistry; assert 'Qwen4MoeForConditionalGeneration' in ModelRegistry.get_supported_archs()" 2>/dev/null; then
+    "${QWEN4_PY}" -m pip install -i https://mirrors.aliyun.com/pypi/simple -U pip wheel setuptools
+    "${QWEN4_PY}" -m pip install -i https://mirrors.aliyun.com/pypi/simple -U "transformers>=5.26.0" tiktoken huggingface_hub aiohttp
     if ! "${QWEN4_PY}" -B -c "from vllm.model_executor.models import ModelRegistry; assert 'Qwen4MoeForConditionalGeneration' in ModelRegistry.get_supported_archs()" 2>/dev/null; then
-      "${QWEN4_PY}" -m pip install --pre -U vllm -i https://mirrors.aliyun.com/pypi/simple --extra-index-url https://wheels.vllm.ai/nightly
+      if ! "${QWEN4_PY}" -m pip install -i https://mirrors.aliyun.com/pypi/simple -U vllm; then
+        true
+      fi
+      if ! "${QWEN4_PY}" -B -c "from vllm.model_executor.models import ModelRegistry; assert 'Qwen4MoeForConditionalGeneration' in ModelRegistry.get_supported_archs()" 2>/dev/null; then
+        "${QWEN4_PY}" -m pip install --pre -U vllm -i https://mirrors.aliyun.com/pypi/simple --extra-index-url https://wheels.vllm.ai/nightly
+      fi
     fi
   fi
   "${QWEN4_PY}" -B - <<'PY'
@@ -205,6 +207,12 @@ PY
 
   # Step 2b: Download Qwen4-35B-A3B BF16 to /dev/shm and verify SHA-256
   "${QWEN4_PY}" -B "${SCRIPT_DIR}/qwen4_model_setup.py" download --model-dir "${QWEN4_MODEL_DIR}"
+
+  # Re-check all 8 GPUs are still idle right before launching vLLM (protects concurrent jobs)
+  if ! "${PY_EXE}" -B "${SCRIPT_DIR}/qwen4_model_setup.py" check --model-dir "${QWEN4_MODEL_DIR}"; then
+    echo "T046_STAGE1_PREFLIGHT_RESOURCE_FAIL 2" > "${STATUS_FILE}"
+    exit 2
+  fi
 
   # Step 2c: Launch 2 x Qwen4 (TP=2 on GPU 0,1 and GPU 2,3) behind serving_proxy
   read -r Q4_P0 Q4_P1 Q4_PROXY_P STU_P0 STU_P1 STU_P2 STU_P3 STU_PROXY_P J27_P <<<"$(pick_ports 9)"
