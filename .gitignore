@@ -36,6 +36,13 @@
 !/training/routeA2_train/*.md
 !/training/routeA2_train/*.zip
 !/training/routeA2_train/*.sha256
+!/training/context_mining/
+/training/context_mining/*
+!/training/context_mining/*.py
+!/training/context_mining/*.sh
+!/training/context_mining/*.md
+!/training/context_mining/*.zip
+!/training/context_mining/*.sha256
 # Canonical evaluation tree; root names are tracked compatibility symlinks.
 !/evaluation/
 /evaluation/*
