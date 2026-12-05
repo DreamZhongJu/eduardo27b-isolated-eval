@@ -113,11 +113,22 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _fetch_hf_tree(endpoint: str, model_id: str) -> List[Dict[str, Any]]:
+def _fetch_hf_tree_with_source(endpoint: str, model_id: str) -> Tuple[List[Dict[str, Any]], str]:
     url = f"{endpoint.rstrip('/')}/api/models/{model_id}/tree/main?recursive=true"
     req = urllib.request.Request(url, headers={"User-Agent": "t046-qwen4-setup/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8")), "hf_tree_live"
+    except Exception:
+        cache_path = Path(__file__).with_name("qwen4_tree_cache.json")
+        if model_id == DEFAULT_MODEL_ID and cache_path.is_file():
+            return json.loads(cache_path.read_text(encoding="utf-8")), "bundled_hf_tree_cache"
+        raise
+
+
+def _fetch_hf_tree(endpoint: str, model_id: str) -> List[Dict[str, Any]]:
+    tree, _ = _fetch_hf_tree_with_source(endpoint, model_id)
+    return tree
 
 
 def download_and_verify_qwen4(
@@ -138,12 +149,26 @@ def download_and_verify_qwen4(
     if not file_entries:
         raise RuntimeError(f"Empty file tree from {endpoint} for {model_id}")
 
-    snapshot_download(
-        repo_id=model_id,
-        local_dir=str(target_dir),
-        endpoint=endpoint,
-        max_workers=8,
-    )
+    all_sizes_present = True
+    for entry in file_entries:
+        rel = entry["path"]
+        local_path = target_dir / rel
+        if not local_path.is_file():
+            all_sizes_present = False
+            break
+        lfs_meta = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else None
+        exp_sz = (lfs_meta.get("size") if lfs_meta else None) or entry.get("size")
+        if exp_sz is not None and local_path.stat().st_size != int(exp_sz):
+            all_sizes_present = False
+            break
+
+    if not all_sizes_present:
+        snapshot_download(
+            repo_id=model_id,
+            local_dir=str(target_dir),
+            endpoint=endpoint,
+            max_workers=8,
+        )
 
     lfs_verified = 0
     non_lfs_verified = 0
@@ -223,12 +248,12 @@ def compute_local_sha256_manifest(
     tree_by_path: Dict[str, Dict[str, Any]] = {}
     tree_source = "local_walk"
     try:
-        tree = _fetch_hf_tree(endpoint, model_id)
+        tree, src_label = _fetch_hf_tree_with_source(endpoint, model_id)
         for e in tree:
             if e.get("type") == "file" and e.get("path"):
                 tree_by_path[str(e["path"])] = e
         if tree_by_path:
-            tree_source = "hf_tree"
+            tree_source = src_label
     except Exception:
         tree_by_path = {}
 

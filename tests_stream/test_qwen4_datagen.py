@@ -556,11 +556,17 @@ class Qwen4DatagenTest(unittest.TestCase):
                 "xetHash": "0" * 64,
             },
         ]
-        with patch("tools.qwen4_datagen.qwen4_model_setup._fetch_hf_tree", return_value=fake_tree):
+        with patch("tools.qwen4_datagen.qwen4_model_setup._fetch_hf_tree_with_source", return_value=(fake_tree, "mock_tree")):
             man = compute_local_sha256_manifest(target_dir=mdir, out_path=self.root / "man.json")
         self.assertTrue(man["ok"])
         self.assertEqual(man["file_count"], 2)
         self.assertEqual(man["remote_verified_count"], 1)
+
+        from tools.qwen4_datagen.qwen4_model_setup import _fetch_hf_tree_with_source
+        with patch("urllib.request.urlopen", side_effect=RuntimeError("429")):
+            cached_tree, cached_src = _fetch_hf_tree_with_source("https://hf-mirror.com", "Qwen/Qwen4-35B-A3B")
+        self.assertEqual(cached_src, "bundled_hf_tree_cache")
+        self.assertEqual(len([e for e in cached_tree if e.get("type") == "file"]), 55)
 
         # Runner per-stage parse_rescued / control_char_rejected / parse_failed accounting
         inp_e = self.root / "r_e.jsonl"
