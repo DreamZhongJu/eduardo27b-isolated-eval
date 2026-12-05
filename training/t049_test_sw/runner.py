@@ -70,6 +70,7 @@ from training.routeA_reward.stage2_dev_sim import (
     select_free_gpus,
     snapshot_gpus,
     terminate_procs,
+    verify_model_dir,
     verify_packages,
     wait_for_health,
     write_json_atomic,
@@ -610,6 +611,38 @@ def _spawn_vllm_server(
     return proc
 
 
+def _preflight_and_resolve_models(
+    base: Path,
+    eduardo27b_dir: Path,
+) -> dict[str, Any]:
+    """Verify 8 free GPUs, package pins, HybridGrader SHA-256, and model directories."""
+    free_gpus = _require_8_free_gpus()
+    pkgs = verify_packages()
+    hg_sha = verify_hybrid_grader_sha256(
+        CODE_ROOT / "training" / "routeA_reward" / "hybrid_grader.py",
+        expected_sha256=EXPECTED_HYBRID_GRADER_SHA256,
+    )
+    student_model_path = resolve_local_model(
+        base, Path("/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct"), ("llama", "3.1", "8b")
+    )
+    judge_model_path = resolve_local_model(
+        base, Path("/dev/shm/zhujie_a_group/Qwen3.6-27B"), ("qwen3.6", "27b")
+    )
+    verify_model_dir("student_8b", student_model_path)
+    verify_model_dir("judge_27b", judge_model_path)
+    ed_verify = verify_eduardo27b_dir(eduardo27b_dir)
+    if ed_verify["status"] != "PRESENT_VERIFIED":
+        raise RuntimeError(f"Eduardo-27b verification failed: {ed_verify['issues']}")
+    return {
+        "free_gpus": free_gpus,
+        "pkgs": pkgs,
+        "hg_sha": hg_sha,
+        "student_model_path": student_model_path,
+        "judge_model_path": judge_model_path,
+        "ed_verify": ed_verify,
+    }
+
+
 def _run_stage1(args: argparse.Namespace) -> int:
     run_dir = args.run_dir.resolve()
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -618,17 +651,13 @@ def _run_stage1(args: argparse.Namespace) -> int:
     if str(eduardo_repo) not in sys.path:
         sys.path.insert(0, str(eduardo_repo))
 
-    free_gpus = _require_8_free_gpus()
-    pkgs = verify_packages()
-    hg_sha = verify_hybrid_grader_sha256(
-        CODE_ROOT / "training" / "routeA_reward" / "hybrid_grader.py",
-        expected_sha256=EXPECTED_HYBRID_GRADER_SHA256,
-    )
-    student_model_path = resolve_local_model("student", base=base)
-    judge_model_path = resolve_local_model("judge", base=base)
-    ed_verify = verify_eduardo27b_dir(args.eduardo27b_dir)
-    if ed_verify["status"] != "PRESENT_VERIFIED":
-        raise RuntimeError(f"Eduardo-27b verification failed: {ed_verify['issues']}")
+    pre = _preflight_and_resolve_models(base, args.eduardo27b_dir)
+    free_gpus = pre["free_gpus"]
+    pkgs = pre["pkgs"]
+    hg_sha = pre["hg_sha"]
+    student_model_path = pre["student_model_path"]
+    judge_model_path = pre["judge_model_path"]
+    ed_verify = pre["ed_verify"]
 
     match_res = match_selfbuilt_and_author(
         args.t021_bundle,
@@ -936,17 +965,12 @@ def _run_stage2(args: argparse.Namespace) -> int:
     if str(eduardo_repo) not in sys.path:
         sys.path.insert(0, str(eduardo_repo))
 
-    free_gpus = _require_8_free_gpus()
-    pkgs = verify_packages()
-    hg_sha = verify_hybrid_grader_sha256(
-        CODE_ROOT / "training" / "routeA_reward" / "hybrid_grader.py",
-        expected_sha256=EXPECTED_HYBRID_GRADER_SHA256,
-    )
-    student_model_path = resolve_local_model("student", base=base)
-    judge_model_path = resolve_local_model("judge", base=base)
-    ed_verify = verify_eduardo27b_dir(args.eduardo27b_dir)
-    if ed_verify["status"] != "PRESENT_VERIFIED":
-        raise RuntimeError(f"Eduardo-27b verification failed: {ed_verify['issues']}")
+    pre = _preflight_and_resolve_models(base, args.eduardo27b_dir)
+    free_gpus = pre["free_gpus"]
+    pkgs = pre["pkgs"]
+    hg_sha = pre["hg_sha"]
+    student_model_path = pre["student_model_path"]
+    judge_model_path = pre["judge_model_path"]
 
     match_res = match_selfbuilt_and_author(
         args.t021_bundle,

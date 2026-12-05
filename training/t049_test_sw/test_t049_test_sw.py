@@ -642,7 +642,41 @@ class TestT049TestSW(unittest.TestCase):
             places=9,
         )
 
-    def test_06_real_math_verify_0_8_0_when_installed(self) -> None:
+    def test_06_preflight_resolve_models_signature(self) -> None:
+        """Verify _preflight_and_resolve_models calls resolve_local_model with real signature."""
+        from unittest import mock
+        from training.t049_test_sw.runner import _preflight_and_resolve_models
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for mname in ("Meta-Llama-3.1-8B-Instruct", "Qwen3.6-27B"):
+                mdir = base / "models" / mname
+                mdir.mkdir(parents=True, exist_ok=True)
+                (mdir / "config.json").write_text("{}", encoding="utf-8")
+                (mdir / "model.safetensors").write_bytes(b"ok")
+            ed_dir = base / "Eduardo-27b"
+            ed_dir.mkdir(parents=True, exist_ok=True)
+
+            with (
+                mock.patch(
+                    "training.t049_test_sw.runner._require_8_free_gpus",
+                    return_value=list(range(8)),
+                ),
+                mock.patch(
+                    "training.t049_test_sw.runner.verify_packages",
+                    return_value={"math-verify": "0.8.0", "latex2sympy2-extended": "1.10.2"},
+                ),
+                mock.patch(
+                    "training.t049_test_sw.runner.verify_eduardo27b_dir",
+                    return_value={"status": "PRESENT_VERIFIED", "verified_count": 9, "issues": []},
+                ),
+            ):
+                res = _preflight_and_resolve_models(base, ed_dir)
+                self.assertEqual(res["free_gpus"], list(range(8)))
+                self.assertEqual(res["student_model_path"].name, "Meta-Llama-3.1-8B-Instruct")
+                self.assertEqual(res["judge_model_path"].name, "Qwen3.6-27B")
+
+    def test_07_real_math_verify_0_8_0_when_installed(self) -> None:
         """Verify math-verify==0.8.0 and latex2sympy2_extended==1.10.2 when installed."""
         if importlib.util.find_spec("math_verify") is None:
             self.skipTest("math_verify not installed on cu04")
