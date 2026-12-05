@@ -157,8 +157,10 @@ def download_and_verify_qwen4(
             continue
         sz = local_path.stat().st_size
         total_bytes += sz
-        if "lfs" in entry and isinstance(entry["lfs"], dict) and entry["lfs"].get("sha256"):
-            expected_sha = entry["lfs"]["sha256"].lower()
+        lfs_meta = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else None
+        raw_sha = (lfs_meta.get("oid") or lfs_meta.get("sha256")) if lfs_meta else None
+        if raw_sha:
+            expected_sha = str(raw_sha).replace("sha256:", "").lower()
             expected_sz = int(entry["lfs"].get("size", entry.get("size", sz)))
             if sz != expected_sz:
                 mismatches.append(f"size:{rel}:{sz}!={expected_sz}")
@@ -189,17 +191,8 @@ def download_and_verify_qwen4(
 
 
 def _probe_remote_sha256(endpoint: str, model_id: str, rel: str) -> Optional[Tuple[str, str]]:
-    """Best-effort lookup of official sha256 from hf-mirror via HEAD X-Linked-Etag or raw LFS pointer."""
+    """Best-effort lookup of official sha256 from raw LFS pointer (never ETag/xetHash)."""
     base = endpoint.rstrip("/")
-    resolve_url = f"{base}/{model_id}/resolve/main/{rel}"
-    try:
-        req = urllib.request.Request(resolve_url, method="HEAD", headers={"User-Agent": "t046-qwen4-setup/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            etag = (resp.headers.get("X-Linked-Etag") or resp.headers.get("ETag") or "").strip().strip('"').lower()
-            if len(etag) == 64 and all(c in "0123456789abcdef" for c in etag):
-                return etag, "x_linked_etag"
-    except Exception:
-        pass
     raw_url = f"{base}/{model_id}/raw/main/{rel}"
     try:
         req = urllib.request.Request(raw_url, headers={"User-Agent": "t046-qwen4-setup/1.0"})
@@ -268,10 +261,12 @@ def compute_local_sha256_manifest(
         entry = tree_by_path.get(rel) or {}
         remote_sha: Optional[str] = None
         remote_src: Optional[str] = None
-        if isinstance(entry.get("lfs"), dict) and entry["lfs"].get("sha256"):
-            remote_sha = str(entry["lfs"]["sha256"]).lower()
+        lfs_meta = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else None
+        tree_sha = (lfs_meta.get("oid") or lfs_meta.get("sha256")) if lfs_meta else None
+        if tree_sha:
+            remote_sha = str(tree_sha).replace("sha256:", "").lower()
             remote_src = "lfs_tree"
-        else:
+        elif sz > 1024 * 1024:
             probed = _probe_remote_sha256(endpoint, model_id, rel)
             if probed is not None:
                 remote_sha, remote_src = probed

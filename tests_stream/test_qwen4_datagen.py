@@ -539,14 +539,28 @@ class Qwen4DatagenTest(unittest.TestCase):
         self.assertEqual(s2["raw_responses_stored"], 2)
         self.assertEqual(s2["rescued_agree_agnes"], 2)
 
-        # Local sha256 manifest on synthetic model dir
+        # Local sha256 manifest verifies against tree lfs.oid (ignoring xetHash) & handles offline fallback
         mdir = self.root / "fake_model"
         mdir.mkdir()
         (mdir / "config.json").write_text("{}", encoding="utf-8")
-        with patch("tools.qwen4_datagen.qwen4_model_setup._fetch_hf_tree", side_effect=RuntimeError("offline")):
+        shard_bytes = b"safetensors-dummy"
+        (mdir / "model.safetensors").write_bytes(shard_bytes)
+        shard_sha = hashlib.sha256(shard_bytes).hexdigest()
+        fake_tree = [
+            {"type": "file", "path": "config.json", "size": 2},
+            {
+                "type": "file",
+                "path": "model.safetensors",
+                "size": len(shard_bytes),
+                "lfs": {"oid": shard_sha, "size": len(shard_bytes)},
+                "xetHash": "0" * 64,
+            },
+        ]
+        with patch("tools.qwen4_datagen.qwen4_model_setup._fetch_hf_tree", return_value=fake_tree):
             man = compute_local_sha256_manifest(target_dir=mdir, out_path=self.root / "man.json")
         self.assertTrue(man["ok"])
-        self.assertEqual(man["file_count"], 1)
+        self.assertEqual(man["file_count"], 2)
+        self.assertEqual(man["remote_verified_count"], 1)
 
         # Runner per-stage parse_rescued / control_char_rejected / parse_failed accounting
         inp_e = self.root / "r_e.jsonl"
