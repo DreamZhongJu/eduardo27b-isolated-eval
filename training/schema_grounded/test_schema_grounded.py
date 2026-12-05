@@ -2134,6 +2134,25 @@ class TestSchemaGrounded(unittest.TestCase):
         self.assertAlmostEqual(pa3_au["CHANGED"]["diff"], 0.00, places=6)
         self.assertAlmostEqual(pa3_au["SAME_minus_CHANGED"]["diff_same_minus_changed"], 0.40, places=6)
 
+        # Fallback check when Stage-1 PA-3 lacks simple_per_variant_outcomes (pure problems only)
+        pa3_no_pvo = [{k: v for k, v in r.items() if k != "simple_per_variant_outcomes"} for r in pa3_recs]
+        ms_no_pvo = summarize_method_split_analysis(
+            label_records=label_recs,
+            label_meta=meta,
+            prob_by_sid=prob_by_sid,
+            dev94_sids=["p1", "p2"],
+            pa3_records=pa3_no_pvo,
+            c3_records=c3_recs,
+            sw_records=sw_recs,
+            sw2_records=sw2_recs,
+            pa7_records=pa7_recs,
+            seed=42,
+            draws=50,
+        )
+        self.assertEqual(ms_no_pvo["split_comparisons"]["PA3_minus_C3"]["self_all_gw"]["granularity"], "pure_problems_only_no_pa3_pvo")
+        self.assertEqual(ms_no_pvo["split_comparisons"]["PA3_minus_C3"]["self_all_gw"]["mixed_problems_excluded"], 1)
+        self.assertEqual(ms_no_pvo["split_comparisons"]["PA3_minus_C3"]["self_all_gw"]["pure_same_problems"], 1)
+
         # Inbox #15 audit check
         audit78 = analyze_sw2_turns_7_8_feedback_root_cause(
             [{"source_id": "p1", "dialogue_idx": 0, "solved_turn": 7, "wrapup_tutor_turn": 7, "sw2_student_rewrote": True, "sw2_feedback_keyword_hit": True, "sw2_feedback_continuation_fallback": False}],

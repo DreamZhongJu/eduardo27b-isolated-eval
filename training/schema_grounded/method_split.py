@@ -713,7 +713,8 @@ def verify_unfiltered_reproduction(
     """Verify bit-exact wnorm recomputation & reproduce Stage-1/Probe-C unfiltered baselines."""
     all_idx_by_sid = {sid: list(range(len(p["variants"]))) for sid, p in prob_by_sid.items()}
 
-    max_err_by_cond: dict[str, float] = {}
+    max_err_by_cond: dict[str, Optional[float]] = {}
+    pa3_has_pvo = all(r.get("simple_per_variant_outcomes") is not None for r in pa3_records)
     for name, rs in (
         ("PA-3", pa3_records),
         ("C3", c3_records),
@@ -721,6 +722,9 @@ def verify_unfiltered_reproduction(
         ("SW-2", sw2_records),
         ("PA-7", pa7_records),
     ):
+        if name == "PA-3" and not pa3_has_pvo:
+            max_err_by_cond[name] = None
+            continue
         recomp = filter_records_by_kept_variants(
             rs, track="self_built", prob_by_sid=prob_by_sid, kept_indices_by_sid=all_idx_by_sid
         )
@@ -754,6 +758,7 @@ def verify_unfiltered_reproduction(
             )
 
     return {
+        "pa3_has_per_variant_outcomes": pa3_has_pvo,
         "recompute_max_abs_err": max_err_by_cond,
         "reproduced": {
             "PA3_minus_C3_self": pa3_c3_self,
@@ -1060,9 +1065,47 @@ def summarize_method_split_analysis(
             }
         return out
 
+    pa3_has_pvo = all(r.get("simple_per_variant_outcomes") is not None for r in pa3_all_dev94)
+    pure_same_sids = {
+        sid
+        for sid in self_kept_by_lbl["SAME"]
+        if sid not in self_kept_by_lbl["CHANGED"]
+        and len(self_kept_by_lbl["SAME"][sid]) == len(prob_by_sid[sid]["variants"])
+    }
+    pure_chg_sids = {
+        sid
+        for sid in self_kept_by_lbl["CHANGED"]
+        if sid not in self_kept_by_lbl["SAME"]
+        and len(self_kept_by_lbl["CHANGED"][sid]) == len(prob_by_sid[sid]["variants"])
+    }
+    mixed_self_sids = (set(self_kept_by_lbl["SAME"]) & set(self_kept_by_lbl["CHANGED"]))
+
+    if pa3_has_pvo:
+        pa3_self_block = _split_one_pair(pa3_all_dev94, c3_all_dev94, track="self_built", ratio_fn=_gw_all)
+        pa3_self_block["granularity"] = "exact_variant_level"
+    else:
+        # Stage-1 PA-3 records lack simple_per_variant_outcomes -> exact problem-level split on pure-SAME vs pure-CHANGED problems
+        pa3_s = [dict(r) for r in pa3_all_dev94 if str(r["source_id"]) in pure_same_sids]
+        c3_s = [dict(r) for r in c3_all_dev94 if str(r["source_id"]) in pure_same_sids]
+        pa3_c = [dict(r) for r in pa3_all_dev94 if str(r["source_id"]) in pure_chg_sids]
+        c3_c = [dict(r) for r in c3_all_dev94 if str(r["source_id"]) in pure_chg_sids]
+        pa3_self_block = {
+            "granularity": "pure_problems_only_no_pa3_pvo",
+            "pure_same_problems": len(pure_same_sids),
+            "pure_changed_problems": len(pure_chg_sids),
+            "mixed_problems_excluded": len(mixed_self_sids),
+            "SAME_variants_count": sum(len(self_kept_by_lbl["SAME"][s]) for s in pure_same_sids),
+            "CHANGED_variants_count": sum(len(self_kept_by_lbl["CHANGED"][s]) for s in pure_chg_sids),
+            "SAME": cluster_bootstrap_paired_diff(pa3_s, c3_s, _gw_all, seed=seed, draws=draws),
+            "CHANGED": cluster_bootstrap_paired_diff(pa3_c, c3_c, _gw_all, seed=seed, draws=draws),
+            "SAME_minus_CHANGED": paired_bootstrap_group_diff(
+                pa3_s, c3_s, pa3_c, c3_c, _gw_all, dev94_sids=dev94_sids, seed=seed, draws=draws
+            ),
+        }
+
     comparisons = {
         "PA3_minus_C3": {
-            "self_all_gw": _split_one_pair(pa3_all_dev94, c3_all_dev94, track="self_built", ratio_fn=_gw_all),
+            "self_all_gw": pa3_self_block,
             "author_all_g": _split_one_pair(pa3_all_dev94, c3_all_dev94, track="author", ratio_fn=_author_gw_all),
         },
         "SW_minus_C3": {
@@ -1123,7 +1166,13 @@ def summarize_method_split_analysis(
     }
 
     return {
-        "label_coverage": dict(label_meta),
+        "label_coverage": {
+            **dict(label_meta),
+            "self_built_pure_same_problems": len(pure_same_sids),
+            "self_built_pure_changed_problems": len(pure_chg_sids),
+            "self_built_mixed_problems": len(mixed_self_sids),
+            "pa3_has_per_variant_outcomes": pa3_has_pvo,
+        },
         "labeling_consistency": consistency,
         "crosstabs": {
             "self_built_by_tier": tier_ct,
