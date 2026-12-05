@@ -98,7 +98,7 @@ run_body() {
   fi
   for pair_idx in 0 1; do
     if [[ "${pair_idx}" -eq 0 ]]; then GPUS="0,1"; PORT="${Q4_P0}"; else GPUS="2,3"; PORT="${Q4_P1}"; fi
-    CUDA_VISIBLE_DEVICES="${GPUS}" LD_LIBRARY_PATH="${QWEN4_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    CUDA_VISIBLE_DEVICES="${GPUS}" VLLM_USE_FLASHINFER_SAMPLER=0 LD_LIBRARY_PATH="${QWEN4_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
       "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server \
       --model "${QWEN4_MODEL_DIR}" --served-model-name "qwen4-35b-a3b" \
       --host 127.0.0.1 --port "${PORT}" --dtype bfloat16 --gpu-memory-utilization 0.90 \
