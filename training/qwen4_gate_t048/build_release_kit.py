@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import zipfile
 
-KIT_NAME = "qwen4-gate-t048-kit-v1.zip"
+KIT_NAME = "qwen4-gate-t048-kit-v2.zip"
 
 WHITELIST_FILES = [
     "training/qwen4_gate_t048/__init__.py",

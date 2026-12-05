@@ -14,7 +14,7 @@ QWEN4_PY="${T046_QWEN4_PY:-${QWEN4_ENV_DIR}/bin/python}"
 QWEN4_MODEL_DIR="${T046_QWEN4_MODEL_DIR:-/dev/shm/zhujie_a_group/Qwen4-35B-A3B}"
 JUDGE27B_MODEL_DIR="${T046_JUDGE27B_MODEL_DIR:-/dev/shm/zhujie_a_group/Qwen3.6-27B}"
 T038_DIR="${T048_T038_DIR:-${BASE}/runs/t038_stage3_full_20261203_233618}"
-VAL_PARQUET="${T048_VAL_PARQUET:-${BASE}/data/t026_train_val/val.parquet}"
+VAL_PARQUET="${T048_VAL_PARQUET:-${BASE}/data/routeA_t026/val.parquet}"
 RUN_DIR="${T048_RUN_DIR:-${BASE}/runs/t048_qwen4_gate_v1}"
 
 umask 077

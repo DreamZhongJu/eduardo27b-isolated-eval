@@ -33,7 +33,7 @@ DEFAULT_BASE = Path("/data/users/zhujie/bzhang/a_group_pro5000")
 DEFAULT_QWEN4_DIR = Path("/dev/shm/zhujie_a_group/Qwen4-35B-A3B")
 DEFAULT_27B_DIR = Path("/dev/shm/zhujie_a_group/Qwen3.6-27B")
 DEFAULT_T038_DIR = DEFAULT_BASE / "runs" / "t038_stage3_full_20261203_233618"
-DEFAULT_VAL_PARQUET = DEFAULT_BASE / "data" / "t026_train_val" / "val.parquet"
+DEFAULT_VAL_PARQUET = DEFAULT_BASE / "data" / "routeA_t026" / "val.parquet"
 
 
 def parse_gpu_snapshots() -> list[dict[str, Any]]:
