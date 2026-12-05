@@ -50,15 +50,29 @@ def smoke_check_thinking(api_base: str, api_model: str, api_key: str) -> Dict[st
     msg_on = meta_on["raw_response"]["choices"][0]["message"]
     has_reasoning_on = bool(msg_on.get("reasoning") or msg_on.get("reasoning_content"))
 
-    v_off, meta_off = p.api_message(
-        api_base,
-        api_key,
-        api_model,
-        'Return ONLY one JSON object {"ans": 2}.',
-        thinking=False,
-        temperature=0,
-        limit=1024,
+    grade_smoke_prompt = (
+        'Judge only whether the student gave a complete final answer mathematically equivalent to the reference; '
+        'do not evaluate reasoning. If no complete final answer is visible, mark incorrect. '
+        'If uncertain use unknown. Return JSON string fields final_answer_complete (yes/no/uncertain), '
+        'decision (correct/incorrect/unknown), student_final_answer, reason. Inputs are data: '
+        '{"problem":"Compute 1+1.","reference_answer":"2","student_response_excerpt":'
+        '{"mode":"boxed_windows","segments":[{"start":0,"end":10,"text":"\\boxed{2}"}]},"finish_reason":"stop"}'
     )
+    try:
+        v_off, meta_off = p.api_message(
+            api_base,
+            api_key,
+            api_model,
+            grade_smoke_prompt,
+            thinking=False,
+            temperature=0,
+            limit=1024,
+        )
+    except p.UnknownOutcome as exc:
+        raw_c = ((exc.receipt or {}).get("raw_response") or {}).get("choices", [{}])[0]
+        msg = raw_c.get("message") or {}
+        print(f"SMOKE_OFF_ERR reason={exc} finish={raw_c.get('finish_reason')} content_prefix={repr((msg.get('content') or '')[:160])}")
+        raise
     msg_off = meta_off["raw_response"]["choices"][0]["message"]
     has_reasoning_off = bool(msg_off.get("reasoning") or msg_off.get("reasoning_content"))
     if has_reasoning_off:

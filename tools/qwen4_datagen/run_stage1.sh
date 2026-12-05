@@ -70,6 +70,57 @@ stop_all() {
   QWEN4_PROXY_PID=""
   QWEN4_PIDS=()
 }
+write_summary() {
+"${PY_EXE}" -B - "${RUN_DIR}" "${STATUS}" "${FINAL_RC}" <<'PY' 2>&1 | tee -a "${LOG}"
+import json, subprocess, sys
+from pathlib import Path
+
+run_dir = Path(sys.argv[1])
+status = sys.argv[2]
+rc = int(sys.argv[3])
+
+calib = {}
+if (run_dir / "calibration" / "calibration_summary.json").is_file():
+    calib = json.loads((run_dir / "calibration" / "calibration_summary.json").read_text(encoding="utf-8"))
+trial = {}
+if (run_dir / "trial" / "runner_summary.json").is_file():
+    trial = json.loads((run_dir / "trial" / "runner_summary.json").read_text(encoding="utf-8"))
+spot = {}
+if (run_dir / "spotcheck_27b" / "spotcheck_27b_summary.json").is_file():
+    spot = json.loads((run_dir / "spotcheck_27b" / "spotcheck_27b_summary.json").read_text(encoding="utf-8"))
+
+calls = int(calib.get("api_calls", 0)) + int(trial.get("total_calls", 0)) + int(spot.get("sampled_count", 0))
+failures = int(calib.get("tech_failures", 0)) + int(trial.get("total_tech_failures", 0)) + int(spot.get("tech_failed", 0))
+
+print("---")
+print(f"status: {status}")
+print(f"rc: {rc}")
+print(f"calls: {calls}")
+print(f"failures: {failures}")
+if calib:
+    ag = calib["vs_agnes_unk_as_false"]
+    print(f"calib_agreement_agnes: {ag['agreement']}")
+    print(f"calib_kappa_agnes: {ag['kappa']}")
+if trial:
+    print(f"trial_elapsed_s: {trial['elapsed_seconds']}")
+    print(f"trial_window_max: {trial['api_window_max_limit']}")
+    print(f"trial_est_full_hours: {trial['estimated_full_hours']}")
+    for k in ("generate", "review", "equivalence", "student", "grade"):
+        st = trial["aggregate_stages"][k]
+        print(f"stage_{k}_calls: {st['calls']}")
+        print(f"stage_{k}_tech_failures: {st['tech_failures']}")
+        if "truncation_rate" in st:
+            print(f"stage_{k}_truncation_rate: {st['truncation_rate']}")
+if spot:
+    print(f"spotcheck_hybrid_match_rate: {spot['hybrid_match_rate']}")
+
+gpus_mem = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"], text=True
+).strip().replace("\n", " | ")
+print(f"gpus_after_release: {gpus_mem}")
+PY
+}
+
 SUMMARY_WRITTEN=0
 on_exit() {
   local rc=$?
@@ -377,56 +428,6 @@ PY
   STATUS="T046_STAGE1_DONE"
   FINAL_RC=0
 
-write_summary() {
-"${PY_EXE}" -B - "${RUN_DIR}" "${STATUS}" "${FINAL_RC}" <<'PY' 2>&1 | tee -a "${LOG}"
-import json, subprocess, sys
-from pathlib import Path
-
-run_dir = Path(sys.argv[1])
-status = sys.argv[2]
-rc = int(sys.argv[3])
-
-calib = {}
-if (run_dir / "calibration" / "calibration_summary.json").is_file():
-    calib = json.loads((run_dir / "calibration" / "calibration_summary.json").read_text(encoding="utf-8"))
-trial = {}
-if (run_dir / "trial" / "runner_summary.json").is_file():
-    trial = json.loads((run_dir / "trial" / "runner_summary.json").read_text(encoding="utf-8"))
-spot = {}
-if (run_dir / "spotcheck_27b" / "spotcheck_27b_summary.json").is_file():
-    spot = json.loads((run_dir / "spotcheck_27b" / "spotcheck_27b_summary.json").read_text(encoding="utf-8"))
-
-calls = int(calib.get("api_calls", 0)) + int(trial.get("total_calls", 0)) + int(spot.get("sampled_count", 0))
-failures = int(calib.get("tech_failures", 0)) + int(trial.get("total_tech_failures", 0)) + int(spot.get("tech_failed", 0))
-
-print("---")
-print(f"status: {status}")
-print(f"rc: {rc}")
-print(f"calls: {calls}")
-print(f"failures: {failures}")
-if calib:
-    ag = calib["vs_agnes_unk_as_false"]
-    print(f"calib_agreement_agnes: {ag['agreement']}")
-    print(f"calib_kappa_agnes: {ag['kappa']}")
-if trial:
-    print(f"trial_elapsed_s: {trial['elapsed_seconds']}")
-    print(f"trial_window_max: {trial['api_window_max_limit']}")
-    print(f"trial_est_full_hours: {trial['estimated_full_hours']}")
-    for k in ("generate", "review", "equivalence", "student", "grade"):
-        st = trial["aggregate_stages"][k]
-        print(f"stage_{k}_calls: {st['calls']}")
-        print(f"stage_{k}_tech_failures: {st['tech_failures']}")
-        if "truncation_rate" in st:
-            print(f"stage_{k}_truncation_rate: {st['truncation_rate']}")
-if spot:
-    print(f"spotcheck_hybrid_match_rate: {spot['hybrid_match_rate']}")
-
-gpus_mem = subprocess.check_output(
-    ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"], text=True
-).strip().replace("\n", " | ")
-print(f"gpus_after_release: {gpus_mem}")
-PY
-}
 SUMMARY_WRITTEN=1
 stop_all
 wait_gpus_free "0,1,2,3,4,5,6,7" || true
