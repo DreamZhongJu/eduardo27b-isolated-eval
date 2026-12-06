@@ -43,6 +43,13 @@
 !/training/context_mining/*.md
 !/training/context_mining/*.zip
 !/training/context_mining/*.sha256
+!/training/t050_author494_solve_split/
+/training/t050_author494_solve_split/*
+!/training/t050_author494_solve_split/*.py
+!/training/t050_author494_solve_split/*.sh
+!/training/t050_author494_solve_split/*.md
+!/training/t050_author494_solve_split/*.zip
+!/training/t050_author494_solve_split/*.sha256
 # Canonical evaluation tree; root names are tracked compatibility symlinks.
 !/evaluation/
 /evaluation/*
