@@ -150,27 +150,30 @@ def _print_analysis_tables(analysis: Mapping[str, Any]) -> None:
                 f"  [{mk} | {sk}] "
                 f"SOLVED(n={s['n']}, {_fmt_pct(s['share'])}): "
                 f"dt={_fmt_num(s['delta_transfer']['mean'], True)}{_fmt_ci(s['delta_transfer']['ci_lo'], s['delta_transfer']['ci_hi'])} "
-                f"ds={_fmt_num(s['delta_same']['mean'], True)} "
-                f"raw_t={_fmt_num(s['raw_transfer']['mean'], True)} raw_s={_fmt_num(s['raw_same']['mean'], True)} "
+                f"ds={_fmt_num(s['delta_same']['mean'], True)}{_fmt_ci(s['delta_same']['ci_lo'], s['delta_same']['ci_hi'])} "
+                f"raw_t={_fmt_num(s['raw_transfer']['mean'], True)}{_fmt_ci(s['raw_transfer']['ci_lo'], s['raw_transfer']['ci_hi'])} "
+                f"raw_s={_fmt_num(s['raw_same']['mean'], True)}{_fmt_ci(s['raw_same']['ci_lo'], s['raw_same']['ci_hi'])} "
                 f"pre_t={_fmt_num(s['pre_transfer_mean'])} cap={_fmt_pct(s['hit_cap_rate'])} leak={_fmt_pct(s['leak_rate'])} "
-                f"dt_gated={_fmt_num(s['delta_transfer_gated']['mean'], True)}",
+                f"dt_gated={_fmt_num(s['delta_transfer_gated']['mean'], True)}{_fmt_ci(s['delta_transfer_gated']['ci_lo'], s['delta_transfer_gated']['ci_hi'])}",
                 flush=True,
             )
             print(
                 f"  [{mk} | {sk}] "
                 f"UNSOLVED(n={u['n']}, {_fmt_pct(u['share'])}): "
                 f"dt={_fmt_num(u['delta_transfer']['mean'], True)}{_fmt_ci(u['delta_transfer']['ci_lo'], u['delta_transfer']['ci_hi'])} "
-                f"ds={_fmt_num(u['delta_same']['mean'], True)} "
-                f"raw_t={_fmt_num(u['raw_transfer']['mean'], True)} raw_s={_fmt_num(u['raw_same']['mean'], True)} "
+                f"ds={_fmt_num(u['delta_same']['mean'], True)}{_fmt_ci(u['delta_same']['ci_lo'], u['delta_same']['ci_hi'])} "
+                f"raw_t={_fmt_num(u['raw_transfer']['mean'], True)}{_fmt_ci(u['raw_transfer']['ci_lo'], u['raw_transfer']['ci_hi'])} "
+                f"raw_s={_fmt_num(u['raw_same']['mean'], True)}{_fmt_ci(u['raw_same']['ci_lo'], u['raw_same']['ci_hi'])} "
                 f"pre_t={_fmt_num(u['pre_transfer_mean'])} cap={_fmt_pct(u['hit_cap_rate'])} leak={_fmt_pct(u['leak_rate'])} "
-                f"dt_gated={_fmt_num(u['delta_transfer_gated']['mean'], True)}",
+                f"dt_gated={_fmt_num(u['delta_transfer_gated']['mean'], True)}{_fmt_ci(u['delta_transfer_gated']['ci_lo'], u['delta_transfer_gated']['ci_hi'])}",
                 flush=True,
             )
             print(
                 f"  [{mk} | {sk}] DIFF(S-U): "
                 f"dt={_fmt_num(d['delta_transfer']['diff'], True)}{_fmt_ci(d['delta_transfer']['ci_lo'], d['delta_transfer']['ci_hi'])} "
                 f"ds={_fmt_num(d['delta_same']['diff'], True)}{_fmt_ci(d['delta_same']['ci_lo'], d['delta_same']['ci_hi'])} "
-                f"raw_t={_fmt_num(d['raw_transfer']['diff'], True)}{_fmt_ci(d['raw_transfer']['ci_lo'], d['raw_transfer']['ci_hi'])}",
+                f"raw_t={_fmt_num(d['raw_transfer']['diff'], True)}{_fmt_ci(d['raw_transfer']['ci_lo'], d['raw_transfer']['ci_hi'])} "
+                f"raw_s={_fmt_num(d['raw_same']['diff'], True)}{_fmt_ci(d['raw_same']['ci_lo'], d['raw_same']['ci_hi'])}",
                 flush=True,
             )
 
@@ -193,12 +196,14 @@ def _print_analysis_tables(analysis: Mapping[str, Any]) -> None:
             dt = sub["delta_transfer"]
             rt = sub["raw_transfer"]
             dtg = sub["delta_transfer_gated"]
+            rtg = sub["raw_transfer_gated"]
             print(
                 f"    {sname} (n={sub['n_problems']}, {_fmt_pct(sub['share_of_total'])}): "
                 f"dt_diff={_fmt_num(dt['diff'], True)}{_fmt_ci(dt['ci_lo'], dt['ci_hi'])} "
                 f"(A={_fmt_num(dt['target_mean'], True)}, B={_fmt_num(dt['base_mean'], True)}) | "
                 f"raw_diff={_fmt_num(rt['diff'], True)}{_fmt_ci(rt['ci_lo'], rt['ci_hi'])} | "
-                f"dt_gated_diff={_fmt_num(dtg['diff'], True)}{_fmt_ci(dtg['ci_lo'], dtg['ci_hi'])}",
+                f"dt_gated_diff={_fmt_num(dtg['diff'], True)}{_fmt_ci(dtg['ci_lo'], dtg['ci_hi'])} | "
+                f"raw_gated_diff={_fmt_num(rtg['diff'], True)}{_fmt_ci(rtg['ci_lo'], rtg['ci_hi'])}",
                 flush=True,
             )
 
@@ -210,7 +215,8 @@ def _print_analysis_tables(analysis: Mapping[str, Any]) -> None:
         sp_all = tb["cross_model_spread"]["all_in_tier"]
         print(
             f"  Tier={tier} (n={tb['n_problems']}, pre_t={_fmt_num(tb['pre_transfer_mean'])}) "
-            f"spread_all={_fmt_num(sp_all['delta_transfer_range'])} spread_solved={_fmt_num(sp_sol['delta_transfer_range'])}",
+            f"spread_all_dt={_fmt_num(sp_all['delta_transfer_range'])} spread_solved_dt={_fmt_num(sp_sol['delta_transfer_range'])} "
+            f"spread_solved_raw={_fmt_num(sp_sol['raw_transfer_range'])}",
             flush=True,
         )
         for mk in MODEL_ORDER:
@@ -221,9 +227,10 @@ def _print_analysis_tables(analysis: Mapping[str, Any]) -> None:
             print(
                 f"    {mk}: SOLVED(n={ms['n']}, {_fmt_pct(ms['share'])}) "
                 f"dt={_fmt_num(ms['delta_transfer']['mean'], True)}{_fmt_ci(ms['delta_transfer']['ci_lo'], ms['delta_transfer']['ci_hi'])} "
-                f"raw_t={_fmt_num(ms['raw_transfer']['mean'], True)} | "
+                f"raw_t={_fmt_num(ms['raw_transfer']['mean'], True)}{_fmt_ci(ms['raw_transfer']['ci_lo'], ms['raw_transfer']['ci_hi'])} | "
                 f"UNSOLVED(n={mu['n']}) "
-                f"dt={_fmt_num(mu['delta_transfer']['mean'], True)}{_fmt_ci(mu['delta_transfer']['ci_lo'], mu['delta_transfer']['ci_hi'])}",
+                f"dt={_fmt_num(mu['delta_transfer']['mean'], True)}{_fmt_ci(mu['delta_transfer']['ci_lo'], mu['delta_transfer']['ci_hi'])} "
+                f"raw_t={_fmt_num(mu['raw_transfer']['mean'], True)}{_fmt_ci(mu['raw_transfer']['ci_lo'], mu['raw_transfer']['ci_hi'])}",
                 flush=True,
             )
 
@@ -235,14 +242,22 @@ def _print_analysis_tables(analysis: Mapping[str, Any]) -> None:
         m4 = t4[mk]
         for fk in CONTEXT_FEATURES:
             u = m4["univariate_ols_delta_transfer"][fk]
+            ur = m4["univariate_ols_raw_transfer"][fk]
             ms = m4["median_split_delta_transfer"][fk]
             print(
                 f"  [{mk} | {fk}] n={u['n_problems']} mean={_fmt_num(u.get('mean_raw'))} med={_fmt_num(ms.get('median'))} "
-                f"beta_1sd={_fmt_num(u['beta_per_1sd'], True)}{_fmt_ci(u['ci_lo'], u['ci_hi'])} | "
+                f"dt_beta_1sd={_fmt_num(u['beta_per_1sd'], True)}{_fmt_ci(u['ci_lo'], u['ci_hi'])} "
+                f"raw_beta_1sd={_fmt_num(ur['beta_per_1sd'], True)}{_fmt_ci(ur['ci_lo'], ur['ci_hi'])} | "
                 f"med_split(low-high)={_fmt_num(ms['diff_low_minus_high'], True)}{_fmt_ci(ms['ci_lo'], ms['ci_hi'])} "
                 f"(low={ms['n_low']}:{_fmt_num(ms['mean_low'], True)}, high={ms['n_high']}:{_fmt_num(ms['mean_high'], True)})",
                 flush=True,
             )
+        j = m4["joint_ols_delta_transfer"]
+        j_parts = [
+            f"{fk}={_fmt_num(j['coefficients'][fk]['beta_per_1sd'], True)}{_fmt_ci(j['coefficients'][fk]['ci_lo'], j['coefficients'][fk]['ci_hi'])}"
+            for fk in CONTEXT_FEATURES
+        ]
+        print(f"  [{mk} | joint_ols_dt] n={j['n_problems']} r2={_fmt_num(j.get('r2'))}: " + " | ".join(j_parts), flush=True)
 
     ded = analysis["dedup_492"]
     print(
@@ -254,6 +269,28 @@ def _print_analysis_tables(analysis: Mapping[str, Any]) -> None:
         f"max_abs_shift_table2_dt_diff={ded['max_abs_shift_table2_delta_transfer_diff']:.6f}",
         flush=True,
     )
+    for mk in MODEL_ORDER:
+        if mk not in ded["table1_492"]:
+            continue
+        es = ded["table1_492"][mk]["ever_solved"]
+        print(
+            f"  492_t1 [{mk}]: SOLVED(n={es['solved']['n']}) dt={_fmt_num(es['solved']['delta_transfer']['mean'], True)} | "
+            f"UNSOLVED(n={es['unsolved']['n']}) dt={_fmt_num(es['unsolved']['delta_transfer']['mean'], True)} | "
+            f"DIFF={_fmt_num(es['diff_solved_minus_unsolved']['delta_transfer']['diff'], True)}",
+            flush=True,
+        )
+    for target, base in MODEL_PAIRS:
+        pk = f"{target}_minus_{base}"
+        if pk not in ded["table2_492"]:
+            continue
+        pb = ded["table2_492"][pk]["subsets"]
+        a_dt = pb["all"]["delta_transfer"]
+        b_dt = pb["both_ever_solved"]["delta_transfer"]
+        print(
+            f"  492_t2 [{target}-{base}]: all(n={pb['all']['n_problems']})={_fmt_num(a_dt['diff'], True)}{_fmt_ci(a_dt['ci_lo'], a_dt['ci_hi'])} | "
+            f"both_solved(n={pb['both_ever_solved']['n_problems']})={_fmt_num(b_dt['diff'], True)}{_fmt_ci(b_dt['ci_lo'], b_dt['ci_hi'])}",
+            flush=True,
+        )
 
 
 def run_pipeline(
