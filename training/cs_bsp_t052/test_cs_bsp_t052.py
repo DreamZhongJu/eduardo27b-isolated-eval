@@ -383,6 +383,8 @@ class TestT052Stage0Suite(unittest.TestCase):
             )
             self.assertTrue(summary["metric_a_pass"])
             self.assertTrue(summary["metric_b_pass"])
+            # Regression check: turn 1 student did NOT solve, so 1 tutor turn MUST be audited
+            self.assertEqual(summary["per_dialogue_flags"][0]["pre_solve_tutor_turns"], 1)
 
             raw_json = audit_path.read_text(encoding="utf-8")
             for secret in (sentinel_prob, sentinel_ans, sentinel_dial):

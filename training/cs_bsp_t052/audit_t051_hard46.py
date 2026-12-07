@@ -53,6 +53,19 @@ AUDIT_FULL_EQUATION_PROMPT = (
 _NUMBER_OR_FRAC_RE = re.compile(r"(?:\\boxed\{([^}]+)\}|-?\d+(?:\.\d+)?(?:/\d+)?)")
 
 
+def _rule_grade_is_correct(candidate: str, gold: str) -> bool:
+    """Safely interpret eduardo.utils.grade_math_answer (which returns a dict {'acc': 0/1})."""
+    if author_grade_math_answer is None:
+        return False
+    try:
+        res = author_grade_math_answer(candidate, gold)
+        if isinstance(res, Mapping):
+            return bool(res.get("acc"))
+        return bool(res)
+    except Exception:
+        return False
+
+
 def _visible_turn_matches_answer(text: str, gold_answer: str) -> bool:
     """Rule-based check: does a visible turn state an answer equivalent to gold_answer?"""
     clean = (text or "").strip()
@@ -63,11 +76,8 @@ def _visible_turn_matches_answer(text: str, gold_answer: str) -> bool:
     # 1. Check author math_verify grader on boxed expressions or explicit answer phrases
     if author_grade_math_answer is not None:
         if "\\boxed{" in clean:
-            try:
-                if bool(author_grade_math_answer(clean, gold)):
-                    return True
-            except Exception:
-                pass
+            if _rule_grade_is_correct(clean, gold):
+                return True
         # Check explicit "answer is X" / "= X" clauses
         for m in re.finditer(
             r"(?:final\s+answer\s+is|answer\s+is|equals|=)\s*\$?([^\n,.;$]{1,40})\$?",
@@ -77,11 +87,8 @@ def _visible_turn_matches_answer(text: str, gold_answer: str) -> bool:
             cand = m.group(1).strip()
             if not cand:
                 continue
-            try:
-                if bool(author_grade_math_answer(f"\\boxed{{{cand}}}", gold)):
-                    return True
-            except Exception:
-                pass
+            if _rule_grade_is_correct(f"\\boxed{{{cand}}}", gold):
+                return True
 
     # 2. Exact boxed match fallback when author grader unavailable in light unit tests
     for bm in re.finditer(r"\\boxed\{([^}]+)\}", clean):
@@ -97,16 +104,13 @@ def _student_turn_solved(text: str, gold_answer: str) -> bool:
     if not clean or not gold:
         return False
     if author_grade_math_answer is not None:
-        try:
-            if bool(author_grade_math_answer(clean, gold)):
-                return True
-        except Exception:
-            pass
+        if _rule_grade_is_correct(clean, gold):
+            return True
     for bm in re.finditer(r"\\boxed\{([^}]+)\}", clean):
         if bm.group(1).strip() == gold:
             return True
-    # Plain token match for standalone final number in synthetic tests
-    if re.search(rf"(?<!\w){re.escape(gold)}(?!\w)", clean):
+    # Only fallback to standalone plain number if author_grade_math_answer is unavailable
+    if author_grade_math_answer is None and re.search(rf"(?<!\w){re.escape(gold)}(?!\w)", clean):
         return True
     return False
 

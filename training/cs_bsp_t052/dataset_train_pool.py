@@ -265,6 +265,11 @@ def load_parquet_problems(
         prob = str(ei.get("problem") if ei.get("problem") is not None else row.get("problem", ""))
         ans = str(ei.get("answer") if ei.get("answer") is not None else row.get("answer", ""))
         variants_raw = ei.get("variants") or []
+        if isinstance(variants_raw, str):
+            try:
+                variants_raw = json.loads(variants_raw)
+            except Exception:
+                variants_raw = []
         variants: list[dict[str, Any]] = []
         for vi, v in enumerate(variants_raw):
             if not isinstance(v, Mapping):

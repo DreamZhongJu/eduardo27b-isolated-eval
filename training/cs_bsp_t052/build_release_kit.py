@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import zipfile
 
-KIT_NAME = "cs-bsp-t052-kit-v6.zip"
+KIT_NAME = "cs-bsp-t052-kit-v7.zip"
 
 # Strict code-only whitelist (zero data, logs, transcripts, or secrets)
 WHITELIST_PATHS = [

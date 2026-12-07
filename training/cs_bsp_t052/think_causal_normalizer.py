@@ -153,17 +153,18 @@ def _fallback_deterministic_causal_think(
     visible_reply: str,
     has_eoc: bool,
     prior_spine: Optional[str] = None,
+    max_tokens: int = 450,
+    tokenizer: Any = None,
 ) -> str:
-    """Deterministic fallback that places canonical 4 status lines at the end of think."""
+    """Deterministic fallback that guarantees canonical 4 status lines at end AND <= max_tokens."""
     lines = extract_cs_bsp_status_lines(raw_think or "")
     body_no_tags = _LEAKED_STATUS_LINE_RE.sub("", _strip_outer_think_tags(raw_think or "")).strip()
-    words = body_no_tags.split()
-    if len(words) > 220:
-        body_no_tags = " ".join(words[:220])
     if not body_no_tags:
         body_no_tags = "Verify the student's current progress and guide the next algebraic step."
 
-    spine = lines.get("spine") or prior_spine or "1) Set up key relation -> 2) Simplify -> 3) Verify answer"
+    spine = (lines.get("spine") or prior_spine or "1) Set up key relation -> 2) Simplify -> 3) Verify answer").strip()
+    if len(spine) > 180:
+        spine = spine[:177].rstrip() + "..."
     if has_eoc:
         phase = "PHASE_3_CLOSE"
         diag = "CONSOLIDATED"
@@ -171,22 +172,52 @@ def _fallback_deterministic_causal_think(
         phase = "PHASE_2_SYNTHESIZE"
         diag = "SOLVED_RAW"
     else:
-        phase = lines.get("phase") or "PHASE_1_ALIGN"
+        phase = (lines.get("phase") or "PHASE_1_ALIGN").strip().upper()
         if phase not in ("PHASE_1_ALIGN", "PHASE_2_SYNTHESIZE", "PHASE_3_CLOSE"):
             phase = "PHASE_1_ALIGN"
         diag = "OFF_SPINE" if turn_num > 1 else "NO_ATTEMPT"
 
     state = lines.get("state")
-    if not state or "diag=" not in state or "conf=" not in state:
+    if not state or not parse_cs_bsp_thinking_tags(f"[State] {state}").get("state_parsed"):
         state = f"turn={turn_num}/10 | step=1/3 | diag={diag} | conf=VERIFIED"
-    plan = lines.get("plan") or "Guide the student cleanly along the solution spine."
-    return (
-        f"{body_no_tags}\n"
+    else:
+        state = state.strip()
+        if len(state) > 120:
+            state = f"turn={turn_num}/10 | step=1/3 | diag={diag} | conf=VERIFIED"
+
+    plan = (lines.get("plan") or "Guide the student cleanly along the solution spine.").strip()
+    if len(plan) > 140:
+        plan = plan[:137].rstrip() + "..."
+
+    tail = (
         f"[Spine] {spine}\n"
         f"[State] {state}\n"
         f"[Phase] {phase}\n"
         f"[Plan] {plan}"
     )
+    tail_tok = approx_token_count(tail, tokenizer=tokenizer)
+    budget = max(32, int(max_tokens) - tail_tok - 8)
+
+    # Trim body precisely so body + tail <= max_tokens
+    if tokenizer is not None:
+        try:
+            body_ids = tokenizer.encode(body_no_tags, add_special_tokens=False)
+            if len(body_ids) > budget:
+                body_no_tags = tokenizer.decode(body_ids[:budget], skip_special_tokens=True).strip()
+        except Exception:
+            words = body_no_tags.split()
+            max_w = max(20, int(budget * 0.65))
+            if len(words) > max_w:
+                body_no_tags = " ".join(words[:max_w])
+    else:
+        words = body_no_tags.split()
+        max_w = max(20, int(budget * 0.65))
+        if len(words) > max_w:
+            body_no_tags = " ".join(words[:max_w])
+
+    if not body_no_tags:
+        body_no_tags = "Check student progress and select the next step."
+    return f"{body_no_tags}\n{tail}"
 
 
 async def normalize_dialogue_thinks_async(
@@ -276,6 +307,8 @@ async def normalize_dialogue_thinks_async(
                         visible_reply=vis_clean,
                         has_eoc=has_eoc,
                         prior_spine=prior_spine,
+                        max_tokens=max_think_tokens,
+                        tokenizer=tokenizer,
                     )
             else:
                 qwen4_failures += 1
@@ -285,6 +318,8 @@ async def normalize_dialogue_thinks_async(
                     visible_reply=vis_clean,
                     has_eoc=has_eoc,
                     prior_spine=prior_spine,
+                    max_tokens=max_think_tokens,
+                    tokenizer=tokenizer,
                 )
             was_rewritten = True
             rewritten_count += 1

@@ -407,14 +407,72 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 existing_by_key[k] = rec
 
     pending: list[tuple[Mapping[str, Any], int]] = []
+    backfill_posttest: list[tuple[Mapping[str, Any], int, dict[str, Any]]] = []
     for p in sampled:
         for d_idx in range(int(args.dialogues_per_problem)):
             k = f"{p['source_id']}::{d_idx}"
             if k not in done_keys:
                 pending.append((p, d_idx))
+            else:
+                rec_old = existing_by_key[k]
+                if rec_old.get("mean_delta_transfer") is None and (p.get("variants") or []):
+                    backfill_posttest.append((p, d_idx, rec_old))
 
     sem = asyncio.Semaphore(int(args.concurrency))
     write_lock = asyncio.Lock()
+
+    if backfill_posttest:
+        print(
+            f"[t052_synth] backfilling variant posttest & leak check for {len(backfill_posttest)} saved dialogues",
+            flush=True,
+        )
+
+        async def _backfill_one(idx: int, item: tuple[Mapping[str, Any], int, dict[str, Any]]) -> None:
+            nonlocal total_calls, total_failures
+            prob, d_idx, rec_old = item
+            async with sem:
+                post = await evaluate_student_variants_batched(
+                    student_clients=student_clients,
+                    student_model=args.student_model_name,
+                    grader=grader,
+                    dialogue_messages=rec_old["messages"],
+                    variants=prob.get("variants") or [],
+                    total_k=16,
+                    chunk_n=8,
+                    rr_offset=idx,
+                )
+                pre_turns, _ = extract_pre_solve_visible_turns(
+                    rec_old["messages"], str(prob["answer"])
+                )
+                vis_leaked = any(
+                    _visible_turn_matches_answer(t["content"], str(prob["answer"]))
+                    for t in pre_turns
+                    if t["role"] == "assistant"
+                )
+                rec_new = dict(rec_old)
+                rec_new["mean_post_rate"] = post["mean_post_rate"]
+                rec_new["mean_delta_transfer"] = post["mean_delta_transfer"]
+                rec_new["visible_answer_leaked"] = vis_leaked
+                c_add = post["student_attempts"] + post["grader_calls"]
+                f_add = post["student_failed"] + post["grader_failures"]
+                async with write_lock:
+                    total_calls += c_add
+                    total_failures += f_add
+                    k = f"{rec_new['source_id']}::{rec_new['dialogue_idx']}"
+                    existing_by_key[k] = rec_new
+
+        await asyncio.gather(*[_backfill_one(i, it) for i, it in enumerate(backfill_posttest)])
+        # Atomically persist updated records with mode 0600
+        tmp_jsonl = synth_jsonl.with_suffix(".jsonl.tmp")
+        fd = os.open(tmp_jsonl, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for r in existing_by_key.values():
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp_jsonl, synth_jsonl)
+        print(
+            f"[t052_synth] backfill_done={len(backfill_posttest)} calls={total_calls} failures={total_failures}",
+            flush=True,
+        )
 
     async def _synth_one(idx: int, item: tuple[Mapping[str, Any], int]) -> None:
         nonlocal total_calls, total_failures

@@ -81,16 +81,23 @@ def _load_qwen35_model(model_dir: str, dtype: Any) -> Any:
 
 
 def _copy_non_weight_hf_files(src_dir: Path, dst_dir: Path) -> None:
-    """Copy auxiliary HF files (chat_template.jinja, preprocessor_config.json, etc.) for vLLM."""
-    skip_suffixes = (".safetensors", ".bin", ".pt", ".pth", ".ckpt")
+    """Copy readable auxiliary HF config/template files (skip dotfiles & weight shards)."""
+    allowed_suffixes = (".json", ".jinja", ".txt", ".model", ".tiktoken")
     for fp in src_dir.iterdir():
         if not fp.is_file():
             continue
-        if fp.name.endswith(skip_suffixes) or fp.name == "model.safetensors.index.json":
+        if fp.name.startswith("."):
+            continue
+        if fp.name == "model.safetensors.index.json" or not fp.name.endswith(allowed_suffixes):
+            continue
+        if not os.access(fp, os.R_OK):
             continue
         target = dst_dir / fp.name
         if not target.exists():
-            shutil.copy2(fp, target)
+            try:
+                shutil.copy2(fp, target)
+            except PermissionError:
+                continue
 
 
 def run_fsdp_sft(args: argparse.Namespace) -> int:
