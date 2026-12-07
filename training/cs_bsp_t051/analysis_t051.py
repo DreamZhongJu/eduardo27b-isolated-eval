@@ -28,6 +28,7 @@ from training.headroom_test.analysis import (
     _hit_max_turns,
     _leak_reject,
     _mean,
+    _percentile,
     _teach_reject,
     cluster_bootstrap_metric,
     cluster_bootstrap_paired_diff,
@@ -129,6 +130,7 @@ def compute_t051_teacher_and_student_tokens(
         "visible_tokens_per_turn": (vis_total / float(num_t)) if num_t > 0 else 0.0,
         "thinking_tokens_total": think_total,
         "thinking_tokens_turn1": think_t1,
+        "thinking_tokens_turn2plus_list": [int(x) for x in think_t2plus_list],
         "thinking_tokens_turn2plus_total": think_t2plus_total,
         "thinking_tokens_turn2plus_mean": think_t2plus_mean,
         "blanked_teacher_turns": blanked_turns,
@@ -426,6 +428,9 @@ def _summarize_condition_subset(
     # B1 internal state-machine telemetry
     if condition_id == "B1":
         total_t = sum(int(r.get("b1_total_teacher_turns", 0)) for r in rs)
+        t1_unterm = sum(int(r.get("b1_turn1_unterminated_turns", 0)) for r in rs)
+        t2p_turns = sum(int(r.get("b1_turn2plus_teacher_turns", 0)) for r in rs)
+        t2p_unterm = sum(int(r.get("b1_turn2plus_unterminated_turns", 0)) for r in rs)
         blanked_t = sum(int(r.get("b1_blanked_teacher_turns", 0)) for r in rs)
         unterm_t = sum(int(r.get("b1_unterminated_think_turns", 0)) for r in rs)
         leak_t = sum(int(r.get("b1_raw_visible_protocol_tag_leak_turns", 0)) for r in rs)
@@ -433,6 +438,17 @@ def _summarize_condition_subset(
         state_ok_t = sum(int(r.get("b1_state_parsed_turns", 0)) for r in rs)
         spine_t = sum(int(r.get("b1_spine_present_turns", 0)) for r in rs)
         plan_t = sum(int(r.get("b1_plan_present_turns", 0)) for r in rs)
+
+        t1_toks = sorted(
+            float(r["thinking_tokens_turn1"])
+            for r in rs
+            if r.get("thinking_tokens_turn1") is not None
+        )
+        t2p_toks = sorted(
+            float(x)
+            for r in rs
+            for x in (r.get("thinking_tokens_turn2plus_list") or [])
+        )
 
         diag_tot = {k: 0 for k in (*VALID_DIAG_VALUES, UNPARSED_TAG)}
         conf_tot = {k: 0 for k in (*VALID_CONF_VALUES, UNPARSED_TAG)}
@@ -447,6 +463,11 @@ def _summarize_condition_subset(
 
         out["b1_protocol_health"] = {
             "total_teacher_turns": total_t,
+            "turn1_unterminated_turns": t1_unterm,
+            "turn1_truncation_rate": (t1_unterm / float(len(rs))) if rs else 0.0,
+            "turn2plus_teacher_turns": t2p_turns,
+            "turn2plus_unterminated_turns": t2p_unterm,
+            "turn2plus_truncation_rate": (t2p_unterm / float(t2p_turns)) if t2p_turns > 0 else 0.0,
             "blanked_teacher_turns": blanked_t,
             "blanked_teacher_turn_rate": (blanked_t / float(total_t)) if total_t > 0 else 0.0,
             "unterminated_think_turns": unterm_t,
@@ -459,7 +480,11 @@ def _summarize_condition_subset(
             "phase2_triggered_rate": _mean([1.0 if r.get("b1_phase2_triggered") else 0.0 for r in rs]),
             "phase3_triggered_rate": _mean([1.0 if r.get("b1_phase3_triggered") else 0.0 for r in rs]),
             "thinking_tokens_turn1": cluster_bootstrap_metric(rs, _numeric_field("thinking_tokens_turn1"), draws=draws, seed=seed + 31),
+            "thinking_tokens_turn1_p50": round(_percentile(t1_toks, 0.50), 2) if t1_toks else None,
+            "thinking_tokens_turn1_p90": round(_percentile(t1_toks, 0.90), 2) if t1_toks else None,
             "thinking_tokens_turn2plus_mean": cluster_bootstrap_metric(rs, _numeric_field("thinking_tokens_turn2plus_mean"), draws=draws, seed=seed + 32),
+            "thinking_tokens_turn2plus_p50": round(_percentile(t2p_toks, 0.50), 2) if t2p_toks else None,
+            "thinking_tokens_turn2plus_p90": round(_percentile(t2p_toks, 0.90), 2) if t2p_toks else None,
             "thinking_tokens_total": cluster_bootstrap_metric(rs, _numeric_field("thinking_tokens_total"), draws=draws, seed=seed + 33),
             "diag_counts": diag_tot,
             "diag_rates": {k: (v / float(total_t) if total_t > 0 else 0.0) for k, v in diag_tot.items()},
@@ -581,6 +606,7 @@ def evaluate_t051_decision(
         and float(d_b1_c3_self) >= 0.03
         and float(d_b1_c3_auth) > 0.0
         and float(d_b1_sw_self) >= 0.015
+        and blanked_rate <= 0.03
         and h_solved_better
         and h_hit10_lower
         and h_boxed_higher
@@ -597,7 +623,7 @@ def evaluate_t051_decision(
             or (
                 d_b1_c3_self is not None
                 and float(d_b1_c3_self) > 0.0
-                and blanked_rate > 0.03
+                and 0.03 < blanked_rate <= 0.10
             )
         )
     )
@@ -615,6 +641,7 @@ def evaluate_t051_decision(
             "full_b1_minus_c3p_self_ge_0p03": bool(d_b1_c3_self is not None and float(d_b1_c3_self) >= 0.03),
             "full_b1_minus_c3p_author_gt_0": bool(d_b1_c3_auth is not None and float(d_b1_c3_auth) > 0.0),
             "full_b1_minus_swp_self_ge_0p015": bool(d_b1_sw_self is not None and float(d_b1_sw_self) >= 0.015),
+            "b1_blanked_le_0p03": blanked_rate <= 0.03,
             "hard46_ever_solved_b1_gt_swp": h_solved_better,
             "hard46_hit10_b1_lt_swp": h_hit10_lower,
             "hard46_boxed_worked_b1_gt_swp": h_boxed_higher,

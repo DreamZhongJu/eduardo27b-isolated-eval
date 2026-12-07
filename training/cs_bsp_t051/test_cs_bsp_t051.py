@@ -55,9 +55,13 @@ from training.cs_bsp_t051.prompts_and_protocol import (
     assert_no_private_tags,
     build_b1_teacher_view_messages,
     build_t051_tutor_system_prompt,
+    create_empty_cs_bsp_memory,
     extract_b1_dialogue_protocol_stats,
+    format_cs_bsp_memory_block,
     parse_cs_bsp_thinking_tags,
+    render_qwen36_chat_template,
     split_teacher_thinking_and_visible,
+    update_cs_bsp_memory,
     verify_t051_prompt_parity,
 )
 from training.cs_bsp_t051.qwen4_judges import (
@@ -141,22 +145,24 @@ class TestT051CSBSP(unittest.TestCase):
         )
         self.assertEqual(p_b1, p_c3 + "\n\n" + CS_BSP_PROTOCOL_BLOCK)
         self.assertIn("<cs_bsp_protocol>", p_b1)
+        self.assertIn("<cs_bsp_memory>", p_b1)
         self.assertIn("PHASE_2_SYNTHESIZE", p_b1)
         self.assertIn("\\boxed{...}", p_b1)
 
-        # Verify turn-level max_tokens & thinking settings
+        # Verify turn-level max_tokens & thinking settings (v2: 4096 / 2048 for B1)
         c3s = T051_SPEC_BY_ID["C3p"]
         sws = T051_SPEC_BY_ID["SWp"]
         b1s = T051_SPEC_BY_ID["B1"]
         self.assertFalse(c3s.enable_thinking)
         self.assertFalse(sws.enable_thinking)
         self.assertTrue(b1s.enable_thinking)
+        self.assertTrue(b1s.use_cs_bsp_memory)
         self.assertEqual(c3s.max_tokens_for_turn(0), 150)
         self.assertEqual(c3s.max_tokens_for_turn(5), 150)
         self.assertEqual(sws.max_tokens_for_turn(0), 150)
-        self.assertEqual(b1s.max_tokens_for_turn(0), 2048)
-        self.assertEqual(b1s.max_tokens_for_turn(1), 1024)
-        self.assertEqual(b1s.max_tokens_for_turn(10), 1024)
+        self.assertEqual(b1s.max_tokens_for_turn(0), 4096)
+        self.assertEqual(b1s.max_tokens_for_turn(1), 2048)
+        self.assertEqual(b1s.max_tokens_for_turn(10), 2048)
 
     # ------------------------------------------------------------------
     # Test 2: B1 zero answer leakage + forbidden test-set path guard
@@ -214,10 +220,14 @@ class TestT051CSBSP(unittest.TestCase):
         )
         self.assertTrue(roll["eoc_used"])
         self.assertEqual(roll["teacher_turns"], 4)
-        # Verify Turn 1 max_tokens=2048 and Turn 2+ max_tokens=1024 + enable_thinking=True
-        self.assertEqual(tutor_cli.calls[0]["max_tokens"], 2048)
-        self.assertEqual(tutor_cli.calls[1]["max_tokens"], 1024)
+        self.assertEqual(roll["b1_memory_spine_locked_turn"], 1)
+        # Verify Turn 1 max_tokens=4096 and Turn 2+ max_tokens=2048 + enable_thinking=True
+        self.assertEqual(tutor_cli.calls[0]["max_tokens"], 4096)
+        self.assertEqual(tutor_cli.calls[1]["max_tokens"], 2048)
         self.assertTrue(tutor_cli.calls[0]["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+        # Verify Turn 1 system has NO <cs_bsp_memory> block appended yet; Turn 2+ DOES have <cs_bsp_memory> + [Spine]
+        self.assertNotIn("<cs_bsp_memory>\n[Spine]", tutor_cli.calls[0]["messages"][0]["content"])
+        self.assertIn("<cs_bsp_memory>\n[Spine] 1) 3x-2=10", tutor_cli.calls[1]["messages"][0]["content"])
         # Verify ZERO sentinel answer anywhere in tutor requests
         for call in tutor_cli.calls:
             payload_str = json.dumps(call["messages"])
@@ -345,6 +355,97 @@ class TestT051CSBSP(unittest.TestCase):
         self.assertEqual(proto_stats["b1_phase_parsed_turns"], 5)
         self.assertTrue(proto_stats["b1_phase2_triggered"])
         self.assertTrue(proto_stats["b1_phase3_triggered"])
+
+        # --- T-051 v2 dual-review mandatory check 3a: <cs_bsp_memory> fallback & lock-first [Spine] ---
+        # Turn 1 truncates (no </think>, no tags) -> Turn 2 has no <cs_bsp_memory> yet;
+        # Turn 2 parses [Spine] & [State]/[Phase]/[Plan] -> [Spine] locks on Turn 2;
+        # Turn 3 truncates (length, no </think>) -> NO silent retry; Turn 4 keeps Turn 2 [Spine] & state;
+        # Turn 4 emits a DIFFERENT [Spine] + new [State]/[Phase] -> locked Turn 2 [Spine] preserved!
+        t_fallback_replies = [
+            ("Still solving turn 1 without closing think... LONG_RAW_DRAFT_T1", "length"),
+            (
+                "SECRET_DRAFT_T2\n"
+                "[Spine] 1) locked_eq -> 2) locked_tf -> 3) locked_ans\n"
+                "[State] turn=2/10 | step=1/3 | diag=OFF_SPINE | conf=VERIFIED\n"
+                "[Phase] PHASE_1_ALIGN\n"
+                "[Plan] Guide step 1</think>\nTry setting up the locked equation.",
+                "stop",
+            ),
+            ("Truncated turn 3 without closing think... LONG_RAW_DRAFT_T3", "length"),
+            (
+                "[Spine] 1) altered_eq_should_not_override -> 2) y -> 3) z\n"
+                "[State] turn=4/10 | step=3/3 | diag=SOLVED_RAW | conf=VERIFIED\n"
+                "[Phase] PHASE_2_SYNTHESIZE\n"
+                "[Plan] Ask 3-part solution</think>\nPlease write the 3-part worked solution.",
+                "stop",
+            ),
+            (
+                "[Spine] 1) locked_eq -> 2) locked_tf -> 3) locked_ans\n"
+                "[State] turn=5/10 | step=3/3 | diag=CONSOLIDATED | conf=VERIFIED\n"
+                "[Phase] PHASE_3_CLOSE\n"
+                "[Plan] Close cleanly</think>\nGreat work!\n<end_of_conversation>",
+                "stop",
+            ),
+        ]
+        tc_fb = _FakeAsyncClient(lambda kw, i: t_fallback_replies[min(i, len(t_fallback_replies) - 1)])
+        sc_fb = _FakeAsyncClient(lambda kw, i: f"Student reply {i + 2}")
+        b1_sys = build_t051_tutor_system_prompt(SYNTH_TEACHER_TMPL, "Solve x+1=2.", "B1")
+        roll_fb = asyncio.run(
+            rollout_t051_dialogue(
+                spec=T051_SPEC_BY_ID["B1"],
+                problem="Solve x+1=2.",
+                teacher_sys=b1_sys,
+                student_sys="STU_SYS",
+                tutor_client=tc_fb,
+                tutor_model="tutor-27b",
+                student_client=sc_fb,
+                student_model="student-8b",
+            )
+        )
+        # Exactly 5 calls (zero silent retry on Turn 1 or Turn 3 truncation!)
+        self.assertEqual(len(tc_fb.calls), 5)
+        self.assertEqual(roll_fb["teacher_turns"], 5)
+        self.assertEqual(roll_fb["b1_memory_spine_locked_turn"], 2)
+        # Turn 2 request (call idx 1): Turn 1 had no tags -> no <cs_bsp_memory> block injected yet
+        self.assertNotIn("<cs_bsp_memory>\n[Spine]", tc_fb.calls[1]["messages"][0]["content"])
+        # Turn 3 request (call idx 2): has locked Turn 2 [Spine] & Turn 2 [State]
+        sys_t3 = tc_fb.calls[2]["messages"][0]["content"]
+        self.assertIn("<cs_bsp_memory>", sys_t3)
+        self.assertIn("[Spine] 1) locked_eq -> 2) locked_tf -> 3) locked_ans", sys_t3)
+        self.assertIn("diag=OFF_SPINE", sys_t3)
+        # Turn 4 request (call idx 3): Turn 3 truncated -> MUST STILL keep Turn 2 memory (never cleared!)
+        sys_t4 = tc_fb.calls[3]["messages"][0]["content"]
+        self.assertIn("[Spine] 1) locked_eq -> 2) locked_tf -> 3) locked_ans", sys_t4)
+        self.assertIn("diag=OFF_SPINE", sys_t4)
+        self.assertIn("[Phase] PHASE_1_ALIGN", sys_t4)
+        # Turn 5 request (call idx 4): Turn 4 tried to emit different [Spine] -> Turn 2 [Spine] STILL locked,
+        # while [State]/[Phase]/[Plan] updated to Turn 4!
+        sys_t5 = tc_fb.calls[4]["messages"][0]["content"]
+        self.assertIn("[Spine] 1) locked_eq -> 2) locked_tf -> 3) locked_ans", sys_t5)
+        self.assertNotIn("altered_eq_should_not_override", sys_t5)
+        self.assertIn("diag=SOLVED_RAW", sys_t5)
+        self.assertIn("[Phase] PHASE_2_SYNTHESIZE", sys_t5)
+
+        # Student NEVER sees <think>, </think>, <cs_bsp_memory>, [Spine], [State], [Phase]
+        for call in sc_fb.calls:
+            assert_messages_no_private_tags(call["messages"], context="student_fb_call")
+        with self.assertRaises(AssertionError):
+            assert_no_private_tags("leaked <cs_bsp_memory> block", context="leak_check")
+
+        # --- T-051 v2 dual-review mandatory check 3b: ACTUAL Qwen3.6-27B/chat_template.jinja render ---
+        turn3_msgs = tc_fb.calls[2]["messages"]
+        rendered_prompt = render_qwen36_chat_template(
+            turn3_msgs,
+            enable_thinking=True,
+            add_generation_prompt=True,
+            verify_bundled_parity=True,
+        )
+        self.assertIn("<cs_bsp_memory>", rendered_prompt)
+        self.assertIn("[Spine] 1) locked_eq -> 2) locked_tf -> 3) locked_ans", rendered_prompt)
+        self.assertIn("[Phase] PHASE_1_ALIGN", rendered_prompt)
+        self.assertTrue(rendered_prompt.endswith("<|im_start|>assistant\n<think>\n"))
+        self.assertNotIn("SECRET_DRAFT_T2", rendered_prompt)
+        self.assertNotIn("LONG_RAW_DRAFT_T1", rendered_prompt)
 
     # ------------------------------------------------------------------
     # Test 4: Qwen4 judges + T-046 kit-v11 whitelisted LaTeX JSON repair
@@ -636,11 +737,15 @@ class TestT051CSBSP(unittest.TestCase):
                     ),
                 )
             )
-            # Smoke gate MUST pass
+            # Smoke gate MUST pass & report Turn 2+ thinking token p50/p90 & truncation rate
             sg = evaluate_t051_smoke_gate(run_res)
             self.assertTrue(sg["passed"], f"Smoke gate failed unexpectedly: {sg}")
             self.assertEqual(sg["metrics"]["b1_blanked_teacher_turn_rate"], 0.0)
             self.assertEqual(sg["metrics"]["b1_phase_tag_parse_rate"], 1.0)
+            self.assertEqual(sg["metrics"]["b1_unterminated_think_turn_rate"], 0.0)
+            self.assertEqual(sg["metrics"]["b1_turn2plus_truncation_rate"], 0.0)
+            self.assertIsNotNone(sg["metrics"]["b1_turn2plus_thinking_tokens_p50"])
+            self.assertIsNotNone(sg["metrics"]["b1_turn2plus_thinking_tokens_p90"])
 
             # Verify smoke gate FAILS when B1 blanked rate > 10%
             bad_run = json.loads(json.dumps(run_res))
@@ -649,7 +754,7 @@ class TestT051CSBSP(unittest.TestCase):
             self.assertFalse(sg_bad["passed"])
             self.assertIn("b1_blanked_rate_le_0p10", sg_bad["failed_checks"])
 
-            # Verify 10,000-draw cluster bootstrap & Tables 1-4 structure + reproducibility
+            # Verify 10,000-draw cluster bootstrap & Tables 1-4 structure + p50/p90 + reproducibility
             s1 = summarize_t051_results(run_res["by_cond"], hard46_ids=hard46_ids, seed=42, draws=10000)
             s_a = summarize_t051_results(run_res["by_cond"], hard46_ids=hard46_ids, seed=42, draws=200)
             s_b = summarize_t051_results(run_res["by_cond"], hard46_ids=hard46_ids, seed=42, draws=200)
@@ -657,6 +762,10 @@ class TestT051CSBSP(unittest.TestCase):
             p_b1_c3 = s1["table1_full_dev100"]["paired"]["B1_minus_C3p"]["self_all_gw"]
             self.assertEqual(p_b1_c3["valid_draws"], 10000)
             self.assertGreater(p_b1_c3["diff"], 0.3)
+            b1h = s1["table1_full_dev100"]["conditions"]["B1"]["b1_protocol_health"]
+            self.assertIsNotNone(b1h["thinking_tokens_turn2plus_p50"])
+            self.assertIsNotNone(b1h["thinking_tokens_turn2plus_p90"])
+            self.assertEqual(b1h["turn2plus_truncation_rate"], 0.0)
             self.assertIn("easy", s1["table2_difficulty_tiers"]["by_pretest_tier"])
             self.assertIn("hard", s1["table2_difficulty_tiers"]["by_pretest_tier"])
             self.assertGreater(
@@ -666,6 +775,7 @@ class TestT051CSBSP(unittest.TestCase):
             self.assertIn(s1["decision_info"]["decision"], ("STRONG_PASS", "MODERATE_TUNE", "NO_GAIN"))
             self.assertTrue(s1["decision_info"]["checks"]["full_b1_minus_c3p_self_ge_0p03"])
             self.assertTrue(s1["decision_info"]["checks"]["full_b1_minus_swp_self_ge_0p015"])
+            self.assertTrue(s1["decision_info"]["checks"]["b1_blanked_le_0p03"])
 
             # Verify summarize_pretest_vs_old keys match runner.py expectations
             from training.t049_test_sw.pretest import summarize_pretest_vs_old

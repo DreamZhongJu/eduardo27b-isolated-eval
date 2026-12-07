@@ -63,9 +63,12 @@ from training.cs_bsp_t051.prompts_and_protocol import (
     assert_no_private_tags,
     build_b1_teacher_view_messages,
     build_t051_tutor_system_prompt,
+    create_empty_cs_bsp_memory,
     extract_b1_dialogue_protocol_stats,
+    render_qwen36_chat_template,
     split_teacher_thinking_and_visible,
     strip_teacher_controls_local,
+    update_cs_bsp_memory,
     verify_t051_prompt_parity,
 )
 from training.cs_bsp_t051.qwen4_judges import (
@@ -74,6 +77,7 @@ from training.cs_bsp_t051.qwen4_judges import (
     Qwen4HybridGrader,
     load_verified_author_gate_prompts,
 )
+from training.headroom_test.analysis import _percentile
 from training.headroom_test.headroom_runner import collect_transcript_stats
 from training.routeA_reward.hybrid_grader import AsyncAdaptiveWindow
 from training.routeA_reward.simple_reward import SimpleVariant, wnorm_normalized_gain
@@ -296,11 +300,17 @@ async def rollout_t051_dialogue(
     tutor_failed = False
     student_failed = False
     student_think_leak_count = 0
+    cs_bsp_memory: Optional[dict[str, Any]] = (
+        create_empty_cs_bsp_memory() if spec.use_cs_bsp_memory else None
+    )
 
     for turn_idx in range(spec.max_user_turns + 1):
         if spec.strip_history_think:
             tutor_msgs = build_b1_teacher_view_messages(
-                teacher_sys, transcript, strip_controls_fn=strip_fn
+                teacher_sys,
+                transcript,
+                memory=cs_bsp_memory if (spec.use_cs_bsp_memory and turn_idx >= 1) else None,
+                strip_controls_fn=strip_fn,
             )
         else:
             tutor_msgs = [{"role": "system", "content": teacher_sys}, *transcript]
@@ -327,6 +337,7 @@ async def rollout_t051_dialogue(
             return content, (fin == "length")
 
         try:
+            # Never retry or fall back to no-thinking on truncation (T-051 v2 redline)
             raw_reply, hit_len = await _retry_call(
                 _call_tutor, semaphore=tutor_semaphore
             )
@@ -345,6 +356,11 @@ async def rollout_t051_dialogue(
         split_cur = split_teacher_thinking_and_visible(
             raw_reply, assume_thinking=spec.assume_thinking, strip_controls_fn=strip_fn
         )
+        # Update cross-turn <cs_bsp_memory> from B1's own <think> (never clears on truncation)
+        if spec.use_cs_bsp_memory and cs_bsp_memory is not None:
+            cs_bsp_memory = update_cs_bsp_memory(
+                cs_bsp_memory, split_cur["thinking"], turn_number=teacher_turns
+            )
         n_prior = teacher_turns - 1
         if split_cur["eoc_in_visible"] and n_prior >= spec.min_teacher_turns_before_eoc:
             eoc_used = True
@@ -400,6 +416,9 @@ async def rollout_t051_dialogue(
         "tutor_failed": tutor_failed,
         "student_interaction_failed": student_failed,
         "student_think_leak_count": student_think_leak_count,
+        "b1_memory_spine_locked_turn": (
+            cs_bsp_memory.get("spine_locked_turn") if cs_bsp_memory else None
+        ),
     }
 
 
@@ -440,9 +459,21 @@ def evaluate_t051_smoke_gate(smoke_run: Mapping[str, Any]) -> dict[str, Any]:
 
     b1_tot_turns = sum(int(r.get("b1_total_teacher_turns", 0)) for r in b1_recs)
     b1_blanked = sum(int(r.get("b1_blanked_teacher_turns", 0)) for r in b1_recs)
+    b1_unterm = sum(int(r.get("b1_unterminated_think_turns", 0)) for r in b1_recs)
+    b1_t2p_turns = sum(int(r.get("b1_turn2plus_teacher_turns", 0)) for r in b1_recs)
+    b1_t2p_unterm = sum(int(r.get("b1_turn2plus_unterminated_turns", 0)) for r in b1_recs)
     b1_phase_parsed = sum(int(r.get("b1_phase_parsed_turns", 0)) for r in b1_recs)
     blanked_rate = (b1_blanked / float(b1_tot_turns)) if b1_tot_turns > 0 else 1.0
+    unterm_rate = (b1_unterm / float(b1_tot_turns)) if b1_tot_turns > 0 else 0.0
+    t2p_trunc_rate = (b1_t2p_unterm / float(b1_t2p_turns)) if b1_t2p_turns > 0 else 0.0
     phase_parse_rate = (b1_phase_parsed / float(b1_tot_turns)) if b1_tot_turns > 0 else 0.0
+    t2p_toks = sorted(
+        float(x)
+        for r in b1_recs
+        for x in (r.get("thinking_tokens_turn2plus_list") or [])
+    )
+    t2p_p50 = round(_percentile(t2p_toks, 0.50), 2) if t2p_toks else None
+    t2p_p90 = round(_percentile(t2p_toks, 0.90), 2) if t2p_toks else None
 
     n_expected = len(all_recs)
     self_valid_cnt = sum(1 for r in all_recs if r.get("wnorm_valid"))
@@ -478,6 +509,10 @@ def evaluate_t051_smoke_gate(smoke_run: Mapping[str, Any]) -> dict[str, Any]:
             "b1_total_teacher_turns": b1_tot_turns,
             "b1_blanked_teacher_turns": b1_blanked,
             "b1_blanked_teacher_turn_rate": round(blanked_rate, 6),
+            "b1_unterminated_think_turn_rate": round(unterm_rate, 6),
+            "b1_turn2plus_truncation_rate": round(t2p_trunc_rate, 6),
+            "b1_turn2plus_thinking_tokens_p50": t2p_p50,
+            "b1_turn2plus_thinking_tokens_p90": t2p_p90,
             "b1_phase_parsed_turns": b1_phase_parsed,
             "b1_phase_tag_parse_rate": round(phase_parse_rate, 6),
             "self_valid_count": self_valid_cnt,
@@ -741,6 +776,7 @@ async def run_t051_dialogues_async(
                 "eoc_used": bool(roll["eoc_used"]),
                 "student_think_leak_count": int(roll.get("student_think_leak_count", 0)),
                 "judge_think_leak_count": int(judge_think_leak_count),
+                "b1_memory_spine_locked_turn": roll.get("b1_memory_spine_locked_turn"),
                 "solved_turn": fup_res.get("solved_turn"),
                 "followup": fup_res.get("followup"),
                 "followup_type": fup_res.get("followup_type"),
@@ -862,6 +898,10 @@ def _print_machine_receipt(
         print(f"hard46_diff_b1_minus_c3p_self_all: {t3['paired']['B1_minus_C3p']['self_all_gw'].get('diff')}")
         print(f"hard46_diff_b1_minus_swp_self_all: {t3['paired']['B1_minus_SWp']['self_all_gw'].get('diff')}")
         print(f"b1_blanked_teacher_turn_rate: {b1h.get('blanked_teacher_turn_rate')}")
+        print(f"b1_unterminated_think_turn_rate: {b1h.get('unterminated_think_turn_rate')}")
+        print(f"b1_turn2plus_truncation_rate: {b1h.get('turn2plus_truncation_rate')}")
+        print(f"b1_turn2plus_think_p50: {b1h.get('thinking_tokens_turn2plus_p50')}")
+        print(f"b1_turn2plus_think_p90: {b1h.get('thinking_tokens_turn2plus_p90')}")
         print(f"b1_phase_tag_parse_rate: {b1h.get('phase_tag_parse_rate')}")
         print(f"decision: {summary['decision_info']['decision']}")
     if t_stats is not None:
@@ -918,6 +958,38 @@ def _run_stage1(args: argparse.Namespace) -> int:
     )
 
     tok_27b = AutoTokenizer.from_pretrained(str(tutor_model_path), trust_remote_code=True)
+    # Live Qwen3.6-27B chat_template.jinja render assertion for Turn 2+ <cs_bsp_memory>
+    sample_mem = {
+        "spine": "[Spine] 1) a+b=10 -> 2) b=10-a -> 3) b=4",
+        "state": "[State] turn=1/10 | step=1/3 | diag=NO_ATTEMPT | conf=VERIFIED",
+        "phase": "[Phase] PHASE_1_ALIGN",
+        "plan": "[Plan] Ask student to set up first relation",
+    }
+    sample_sys = build_t051_tutor_system_prompt(teacher_prompt_tmpl, "Solve x+1=2.", "B1")
+    sample_turn2_msgs = build_b1_teacher_view_messages(
+        sample_sys,
+        [
+            {"role": "user", "content": STUDENT_OPENING_TEMPLATE.format(problem="Solve x+1=2.")},
+            {"role": "assistant", "content": "<think>SECRET_OLD_DRAFT</think>\nStart with x+1=2."},
+            {"role": "user", "content": "x = 1"},
+        ],
+        memory=sample_mem,
+        strip_controls_fn=strip_teacher_controls,
+    )
+    rendered_live = tok_27b.apply_chat_template(
+        sample_turn2_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True
+    )
+    if "<cs_bsp_memory>" not in rendered_live or "[Spine]" not in rendered_live:
+        raise RuntimeError("Live Qwen3.6-27B chat_template dropped <cs_bsp_memory> or [Spine]")
+    if "SECRET_OLD_DRAFT" in rendered_live:
+        raise RuntimeError("Live Qwen3.6-27B chat_template leaked prior <think> draft")
+    render_qwen36_chat_template(
+        sample_turn2_msgs,
+        enable_thinking=True,
+        template_path=tutor_model_path / "chat_template.jinja",
+        verify_bundled_parity=True,
+    )
+    print("b1_template_render_check: OK", flush=True)
     student_urls = [u.strip() for u in str(args.student_api_bases).split(",") if u.strip()]
     if not student_urls:
         raise ValueError("Missing --student-api-bases")
@@ -995,8 +1067,8 @@ def _run_stage1(args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-            # Step 3: 5-problem 3-arm automatic smoke hard gate (15 dialogues)
-            smoke_dir = run_dir / "smoke"
+            # Step 3: 5-problem 3-arm automatic smoke hard gate (isolated smoke_v3 dir)
+            smoke_dir = run_dir / "smoke_v3"
             smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             smoke_problems = select_smoke_problems(enriched_problems, k=args.smoke_problems, seed=args.seed)
             t_sm0 = time.monotonic()

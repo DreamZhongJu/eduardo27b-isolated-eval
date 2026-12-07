@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import zipfile
 
-KIT_NAME = "cs-bsp-t051-kit-v2.zip"
+KIT_NAME = "cs-bsp-t051-kit-v3.zip"
 
 # Strict code-only whitelist (zero data, logs, transcripts, or secrets)
 WHITELIST_PATHS = [
@@ -18,6 +18,7 @@ WHITELIST_PATHS = [
     "training/cs_bsp_t051/runner.py",
     "training/cs_bsp_t051/test_cs_bsp_t051.py",
     "training/cs_bsp_t051/run_stage1.sh",
+    "training/cs_bsp_t051/qwen36_27b_chat_template.jinja",
     "training/cs_bsp_t051/README.md",
     # Unmodified author prompts (SHA-256 verified at runtime)
     "evaluation/official/eduardo/configs/prompts/judge_leakage.txt",

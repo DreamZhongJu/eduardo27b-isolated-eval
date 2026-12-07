@@ -33,6 +33,11 @@ umask 077
 mkdir -p "${RUN_DIR}/logs"
 LOG="${RUN_DIR}/stage1.log"
 
+# Isolate any prior failed kit-v2 smoke directory so zero old smoke records mix in
+if [[ -d "${RUN_DIR}/smoke" ]] && [[ ! -e "${RUN_DIR}/smoke_kit_v2_failed" ]]; then
+  mv "${RUN_DIR}/smoke" "${RUN_DIR}/smoke_kit_v2_failed"
+fi
+
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

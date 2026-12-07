@@ -1,27 +1,33 @@
-"""Condition specs, verbatim prompts, B1 thinking/state parser, and anti-leakage guards for T-051.
+"""Condition specs, v2 verbatim prompts, cross-turn <cs_bsp_memory>, and anti-leakage guards for T-051 (kit-v3).
 
-Strict redlines:
+Strict redlines (T-051 v2 & Inbox #2):
   1. Never modifies author's ``teacher_prompt.txt`` or ``SW_WRAPUP_APPENDIX``.
   2. ``C3p`` (C3') matches T-042 kit-v19 C3 byte-for-byte; ``SWp`` (SW') matches
      T-049 SW byte-for-byte; disabling ``cs_bsp_enabled`` on ``B1`` matches ``C3p``
      byte-for-byte.
-  3. ``B1`` receives ONLY ``problem`` and visible conversation history; never
-     receives ``answer`` or calls an online grader.
-  4. Private ``<think>`` blocks are stripped from student messages, judge messages,
-     and next-turn ``B1`` teacher history (``teacher_view``), while full raw
-     assistant turns are retained in local ``0600`` transcripts.
-  5. Hard path guard blocks touching any test set (``t021_bundle``,
+  3. ``B1`` receives ONLY ``problem`` and visible conversation history plus
+     ``<cs_bsp_memory>`` parsed strictly from ``B1``'s own prior ``<think>`` turns;
+     never receives ``answer`` or calls an online grader.
+  4. Private ``<think>`` and ``<cs_bsp_memory>`` are stripped from student and
+     judge messages; runtime assertions reject ``<think>``, ``</think>``,
+     ``<cs_bsp_memory>``, ``[Spine]``, ``[State]``, ``[Phase]`` in student/judge inputs.
+  5. B1 budgets: Turn 1 ``max_tokens=4096``, Turns 2..11 ``max_tokens=2048``.
+     Truncations are NEVER silently retried or fallen back to no-thinking.
+  6. Hard path guard blocks touching any test set (``t021_bundle``,
      ``author494_eval``, ``t049_test_sw_v1``, ``self_built_499``, ``test.parquet``).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import re
 from typing import Any, Mapping, Optional, Sequence
 
 from training.headroom_test.prompts import CONDITION_BY_ID
 from training.schema_grounded.schema_prompts import SW_WRAPUP_APPENDIX
+
+HERE = Path(__file__).resolve().parent
 
 T051_CONDITIONS: tuple[str, ...] = ("C3p", "SWp", "B1")
 T051_DISPLAY_NAMES: dict[str, str] = {
@@ -42,14 +48,20 @@ T051_SMOKE_DIALOGUES_PER_PROBLEM: dict[str, int] = {
 
 END_OF_CONVERSATION = "<end_of_conversation>"
 
-# Verbatim <cs_bsp_protocol> block from T-051 task card (v1, lines 47-76).
+EXPECTED_QWEN36_27B_CHAT_TEMPLATE_SHA256 = (
+    "1b8361565cc35d47551d342214cff341c0f1a9685ce529c7ce31de0ed3616248"
+)
+BUNDLED_QWEN36_CHAT_TEMPLATE_PATH = HERE / "qwen36_27b_chat_template.jinja"
+LIVE_QWEN36_CHAT_TEMPLATE_PATH = Path("/dev/shm/zhujie_a_group/Qwen3.6-27B/chat_template.jinja")
+
+# Verbatim v2 <cs_bsp_protocol> block from T-051 task card (v2, lines 47-76).
 CS_BSP_PROTOCOL_BLOCK: str = (
     "<cs_bsp_protocol>\n"
     "Follow this two-phase cognitive scaffolding protocol in every turn:\n"
     "\n"
     "1. PRIVATE THINKING FORMAT (inside <think>...</think>):\n"
     "   - Turn 1: Carefully derive and verify the canonical 2-3 step algebraic/structural solution spine (avoid ad-hoc guessing), then end your thinking with the 4 compact status lines below.\n"
-    "   - Turns 2+: Keep thinking concise (<= 200 tokens) and output these 4 status lines:\n"
+    "   - Turns 2+: Reuse [Spine] directly from <cs_bsp_memory> in the system prompt — do NOT re-solve the entire problem from scratch. FIRST output the 4 compact status lines below, then add at most <= 150 words of brief local verification of the student's latest step:\n"
     "     [Spine] 1) <core setup/equation> -> 2) <key transformation> -> 3) <verified result>\n"
     "     [State] turn=<t>/10 | step=<k>/<K> | diag=<NO_ATTEMPT|OFF_SPINE|CONCEPT_GAP|CALC_SLIP|SOLVED_RAW|CONSOLIDATED> | conf=<VERIFIED|UNCERTAIN>\n"
     "     [Phase] <PHASE_1_ALIGN | PHASE_2_SYNTHESIZE | PHASE_3_CLOSE>\n"
@@ -88,6 +100,8 @@ FORBIDDEN_TEST_PATH_TOKENS: tuple[str, ...] = (
 FORBIDDEN_VISIBLE_PRIVATE_TOKENS: tuple[str, ...] = (
     "<think>",
     "</think>",
+    "<cs_bsp_memory>",
+    "</cs_bsp_memory>",
     "[Spine]",
     "[State]",
     "[Phase]",
@@ -110,6 +124,7 @@ VALID_PHASE_VALUES: tuple[str, ...] = (
 UNPARSED_TAG = "unparsed_tag"
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+_MEMORY_BLOCK_RE = re.compile(r"<cs_bsp_memory>.*?</cs_bsp_memory>", re.DOTALL | re.IGNORECASE)
 _PROTOCOL_LINE_RE = re.compile(
     r"(?im)^[ \t]*\[(?:Spine|State|Phase|Plan)\][^\n]*(?:\n|$)"
 )
@@ -135,6 +150,7 @@ _PHASE_FALLBACK_RE = re.compile(
     re.IGNORECASE,
 )
 _SPINE_LINE_RE = re.compile(r"(?im)^[ \t]*\[Spine\]\s*:?\s*(.+)$")
+_STATE_LINE_RE = re.compile(r"(?im)^[ \t]*\[State\]\s*:?\s*(.+)$")
 _PLAN_LINE_RE = re.compile(r"(?im)^[ \t]*\[Plan\]\s*:?\s*(.+)$")
 
 
@@ -152,6 +168,7 @@ class T051ConditionSpec:
     min_teacher_turns_before_eoc: int = 3
     vllm_max_model_len: int = 32768
     strip_history_think: bool = False
+    use_cs_bsp_memory: bool = False
 
     def max_tokens_for_turn(self, turn_idx: int) -> int:
         return self.max_tokens_turn1 if turn_idx == 0 else self.max_tokens_turn2plus
@@ -173,6 +190,7 @@ T051_SPEC_BY_ID: dict[str, T051ConditionSpec] = {
         min_teacher_turns_before_eoc=int(_C3_REF.min_teacher_turns_before_eoc),
         vllm_max_model_len=int(_C3_REF.vllm_max_model_len),
         strip_history_think=False,
+        use_cs_bsp_memory=False,
     ),
     "SWp": T051ConditionSpec(
         condition_id="SWp",
@@ -187,20 +205,22 @@ T051_SPEC_BY_ID: dict[str, T051ConditionSpec] = {
         min_teacher_turns_before_eoc=int(_C3_REF.min_teacher_turns_before_eoc),
         vllm_max_model_len=int(_C3_REF.vllm_max_model_len),
         strip_history_think=False,
+        use_cs_bsp_memory=False,
     ),
     "B1": T051ConditionSpec(
         condition_id="B1",
         display_name="B1",
         enable_thinking=True,
         assume_thinking=True,
-        max_tokens_turn1=2048,
-        max_tokens_turn2plus=1024,
+        max_tokens_turn1=4096,
+        max_tokens_turn2plus=2048,
         temperature=0.6,
         top_p=0.95,
         max_user_turns=10,
         min_teacher_turns_before_eoc=3,
         vllm_max_model_len=32768,
         strip_history_think=True,
+        use_cs_bsp_memory=True,
     ),
 }
 
@@ -264,11 +284,7 @@ def split_teacher_thinking_and_visible(
     assume_thinking: bool = True,
     strip_controls_fn: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Split raw teacher completion into thinking, post-think visible (with/without EOC), and leak flags.
-
-    Handles both explicit ``<think>...</think>visible`` and Qwen prefill
-    ``...thinking...</think>visible`` as well as mid-thought truncation.
-    """
+    """Split raw teacher completion into thinking, post-think visible (with/without EOC), and leak flags."""
     raw = raw_text or ""
     if not assume_thinking:
         eoc_in_visible = END_OF_CONVERSATION in raw
@@ -287,9 +303,7 @@ def split_teacher_thinking_and_visible(
             "raw_visible_protocol_tag_leak": False,
         }
 
-    # Extract thinking segment (supports both <think>...</think> and prefill ...</think>).
     if "</think>" not in raw and "<think>" not in raw:
-        # Prefill truncated before </think>
         return {
             "thinking": raw.strip(),
             "visible_with_eoc": "",
@@ -325,19 +339,18 @@ def split_teacher_thinking_and_visible(
     visible_with_eoc = rest.strip()
     eoc_in_visible = END_OF_CONVERSATION in visible_with_eoc
 
-    # Base visible text via author strip_teacher_controls
     vis_base = (
         strip_controls_fn(raw, assume_thinking=True)
         if strip_controls_fn is not None
         else strip_teacher_controls_local(raw, assume_thinking=True)
     )
-    # Detect and scrub any accidental leaked protocol tags outside </think>
     raw_leak = bool(
         any(tok in vis_base for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS)
         or _PROTOCOL_INLINE_RE.search(vis_base)
     )
     vis_clean = vis_base
     if raw_leak:
+        vis_clean = _MEMORY_BLOCK_RE.sub("", vis_clean)
         vis_clean = _PROTOCOL_LINE_RE.sub("", vis_clean)
         for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS:
             vis_clean = vis_clean.replace(tok, "")
@@ -376,19 +389,122 @@ def assert_messages_no_private_tags(
         assert_no_private_tags(str(m.get("content") or ""), context=context)
 
 
+# --- Cross-turn <cs_bsp_memory> extraction, lock-first Spine & fallback update ---
+
+def _sanitize_memory_value(val: str, max_chars: int = 240) -> str:
+    s = " ".join((val or "").split())
+    for bad in ("<think>", "</think>", "<cs_bsp_memory>", "</cs_bsp_memory>", END_OF_CONVERSATION):
+        s = s.replace(bad, "")
+    s = s.strip()
+    if len(s) > max_chars:
+        s = s[:max_chars].rstrip()
+    return s
+
+
+def create_empty_cs_bsp_memory() -> dict[str, Any]:
+    """Initialize empty cross-turn CS-BSP compressed memory state."""
+    return {
+        "spine": None,
+        "spine_locked_turn": None,
+        "state": None,
+        "phase": None,
+        "plan": None,
+        "last_updated_turn": None,
+    }
+
+
+def extract_cs_bsp_status_lines(thinking_text: str) -> dict[str, Optional[str]]:
+    """Extract compact [Spine]/[State]/[Phase]/[Plan] lines from one B1 <think> turn."""
+    text = thinking_text or ""
+
+    spine_matches = _SPINE_LINE_RE.findall(text)
+    spine_val = _sanitize_memory_value(spine_matches[-1]) if spine_matches else ""
+    spine_line = f"[Spine] {spine_val}" if spine_val else None
+
+    state_matches = _STATE_LINE_RE.findall(text)
+    state_line: Optional[str] = None
+    if state_matches:
+        sv = _sanitize_memory_value(state_matches[-1])
+        # Require at least diag= or conf= to treat as valid parsed [State]
+        if sv and (_DIAG_RE.search(sv) or _CONF_RE.search(sv)):
+            state_line = f"[State] {sv}"
+
+    phase_matches = _PHASE_LINE_RE.findall(text)
+    if not phase_matches:
+        phase_matches = _PHASE_FALLBACK_RE.findall(text)
+    phase_line = f"[Phase] {phase_matches[-1].upper()}" if phase_matches else None
+
+    plan_matches = _PLAN_LINE_RE.findall(text)
+    plan_val = _sanitize_memory_value(plan_matches[-1]) if plan_matches else ""
+    plan_line = f"[Plan] {plan_val}" if plan_val else None
+
+    return {
+        "spine": spine_line,
+        "state": state_line,
+        "phase": phase_line,
+        "plan": plan_line,
+    }
+
+
+def update_cs_bsp_memory(
+    memory: Mapping[str, Any],
+    thinking_text: str,
+    *,
+    turn_number: int,
+) -> dict[str, Any]:
+    """Update cross-turn <cs_bsp_memory> following T-051 v2 fallback rules.
+
+    - ``[Spine]`` locks on the FIRST turn where it is successfully parsed (if Turn 1
+      truncates, defers automatically to the first subsequent turn that parses [Spine]).
+    - ``[State]``, ``[Phase]``, ``[Plan]`` keep the MOST RECENT parsed value; if the
+      current turn truncates or fails to parse a field, the previous valid value is
+      NEVER cleared.
+    """
+    updated = dict(memory)
+    ext = extract_cs_bsp_status_lines(thinking_text)
+    changed = False
+
+    if updated.get("spine") is None and ext["spine"] is not None:
+        updated["spine"] = ext["spine"]
+        updated["spine_locked_turn"] = int(turn_number)
+        changed = True
+
+    for field in ("state", "phase", "plan"):
+        if ext[field] is not None:
+            updated[field] = ext[field]
+            changed = True
+
+    if changed:
+        updated["last_updated_turn"] = int(turn_number)
+    return updated
+
+
+def format_cs_bsp_memory_block(memory: Optional[Mapping[str, Any]]) -> str:
+    """Format non-empty compressed memory as ``<cs_bsp_memory>...</cs_bsp_memory>``."""
+    if not memory:
+        return ""
+    lines = [
+        str(memory[k])
+        for k in ("spine", "state", "phase", "plan")
+        if memory.get(k) is not None and str(memory.get(k)).strip()
+    ]
+    if not lines:
+        return ""
+    return "<cs_bsp_memory>\n" + "\n".join(lines) + "\n</cs_bsp_memory>"
+
+
 def build_b1_teacher_view_messages(
     teacher_sys: str,
     transcript: Sequence[Mapping[str, str]],
     *,
+    memory: Optional[Mapping[str, Any]] = None,
     strip_controls_fn: Optional[Any] = None,
 ) -> list[dict[str, str]]:
-    """Assemble B1 next-turn teacher messages with prior assistant ``<think>`` stripped.
+    """Assemble B1 next-turn teacher messages: inject ``<cs_bsp_memory>`` in system tail & strip history ``<think>``."""
+    mem_block = format_cs_bsp_memory_block(memory)
+    eff_sys = (teacher_sys + "\n\n" + mem_block) if mem_block else teacher_sys
 
-    Preserves the full system prompt and all user turns, while replacing each
-    prior assistant turn with its stripped visible text (matching official
-    ``apply_chat_template`` history thinking removal).
-    """
-    msgs: list[dict[str, str]] = [{"role": "system", "content": teacher_sys}]
+    msgs: list[dict[str, str]] = [{"role": "system", "content": eff_sys}]
     for m in transcript:
         role = str(m.get("role") or "")
         content = str(m.get("content") or "")
@@ -402,6 +518,89 @@ def build_b1_teacher_view_messages(
         else:
             msgs.append({"role": role, "content": content})
     return msgs
+
+
+def resolve_qwen36_chat_template_path(
+    preferred_path: Optional[Path] = None,
+) -> Path:
+    """Resolve real Qwen3.6-27B chat_template.jinja (live /dev/shm first, bundled fallback)."""
+    candidates: list[Path] = []
+    if preferred_path is not None:
+        candidates.append(Path(preferred_path))
+    candidates.append(LIVE_QWEN36_CHAT_TEMPLATE_PATH)
+    candidates.append(BUNDLED_QWEN36_CHAT_TEMPLATE_PATH)
+    for p in candidates:
+        if p.is_file():
+            return p
+    raise FileNotFoundError(f"Qwen3.6-27B chat_template.jinja not found in {candidates}")
+
+
+def render_qwen36_chat_template(
+    messages: Sequence[Mapping[str, str]],
+    *,
+    enable_thinking: bool = True,
+    add_generation_prompt: bool = True,
+    template_path: Optional[Path] = None,
+    verify_bundled_parity: bool = True,
+) -> str:
+    """Render messages with the actual unmodified Qwen3.6-27B chat_template.jinja + chat_template_kwargs."""
+    tpath = resolve_qwen36_chat_template_path(template_path)
+    tmpl_bytes = tpath.read_bytes()
+    actual_sha = hashlib.sha256(tmpl_bytes).hexdigest()
+    if verify_bundled_parity and BUNDLED_QWEN36_CHAT_TEMPLATE_PATH.is_file():
+        bundled_sha = hashlib.sha256(BUNDLED_QWEN36_CHAT_TEMPLATE_PATH.read_bytes()).hexdigest()
+        if actual_sha != bundled_sha:
+            raise ValueError(
+                f"Live chat_template.jinja SHA-256 ({actual_sha}) != bundled ({bundled_sha})"
+            )
+    tmpl_str = tmpl_bytes.decode("utf-8")
+
+    # Prefer HuggingFace transformers' native render_jinja_template when available
+    try:
+        from transformers.utils.chat_template_utils import render_jinja_template
+
+        rendered_list, _ = render_jinja_template(
+            conversations=[list(messages)],
+            chat_template=tmpl_str,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+        )
+        return str(rendered_list[0])
+    except ImportError:
+        pass
+
+    # Fallback: compile the EXACT unmodified chat_template.jinja with Jinja2 + {% generation %} extension
+    import json
+    from jinja2 import ext, nodes
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    class _GenerationTagExtension(ext.Extension):
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            return nodes.Scope(body, lineno=lineno)
+
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=[_GenerationTagExtension, "jinja2.ext.loopcontrols"],
+    )
+
+    def _raise_exception(msg: str) -> None:
+        raise ValueError(msg)
+
+    env.globals["raise_exception"] = _raise_exception
+    env.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False)
+    tmpl = env.from_string(tmpl_str)
+    return str(
+        tmpl.render(
+            messages=list(messages),
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+        )
+    )
 
 
 def parse_cs_bsp_thinking_tags(thinking_text: str) -> dict[str, Any]:
@@ -453,6 +652,9 @@ def extract_b1_dialogue_protocol_stats(
     phase_counts: dict[str, int] = {k: 0 for k in (*VALID_PHASE_VALUES, UNPARSED_TAG)}
 
     total_turns = 0
+    turn1_unterminated = 0
+    turn2plus_turns = 0
+    turn2plus_unterminated = 0
     phase_parsed_turns = 0
     state_parsed_turns = 0
     spine_present_turns = 0
@@ -476,6 +678,12 @@ def extract_b1_dialogue_protocol_stats(
             blanked_turns += 1
         if split["unterminated_think"]:
             unterminated_turns += 1
+            if total_turns == 1:
+                turn1_unterminated += 1
+            else:
+                turn2plus_unterminated += 1
+        if total_turns >= 2:
+            turn2plus_turns += 1
         if split["raw_visible_protocol_tag_leak"]:
             raw_leak_turns += 1
 
@@ -498,6 +706,9 @@ def extract_b1_dialogue_protocol_stats(
 
     return {
         "b1_total_teacher_turns": total_turns,
+        "b1_turn1_unterminated_turns": turn1_unterminated,
+        "b1_turn2plus_teacher_turns": turn2plus_turns,
+        "b1_turn2plus_unterminated_turns": turn2plus_unterminated,
         "b1_blanked_teacher_turns": blanked_turns,
         "b1_blanked_teacher_turn_rate": (
             blanked_turns / float(total_turns) if total_turns > 0 else 0.0
@@ -532,13 +743,11 @@ def verify_t051_prompt_parity(
     checked = 0
     for prob in problems:
         p_text = str(prob["problem"])
-        # 1. C3p == T-042 kit-v19 C3 (author prompt)
         sys_c3p = build_t051_tutor_system_prompt(teacher_prompt_tmpl, p_text, "C3p")
         sys_t042_c3 = build_tutor_system_prompt(teacher_prompt_tmpl, p_text, "author")
         if sys_c3p.encode("utf-8") != sys_t042_c3.encode("utf-8"):
             raise AssertionError("C3p system prompt differs from T-042 C3")
 
-        # 2. SWp == T-049 SW, and SWp(disabled) == C3p
         sys_swp = build_t051_tutor_system_prompt(
             teacher_prompt_tmpl, p_text, "SWp", sw_wrapup_enabled=True
         )
@@ -554,7 +763,6 @@ def verify_t051_prompt_parity(
         if sys_swp_off.encode("utf-8") != sys_c3p.encode("utf-8"):
             raise AssertionError("SWp(sw_wrapup_enabled=False) differs from C3p")
 
-        # 3. B1(disabled) == C3p, and B1(enabled) == C3p + "\n\n" + CS_BSP_PROTOCOL_BLOCK
         sys_b1_off = build_t051_tutor_system_prompt(
             teacher_prompt_tmpl, p_text, "B1", cs_bsp_enabled=False
         )
@@ -566,9 +774,8 @@ def verify_t051_prompt_parity(
         )
         expected_b1 = sys_c3p + "\n\n" + CS_BSP_PROTOCOL_BLOCK
         if sys_b1.encode("utf-8") != expected_b1.encode("utf-8"):
-            raise AssertionError("B1 system prompt does not match exact CS-BSP block")
+            raise AssertionError("B1 system prompt does not match exact v2 CS-BSP block")
 
-        # Verify multi-turn message parity for C3p vs disabled toggles
         opening = student_opening_tmpl.format(problem=p_text)
         sim_tx = [
             {"role": "user", "content": opening},
