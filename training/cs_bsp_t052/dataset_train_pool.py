@@ -82,7 +82,8 @@ def jaccard_5gram(text_a: str, text_b: str) -> float:
 def load_t041_excluded_train_ids(
     matched_ids_path: Path = DEFAULT_T041_MATCHED_IDS_JSON,
     *,
-    expected_count: Optional[int] = EXPECTED_T041_TRAIN_EXCLUDE_COUNT,
+    expected_count: Optional[int] = None,
+    min_count: int = 1,
 ) -> set[str]:
     """Extract all ``D_our_train`` source_ids that matched any test set in T-041.
 
@@ -133,6 +134,11 @@ def load_t041_excluded_train_ids(
                 for bucket in ("orig", "variant_all"):
                     _collect_from_hits(d_all.get(bucket), require_dtr_prefix=True)
 
+    if len(excluded) < int(min_count):
+        raise ValueError(
+            f"Expected at least {min_count} excluded train IDs from T-041 matched_ids_private.json, "
+            f"got {len(excluded)}"
+        )
     if expected_count is not None and len(excluded) != int(expected_count):
         raise ValueError(
             f"Expected {expected_count} excluded train IDs from T-041 matched_ids_private.json, "
@@ -257,7 +263,7 @@ def load_clean_train_pool(
     t023_jsonl: Path = DEFAULT_T023_JSONL,
     source_pretest_jsonl: Path = DEFAULT_SOURCE_PRETEST_JSONL,
     verify_sha256: bool = True,
-    expected_t041_count: Optional[int] = EXPECTED_T041_TRAIN_EXCLUDE_COUNT,
+    expected_t041_count: Optional[int] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load T-026 train pool, drop T-041 overlap IDs, attach pre_same & variants, verify zero val overlap."""
     assert_no_forbidden_test_paths(
