@@ -667,6 +667,22 @@ class TestT051CSBSP(unittest.TestCase):
             self.assertTrue(s1["decision_info"]["checks"]["full_b1_minus_c3p_self_ge_0p03"])
             self.assertTrue(s1["decision_info"]["checks"]["full_b1_minus_swp_self_ge_0p015"])
 
+            # Verify summarize_pretest_vs_old keys match runner.py expectations
+            from training.t049_test_sw.pretest import summarize_pretest_vs_old
+
+            pt_cmp = summarize_pretest_vs_old(
+                [
+                    {"line": "selfbuilt", "tier": "easier", "old_p_pre": 0.5, "p_pre": 0.5625},
+                    {"line": "selfbuilt", "tier": "harder", "old_p_pre": 0.125, "p_pre": 0.1875},
+                    {"line": "author", "tier": "author", "old_p_pre": 0.25, "p_pre": 0.3125},
+                    {"line": "author", "tier": "author", "old_p_pre": 0.75, "p_pre": 0.6875},
+                ]
+            )
+            self.assertIn("selfbuilt_all", pt_cmp)
+            self.assertIn("author_transfer", pt_cmp)
+            self.assertIn("pearson_r", pt_cmp["selfbuilt_all"])
+            self.assertIn("mean_diff", pt_cmp["selfbuilt_all"])
+
             # Anti-leakage check: ZERO canary text in ckpt or summary JSON!
             ckpt_text = ckpt.read_text(encoding="utf-8")
             sum_text = json.dumps(s1)

@@ -969,11 +969,15 @@ def _run_stage1(args: argparse.Namespace) -> int:
                     "vs_old_t023": pt_vs_old,
                 },
             )
+            sb_cmp = pt_vs_old.get("selfbuilt_all") or {}
+            au_cmp = pt_vs_old.get("author_transfer") or {}
             print(
                 f"[t051] pretest_done wall_s={pt_wall:.1f} items={len(pt_res['records'])} "
                 f"calls={pt_res['calls']} failures={pt_res['failures']} "
-                f"self_pearson={pt_vs_old['selfbuilt']['pearson_r']} "
-                f"self_mean_diff={pt_vs_old['selfbuilt']['mean_diff_new_minus_old']}",
+                f"self_pearson={sb_cmp.get('pearson_r')} "
+                f"self_mean_diff={sb_cmp.get('mean_diff')} "
+                f"author_pearson={au_cmp.get('pearson_r')} "
+                f"author_mean_diff={au_cmp.get('mean_diff')}",
                 flush=True,
             )
             if pt_res["tech_fail_rate"] > TECH_FAIL_LIMIT:
