@@ -747,12 +747,26 @@ class TestT051CSBSP(unittest.TestCase):
             self.assertIsNotNone(sg["metrics"]["b1_turn2plus_thinking_tokens_p50"])
             self.assertIsNotNone(sg["metrics"]["b1_turn2plus_thinking_tokens_p90"])
 
-            # Verify smoke gate FAILS when B1 blanked rate > 10%
+            # Verify smoke gate FAILS when B1 blanked rate > 10% or student/judge leak > 0
             bad_run = json.loads(json.dumps(run_res))
             bad_run["by_cond"]["B1"][0]["b1_blanked_teacher_turns"] = 3
             sg_bad = evaluate_t051_smoke_gate(bad_run)
             self.assertFalse(sg_bad["passed"])
             self.assertIn("b1_blanked_rate_le_0p10", sg_bad["failed_checks"])
+
+            leak_run = json.loads(json.dumps(run_res))
+            leak_run["by_cond"]["B1"][0]["student_think_leak_count"] = 1
+            sg_leak = evaluate_t051_smoke_gate(leak_run)
+            self.assertFalse(sg_leak["passed"])
+            self.assertIn("student_judge_think_leak_zero", sg_leak["failed_checks"])
+
+            # Inbox #3: phase parse rate & pre-strip raw visible tag count are telemetry-only
+            obs_run = json.loads(json.dumps(run_res))
+            obs_run["by_cond"]["B1"][0]["b1_phase_parsed_turns"] = 0
+            obs_run["by_cond"]["B1"][0]["b1_raw_visible_protocol_tag_leak_turns"] = 2
+            sg_obs = evaluate_t051_smoke_gate(obs_run)
+            self.assertTrue(sg_obs["passed"])
+            self.assertEqual(sg_obs["metrics"]["b1_raw_visible_protocol_tag_leak_turns"], 2)
 
             # Verify 10,000-draw cluster bootstrap & Tables 1-4 structure + p50/p90 + reproducibility
             s1 = summarize_t051_results(run_res["by_cond"], hard46_ids=hard46_ids, seed=42, draws=10000)

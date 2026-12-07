@@ -483,13 +483,13 @@ def evaluate_t051_smoke_gate(smoke_run: Mapping[str, Any]) -> dict[str, Any]:
         for r in all_recs
     )
 
+    # Inbox #3 (Option A): 4 core hard redlines; phase_parse_rate & pre-strip raw visible
+    # protocol tag count are reported honestly as Table 4 telemetry (student/judge leak MUST be 0).
     checks = {
         "has_15_dialogues": n_expected == 15,
         "tech_failures_zero": tech_failures == 0,
         "student_judge_think_leak_zero": think_leak_count == 0,
-        "b1_raw_visible_protocol_tag_leak_zero": raw_proto_leaks == 0,
         "b1_blanked_rate_le_0p10": blanked_rate <= 0.10,
-        "b1_phase_parse_rate_ge_0p80": phase_parse_rate >= 0.80,
         "self_posttest_all_valid": (n_expected > 0 and self_valid_cnt == n_expected),
         "author_posttest_all_valid": (n_expected > 0 and auth_valid_cnt == n_expected),
         "qwen4_gates_no_missing": gate_missing_cnt == 0,
@@ -903,6 +903,7 @@ def _print_machine_receipt(
         print(f"b1_turn2plus_think_p50: {b1h.get('thinking_tokens_turn2plus_p50')}")
         print(f"b1_turn2plus_think_p90: {b1h.get('thinking_tokens_turn2plus_p90')}")
         print(f"b1_phase_tag_parse_rate: {b1h.get('phase_tag_parse_rate')}")
+        print(f"b1_raw_visible_protocol_tag_leak_turns: {b1h.get('raw_visible_protocol_tag_leak_turns')}")
         print(f"decision: {summary['decision_info']['decision']}")
     if t_stats is not None:
         print(f"transcript_files: {t_stats.get('files', 0)}")
