@@ -147,6 +147,41 @@ def load_t041_excluded_train_ids(
     return excluded
 
 
+def filter_val_overlaps(
+    train_problems: Sequence[Mapping[str, Any]],
+    val_problems: Sequence[Mapping[str, Any]],
+    *,
+    jaccard_threshold: float = 0.8,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Remove any training problems colliding with val by source_id or 5-gram Jaccard >= threshold."""
+    val_ids = {str(v["source_id"]) for v in val_problems}
+    val_grams = [(str(v["source_id"]), extract_5grams(str(v["problem"]))) for v in val_problems]
+
+    kept: list[dict[str, Any]] = []
+    dropped_id = 0
+    dropped_ngram = 0
+    for tp in train_problems:
+        tsid = str(tp["source_id"])
+        if tsid in val_ids:
+            dropped_id += 1
+            continue
+        tg = extract_5grams(str(tp["problem"]))
+        hit_ngram = False
+        if tg:
+            for _vsid, vg in val_grams:
+                if not vg:
+                    continue
+                inter = len(tg & vg)
+                if inter > 0 and (inter / len(tg | vg)) >= jaccard_threshold:
+                    hit_ngram = True
+                    break
+        if hit_ngram:
+            dropped_ngram += 1
+            continue
+        kept.append(dict(tp))
+    return kept, {"dropped_val_id": dropped_id, "dropped_val_ngram": dropped_ngram}
+
+
 def assert_zero_overlap_with_val(
     train_problems: Sequence[Mapping[str, Any]],
     val_problems: Sequence[Mapping[str, Any]],
@@ -329,10 +364,13 @@ def load_clean_train_pool(
             }
         )
 
+    clean, val_drop_stats = filter_val_overlaps(clean, val_probs, jaccard_threshold=0.8)
     overlap_report = assert_zero_overlap_with_val(clean, val_probs, jaccard_threshold=0.8)
     meta_summary = {
         "raw_train_count": len(train_raw),
         "t041_excluded_count": dropped,
+        "val_id_excluded_count": val_drop_stats["dropped_val_id"],
+        "val_ngram_excluded_count": val_drop_stats["dropped_val_ngram"],
         "clean_train_count": len(clean),
         "hard_mid_count": sum(1 for x in clean if x["difficulty_bucket"] == "hard_mid"),
         "easy_count": sum(1 for x in clean if x["difficulty_bucket"] == "easy"),
