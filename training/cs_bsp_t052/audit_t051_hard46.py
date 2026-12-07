@@ -160,7 +160,11 @@ def load_t051_hard46_b1_solved_candidates(
                 sid = str(rec.get("source_id", ""))
                 if sid not in dev_hard46_ids:
                     continue
-                if not bool(rec.get("ever_solved", False)):
+                st = rec.get("solved_turn")
+                is_solved = bool(rec.get("ever_solved", False)) or (
+                    st is not None and int(st) > 0
+                )
+                if not is_solved:
                     continue
                 msgs = rec.get("messages") or rec.get("conversation") or []
                 if not msgs:

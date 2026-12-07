@@ -489,7 +489,7 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     assert_no_forbidden_test_paths([pretest_ckpt_path, DEFAULT_T026_VAL_PARQUET])
     pretest_map = load_pretest_ckpt(pretest_ckpt_path)
 
-    val_problems = load_val_problems(
+    val_problems, _val_meta = load_val_problems(
         DEFAULT_T026_VAL_PARQUET, num_problems=100, seed=42, verify_sha256=True
     )
     src_pretest = load_source_pretest_map()

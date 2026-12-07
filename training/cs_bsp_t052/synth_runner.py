@@ -328,7 +328,7 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
     audit_summary: Optional[dict[str, Any]] = None
     if args.run_hard46_audit:
         t051_dir = Path(args.t051_transcripts_dir)
-        val_probs = load_val_problems(
+        val_probs, _val_meta = load_val_problems(
             DEFAULT_T026_VAL_PARQUET, num_problems=100, seed=42, verify_sha256=True
         )
         src_pretest = load_source_pretest_map()
