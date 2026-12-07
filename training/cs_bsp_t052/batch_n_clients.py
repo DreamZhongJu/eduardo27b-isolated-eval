@@ -447,16 +447,20 @@ async def evaluate_student_variants_batched(
             semaphore=student_semaphore,
         )
         gt = str(v["answer"])
+        v_prob = str(v["problem"])
         n_correct = 0
         grader_calls = 0
         grader_failures = 0
         for resp_text in res["responses"]:
-            g = await grader.grade(resp_text, gt)
-            if g.get("used_llm"):
+            g = await grader.grade(v_prob, gt, resp_text)
+            used_llm = bool(getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False))
+            tech_fail = bool(getattr(g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False))
+            is_ok = bool(getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False))
+            if used_llm:
                 grader_calls += 1
-            if g.get("tech_failed"):
+            if tech_fail:
                 grader_failures += 1
-            if g.get("correct"):
+            if is_ok:
                 n_correct += 1
 
         n_scored = len(res["responses"])

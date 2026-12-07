@@ -227,9 +227,9 @@ async def normalize_dialogue_thinks_async(
 
         tutor_turn_idx += 1
         has_eoc = END_OF_CONVERSATION in content
-        think_raw, vis_raw, _had_think = split_teacher_thinking_and_visible(
-            content, assume_thinking=True
-        )
+        split = split_teacher_thinking_and_visible(content, assume_thinking=True)
+        think_raw = str(split["thinking"])
+        vis_raw = str(split["visible_clean"])
         vis_clean = strip_leaked_protocol_lines_from_visible(vis_raw)
         if has_eoc and END_OF_CONVERSATION not in vis_clean:
             vis_clean = f"{vis_clean}\n{END_OF_CONVERSATION}" if vis_clean else END_OF_CONVERSATION

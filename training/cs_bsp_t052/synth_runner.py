@@ -28,6 +28,7 @@ from training.cs_bsp_t051.prompts_and_protocol import (
     assert_messages_no_private_tags,
     assert_no_forbidden_test_paths,
     build_b1_teacher_view_messages,
+    build_t051_tutor_system_prompt,
     create_empty_cs_bsp_memory,
     split_teacher_thinking_and_visible,
     strip_teacher_controls_local,
@@ -78,8 +79,9 @@ async def rollout_b1_synthesis_dialogue(
 ) -> dict[str, Any]:
     """Run one T-051 B1 synthesis dialogue (27B tutor + 8B student, zero answer to tutor)."""
     spec = T051_SPEC_BY_ID["B1"]
+    teacher_tmpl, _ = load_author_teacher_prompt_template()
+    teacher_sys = build_t051_tutor_system_prompt(teacher_tmpl, problem, "B1")
     memory = create_empty_cs_bsp_memory()
-    visible_history: list[dict[str, str]] = []
     full_transcript: list[dict[str, str]] = []
 
     student_msgs: list[dict[str, str]] = [
@@ -129,25 +131,23 @@ async def rollout_b1_synthesis_dialogue(
 
         student_turns += 1
         student_msgs.append({"role": "assistant", "content": s_text})
-        visible_history.append({"role": "user", "content": s_text})
         full_transcript.append({"role": "user", "content": s_text})
 
-        g = await grader.grade(s_text, gold_answer)
-        if g.get("used_llm"):
+        g = await grader.grade(problem, gold_answer, s_text)
+        if bool(getattr(g, "llm_called", False)):
             calls += 1
-        if g.get("tech_failed"):
+        if bool(getattr(g, "technical_failure", False)):
             failures += 1
-        if g.get("correct"):
+        if bool(getattr(g, "correct", False)):
             ever_solved = True
             if "\\boxed{" in s_text:
                 worked_boxed_correct = True
 
         # 2. Tutor turn using T-051 B1 view (Turn 1: 4096, Turn 2+: 2048)
         t_msgs = build_b1_teacher_view_messages(
-            problem=problem,
-            visible_history=visible_history,
+            teacher_sys,
+            full_transcript,
             memory=memory,
-            spec=spec,
         )
         max_tok = spec.max_tokens_for_turn(t_idx)
         calls += 1
@@ -181,17 +181,15 @@ async def rollout_b1_synthesis_dialogue(
 
         tutor_turns += 1
         full_transcript.append({"role": "assistant", "content": raw_t})
-        think_txt, _vis, _had_think = split_teacher_thinking_and_visible(
-            raw_t, assume_thinking=True
-        )
-        update_cs_bsp_memory(memory, think_txt, turn_idx=t_idx)
+        split = split_teacher_thinking_and_visible(raw_t, assume_thinking=True)
+        think_txt = str(split["thinking"])
+        memory = update_cs_bsp_memory(memory, think_txt, turn_number=t_idx + 1)
 
-        has_eoc = END_OF_CONVERSATION in raw_t
-        vis_clean = strip_teacher_controls_local(raw_t, assume_thinking=True)
+        has_eoc = bool(split["eoc_in_visible"]) or (END_OF_CONVERSATION in raw_t)
+        vis_clean = str(split["visible_clean"])
         if not vis_clean.strip():
             blanked_turns += 1
 
-        visible_history.append({"role": "assistant", "content": vis_clean})
         student_msgs.append({"role": "user", "content": vis_clean})
 
         if has_eoc:
@@ -331,11 +329,11 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
     if args.run_hard46_audit:
         t051_dir = Path(args.t051_transcripts_dir)
         val_probs = load_val_problems(
-            DEFAULT_T026_VAL_PARQUET, expected_sha256=EXPECTED_T026_VAL_PARQUET_SHA256
+            DEFAULT_T026_VAL_PARQUET, num_problems=100, seed=42, verify_sha256=True
         )
         src_pretest = load_source_pretest_map()
         t023_meta = load_t023_variant_meta_map()
-        hard46_ids = set(classify_dev_hard46(val_probs, src_pretest, t023_meta))
+        hard46_ids = set(classify_dev_hard46(val_probs, src_pretest, t023_meta)["hard_ids"])
         prob_lookup = {str(p["source_id"]): p for p in val_probs}
         cands = load_t051_hard46_b1_solved_candidates(t051_dir, hard46_ids, prob_lookup)
         audit_summary = await run_hard46_20_audit_async(

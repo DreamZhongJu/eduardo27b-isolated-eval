@@ -20,10 +20,12 @@ from types import SimpleNamespace
 import unittest
 
 from training.cs_bsp_t051.prompts_and_protocol import assert_no_forbidden_test_paths
+from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
 from training.cs_bsp_t052.audit_t051_hard46 import run_hard46_20_audit_async
 from training.cs_bsp_t052.batch_n_clients import (
     Qwen4BatchedGateJudge,
     call_student_batched_n,
+    evaluate_student_variants_batched,
 )
 from training.cs_bsp_t052.dataset_train_pool import (
     assert_zero_overlap_with_val,
@@ -34,12 +36,17 @@ from training.cs_bsp_t052.eval_dev100_4b import (
     assert_fair_4b_specs_parity,
     build_fair_4b_eval_specs,
     render_4b_eval_system_prompt,
+    rollout_pure_4b_dialogue,
 )
-from training.cs_bsp_t052.synth_runner import summarize_stratified_yields
+from training.cs_bsp_t052.synth_runner import (
+    rollout_b1_synthesis_dialogue,
+    summarize_stratified_yields,
+)
 from training.cs_bsp_t052.think_causal_normalizer import (
     build_sft_dataset_splits,
     is_causal_think_compliant,
     load_author_teacher_prompt_template,
+    normalize_dialogue_thinks_async,
     render_sft_turn_and_mask,
 )
 
@@ -433,6 +440,107 @@ class TestT052Stage0Suite(unittest.TestCase):
             if os.name == "posix":
                 mode_sft = stat.S_IMODE((sft_dir / "train_sft.jsonl").stat().st_mode)
                 self.assertEqual(mode_sft, 0o600)
+
+    # ------------------------------------------------------------------
+    # Test 6: End-to-end rollout + posttest + think normalization wiring
+    # ------------------------------------------------------------------
+    def test_6_e2e_rollout_and_think_norm_wiring(self) -> None:
+        async def _no_sleep(_d: float) -> None:
+            return None
+
+        def _stu_handler(kwargs):
+            n = int(kwargs.get("n", 1))
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content="Thus x = \\boxed{5}."))
+                    for _ in range(n)
+                ]
+            )
+
+        def _tutor_handler(_kwargs):
+            txt = (
+                "<think>\nCheck student's answer x=5.\n"
+                "[Spine] 1) 3x+5=20 -> 2) 3x=15 -> 3) x=5\n"
+                "[State] turn=1/10 | step=3/3 | diag=CONSOLIDATED | conf=VERIFIED\n"
+                "[Phase] PHASE_3_CLOSE\n"
+                "[Plan] Confirm and close.\n</think>\n\n"
+                "Well done! Your solution is complete.\n<end_of_conversation>"
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=txt))])
+
+        def _q4_handler(_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"equivalent": true}'))]
+            )
+
+        stu_cli = _MockAsyncOpenAI(_stu_handler)
+        tut_cli = _MockAsyncOpenAI(_tutor_handler)
+        q4_cli = _MockAsyncOpenAI(_q4_handler)
+        grader = Qwen4HybridGrader(
+            client=q4_cli,
+            rule_grader=lambda resp, gt: {"acc": int(f"\\boxed{{{gt}}}" in resp), "incorrect_format": 0},
+            sleep_fn=_no_sleep,
+        )
+
+        # 6a. B1 synthesis rollout + batched posttest + think normalizer
+        roll = asyncio.run(
+            rollout_b1_synthesis_dialogue(
+                tutor_client=tut_cli,
+                tutor_model="tutor-27b",
+                student_client=stu_cli,
+                student_model="student-8b",
+                problem="Solve 3x + 5 = 20.",
+                gold_answer="5",
+                grader=grader,
+            )
+        )
+        self.assertTrue(roll["ever_solved"])
+        self.assertTrue(roll["worked_boxed_correct"])
+        self.assertEqual(roll["blanked_turns"], 0)
+        self.assertEqual(roll["failures"], 0)
+
+        post = asyncio.run(
+            evaluate_student_variants_batched(
+                student_clients=[stu_cli],
+                student_model="student-8b",
+                grader=grader,
+                dialogue_messages=roll["messages"],
+                variants=[{"variant_id": "v0", "problem": "Solve 2x=10", "answer": "5", "p_pre": 0.25}],
+                total_k=16,
+                chunk_n=8,
+            )
+        )
+        self.assertEqual(post["student_attempts"], 16)
+        self.assertEqual(post["student_failed"], 0)
+        self.assertAlmostEqual(post["mean_post_rate"], 1.0)
+
+        norm = asyncio.run(
+            normalize_dialogue_thinks_async(
+                {"source_id": "s1", "problem": "Solve 3x+5=20.", "messages": roll["messages"]},
+                qwen4_client=q4_cli,
+            )
+        )
+        self.assertTrue(norm["all_causal_compliant"])
+
+        # 6b. Pure 4B evaluation rollout
+        specs = build_fair_4b_eval_specs(
+            cs_bsp_model="/dev/shm/cs",
+            repro_a_model="/data/ra",
+            route_a2_model="/data/a2",
+        )
+        roll4 = asyncio.run(
+            rollout_pure_4b_dialogue(
+                spec=specs["cs_bsp_4b"],
+                tutor_client=tut_cli,
+                student_client=stu_cli,
+                student_model="student-8b",
+                problem="Solve 3x + 5 = 20.",
+                gold_answer="5",
+                grader=grader,
+            )
+        )
+        self.assertTrue(roll4["ever_solved"])
+        self.assertEqual(roll4["phase_parsed_turns"], 1)
 
 
 if __name__ == "__main__":

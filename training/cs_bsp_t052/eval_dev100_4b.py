@@ -224,12 +224,12 @@ async def rollout_pure_4b_dialogue(
         full_transcript.append({"role": "user", "content": s_text})
 
         # Grade student turn against gold answer (offline metric only, never passed to tutor!)
-        g = await grader.grade(s_text, gold_answer)
-        if g.get("used_llm"):
+        g = await grader.grade(problem, gold_answer, s_text)
+        if bool(getattr(g, "llm_called", False)):
             calls += 1
-        if g.get("tech_failed"):
+        if bool(getattr(g, "technical_failure", False)):
             failures += 1
-        if g.get("correct"):
+        if bool(getattr(g, "correct", False)):
             ever_solved = True
             if "\\boxed{" in s_text:
                 worked_boxed_correct = True
@@ -266,9 +266,8 @@ async def rollout_pure_4b_dialogue(
 
         tutor_turns += 1
         full_transcript.append({"role": "assistant", "content": raw_t})
-        think_txt, vis_txt, _had_think = split_teacher_thinking_and_visible(
-            raw_t, assume_thinking=True
-        )
+        split = split_teacher_thinking_and_visible(raw_t, assume_thinking=True)
+        think_txt = str(split["thinking"])
         if t_idx == 0:
             turn1_think_chars = len(think_txt)
         else:
@@ -278,8 +277,8 @@ async def rollout_pure_4b_dialogue(
         if tags.get("phase_parsed"):
             phase_parsed_turns += 1
 
-        has_eoc = END_OF_CONVERSATION in raw_t
-        vis_clean = strip_teacher_controls_local(raw_t, assume_thinking=True)
+        has_eoc = bool(split["eoc_in_visible"]) or (END_OF_CONVERSATION in raw_t)
+        vis_clean = str(split["visible_clean"])
         if not vis_clean.strip():
             blanked_turns += 1
 
@@ -491,11 +490,11 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     pretest_map = load_pretest_ckpt(pretest_ckpt_path)
 
     val_problems = load_val_problems(
-        DEFAULT_T026_VAL_PARQUET, expected_sha256=EXPECTED_T026_VAL_PARQUET_SHA256
+        DEFAULT_T026_VAL_PARQUET, num_problems=100, seed=42, verify_sha256=True
     )
     src_pretest = load_source_pretest_map()
     t023_meta = load_t023_variant_meta_map()
-    dev_hard46_ids = set(classify_dev_hard46(val_problems, src_pretest, t023_meta))
+    dev_hard46_ids = set(classify_dev_hard46(val_problems, src_pretest, t023_meta)["hard_ids"])
 
     specs = build_fair_4b_eval_specs(
         cs_bsp_model=args.cs_bsp_model,
