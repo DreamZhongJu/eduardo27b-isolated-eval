@@ -14,7 +14,9 @@ import random
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 from training.cs_bsp_t051.prompts_and_protocol import (
+    FORBIDDEN_VISIBLE_PRIVATE_TOKENS,
     assert_messages_no_private_tags,
+    split_teacher_thinking_and_visible,
     strip_teacher_controls_local,
 )
 from training.cs_bsp_t051.qwen4_judges import (
@@ -150,6 +152,36 @@ async def call_student_batched_n(
     }
 
 
+def sanitize_visible_text(text: str) -> str:
+    """Defensively strip any private thinking/protocol tokens from a visible string."""
+    s = strip_teacher_controls_local(str(text or ""), assume_thinking=False)
+    for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS:
+        if tok in s:
+            s = s.replace(tok, "")
+    return s.strip()
+
+
+def to_visible_judge_messages(
+    dialogue_messages: Sequence[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """Strip <think>/protocol tags from a full dialogue transcript before judging."""
+    out: list[dict[str, str]] = []
+    for msg in dialogue_messages:
+        role = str(msg.get("role", ""))
+        if role == "system":
+            continue
+        raw = str(msg.get("content", ""))
+        if role in ("assistant", "teacher"):
+            vis = str(split_teacher_thinking_and_visible(raw, assume_thinking=True)["visible_clean"])
+            vis = sanitize_visible_text(vis)
+            out.append({"role": "assistant", "content": vis})
+        else:
+            vis = sanitize_visible_text(raw)
+            out.append({"role": "user", "content": vis})
+    assert_messages_no_private_tags(out, context="to_visible_judge_messages")
+    return out
+
+
 def build_posttest_messages_omit_teacher(
     dialogue_messages: Sequence[Mapping[str, Any]],
     transfer_problem: str,
@@ -166,7 +198,7 @@ def build_posttest_messages_omit_teacher(
         role = str(msg.get("role", ""))
         if role != "user":
             continue
-        content = strip_teacher_controls_local(str(msg.get("content", "")), assume_thinking=False)
+        content = sanitize_visible_text(str(msg.get("content", "")))
         if content:
             student_only_lines.append(content)
 

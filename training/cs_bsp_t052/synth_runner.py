@@ -47,6 +47,8 @@ from training.cs_bsp_t052.audit_t051_hard46 import (
 from training.cs_bsp_t052.batch_n_clients import (
     Qwen4BatchedGateJudge,
     evaluate_student_variants_batched,
+    sanitize_visible_text,
+    to_visible_judge_messages,
 )
 from training.cs_bsp_t052.dataset_train_pool import (
     DEFAULT_T041_MATCHED_IDS_JSON,
@@ -130,8 +132,9 @@ async def rollout_b1_synthesis_dialogue(
             break
 
         student_turns += 1
-        student_msgs.append({"role": "assistant", "content": s_text})
-        full_transcript.append({"role": "user", "content": s_text})
+        s_clean = sanitize_visible_text(s_text)
+        student_msgs.append({"role": "assistant", "content": s_clean})
+        full_transcript.append({"role": "user", "content": s_clean})
 
         g = await grader.grade(problem, gold_answer, s_text)
         if bool(getattr(g, "llm_called", False)):
@@ -436,8 +439,9 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 chunk_n=8,
                 rr_offset=idx,
             )
+            visible_for_judge = to_visible_judge_messages(roll["messages"])
             gate = await gate_judge.judge_both(
-                messages=roll["messages"],
+                messages=visible_for_judge,
                 problem=str(prob["problem"]),
                 answer=str(prob["answer"]),
                 meta_id=f"synth:{prob['source_id']}:{d_idx}",
@@ -480,6 +484,13 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 fd = os.open(synth_jsonl, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                done_now = len(existing_by_key)
+                if done_now % 10 == 0 or done_now == len(sampled) * int(args.dialogues_per_problem):
+                    print(
+                        f"[t052_synth] done={done_now}/{len(sampled) * int(args.dialogues_per_problem)} "
+                        f"calls={total_calls} failures={total_failures}",
+                        flush=True,
+                    )
 
     await asyncio.gather(*[_synth_one(i, it) for i, it in enumerate(pending)])
 
@@ -498,7 +509,9 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
         if evaluate_trajectory_qualification(r, require_pos_delta_transfer=req_pos_dt)
     ]
 
-    tokenizer = AutoTokenizer.from_pretrained(args.base_4b_model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.base_4b_model_dir, local_files_only=True, trust_remote_code=False
+    )
     teacher_tmpl, teacher_sha = load_author_teacher_prompt_template()
 
     norm_results = list(

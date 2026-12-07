@@ -184,8 +184,8 @@ wait_gpus_released "${ALLOC_GPUS}"
 
 # === STAGE 3A: 8-GPU full-param FSDP SFT (3 epochs, /dev/shm) ===
 read -r PORT_DIST <<< "$(pick_ports 1)"
-CUDA_VISIBLE_DEVICES="${ALLOC_GPUS}" "${PY_EXE}" -B -m torch.distributed.run \
-  --nproc_per_node=8 --master_port="${PORT_DIST}" \
+TORCH_NCCL_ASYNC_ERROR_HANDLING=1 CUDA_VISIBLE_DEVICES="${ALLOC_GPUS}" "${PY_EXE}" -B -m torch.distributed.run \
+  --nproc_per_node=8 --master_addr=127.0.0.1 --master_port="${PORT_DIST}" \
   "${SCRIPT_DIR}/sft_train_4b.py" \
   --model-dir "${BASE_4B_DIR}" \
   --train-jsonl "${SHM_WORK_DIR}/sft_data_stage2/train_sft.jsonl" \

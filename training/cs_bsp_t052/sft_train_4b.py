@@ -1,14 +1,15 @@
 """8-GPU Full-Parameter Per-Turn SFT Trainer for Qwen3.5-4B (T-052 Stage 1 smoke & Stage 3A).
 
 Precision & Hardware Contract (Limitations & Constraints Section 3 + T-052 Card):
-  - Base model: verified Qwen3.5-4B (full-parameter fine-tuning, NO LoRA).
+  - Base model: verified Qwen3.5-4B (Qwen3_5ForConditionalGeneration, full-param SFT, NO LoRA).
+  - Vision encoder frozen (text-only SFT); all language model + lm_head weights trainable.
   - Mixed precision: bf16 forward/backward via PyTorch FSDP with fp32 master weights
-    and fp32 lm_head logits/cross-entropy loss computation.
+    and fp32 lm_head logits/cross-entropy loss computation (computed strictly over
+    non-masked target positions to prevent vocab-size logits OOM).
+  - FSDP wraps only *DecoderLayer blocks so tied embed_tokens/lm_head stay safely in root.
+  - All ranks execute identical forward counts in both train and val (zero FSDP deadlock).
   - All checkpoints & exported HF weights written strictly under ``/dev/shm/zhujie_a_group/t052_work/``
-    (protecting /data's ~43 GB headroom).
-  - Explicit CLI hyperparameters (no silent defaults):
-      max_seq_length=8192, global_batch_size=32, lr=1.5e-5, cosine schedule,
-      warmup_ratio=0.10, weight_decay=0.01, max_grad_norm=1.0, epochs=3.
+    (protecting /data's ~43 GB headroom), copying non-weight config/template files for vLLM parity.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Sequence
 
@@ -44,6 +46,53 @@ def _compute_lr(step: int, total_steps: int, warmup_steps: int, base_lr: float) 
     return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
+def _load_qwen35_model(model_dir: str, dtype: Any) -> Any:
+    """Load Qwen3.5-4B (Qwen3_5ForConditionalGeneration) with safe fallbacks."""
+    try:
+        from transformers import Qwen3_5ForConditionalGeneration
+
+        return Qwen3_5ForConditionalGeneration.from_pretrained(
+            model_dir,
+            local_files_only=True,
+            trust_remote_code=False,
+            dtype=dtype,
+            attn_implementation="sdpa",
+        )
+    except Exception:
+        pass
+    try:
+        from transformers import AutoModelForImageTextToText
+
+        return AutoModelForImageTextToText.from_pretrained(
+            model_dir,
+            local_files_only=True,
+            trust_remote_code=True,
+            dtype=dtype,
+        )
+    except Exception:
+        from transformers import AutoModelForCausalLM
+
+        return AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            local_files_only=True,
+            trust_remote_code=True,
+            dtype=dtype,
+        )
+
+
+def _copy_non_weight_hf_files(src_dir: Path, dst_dir: Path) -> None:
+    """Copy auxiliary HF files (chat_template.jinja, preprocessor_config.json, etc.) for vLLM."""
+    skip_suffixes = (".safetensors", ".bin", ".pt", ".pth", ".ckpt")
+    for fp in src_dir.iterdir():
+        if not fp.is_file():
+            continue
+        if fp.name.endswith(skip_suffixes) or fp.name == "model.safetensors.index.json":
+            continue
+        target = dst_dir / fp.name
+        if not target.exists():
+            shutil.copy2(fp, target)
+
+
 def run_fsdp_sft(args: argparse.Namespace) -> int:
     import torch
     import torch.distributed as dist
@@ -55,8 +104,11 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
         ShardingStrategy,
         StateDictType,
     )
-    from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from torch.distributed.fsdp.wrap import (
+        size_based_auto_wrap_policy,
+        transformer_auto_wrap_policy,
+    )
+    from transformers import AutoTokenizer
 
     # Hard disk protection: output dir MUST be on /dev/shm (never /data)
     out_dir = Path(args.output_dir).resolve()
@@ -74,33 +126,59 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
 
     t_start = time.monotonic()
     torch.manual_seed(int(args.seed) + rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
 
     train_rows = _load_jsonl(Path(args.train_jsonl))
     val_rows = _load_jsonl(Path(args.val_jsonl)) if args.val_jsonl else []
     if not train_rows:
         raise RuntimeError(f"Empty training JSONL: {args.train_jsonl}")
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model_dir, local_files_only=True, trust_remote_code=False
+    )
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
 
     # Load master weights in FP32 so FSDP keeps FP32 master weights while running bf16 compute
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_dir,
-        torch_dtype=torch.float32,
-        trust_remote_code=True,
-    )
+    model = _load_qwen35_model(args.model_dir, dtype=torch.float32)
+
+    # Freeze unused vision encoder parameters for text-only SFT
+    for name, p in model.named_parameters():
+        if "visual" in name:
+            p.requires_grad = False
+
     if hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable()
+        try:
+            model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+        except TypeError:
+            model.gradient_checkpointing_enable()
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = False
+    if hasattr(model.config, "text_config") and hasattr(model.config.text_config, "use_cache"):
+        model.config.text_config.use_cache = False
 
-    # Keep lm_head in fp32 (ignored from bf16 autocast inside FSDP)
+    # Wrap only Transformer/GatedDeltaNet DecoderLayer blocks so tied embed_tokens + lm_head stay in root
+    decoder_layer_classes = {
+        m.__class__
+        for m in model.modules()
+        if m.__class__.__name__.endswith("DecoderLayer")
+    }
+    if decoder_layer_classes:
+        auto_wrap_policy = functools.partial(
+            transformer_auto_wrap_policy, transformer_layer_cls=decoder_layer_classes
+        )
+    else:
+        auto_wrap_policy = functools.partial(
+            size_based_auto_wrap_policy, min_num_params=50_000_000
+        )
+
     mp_policy = MixedPrecision(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.bfloat16,
         buffer_dtype=torch.bfloat16,
     )
-    auto_wrap_policy = functools.partial(size_based_auto_wrap_policy, min_num_params=20_000_000)
 
     fsdp_model = FSDP(
         model,
@@ -111,8 +189,9 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
         use_orig_params=True,
     )
 
+    trainable_params = [p for p in fsdp_model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
-        fsdp_model.parameters(),
+        trainable_params,
         lr=float(args.lr),
         betas=(0.9, 0.95),
         weight_decay=float(args.weight_decay),
@@ -125,17 +204,15 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
     epochs = int(args.epochs)
     max_steps = int(args.max_steps)
 
-    # Deterministic per-rank sharding
+    # Deterministic per-rank sharding (guaranteed identical batch count across all ranks)
     def _make_batches(rows: list[dict[str, Any]], epoch_idx: int) -> list[list[dict[str, Any]]]:
         import random
 
         shuffled = list(rows)
         random.Random(int(args.seed) + epoch_idx).shuffle(shuffled)
-        # Drop remainder to keep all ranks strictly synchronized
         per_step = micro_bs * world_size
         n_usable = (len(shuffled) // per_step) * per_step
         if n_usable == 0:
-            # Tiny smoke fallback: repeat to fill 1 step across world_size
             while len(shuffled) < per_step:
                 shuffled.extend(rows)
             n_usable = per_step
@@ -145,7 +222,6 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
 
     def _collate(batch: Sequence[dict[str, Any]]) -> tuple[Any, Any, Any]:
         max_len = min(max_seq_len, max(len(x["input_ids"]) for x in batch))
-        # Pad to multiple of 8 for tensor core efficiency
         max_len = min(max_seq_len, ((max_len + 7) // 8) * 8)
         inp_list, lbl_list, mask_list = [], [], []
         for x in batch:
@@ -163,28 +239,34 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
 
     def _compute_fp32_lm_loss(input_ids: Any, labels: Any, attention_mask: Any) -> Any:
         out = fsdp_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-        # Cast logits to fp32 for numerically stable cross-entropy (lm_head fp32 contract)
-        logits_fp32 = out.logits.float()
-        shift_logits = logits_fp32[:, :-1, :].contiguous()
-        shift_labels = labels[:, 1:].contiguous()
-        return F.cross_entropy(
-            shift_logits.view(-1, shift_logits.size(-1)),
-            shift_labels.view(-1),
-            ignore_index=-100,
-        )
+        shift_logits = out.logits[:, :-1, :]
+        shift_labels = labels[:, 1:]
+        valid_mask = shift_labels != -100
+        if not bool(valid_mask.any().item()):
+            return out.logits.float().sum() * 0.0
+        # Cast ONLY active target token logits to fp32 (lm_head fp32 contract, zero vocab OOM)
+        active_logits = shift_logits[valid_mask].float()
+        active_labels = shift_labels[valid_mask]
+        return F.cross_entropy(active_logits, active_labels)
 
     @torch.no_grad()
     def _eval_val_loss() -> float:
         if not val_rows:
             return float("nan")
+        per_step = micro_bs * world_size
+        usable_val = list(val_rows)
+        # Guarantee ALL ranks execute the exact same number of forward passes (zero FSDP hang)
+        while len(usable_val) < per_step:
+            usable_val.extend(val_rows)
+        n_usable = (len(usable_val) // per_step) * per_step
+        usable_val = usable_val[:n_usable]
+        rank_val = usable_val[rank::world_size]
+
         fsdp_model.eval()
-        rank_val = val_rows[rank::world_size]
         total_loss = 0.0
         n_batches = 0
         for i in range(0, len(rank_val), micro_bs):
             batch = rank_val[i : i + micro_bs]
-            if not batch:
-                continue
             inp, lbl, msk = _collate(batch)
             loss = _compute_fp32_lm_loss(inp, lbl, msk)
             total_loss += float(loss.item())
@@ -201,16 +283,11 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
         if rank == 0:
             save_path.mkdir(mode=0o700, parents=True, exist_ok=True)
             bf16_sd = {k: v.to(torch.bfloat16) for k, v in full_sd.items()}
-            # Use clean config/tokenizer from base model
-            base_cfg = AutoModelForCausalLM.from_pretrained(
-                args.model_dir,
-                torch_dtype=torch.bfloat16,
-                trust_remote_code=True,
-                device_map="cpu",
-            )
+            base_cfg = _load_qwen35_model(args.model_dir, dtype=torch.bfloat16)
             base_cfg.load_state_dict(bf16_sd, strict=True)
             base_cfg.save_pretrained(save_path, safe_serialization=True)
             tokenizer.save_pretrained(save_path)
+            _copy_non_weight_hf_files(Path(args.model_dir), save_path)
             del base_cfg
             del bf16_sd
         del full_sd
@@ -281,13 +358,14 @@ def run_fsdp_sft(args: argparse.Namespace) -> int:
                     stop_early = True
                     break
 
-        val_loss = _eval_val_loss()
+        val_loss = _eval_val_loss() if (stop_early or max_steps == 0) else float("nan")
         ep_train_loss = ep_loss_sum / max(1, ep_step_cnt)
         ckpt_saved_path = ""
         if max_steps > 0:
-            ckpt_dir = out_dir / f"smoke_step_{global_step}"
-            _save_bf16_hf_checkpoint(ckpt_dir)
-            ckpt_saved_path = str(ckpt_dir)
+            if stop_early or ep == epochs:
+                ckpt_dir = out_dir / f"smoke_step_{global_step}"
+                _save_bf16_hf_checkpoint(ckpt_dir)
+                ckpt_saved_path = str(ckpt_dir)
         elif ep in (2, 3) or ep == epochs:
             ckpt_dir = out_dir / f"epoch_{ep}"
             _save_bf16_hf_checkpoint(ckpt_dir)

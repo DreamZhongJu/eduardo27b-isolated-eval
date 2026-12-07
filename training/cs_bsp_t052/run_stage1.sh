@@ -342,8 +342,9 @@ wait_gpus_released "${ALLOC_GPUS}"
 SMOKE_CKPT_ROOT="${SHM_WORK_DIR}/smoke_sft_ckpt"
 rm -rf "${SMOKE_CKPT_ROOT}"
 read -r PORT_DIST <<< "$(pick_ports 1)"
-CUDA_VISIBLE_DEVICES="${ALLOC_GPUS}" "${PY_EXE}" -B -m torch.distributed.run \
+TORCH_NCCL_ASYNC_ERROR_HANDLING=1 CUDA_VISIBLE_DEVICES="${ALLOC_GPUS}" "${PY_EXE}" -B -m torch.distributed.run \
   --nproc_per_node=8 \
+  --master_addr=127.0.0.1 \
   --master_port="${PORT_DIST}" \
   "${SCRIPT_DIR}/sft_train_4b.py" \
   --model-dir "${BASE_4B_DIR}" \
@@ -358,14 +359,15 @@ CUDA_VISIBLE_DEVICES="${ALLOC_GPUS}" "${PY_EXE}" -B -m torch.distributed.run \
   --warmup-ratio 0.10 \
   --weight-decay 0.01 \
   --max-grad-norm 1.0 \
-  --epochs 1 \
+  --epochs 5 \
   --max-steps 2 \
   --seed 42
 
 wait_gpus_released "${ALLOC_GPUS}"
 
 # 10. Verify 2-step exported bf16 smoke checkpoint loads in vLLM and generates <think> + reply
-SMOKE_EXPORT_DIR="${SMOKE_CKPT_ROOT}/smoke_step_2"
+SMOKE_EXPORT_DIR="$("${PY_EXE}" -B -c "import json; print(json.load(open('${RUN_DIR}/stage1_sft_smoke.json'))['best_checkpoint'])")"
+echo "smoke_export_dir: ${SMOKE_EXPORT_DIR}"
 read -r PORT_SMOKE <<< "$(pick_ports 1)"
 setsid env CUDA_VISIBLE_DEVICES="${GPU_ARR[0]}" \
   "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
@@ -376,6 +378,8 @@ setsid env CUDA_VISIBLE_DEVICES="${GPU_ARR[0]}" \
   --gpu-memory-utilization 0.85 \
   --max-model-len 16384 \
   --tensor-parallel-size 1 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching \
   >"${RUN_DIR}/logs/vllm_smoke_4b.log" 2>&1 < /dev/null &
 PID_SMOKE="$!"
 PIDS+=("${PID_SMOKE}")

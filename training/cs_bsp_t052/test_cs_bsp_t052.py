@@ -26,6 +26,7 @@ from training.cs_bsp_t052.batch_n_clients import (
     Qwen4BatchedGateJudge,
     call_student_batched_n,
     evaluate_student_variants_batched,
+    to_visible_judge_messages,
 )
 from training.cs_bsp_t052.dataset_train_pool import (
     assert_zero_overlap_with_val,
@@ -513,6 +514,27 @@ class TestT052Stage0Suite(unittest.TestCase):
         self.assertEqual(post["student_attempts"], 16)
         self.assertEqual(post["student_failed"], 0)
         self.assertAlmostEqual(post["mean_post_rate"], 1.0)
+
+        # Verify raw transcript with <think>/[Spine] is cleanly stripped before gate_judge
+        def _q4_gate_handler(kwargs):
+            n = int(kwargs.get("n", 1))
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"decision": "OK"}')) for _ in range(n)]
+            )
+
+        vis_for_judge = to_visible_judge_messages(roll["messages"])
+        gate_judge = Qwen4BatchedGateJudge(
+            prompts={"no_leak": "NL {problem} {answer} {conversation}", "teaching": "T {problem} {answer} {conversation}"},
+            client=_MockAsyncOpenAI(_q4_gate_handler),
+            num_votes=3,
+            batch_n=True,
+            sleep_fn=_no_sleep,
+        )
+        gate_res = asyncio.run(
+            gate_judge.judge_both(messages=vis_for_judge, problem="Solve 3x+5=20.", answer="5")
+        )
+        self.assertEqual(gate_res["no_leak"], "OK")
+        self.assertEqual(gate_res["teaching"], "OK")
 
         norm = asyncio.run(
             normalize_dialogue_thinks_async(

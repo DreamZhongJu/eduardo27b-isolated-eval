@@ -43,6 +43,8 @@ from training.cs_bsp_t051.qwen4_judges import (
 from training.cs_bsp_t052.batch_n_clients import (
     Qwen4BatchedGateJudge,
     evaluate_student_variants_batched,
+    sanitize_visible_text,
+    to_visible_judge_messages,
 )
 from training.cs_bsp_t052.think_causal_normalizer import load_author_teacher_prompt_template
 from training.headroom_test.headroom_runner import load_val_problems
@@ -219,9 +221,10 @@ async def rollout_pure_4b_dialogue(
             break
 
         student_turns += 1
-        student_msgs.append({"role": "assistant", "content": s_text})
-        teacher_msgs.append({"role": "user", "content": s_text})
-        full_transcript.append({"role": "user", "content": s_text})
+        s_clean = sanitize_visible_text(s_text)
+        student_msgs.append({"role": "assistant", "content": s_clean})
+        teacher_msgs.append({"role": "user", "content": s_clean})
+        full_transcript.append({"role": "user", "content": s_clean})
 
         # Grade student turn against gold answer (offline metric only, never passed to tutor!)
         g = await grader.grade(problem, gold_answer, s_text)
@@ -578,8 +581,9 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
                 chunk_n=8,
                 rr_offset=idx,
             )
+            visible_for_judge = to_visible_judge_messages(roll["messages"])
             gate = await gate_judge.judge_both(
-                messages=roll["messages"],
+                messages=visible_for_judge,
                 problem=str(prob["problem"]),
                 answer=str(prob["answer"]),
                 meta_id=f"{arm_id}:{prob['source_id']}:{d_idx}",
