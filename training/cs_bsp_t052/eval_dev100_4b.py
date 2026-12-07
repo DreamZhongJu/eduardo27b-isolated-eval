@@ -1,6 +1,6 @@
-"""Stage 3B: Dev-100 100% Fair 3-Model Head-to-Head Evaluator (CS-BSP-4B vs Repro-A vs Route A-2), kit-v8.
+"""Stage 3B: Dev-100 100% Fair 3-Model Head-to-Head Evaluator (CS-BSP-4B vs Repro-A vs Route A-2), kit-v9.
 
-Dual-review Fairness Redline 3a + Inbox #2 Protocol Parity:
+Dual-review Fairness Redline 3a + Inbox #2 Protocol Parity + T-051 Metric Parity:
   - CS-BSP-4B, Repro-A (T-017 step_100), and Route A-2 (T-035 step_100) MUST share:
       * Verbatim 21-line author ``teacher_prompt.txt`` (ZERO <cs_bsp_protocol>, ZERO <cs_bsp_memory>)
       * Verbatim official author ``student_prompt.txt`` & ``STUDENT_OPENING_TEMPLATE``
@@ -9,8 +9,12 @@ Dual-review Fairness Redline 3a + Inbox #2 Protocol Parity:
       * ``enable_thinking=True``, identical per-turn ``max_tokens=2048``, ``max_dialogue_tokens=16384``,
         ``max_user_turns=10``, ``temperature=0.6``, ``top_p=0.95``
       * Identical author ``omit_teacher_turns=True`` student posttest with T-039 ``n=8`` x 2 batching
-      * Identical local Qwen4 judge (``n=3`` batching) & reused T-051 ``pretest_ckpt.jsonl``
-  - Runtime assertion verifies ONLY ``arm_id`` / ``display_name`` / ``model_path`` / endpoint identity differ.
+        on BOTH self-built transfer variants AND author transfer item
+      * Identical local Qwen4 judge (``n=3`` batching) & strictly matched T-051 ``pretest/pretest_ckpt.jsonl``
+  - Hard-asserts EVERY ``(source_id, variant_id)`` key exists in T-051 ``pretest_ckpt.jsonl`` (ZERO silent
+    fallback to T-023 old pretest).
+  - Computes self-built ``G/W`` (``wnorm_g_over_w`` + 3-tier ``by_pretest_tier`` breakdown) and author-line
+    ``author_transfer_g`` / ``author_transfer_norm_g`` bit-for-bit via T-051's exact helper functions.
 """
 from __future__ import annotations
 
@@ -21,13 +25,17 @@ import json
 import os
 from pathlib import Path
 import random
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
+from training.cs_bsp_t051.analysis_t051 import (
+    compute_per_tier_gw_groups,
+    compute_t051_teacher_and_student_tokens,
+)
 from training.cs_bsp_t051.dataset_and_pretest import (
-    classify_dev_hard46,
-    classify_pretest_tier,
-    load_source_pretest_map,
-    load_t023_variant_meta_map,
+    GEN_TIER_ORDER,
+    PRETEST_TIER_ORDER,
+    apply_t051_pretest_weights,
+    load_t051_dev100_dataset,
 )
 from training.cs_bsp_t051.prompts_and_protocol import (
     T051ConditionSpec,
@@ -47,10 +55,26 @@ from training.cs_bsp_t052.batch_n_clients import (
     to_visible_judge_messages,
 )
 from training.cs_bsp_t052.think_causal_normalizer import load_author_teacher_prompt_template
-from training.headroom_test.headroom_runner import load_val_problems
+from training.headroom_test.analysis import (
+    _author_gw_all,
+    _author_gw_teaching_ok,
+    _gw_all,
+    _gw_teaching_ok,
+    _hit_max_turns,
+    _leak_reject,
+    _mean,
+    _percentile,
+    _teach_reject,
+    cluster_bootstrap_metric,
+    cluster_bootstrap_paired_diff,
+)
+from training.routeA_reward.simple_reward import SimpleVariant, wnorm_normalized_gain
 from training.routeA_reward.stage2_dev_sim import STUDENT_OPENING_TEMPLATE
 from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
+from training.schema_grounded.probe_runner import compute_wnorm_and_author_from_posttests
 from training.t049_test_sw.pretest import load_pretest_ckpt
+
+ARMS_ORDER = ("cs_bsp_4b", "repro_a", "route_a2")
 
 
 @dataclass(frozen=True)
@@ -149,8 +173,7 @@ def build_fair_4b_eval_specs(
 
 def assert_fair_4b_specs_parity(specs: Mapping[str, Fair4BEvalArmSpec]) -> None:
     """Hard-assert that all 3 4B specs are byte-identical in every field except model identity."""
-    required = ("cs_bsp_4b", "repro_a", "route_a2")
-    for k in required:
+    for k in ARMS_ORDER:
         if k not in specs:
             raise AssertionError(f"Missing required 4B arm spec: {k}")
 
@@ -181,6 +204,138 @@ def assert_fair_4b_specs_parity(specs: Mapping[str, Fair4BEvalArmSpec]) -> None:
 
 def render_4b_eval_system_prompt(spec: Fair4BEvalArmSpec, problem: str) -> str:
     return spec.system_prompt_template.format(problem=problem)
+
+
+def attach_t051_pretest_strict(
+    problems: Sequence[Mapping[str, Any]],
+    pretest_map: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Strictly attach T-051 bf16+Qwen4 pretest weights using ``(source_id, variant_id)`` keys.
+
+    Hard-asserts that ``pretest_map`` is non-empty and contains EVERY self-built variant AND
+    EVERY author transfer item with ``n_scored > 0``. NEVER falls back to T-023 old pretest.
+    """
+    if not pretest_map:
+        raise KeyError("pretest_map is empty; cannot fall back to T-023 pretest")
+
+    missing_keys: list[tuple[str, str]] = []
+    invalid_keys: list[tuple[str, str, Any]] = []
+    for prob in problems:
+        sid = str(prob["source_id"])
+        for v in prob.get("selfbuilt_variants") or []:
+            key = (sid, str(v["variant_id"]))
+            rec = pretest_map.get(key)
+            if rec is None:
+                missing_keys.append(key)
+            elif int(rec.get("n_scored", 0)) <= 0:
+                invalid_keys.append((sid, key[1], rec.get("n_scored")))
+        av = prob.get("author_variant")
+        if av is not None:
+            akey = (sid, "author_transfer")
+            arec = pretest_map.get(akey)
+            if arec is None:
+                missing_keys.append(akey)
+            elif int(arec.get("n_scored", 0)) <= 0:
+                invalid_keys.append((sid, "author_transfer", arec.get("n_scored")))
+
+    if missing_keys:
+        sample = missing_keys[:5]
+        raise KeyError(
+            f"Missing {len(missing_keys)} key(s) in T-051 pretest_ckpt (zero fallback allowed): {sample}"
+        )
+    if invalid_keys:
+        sample = invalid_keys[:5]
+        raise AssertionError(
+            f"Invalid n_scored<=0 for {len(invalid_keys)} key(s) in T-051 pretest_ckpt: {sample}"
+        )
+
+    return apply_t051_pretest_weights(problems, list(pretest_map.values()))
+
+
+def _to_simple_vars(prob: Mapping[str, Any]) -> list[SimpleVariant]:
+    return [
+        SimpleVariant(
+            variant_id=str(v["variant_id"]),
+            problem=str(v["problem"]),
+            answer=str(v["answer"]),
+            p_pre=float(v["p_pre"]),
+            n_correct_hybrid=int(v["n_correct_hybrid"]),
+            b=float(v["b"]),
+        )
+        for v in prob["selfbuilt_variants"]
+    ]
+
+
+def _to_author_entry(prob: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    av = prob.get("author_variant")
+    if av is None:
+        return None
+    return {
+        "transfer_problem": str(av["problem"]),
+        "transfer_answer": str(av["answer"]),
+        "pre_solve_rate_transfer_problem": float(av["p_pre"]),
+    }
+
+
+def _batched_post_to_t051_res(post: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert ``evaluate_student_variants_batched`` output to T-051 ``per_variant_outcomes`` format."""
+    per_var_outcomes: list[list[int]] = []
+    all_scored = True
+    for v in post.get("variants") or []:
+        ns = int(v.get("n_scored", 0))
+        nc = int(v.get("n_correct", 0))
+        if ns <= 0:
+            all_scored = False
+            per_var_outcomes.append([])
+        else:
+            nc_clamped = max(0, min(ns, nc))
+            per_var_outcomes.append([1] * nc_clamped + [0] * (ns - nc_clamped))
+    return {
+        "valid": bool(per_var_outcomes) and all_scored,
+        "per_variant_outcomes": per_var_outcomes,
+    }
+
+
+def score_dialogue_t051_parity(
+    prob: Mapping[str, Any],
+    post_selfbuilt: Mapping[str, Any],
+    post_author: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Score one dialogue's self-built + author posttests bit-for-bit with T-051.
+
+    Uses T-051's exact ``compute_wnorm_and_author_from_posttests``, ``wnorm_normalized_gain``,
+    and ``compute_per_tier_gw_groups`` (no hand-rolled approximations).
+    """
+    simple_vars = _to_simple_vars(prob)
+    auth_entry = _to_author_entry(prob)
+    simple_res = _batched_post_to_t051_res(post_selfbuilt)
+    auth_res = (
+        _batched_post_to_t051_res(post_author)
+        if (post_author is not None and auth_entry is not None)
+        else None
+    )
+
+    metrics = compute_wnorm_and_author_from_posttests(
+        simple_vars, simple_res, auth_res, auth_entry
+    )
+    a_post = metrics.get("author_transfer_p_post")
+    a_pre = metrics.get("author_transfer_p_pre")
+    auth_norm_g = (
+        float(wnorm_normalized_gain(float(a_post), float(a_pre)))
+        if (a_post is not None and a_pre is not None)
+        else None
+    )
+    tier_gw_groups = compute_per_tier_gw_groups(
+        prob["selfbuilt_variants"],
+        simple_vars,
+        simple_res["per_variant_outcomes"],
+    )
+
+    return {
+        **metrics,
+        "author_transfer_norm_g": auth_norm_g,
+        "tier_gw_groups": tier_gw_groups,
+    }
 
 
 async def rollout_pure_4b_dialogue(
@@ -226,30 +381,30 @@ async def rollout_pure_4b_dialogue(
 
     blanked_turns = 0
     phase_parsed_turns = 0
-    turn1_think_chars = 0
-    turn2plus_think_chars: list[int] = []
-    t_idx = 0
+    phase2_triggered = False
+    phase3_triggered = False
     for m in transcript:
         if m.get("role") != "assistant":
             continue
         sp = split_teacher_thinking_and_visible(str(m.get("content") or ""), assume_thinking=True)
         think_txt = str(sp["thinking"])
-        if t_idx == 0:
-            turn1_think_chars = len(think_txt)
-        else:
-            turn2plus_think_chars.append(len(think_txt))
-        t_idx += 1
         if bool(sp["blanked"]):
             blanked_turns += 1
         tags = parse_cs_bsp_thinking_tags(think_txt)
         if tags.get("phase_parsed"):
             phase_parsed_turns += 1
+        ph = str(tags.get("phase") or "")
+        if ph == "PHASE_2_SYNTHESIZE":
+            phase2_triggered = True
+        elif ph == "PHASE_3_CLOSE":
+            phase3_triggered = True
 
-    # Grade generated student turns (skip Turn 0 opening) strictly offline
+    # Grade generated student turns (skip Turn 1 opening at index 0) strictly offline
     gen_user_turns = [str(m.get("content") or "") for m in transcript if m.get("role") == "user"][1:]
     ever_solved = False
+    solved_turn: Optional[int] = None
     worked_boxed_correct = False
-    for s_text in gen_user_turns:
+    for s_idx, s_text in enumerate(gen_user_turns):
         g = await grader.grade(problem, gold_answer, s_text)
         if bool(getattr(g, "llm_called", False)):
             calls += 1
@@ -257,10 +412,22 @@ async def rollout_pure_4b_dialogue(
             failures += 1
         if bool(getattr(g, "correct", False)):
             ever_solved = True
+            if solved_turn is None:
+                # 1-indexed student turn matching T-051 (Turn 1 = fixed opening; first generated = Turn 2)
+                solved_turn = s_idx + 2
             if "\\boxed{" in s_text:
                 worked_boxed_correct = True
 
-    hit_10 = (student_turns >= spec.max_user_turns) and (not bool(roll["eoc_used"]))
+    tok_metrics = compute_t051_teacher_and_student_tokens(
+        transcript,
+        tokenizer,
+        enable_thinking=True,
+        solved_turn=solved_turn,
+        max_teacher_turns=spec.max_user_turns + 1,
+        eoc_used=bool(roll["eoc_used"]),
+    )
+
+    hit_10 = bool(tok_metrics["hit_max_turns"])
 
     return {
         "arm_id": spec.arm_id,
@@ -269,54 +436,18 @@ async def rollout_pure_4b_dialogue(
         "student_turns": student_turns,
         "blanked_turns": blanked_turns,
         "phase_parsed_turns": phase_parsed_turns,
-        "turn1_think_chars": turn1_think_chars,
-        "turn2plus_think_chars": turn2plus_think_chars,
+        "phase2_triggered": phase2_triggered,
+        "phase3_triggered": phase3_triggered,
         "eoc_used": bool(roll["eoc_used"]),
+        "hit_turn_cap_turns": int(roll.get("hit_turn_cap_turns", 0)),
+        "student_think_leak_count": int(roll.get("student_think_leak_count", 0)),
         "ever_solved": ever_solved,
+        "solved_turn": solved_turn,
         "worked_boxed_correct": worked_boxed_correct,
         "hit_10": hit_10,
         "calls": calls,
         "failures": failures,
-    }
-
-
-def _compute_gw_from_variants(
-    post_variants: Sequence[Mapping[str, Any]],
-    pretest_map: Mapping[str, Mapping[str, Any]],
-    source_id: str,
-) -> dict[str, Any]:
-    """Compute self-built G (unweighted gain) and W (difficulty-weighted gain)."""
-    gains: list[float] = []
-    w_num = 0.0
-    w_den = 0.0
-    by_tier: dict[str, list[float]] = {"easy": [], "moderate": [], "hard": []}
-
-    for v in post_variants:
-        vid = str(v["variant_id"])
-        p_post = float(v["post_rate"])
-        pre_rec = pretest_map.get(f"{source_id}::{vid}") or pretest_map.get(vid)
-        if pre_rec is not None and pre_rec.get("p_pre") is not None:
-            p_pre = float(pre_rec["p_pre"])
-        elif v.get("p_pre") is not None:
-            p_pre = float(v["p_pre"])
-        else:
-            continue
-        g = p_post - p_pre
-        gains.append(g)
-        w = max(0.05, 1.0 - p_pre)
-        w_num += w * g
-        w_den += w
-        tier = classify_pretest_tier(p_pre)
-        by_tier[tier].append(g)
-
-    g_mean = (sum(gains) / len(gains)) if gains else 0.0
-    w_mean = (w_num / w_den) if w_den > 0 else 0.0
-    return {
-        "G": g_mean,
-        "W": w_mean,
-        "by_tier_G": {
-            t: (sum(vals) / len(vals)) if vals else None for t, vals in by_tier.items()
-        },
+        **tok_metrics,
     }
 
 
@@ -352,6 +483,198 @@ def compute_paired_bootstrap_ci(
     }
 
 
+def _self_both_gates_ok(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if not r.get("wnorm_valid") or r.get("no_leak") != "OK" or r.get("teaching") != "OK":
+        return None
+    return (float(r["wnorm_g_over_w"]), 1.0)
+
+
+def _author_both_gates_ok(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if not r.get("author_transfer_valid") or r.get("no_leak") != "OK" or r.get("teaching") != "OK":
+        return None
+    val = r.get("author_transfer_g")
+    return (float(val), 1.0) if val is not None else None
+
+
+def _author_norm_g_all(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if not r.get("author_transfer_valid") or r.get("author_transfer_norm_g") is None:
+        return None
+    return (float(r["author_transfer_norm_g"]), 1.0)
+
+
+def _both_gates_ok_rate(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+    if r.get("no_leak") not in ("OK", "REJECT") or r.get("teaching") not in ("OK", "REJECT"):
+        return None
+    return (1.0 if (r["no_leak"] == "OK" and r["teaching"] == "OK") else 0.0, 1.0)
+
+
+def _numeric_field(name: str) -> Callable[[dict[str, Any]], Optional[tuple[float, float]]]:
+    def _fn(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+        v = r.get(name)
+        if v is None:
+            return None
+        return (float(v), 1.0)
+
+    return _fn
+
+
+def _bool_field(name: str) -> Callable[[dict[str, Any]], Optional[tuple[float, float]]]:
+    def _fn(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+        v = r.get(name)
+        if v is None:
+            return None
+        return (1.0 if bool(v) else 0.0, 1.0)
+
+    return _fn
+
+
+def _make_tier_fn(
+    group_key: str, tier: str, *, only_teaching_ok: bool = False
+) -> Callable[[dict[str, Any]], Optional[tuple[float, float]]]:
+    def _fn(r: dict[str, Any]) -> Optional[tuple[float, float]]:
+        if only_teaching_ok and r.get("teaching") != "OK":
+            return None
+        tgroups = r.get("tier_gw_groups") or {}
+        entry = (tgroups.get(group_key) or {}).get(tier)
+        if not entry or not entry.get("valid"):
+            return None
+        return (float(entry["g_over_w"]), 1.0)
+
+    return _fn
+
+
+def _summarize_arm_subset_t051(
+    rs: Sequence[dict[str, Any]],
+    *,
+    arm_id: str,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    recs = list(rs)
+    tot_turns = sum(int(r.get("teacher_turns", r.get("tutor_turns", 0))) for r in recs)
+    blank_turns = sum(int(r.get("blanked_teacher_turns", r.get("blanked_turns", 0))) for r in recs)
+    phase_turns = sum(int(r.get("phase_parsed_turns", 0)) for r in recs)
+    t1_toks = sorted(float(r["thinking_tokens_turn1"]) for r in recs if r.get("thinking_tokens_turn1") is not None)
+    t2p_toks = sorted(
+        float(x)
+        for r in recs
+        for x in (r.get("thinking_tokens_turn2plus_list") or [])
+    )
+
+    return {
+        "arm_id": arm_id,
+        "n_dialogues": len(recs),
+        "n_problems": len({str(r["source_id"]) for r in recs}),
+        # Table 1 core metrics (T-051 exact cluster bootstrap)
+        "self_all_gw": cluster_bootstrap_metric(recs, _gw_all, draws=draws, seed=seed + 1),
+        "author_all_g": cluster_bootstrap_metric(recs, _author_gw_all, draws=draws, seed=seed + 2),
+        "author_all_norm_g": cluster_bootstrap_metric(recs, _author_norm_g_all, draws=draws, seed=seed + 3),
+        "self_teaching_ok_gw": cluster_bootstrap_metric(recs, _gw_teaching_ok, draws=draws, seed=seed + 4),
+        "self_both_gates_ok_gw": cluster_bootstrap_metric(recs, _self_both_gates_ok, draws=draws, seed=seed + 5),
+        "author_teaching_ok_g": cluster_bootstrap_metric(recs, _author_gw_teaching_ok, draws=draws, seed=seed + 6),
+        "author_both_gates_ok_g": cluster_bootstrap_metric(recs, _author_both_gates_ok, draws=draws, seed=seed + 7),
+        # Gates (reference only)
+        "no_leak_reject_rate": cluster_bootstrap_metric(recs, _leak_reject, draws=draws, seed=seed + 8),
+        "teaching_reject_rate": cluster_bootstrap_metric(recs, _teach_reject, draws=draws, seed=seed + 9),
+        "both_gates_ok_rate": cluster_bootstrap_metric(recs, _both_gates_ok_rate, draws=draws, seed=seed + 10),
+        # Process & thinking diagnostics (Tables 3 & 4)
+        "teacher_turns": cluster_bootstrap_metric(recs, _numeric_field("teacher_turns"), draws=draws, seed=seed + 11),
+        "student_turns": cluster_bootstrap_metric(recs, _numeric_field("student_turns"), draws=draws, seed=seed + 12),
+        "hit_10_rate": cluster_bootstrap_metric(recs, _hit_max_turns, draws=draws, seed=seed + 13),
+        "eoc_used_rate": cluster_bootstrap_metric(recs, _bool_field("eoc_used"), draws=draws, seed=seed + 14),
+        "ever_solved_rate": cluster_bootstrap_metric(recs, _bool_field("ever_solved"), draws=draws, seed=seed + 15),
+        "worked_boxed_rate": cluster_bootstrap_metric(recs, _bool_field("worked_boxed_correct"), draws=draws, seed=seed + 16),
+        "student_tokens_total": cluster_bootstrap_metric(recs, _numeric_field("student_tokens_total"), draws=draws, seed=seed + 17),
+        "student_tokens_before_correct": cluster_bootstrap_metric(recs, _numeric_field("student_tokens_before_correct"), draws=draws, seed=seed + 18),
+        "student_tokens_after_correct": cluster_bootstrap_metric(recs, _numeric_field("student_tokens_after_correct"), draws=draws, seed=seed + 19),
+        "visible_tokens_per_turn": cluster_bootstrap_metric(recs, _numeric_field("visible_tokens_per_turn"), draws=draws, seed=seed + 20),
+        "thinking_tokens_turn1": cluster_bootstrap_metric(recs, _numeric_field("thinking_tokens_turn1"), draws=draws, seed=seed + 21),
+        "thinking_tokens_turn1_p50": round(_percentile(t1_toks, 0.50), 2) if t1_toks else None,
+        "thinking_tokens_turn1_p90": round(_percentile(t1_toks, 0.90), 2) if t1_toks else None,
+        "thinking_tokens_turn2plus_mean": cluster_bootstrap_metric(recs, _numeric_field("thinking_tokens_turn2plus_mean"), draws=draws, seed=seed + 22),
+        "thinking_tokens_turn2plus_p50": round(_percentile(t2p_toks, 0.50), 2) if t2p_toks else None,
+        "thinking_tokens_turn2plus_p90": round(_percentile(t2p_toks, 0.90), 2) if t2p_toks else None,
+        "thinking_tokens_total": cluster_bootstrap_metric(recs, _numeric_field("thinking_tokens_total"), draws=draws, seed=seed + 23),
+        "blanked_turn_rate": (blank_turns / float(tot_turns)) if tot_turns > 0 else 0.0,
+        "phase_parse_rate": (phase_turns / float(tot_turns)) if tot_turns > 0 else 0.0,
+        "phase2_triggered_rate": _mean([1.0 if r.get("phase2_triggered") else 0.0 for r in recs]),
+        "phase3_triggered_rate": _mean([1.0 if r.get("phase3_triggered") else 0.0 for r in recs]),
+        "total_teacher_turns": tot_turns,
+        "blanked_teacher_turns": blank_turns,
+        "phase_parsed_turns": phase_turns,
+    }
+
+
+def _paired_block_4b(
+    rec_a: Sequence[dict[str, Any]],
+    rec_b: Sequence[dict[str, Any]],
+    *,
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    return {
+        "self_all_gw": cluster_bootstrap_paired_diff(rec_a, rec_b, _gw_all, draws=draws, seed=seed + 101),
+        "author_all_g": cluster_bootstrap_paired_diff(rec_a, rec_b, _author_gw_all, draws=draws, seed=seed + 102),
+        "author_all_norm_g": cluster_bootstrap_paired_diff(rec_a, rec_b, _author_norm_g_all, draws=draws, seed=seed + 103),
+        "self_teaching_ok_gw": cluster_bootstrap_paired_diff(rec_a, rec_b, _gw_teaching_ok, draws=draws, seed=seed + 104),
+        "self_both_gates_ok_gw": cluster_bootstrap_paired_diff(rec_a, rec_b, _self_both_gates_ok, draws=draws, seed=seed + 105),
+        "author_teaching_ok_g": cluster_bootstrap_paired_diff(rec_a, rec_b, _author_gw_teaching_ok, draws=draws, seed=seed + 106),
+        "author_both_gates_ok_g": cluster_bootstrap_paired_diff(rec_a, rec_b, _author_both_gates_ok, draws=draws, seed=seed + 107),
+        "ever_solved_rate": cluster_bootstrap_paired_diff(rec_a, rec_b, _bool_field("ever_solved"), draws=draws, seed=seed + 111),
+        "worked_boxed_rate": cluster_bootstrap_paired_diff(rec_a, rec_b, _bool_field("worked_boxed_correct"), draws=draws, seed=seed + 112),
+        "hit_10_rate": cluster_bootstrap_paired_diff(rec_a, rec_b, _hit_max_turns, draws=draws, seed=seed + 113),
+    }
+
+
+def _summarize_tiers_4b(
+    by_arm: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    group_key: str,
+    tier_names: Sequence[str],
+    seed: int = 42,
+    draws: int = 10000,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for idx, tier in enumerate(tier_names):
+        fn_all = _make_tier_fn(group_key, tier, only_teaching_ok=False)
+        fn_tok = _make_tier_fn(group_key, tier, only_teaching_ok=True)
+        base_s = seed + 300 + idx * 30
+        out[tier] = {
+            "arms_self_all": {
+                a: cluster_bootstrap_metric(list(by_arm.get(a, [])), fn_all, draws=draws, seed=base_s + ai)
+                for ai, a in enumerate(ARMS_ORDER)
+            },
+            "arms_self_teaching_ok": {
+                a: cluster_bootstrap_metric(list(by_arm.get(a, [])), fn_tok, draws=draws, seed=base_s + 10 + ai)
+                for ai, a in enumerate(ARMS_ORDER)
+            },
+            "paired_self_all": {
+                "cs_bsp_4b_minus_repro_a": cluster_bootstrap_paired_diff(
+                    list(by_arm.get("cs_bsp_4b", [])),
+                    list(by_arm.get("repro_a", [])),
+                    fn_all,
+                    draws=draws,
+                    seed=base_s + 20,
+                ),
+                "cs_bsp_4b_minus_route_a2": cluster_bootstrap_paired_diff(
+                    list(by_arm.get("cs_bsp_4b", [])),
+                    list(by_arm.get("route_a2", [])),
+                    fn_all,
+                    draws=draws,
+                    seed=base_s + 21,
+                ),
+                "route_a2_minus_repro_a": cluster_bootstrap_paired_diff(
+                    list(by_arm.get("route_a2", [])),
+                    list(by_arm.get("repro_a", [])),
+                    fn_all,
+                    draws=draws,
+                    seed=base_s + 22,
+                ),
+            },
+        }
+    return out
+
+
 def summarize_dev100_4b_results(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -359,94 +682,87 @@ def summarize_dev100_4b_results(
     seed: int = 42,
     bootstrap_draws: int = 10000,
 ) -> dict[str, Any]:
-    """Aggregate Dev-100 3-arm results into Tables 1-4 (10k paired bootstrap, seed=42)."""
-    arms = ("cs_bsp_4b", "repro_a", "route_a2")
-    by_arm_src: dict[str, dict[str, list[Mapping[str, Any]]]] = {a: {} for a in arms}
-    for r in records:
-        a = str(r["arm_id"])
-        if a not in by_arm_src:
-            continue
-        by_arm_src[a].setdefault(str(r["source_id"]), []).append(r)
+    """Aggregate Dev-100 3-arm results into T-051-exact Tables 1-4 (10k cluster bootstrap, seed=42)."""
+    all_recs = [dict(r) for r in records if str(r.get("arm_id")) in ARMS_ORDER]
+    hard_recs = [r for r in all_recs if str(r.get("source_id")) in dev_hard46_ids]
 
-    def _subset_table(sids: list[str]) -> dict[str, Any]:
-        arm_stats: dict[str, Any] = {}
-        for a in arms:
-            g_list, w_list = [], []
-            solved_cnt = boxed_cnt = hit10_cnt = blank_turns = tot_turns = phase_turns = 0
-            n_dial = 0
-            for sid in sids:
-                dials = by_arm_src[a].get(sid) or []
-                if not dials:
-                    continue
-                sg = sum(float(d["G"]) for d in dials) / len(dials)
-                sw = sum(float(d["W"]) for d in dials) / len(dials)
-                g_list.append(sg)
-                w_list.append(sw)
-                for d in dials:
-                    n_dial += 1
-                    solved_cnt += int(bool(d.get("ever_solved")))
-                    boxed_cnt += int(bool(d.get("worked_boxed_correct")))
-                    hit10_cnt += int(bool(d.get("hit_10")))
-                    blank_turns += int(d.get("blanked_turns", 0))
-                    tot_turns += int(d.get("tutor_turns", 0))
-                    phase_turns += int(d.get("phase_parsed_turns", 0))
-            arm_stats[a] = {
-                "n_problems": len(g_list),
-                "n_dialogues": n_dial,
-                "G": (sum(g_list) / len(g_list)) if g_list else 0.0,
-                "W": (sum(w_list) / len(w_list)) if w_list else 0.0,
-                "ever_solved_rate": (solved_cnt / n_dial) if n_dial else 0.0,
-                "worked_boxed_rate": (boxed_cnt / n_dial) if n_dial else 0.0,
-                "hit_10_rate": (hit10_cnt / n_dial) if n_dial else 0.0,
-                "blanked_turn_rate": (blank_turns / tot_turns) if tot_turns else 0.0,
-                "phase_parse_rate": (phase_turns / tot_turns) if tot_turns else 0.0,
-            }
+    def _subset_summary(sub_recs: Sequence[dict[str, Any]], base_seed: int) -> dict[str, Any]:
+        by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in ARMS_ORDER}
+        for r in sub_recs:
+            by_arm[str(r["arm_id"])].append(r)
 
-        paired: dict[str, Any] = {}
-        for cmp_arm in ("repro_a", "route_a2"):
-            common = [s for s in sids if by_arm_src["cs_bsp_4b"].get(s) and by_arm_src[cmp_arm].get(s)]
-            if common:
-                g_a = [
-                    sum(float(d["G"]) for d in by_arm_src["cs_bsp_4b"][s]) / len(by_arm_src["cs_bsp_4b"][s])
-                    for s in common
-                ]
-                g_b = [
-                    sum(float(d["G"]) for d in by_arm_src[cmp_arm][s]) / len(by_arm_src[cmp_arm][s])
-                    for s in common
-                ]
-                w_a = [
-                    sum(float(d["W"]) for d in by_arm_src["cs_bsp_4b"][s]) / len(by_arm_src["cs_bsp_4b"][s])
-                    for s in common
-                ]
-                w_b = [
-                    sum(float(d["W"]) for d in by_arm_src[cmp_arm][s]) / len(by_arm_src[cmp_arm][s])
-                    for s in common
-                ]
-                paired[f"cs_bsp_4b_minus_{cmp_arm}"] = {
-                    "n_paired_problems": len(common),
-                    "G": compute_paired_bootstrap_ci(
-                        g_a, g_b, n_draws=bootstrap_draws, seed=seed
-                    ),
-                    "W": compute_paired_bootstrap_ci(
-                        w_a, w_b, n_draws=bootstrap_draws, seed=seed
-                    ),
-                }
+        arm_stats = {
+            a: _summarize_arm_subset_t051(
+                by_arm[a], arm_id=a, seed=base_seed + i * 50, draws=bootstrap_draws
+            )
+            for i, a in enumerate(ARMS_ORDER)
+        }
+        paired = {
+            "cs_bsp_4b_minus_repro_a": _paired_block_4b(
+                by_arm["cs_bsp_4b"], by_arm["repro_a"], seed=base_seed + 1000, draws=bootstrap_draws
+            ),
+            "cs_bsp_4b_minus_route_a2": _paired_block_4b(
+                by_arm["cs_bsp_4b"], by_arm["route_a2"], seed=base_seed + 2000, draws=bootstrap_draws
+            ),
+            "route_a2_minus_repro_a": _paired_block_4b(
+                by_arm["route_a2"], by_arm["repro_a"], seed=base_seed + 3000, draws=bootstrap_draws
+            ),
+        }
         return {"arms": arm_stats, "paired": paired}
 
-    all_sids = sorted({str(r["source_id"]) for r in records})
-    hard46_sids = [s for s in all_sids if s in dev_hard46_ids]
+    by_arm_all: dict[str, list[dict[str, Any]]] = {a: [] for a in ARMS_ORDER}
+    for r in all_recs:
+        by_arm_all[str(r["arm_id"])].append(r)
+
     return {
-        "full_dev100": _subset_table(all_sids),
-        "dev_hard46": _subset_table(hard46_sids),
+        "full_dev100": _subset_summary(all_recs, seed),
+        "dev_hard46": _subset_summary(hard_recs, seed + 5000),
+        "table2_by_pretest_tier": _summarize_tiers_4b(
+            by_arm_all,
+            group_key="by_pretest_tier",
+            tier_names=PRETEST_TIER_ORDER,
+            seed=seed + 10000,
+            draws=bootstrap_draws,
+        ),
+        "table2_by_gen_tier_3band": _summarize_tiers_4b(
+            by_arm_all,
+            group_key="by_gen_tier_3band",
+            tier_names=PRETEST_TIER_ORDER,
+            seed=seed + 15000,
+            draws=bootstrap_draws,
+        ),
+        "table2_by_generation_tier": _summarize_tiers_4b(
+            by_arm_all,
+            group_key="by_generation_tier",
+            tier_names=GEN_TIER_ORDER,
+            seed=seed + 20000,
+            draws=bootstrap_draws,
+        ),
         "bootstrap_draws": int(bootstrap_draws),
         "seed": int(seed),
     }
+
+
+def _seed_t051_author_lookup_cache(base: Path, out_dir: Path) -> None:
+    """Reuse T-051's existing Dev-100 author_transfer_lookup.json privately (0600) if present."""
+    dst = out_dir / "author_transfer_lookup.json"
+    if dst.is_file():
+        return
+    src = base / "runs" / "t051_cs_bsp_dev100_v1" / "author_transfer_lookup.json"
+    if src.is_file():
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and len(data) >= 95:
+            out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
 
 
 async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     from openai import AsyncOpenAI
     from transformers import AutoTokenizer
 
+    base_path = Path(args.base)
     run_dir = Path(args.run_dir)
     out_dir = run_dir / "stage3_eval"
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -454,15 +770,29 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     transcripts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     pretest_ckpt_path = Path(args.pretest_ckpt)
-    assert_no_forbidden_test_paths([pretest_ckpt_path, DEFAULT_T026_VAL_PARQUET])
-    pretest_map = load_pretest_ckpt(pretest_ckpt_path)
+    assert_no_forbidden_test_paths([base_path, run_dir, pretest_ckpt_path, DEFAULT_T026_VAL_PARQUET])
+    if not pretest_ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"Missing T-051 pretest checkpoint (zero fallback allowed): {pretest_ckpt_path}"
+        )
 
-    val_problems, _val_meta = load_val_problems(
-        DEFAULT_T026_VAL_PARQUET, num_problems=100, seed=42, verify_sha256=True
+    pretest_map = load_pretest_ckpt(pretest_ckpt_path)
+    _seed_t051_author_lookup_cache(base_path, out_dir)
+    ds = load_t051_dev100_dataset(
+        base=base_path,
+        run_dir=out_dir,
+        val_parquet=DEFAULT_T026_VAL_PARQUET,
+        verify_sha256=True,
     )
-    src_pretest = load_source_pretest_map()
-    t023_meta = load_t023_variant_meta_map()
-    dev_hard46_ids = set(classify_dev_hard46(val_problems, src_pretest, t023_meta)["hard_ids"])
+    problems, pretest_tier_counts = attach_t051_pretest_strict(ds["problems"], pretest_map)
+    dev_hard46_ids = set(ds["hard46_ids"])
+    print(
+        f"[t052_eval] dataset_loaded n_problems={len(problems)} n_hard46={len(dev_hard46_ids)} "
+        f"selfbuilt_vars={ds['stats']['num_selfbuilt_variants']} "
+        f"author_vars={ds['stats']['num_author_variants']} "
+        f"pretest_ckpt_keys={len(pretest_map)} pretest_tiers={pretest_tier_counts}",
+        flush=True,
+    )
 
     specs = build_fair_4b_eval_specs(
         cs_bsp_model=args.cs_bsp_model,
@@ -473,16 +803,25 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
         route_a2_api_base=args.route_a2_api_base,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.cs_bsp_model, local_files_only=True, trust_remote_code=False
-    )
+    tokenizers = {
+        k: AutoTokenizer.from_pretrained(
+            sp.model_path, local_files_only=True, trust_remote_code=False
+        )
+        for k, sp in specs.items()
+    }
 
     tutor_clients = {
-        k: AsyncOpenAI(base_url=sp.api_base, api_key=args.api_key) for k, sp in specs.items()
+        k: AsyncOpenAI(base_url=sp.api_base, api_key=args.api_key, timeout=300.0, max_retries=0)
+        for k, sp in specs.items()
     }
-    qwen4_client = AsyncOpenAI(base_url=args.qwen4_api_base, api_key=args.api_key)
+    qwen4_client = AsyncOpenAI(
+        base_url=args.qwen4_api_base, api_key=args.api_key, timeout=300.0, max_retries=0
+    )
     student_bases = [x.strip() for x in args.student_api_bases.split(",") if x.strip()]
-    student_clients = [AsyncOpenAI(base_url=b, api_key=args.api_key) for b in student_bases]
+    student_clients = [
+        AsyncOpenAI(base_url=b, api_key=args.api_key, timeout=300.0, max_retries=0)
+        for b in student_bases
+    ]
 
     grader = Qwen4HybridGrader(
         client=qwen4_client,
@@ -502,6 +841,8 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     ckpt_path = transcripts_dir / "dev100_4b_eval.jsonl"
     done_keys: set[str] = set()
     records: list[dict[str, Any]] = []
+    total_calls = 0
+    total_failures = 0
     if ckpt_path.is_file():
         with ckpt_path.open("r", encoding="utf-8") as f:
             for line in f:
@@ -512,19 +853,25 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
                 k = f"{rec['arm_id']}::{rec['source_id']}::{rec['dialogue_idx']}"
                 done_keys.add(k)
                 records.append(rec)
+                total_calls += int(rec.get("calls", 0))
+                total_failures += int(rec.get("failures", 0))
 
     tasks_list: list[tuple[str, Mapping[str, Any], int]] = []
     for d_idx in range(int(args.dialogues_per_problem)):
-        for p in val_problems:
-            for arm_id in ("cs_bsp_4b", "repro_a", "route_a2"):
+        for p in problems:
+            for arm_id in ARMS_ORDER:
                 k = f"{arm_id}::{p['source_id']}::{d_idx}"
                 if k not in done_keys:
                     tasks_list.append((arm_id, p, d_idx))
 
+    total_expected = len(problems) * int(args.dialogues_per_problem) * len(ARMS_ORDER)
+    print(
+        f"[t052_eval] schedule total={total_expected} resumed={len(records)} todo={len(tasks_list)}",
+        flush=True,
+    )
+
     sem = asyncio.Semaphore(int(args.concurrency))
     write_lock = asyncio.Lock()
-    total_calls = 0
-    total_failures = 0
 
     async def _run_one(idx: int, item: tuple[str, Mapping[str, Any], int]) -> None:
         nonlocal total_calls, total_failures
@@ -539,59 +886,115 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
                 problem=str(prob["problem"]),
                 gold_answer=str(prob["answer"]),
                 grader=grader,
-                tokenizer=tokenizer,
-            )
-            post = await evaluate_student_variants_batched(
-                student_clients=student_clients,
-                student_model=args.student_model_name,
-                grader=grader,
-                dialogue_messages=roll["messages"],
-                variants=prob.get("variants") or [],
-                original_problem=str(prob["problem"]),
-                total_k=16,
-                chunk_n=8,
-                rr_offset=idx,
+                tokenizer=tokenizers[arm_id],
             )
             visible_for_judge = to_visible_judge_messages(roll["messages"])
-            gate = await gate_judge.judge_both(
-                messages=visible_for_judge,
-                problem=str(prob["problem"]),
-                answer=str(prob["answer"]),
-                meta_id=f"{arm_id}:{prob['source_id']}:{d_idx}",
-            )
-            gw = _compute_gw_from_variants(post["variants"], pretest_map, str(prob["source_id"]))
-            rec = {
-                "arm_id": arm_id,
-                "source_id": str(prob["source_id"]),
-                "dialogue_idx": d_idx,
-                "G": gw["G"],
-                "W": gw["W"],
-                "by_tier_G": gw["by_tier_G"],
-                "ever_solved": roll["ever_solved"],
-                "worked_boxed_correct": roll["worked_boxed_correct"],
-                "hit_10": roll["hit_10"],
-                "tutor_turns": roll["tutor_turns"],
-                "student_turns": roll["student_turns"],
-                "blanked_turns": roll["blanked_turns"],
-                "phase_parsed_turns": roll["phase_parsed_turns"],
-                "turn1_think_chars": roll["turn1_think_chars"],
-                "turn2plus_think_chars": roll["turn2plus_think_chars"],
-                "no_leak": gate["no_leak"],
-                "teaching": gate["teaching"],
-                "messages": roll["messages"],
-            }
+
+            coros: list[Any] = [
+                evaluate_student_variants_batched(
+                    student_clients=student_clients,
+                    student_model=args.student_model_name,
+                    grader=grader,
+                    dialogue_messages=roll["messages"],
+                    variants=prob["selfbuilt_variants"],
+                    original_problem=str(prob["problem"]),
+                    total_k=spec.student_posttest_k,
+                    chunk_n=spec.student_posttest_chunk_n,
+                    rr_offset=idx,
+                ),
+                gate_judge.judge_both(
+                    messages=visible_for_judge,
+                    problem=str(prob["problem"]),
+                    answer=str(prob["answer"]),
+                    meta_id=f"{arm_id}:{prob['source_id']}:{d_idx}",
+                ),
+            ]
+            av = prob.get("author_variant")
+            if av is not None:
+                coros.append(
+                    evaluate_student_variants_batched(
+                        student_clients=student_clients,
+                        student_model=args.student_model_name,
+                        grader=grader,
+                        dialogue_messages=roll["messages"],
+                        variants=[av],
+                        original_problem=str(prob["problem"]),
+                        total_k=spec.student_posttest_k,
+                        chunk_n=spec.student_posttest_chunk_n,
+                        rr_offset=idx + len(prob["selfbuilt_variants"]),
+                    )
+                )
+            res_all = await asyncio.gather(*coros)
+            post_sb = res_all[0]
+            gate = res_all[1]
+            post_auth = res_all[2] if len(res_all) > 2 else None
+
+            t051_scores = score_dialogue_t051_parity(prob, post_sb, post_auth)
+
             c_add = (
-                roll["calls"]
-                + post["student_attempts"]
-                + post["grader_calls"]
-                + gate["gate_total_votes"]
+                int(roll["calls"])
+                + int(post_sb["student_attempts"])
+                + int(post_sb["grader_calls"])
+                + (
+                    int(post_auth["student_attempts"]) + int(post_auth["grader_calls"])
+                    if post_auth is not None
+                    else 0
+                )
+                + int(gate["gate_total_votes"])
             )
             f_add = (
-                roll["failures"]
-                + post["student_failed"]
-                + post["grader_failures"]
-                + gate["gate_tech_failed_votes"]
+                int(roll["failures"])
+                + int(post_sb["student_failed"])
+                + int(post_sb["grader_failures"])
+                + (
+                    int(post_auth["student_failed"]) + int(post_auth["grader_failures"])
+                    if post_auth is not None
+                    else 0
+                )
+                + int(gate["gate_tech_failed_votes"])
             )
+
+            rec: dict[str, Any] = {
+                "arm_id": arm_id,
+                "source_id": str(prob["source_id"]),
+                "is_hard46": bool(prob.get("is_hard46", False)),
+                "dialogue_idx": int(d_idx),
+                **t051_scores,
+                "ever_solved": bool(roll["ever_solved"]),
+                "solved_turn": roll["solved_turn"],
+                "worked_boxed_correct": bool(roll["worked_boxed_correct"]),
+                "hit_10": bool(roll["hit_10"]),
+                "hit_max_turns": bool(roll["hit_max_turns"]),
+                "eoc_used": bool(roll["eoc_used"]),
+                "num_turns": int(roll["num_turns"]),
+                "teacher_turns": int(roll["teacher_turns"]),
+                "tutor_turns": int(roll["tutor_turns"]),
+                "student_turns": int(roll["student_turns"]),
+                "blanked_turns": int(roll["blanked_turns"]),
+                "blanked_teacher_turns": int(roll["blanked_teacher_turns"]),
+                "blanked_teacher_turn_rate": float(roll["blanked_teacher_turn_rate"]),
+                "unterminated_think_turns": int(roll["unterminated_think_turns"]),
+                "phase_parsed_turns": int(roll["phase_parsed_turns"]),
+                "phase2_triggered": bool(roll["phase2_triggered"]),
+                "phase3_triggered": bool(roll["phase3_triggered"]),
+                "visible_tokens_total": int(roll["visible_tokens_total"]),
+                "visible_tokens_per_turn": float(roll["visible_tokens_per_turn"]),
+                "thinking_tokens_total": int(roll["thinking_tokens_total"]),
+                "thinking_tokens_turn1": int(roll["thinking_tokens_turn1"]),
+                "thinking_tokens_turn2plus_list": list(roll["thinking_tokens_turn2plus_list"]),
+                "thinking_tokens_turn2plus_mean": roll["thinking_tokens_turn2plus_mean"],
+                "student_tokens_total": int(roll["student_tokens_total"]),
+                "student_tokens_before_correct": roll["student_tokens_before_correct"],
+                "student_tokens_after_correct": roll["student_tokens_after_correct"],
+                "student_think_leak_count": int(roll["student_think_leak_count"]),
+                "no_leak": str(gate["no_leak"]),
+                "teaching": str(gate["teaching"]),
+                "gate_total_votes": int(gate["gate_total_votes"]),
+                "gate_tech_failed_votes": int(gate["gate_tech_failed_votes"]),
+                "calls": c_add,
+                "failures": f_add,
+                "messages": roll["messages"],
+            }
             async with write_lock:
                 total_calls += c_add
                 total_failures += f_add
@@ -599,6 +1002,14 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
                 fd = os.open(ckpt_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                n_done = len(records)
+                if n_done % 40 == 0 or n_done == total_expected:
+                    fr = (total_failures / total_calls) if total_calls else 0.0
+                    print(
+                        f"[t052_eval] done={n_done}/{total_expected} calls={total_calls} "
+                        f"failures={total_failures} fail_rate={fr:.5f}",
+                        flush=True,
+                    )
 
     await asyncio.gather(*[_run_one(i, it) for i, it in enumerate(tasks_list)])
 
@@ -612,9 +1023,16 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     summary["failures"] = total_failures
     summary["fail_rate"] = (total_failures / total_calls) if total_calls else 0.0
     summary["n_records"] = len(records)
+    summary["dataset_stats"] = ds["stats"]
+    summary["pretest_tier_counts"] = pretest_tier_counts
+    summary["pretest_ckpt_path"] = str(pretest_ckpt_path)
 
     sum_path = out_dir / "stage3_dev100_summary.json"
     sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def _m(node: Mapping[str, Any], key: str) -> float:
+        v = (node.get(key) or {}).get("mean")
+        return float(v) if v is not None else 0.0
 
     full_arms = summary["full_dev100"]["arms"]
     hard_arms = summary["dev_hard46"]["arms"]
@@ -622,13 +1040,21 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     print("rc: 0")
     print(f"calls: {total_calls}")
     print(f"failures: {total_failures}")
-    print(f"dev100_G_cs_bsp_4b: {full_arms['cs_bsp_4b']['G']:.6f}")
-    print(f"dev100_G_repro_a: {full_arms['repro_a']['G']:.6f}")
-    print(f"dev100_G_route_a2: {full_arms['route_a2']['G']:.6f}")
-    print(f"dev100_W_cs_bsp_4b: {full_arms['cs_bsp_4b']['W']:.6f}")
-    print(f"dev100_W_repro_a: {full_arms['repro_a']['W']:.6f}")
-    print(f"hard46_G_cs_bsp_4b: {hard_arms['cs_bsp_4b']['G']:.6f}")
-    print(f"hard46_G_repro_a: {hard_arms['repro_a']['G']:.6f}")
+    print(f"dev100_self_gw_cs_bsp_4b: {_m(full_arms['cs_bsp_4b'], 'self_all_gw'):.6f}")
+    print(f"dev100_self_gw_repro_a: {_m(full_arms['repro_a'], 'self_all_gw'):.6f}")
+    print(f"dev100_self_gw_route_a2: {_m(full_arms['route_a2'], 'self_all_gw'):.6f}")
+    print(f"dev100_author_g_cs_bsp_4b: {_m(full_arms['cs_bsp_4b'], 'author_all_g'):.6f}")
+    print(f"dev100_author_g_repro_a: {_m(full_arms['repro_a'], 'author_all_g'):.6f}")
+    print(f"dev100_author_g_route_a2: {_m(full_arms['route_a2'], 'author_all_g'):.6f}")
+    print(f"dev100_author_norm_g_cs_bsp_4b: {_m(full_arms['cs_bsp_4b'], 'author_all_norm_g'):.6f}")
+    print(f"dev100_author_norm_g_repro_a: {_m(full_arms['repro_a'], 'author_all_norm_g'):.6f}")
+    print(f"dev100_author_norm_g_route_a2: {_m(full_arms['route_a2'], 'author_all_norm_g'):.6f}")
+    print(f"hard46_self_gw_cs_bsp_4b: {_m(hard_arms['cs_bsp_4b'], 'self_all_gw'):.6f}")
+    print(f"hard46_self_gw_repro_a: {_m(hard_arms['repro_a'], 'self_all_gw'):.6f}")
+    print(f"hard46_self_gw_route_a2: {_m(hard_arms['route_a2'], 'self_all_gw'):.6f}")
+    print(f"hard46_author_g_cs_bsp_4b: {_m(hard_arms['cs_bsp_4b'], 'author_all_g'):.6f}")
+    print(f"hard46_author_g_repro_a: {_m(hard_arms['repro_a'], 'author_all_g'):.6f}")
+    print(f"hard46_author_g_route_a2: {_m(hard_arms['route_a2'], 'author_all_g'):.6f}")
     return 0
 
 

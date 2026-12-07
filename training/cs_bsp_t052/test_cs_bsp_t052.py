@@ -19,6 +19,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from training.cs_bsp_t051.analysis_t051 import compute_per_tier_gw_groups
+from training.cs_bsp_t051.dataset_and_pretest import apply_t051_pretest_weights
 from training.cs_bsp_t051.prompts_and_protocol import assert_no_forbidden_test_paths
 from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
 from training.cs_bsp_t052.audit_t051_hard46 import (
@@ -40,10 +42,16 @@ from training.cs_bsp_t052.dataset_train_pool import (
 )
 from training.cs_bsp_t052.eval_dev100_4b import (
     assert_fair_4b_specs_parity,
+    attach_t051_pretest_strict,
     build_fair_4b_eval_specs,
     render_4b_eval_system_prompt,
     rollout_pure_4b_dialogue,
+    score_dialogue_t051_parity,
+    summarize_dev100_4b_results,
 )
+from training.routeA_reward.simple_reward import SimpleVariant, wnorm_normalized_gain
+from training.schema_grounded.probe_runner import compute_wnorm_and_author_from_posttests
+from training.t049_test_sw.pretest import load_pretest_ckpt
 from training.cs_bsp_t052.synth_runner import (
     evaluate_trajectory_qualification,
     rollout_b1_synthesis_dialogue,
@@ -723,6 +731,201 @@ class TestT052Stage0Suite(unittest.TestCase):
         has_t_bad, has_v_bad = evaluate_vllm_smoke_reply("Truncated thinking without closing tag", "")
         self.assertFalse(has_t_bad)
         self.assertFalse(has_v_bad)
+
+    # ------------------------------------------------------------------
+    # Test 8: kit-v9 strict pretest_ckpt assertion & T-051 G/W + Author bit-parity
+    # ------------------------------------------------------------------
+    def test_8_strict_pretest_ckpt_and_t051_gw_author_parity(self) -> None:
+        raw_probs = [
+            {
+                "row_idx": 0,
+                "source_id": "dev_s0",
+                "is_hard46": True,
+                "problem": "Solve 3x+5=20.",
+                "answer": "5",
+                "selfbuilt_variants": [
+                    {
+                        "variant_id": "v_easy",
+                        "problem": "Var easy",
+                        "answer": "5",
+                        "old_p_pre": 0.99,  # deliberately distinct from T-051 pretest to prove zero fallback
+                        "old_n_correct": 16,
+                        "generation_tier": "nearby",
+                        "gen_tier_3band": "easy",
+                        "tier": "nearby",
+                    },
+                    {
+                        "variant_id": "v_hard",
+                        "problem": "Var hard",
+                        "answer": "7",
+                        "old_p_pre": 0.99,
+                        "old_n_correct": 16,
+                        "generation_tier": "far",
+                        "gen_tier_3band": "hard",
+                        "tier": "far",
+                    },
+                ],
+                "author_variant": {
+                    "variant_id": "author_transfer",
+                    "tier": "author",
+                    "problem": "Author transfer prob",
+                    "answer": "9",
+                    "old_p_pre": 0.99,
+                    "old_n_correct": 16,
+                },
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "pretest_ckpt.jsonl"
+            pt_rows = [
+                {"source_id": "dev_s0", "variant_id": "v_easy", "n_scored": 16, "n_correct": 12},
+                {"source_id": "dev_s0", "variant_id": "v_hard", "n_scored": 16, "n_correct": 4},
+                {"source_id": "dev_s0", "variant_id": "author_transfer", "n_scored": 16, "n_correct": 6},
+            ]
+            ckpt.write_text("\n".join(json.dumps(r) for r in pt_rows) + "\n", encoding="utf-8")
+
+            # Load via exact T-049/T-051 loader (tuple keys (source_id, variant_id))
+            pretest_map = load_pretest_ckpt(ckpt)
+            self.assertIn(("dev_s0", "v_easy"), pretest_map)
+            self.assertIn(("dev_s0", "author_transfer"), pretest_map)
+
+            # (a) Missing ANY self-built key or author key MUST hard-fail (ZERO silent fallback)
+            with self.assertRaises(KeyError):
+                attach_t051_pretest_strict(raw_probs, {})
+            missing_sb = dict(pretest_map)
+            missing_sb.pop(("dev_s0", "v_hard"))
+            with self.assertRaises(KeyError):
+                attach_t051_pretest_strict(raw_probs, missing_sb)
+            missing_auth = dict(pretest_map)
+            missing_auth.pop(("dev_s0", "author_transfer"))
+            with self.assertRaises(KeyError):
+                attach_t051_pretest_strict(raw_probs, missing_auth)
+            zero_scored = dict(pretest_map)
+            zero_scored[("dev_s0", "v_easy")] = {**zero_scored[("dev_s0", "v_easy")], "n_scored": 0}
+            with self.assertRaises(AssertionError):
+                attach_t051_pretest_strict(raw_probs, zero_scored)
+
+            # (b) Strict attachment matches apply_t051_pretest_weights bit-for-bit
+            enriched, tier_cnts = attach_t051_pretest_strict(raw_probs, pretest_map)
+            ref_enriched, ref_cnts = apply_t051_pretest_weights(raw_probs, pt_rows)
+            self.assertEqual(tier_cnts, ref_cnts)
+            self.assertAlmostEqual(enriched[0]["selfbuilt_variants"][0]["p_pre"], 12.0 / 16.0, places=12)
+            self.assertAlmostEqual(enriched[0]["selfbuilt_variants"][1]["p_pre"], 4.0 / 16.0, places=12)
+            self.assertAlmostEqual(enriched[0]["author_variant"]["p_pre"], 6.0 / 16.0, places=12)
+
+            # (c) Score both self-built & author lines and verify bit-for-bit parity with T-051
+            post_sb = {
+                "variants": [
+                    {"variant_id": "v_easy", "n_correct": 14, "n_scored": 16, "post_rate": 14.0 / 16.0},
+                    {"variant_id": "v_hard", "n_correct": 10, "n_scored": 16, "post_rate": 10.0 / 16.0},
+                ]
+            }
+            post_auth = {
+                "variants": [
+                    {"variant_id": "author_transfer", "n_correct": 11, "n_scored": 16, "post_rate": 11.0 / 16.0},
+                ]
+            }
+            got = score_dialogue_t051_parity(enriched[0], post_sb, post_auth)
+
+            # Independent T-051 reference computation
+            ref_svs = [
+                SimpleVariant(
+                    variant_id=str(v["variant_id"]),
+                    problem=str(v["problem"]),
+                    answer=str(v["answer"]),
+                    p_pre=float(v["p_pre"]),
+                    n_correct_hybrid=int(v["n_correct_hybrid"]),
+                    b=float(v["b"]),
+                )
+                for v in ref_enriched[0]["selfbuilt_variants"]
+            ]
+            ref_simple_res = {
+                "valid": True,
+                "per_variant_outcomes": [[1] * 14 + [0] * 2, [1] * 10 + [0] * 6],
+            }
+            ref_auth_res = {"valid": True, "per_variant_outcomes": [[1] * 11 + [0] * 5]}
+            ref_auth_entry = {
+                "transfer_problem": "Author transfer prob",
+                "transfer_answer": "9",
+                "pre_solve_rate_transfer_problem": 6.0 / 16.0,
+            }
+            ref_metrics = compute_wnorm_and_author_from_posttests(
+                ref_svs, ref_simple_res, ref_auth_res, ref_auth_entry
+            )
+            ref_norm_g = wnorm_normalized_gain(11.0 / 16.0, 6.0 / 16.0)
+            ref_tiers = compute_per_tier_gw_groups(
+                ref_enriched[0]["selfbuilt_variants"],
+                ref_svs,
+                ref_simple_res["per_variant_outcomes"],
+            )
+
+            self.assertTrue(got["wnorm_valid"])
+            self.assertTrue(got["author_transfer_valid"])
+            self.assertAlmostEqual(got["wnorm_g"], ref_metrics["wnorm_g"], places=12)
+            self.assertAlmostEqual(got["wnorm_w"], ref_metrics["wnorm_w"], places=12)
+            self.assertAlmostEqual(got["wnorm_g_over_w"], ref_metrics["wnorm_g_over_w"], places=12)
+            self.assertAlmostEqual(got["author_transfer_g"], ref_metrics["author_transfer_g"], places=12)
+            self.assertAlmostEqual(got["author_transfer_norm_g"], ref_norm_g, places=12)
+            for tname in ("easy", "moderate", "hard"):
+                self.assertEqual(
+                    got["tier_gw_groups"]["by_pretest_tier"][tname]["valid"],
+                    ref_tiers["by_pretest_tier"][tname]["valid"],
+                )
+                self.assertAlmostEqual(
+                    got["tier_gw_groups"]["by_pretest_tier"][tname]["g_over_w"],
+                    ref_tiers["by_pretest_tier"][tname]["g_over_w"],
+                    places=12,
+                )
+
+            # (d) Verify summarize_dev100_4b_results produces exact Tables 1-4 & paired diffs
+            recs = []
+            for arm_id, bump in (("cs_bsp_4b", 0.15), ("repro_a", 0.0), ("route_a2", 0.05)):
+                recs.append(
+                    {
+                        "arm_id": arm_id,
+                        "source_id": "dev_s0",
+                        "is_hard46": True,
+                        "dialogue_idx": 0,
+                        **got,
+                        "wnorm_g_over_w": got["wnorm_g_over_w"] + bump,
+                        "author_transfer_g": got["author_transfer_g"] + bump,
+                        "author_transfer_norm_g": got["author_transfer_norm_g"] + bump,
+                        "ever_solved": True,
+                        "worked_boxed_correct": True,
+                        "hit_10": False,
+                        "hit_max_turns": False,
+                        "eoc_used": True,
+                        "teacher_turns": 5,
+                        "tutor_turns": 5,
+                        "student_turns": 4,
+                        "blanked_turns": 0,
+                        "blanked_teacher_turns": 0,
+                        "phase_parsed_turns": 5 if arm_id == "cs_bsp_4b" else 0,
+                        "phase2_triggered": arm_id == "cs_bsp_4b",
+                        "phase3_triggered": arm_id == "cs_bsp_4b",
+                        "visible_tokens_per_turn": 90.0,
+                        "thinking_tokens_turn1": 220,
+                        "thinking_tokens_turn2plus_list": [180, 160, 150, 140],
+                        "thinking_tokens_turn2plus_mean": 157.5,
+                        "thinking_tokens_total": 850,
+                        "student_tokens_total": 400,
+                        "student_tokens_before_correct": 250,
+                        "student_tokens_after_correct": 150,
+                        "no_leak": "OK",
+                        "teaching": "OK",
+                    }
+                )
+            summ = summarize_dev100_4b_results(
+                recs, dev_hard46_ids={"dev_s0"}, seed=42, bootstrap_draws=200
+            )
+            diff_ra = summ["full_dev100"]["paired"]["cs_bsp_4b_minus_repro_a"]
+            self.assertAlmostEqual(diff_ra["self_all_gw"]["diff"], 0.15, places=12)
+            self.assertAlmostEqual(diff_ra["author_all_g"]["diff"], 0.15, places=12)
+            self.assertAlmostEqual(diff_ra["author_all_norm_g"]["diff"], 0.15, places=12)
+            self.assertAlmostEqual(summ["full_dev100"]["arms"]["cs_bsp_4b"]["phase_parse_rate"], 1.0, places=12)
+            self.assertAlmostEqual(summ["full_dev100"]["arms"]["repro_a"]["phase_parse_rate"], 0.0, places=12)
+            self.assertIn("hard", summ["table2_by_pretest_tier"])
 
 
 if __name__ == "__main__":
