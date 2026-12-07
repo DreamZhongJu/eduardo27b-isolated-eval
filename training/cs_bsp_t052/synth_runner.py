@@ -1,11 +1,15 @@
-"""T-052 Stage 1 (50-problem stratified pilot + 20-dialogue hard46 audit) & Stage 2 (900-problem synthesis).
+"""T-052 Stage 1 (50-problem stratified pilot + 20-dialogue hard46 audit) & Stage 2 (900-problem synthesis), kit-v8.
 
-Implements:
-  - T-051 kit-v4 B1 synthesis protocol on Qwen3.6-27B (zero answer passed to tutor)
-  - T-039 n-merged batching: Student posttest n=8x2 + Qwen4 gate n=3
-  - Worker Rule #20: full dialogue JSONL saved under RUN_DIR/transcripts/ (0600)
-  - Stratified yield reporting (all / easy / hard_mid, both without and with delta_transfer > 0)
-  - Causal-order <think> offline normalization via local Qwen4 + per-turn SFT dataset export
+Implements (aligned 100% byte-for-byte with T-051 Inbox #2):
+  - Exact T-051 rollout loop (``rollout_t051_dialogue``) with official ``student_prompt.txt``,
+    ``STUDENT_OPENING_TEMPLATE`` at Turn 0, Tutor Turn 1 speaking first, ``min_teacher_turns_before_eoc=3``,
+    ``eoc_in_visible`` check only, and T-051 student sampling constants.
+  - Zero online grading during rollout; offline hybrid grading of generated student turns afterwards.
+  - T-039 n-merged batching: Student posttest n=8x2 (author ``_build_final_attempt_messages(..., omit_teacher_turns=True)``)
+    + Qwen4 gate n=3.
+  - Hard qualification filter requires ``no_leak == "OK"`` AND ``teaching == "OK"`` AND ``tutor_turns >= 3``.
+  - Reports stratified yields, ``no_leak_ok_rate``, and ``avg_tutor_turns_qualified``.
+  - Causal-order <think> offline normalization via local Qwen4 + per-turn SFT dataset export (0600).
 """
 from __future__ import annotations
 
@@ -14,7 +18,6 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import time
 from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t051.dataset_and_pretest import (
@@ -23,31 +26,23 @@ from training.cs_bsp_t051.dataset_and_pretest import (
     load_t023_variant_meta_map,
 )
 from training.cs_bsp_t051.prompts_and_protocol import (
-    END_OF_CONVERSATION,
     T051_SPEC_BY_ID,
-    assert_messages_no_private_tags,
-    assert_no_forbidden_test_paths,
-    build_b1_teacher_view_messages,
     build_t051_tutor_system_prompt,
-    create_empty_cs_bsp_memory,
     split_teacher_thinking_and_visible,
-    strip_teacher_controls_local,
-    update_cs_bsp_memory,
 )
 from training.cs_bsp_t051.qwen4_judges import (
     Qwen4HybridGrader,
     load_verified_author_gate_prompts,
 )
+from training.cs_bsp_t051.runner import rollout_t051_dialogue
 from training.cs_bsp_t052.audit_t051_hard46 import (
-    _visible_turn_matches_answer,
-    extract_pre_solve_visible_turns,
     load_t051_hard46_b1_solved_candidates,
     run_hard46_20_audit_async,
 )
 from training.cs_bsp_t052.batch_n_clients import (
     Qwen4BatchedGateJudge,
     evaluate_student_variants_batched,
-    sanitize_visible_text,
+    load_author_student_prompt_template,
     to_visible_judge_messages,
 )
 from training.cs_bsp_t052.dataset_train_pool import (
@@ -61,10 +56,7 @@ from training.cs_bsp_t052.think_causal_normalizer import (
     normalize_dialogue_thinks_async,
 )
 from training.headroom_test.headroom_runner import load_val_problems
-from training.routeA2_train.prepare_parquet import (
-    DEFAULT_T026_VAL_PARQUET,
-    EXPECTED_T026_VAL_PARQUET_SHA256,
-)
+from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
 
 
 async def rollout_b1_synthesis_dialogue(
@@ -78,64 +70,56 @@ async def rollout_b1_synthesis_dialogue(
     grader: Qwen4HybridGrader,
     tutor_semaphore: Optional[asyncio.Semaphore] = None,
     student_semaphore: Optional[asyncio.Semaphore] = None,
+    tokenizer: Any = None,
 ) -> dict[str, Any]:
-    """Run one T-051 B1 synthesis dialogue (27B tutor + 8B student, zero answer to tutor)."""
+    """Run one T-051 B1 synthesis dialogue using exact ``rollout_t051_dialogue`` & official prompts.
+
+    CRITICAL ANTI-LEAKAGE: ``gold_answer`` is NEVER passed into ``rollout_t051_dialogue``;
+    generated student turns are graded strictly offline after the dialogue ends.
+    """
     spec = T051_SPEC_BY_ID["B1"]
     teacher_tmpl, _ = load_author_teacher_prompt_template()
+    student_tmpl, _ = load_author_student_prompt_template()
     teacher_sys = build_t051_tutor_system_prompt(teacher_tmpl, problem, "B1")
-    memory = create_empty_cs_bsp_memory()
-    full_transcript: list[dict[str, str]] = []
+    student_sys = student_tmpl.format(problem=problem)
 
-    student_msgs: list[dict[str, str]] = [
-        {
-            "role": "system",
-            "content": (
-                "You are a student working through a math problem with a tutor. "
-                "Respond naturally, show your work, and put your final answer inside \\boxed{...}.\n"
-                f"Problem: {problem}"
-            ),
-        },
-        {"role": "user", "content": "Please begin working on the problem."},
-    ]
+    roll = await rollout_t051_dialogue(
+        spec=spec,
+        problem=problem,
+        teacher_sys=teacher_sys,
+        student_sys=student_sys,
+        tutor_client=tutor_client,
+        tutor_model=tutor_model,
+        student_client=student_client,
+        student_model=student_model,
+        tutor_semaphore=tutor_semaphore,
+        student_semaphore=student_semaphore,
+        tokenizer=tokenizer,
+    )
 
-    calls = 0
-    failures = 0
+    transcript = list(roll["transcript"])
+    tutor_turns = int(roll["teacher_turns"])
+    student_turns = int(roll["student_turns"])
+    calls = tutor_turns + student_turns
+    failures = int(bool(roll["tutor_failed"])) + int(bool(roll["student_interaction_failed"]))
+
+    # Count blanked tutor turns offline
     blanked_turns = 0
-    tutor_turns = 0
-    student_turns = 0
+    for m in transcript:
+        if m.get("role") == "assistant":
+            sp = split_teacher_thinking_and_visible(
+                str(m.get("content") or ""), assume_thinking=True
+            )
+            if bool(sp["blanked"]):
+                blanked_turns += 1
+
+    # Grade generated student turns (skip Turn 0 pre-filled STUDENT_OPENING_TEMPLATE) offline
+    gen_user_turns = [str(m.get("content") or "") for m in transcript if m.get("role") == "user"][1:]
     ever_solved = False
     worked_boxed_correct = False
+    first_solved_gen_idx: Optional[int] = None
 
-    for t_idx in range(spec.max_user_turns):
-        # 1. Student turn
-        calls += 1
-        try:
-            assert_messages_no_private_tags(student_msgs, context="synth_b1_student_in")
-            if student_semaphore is not None:
-                async with student_semaphore:
-                    s_resp = await student_client.chat.completions.create(
-                        model=student_model,
-                        messages=student_msgs,
-                        temperature=0.6,
-                        max_tokens=1024,
-                    )
-            else:
-                s_resp = await student_client.chat.completions.create(
-                    model=student_model,
-                    messages=student_msgs,
-                    temperature=0.6,
-                    max_tokens=1024,
-                )
-            s_text = str(s_resp.choices[0].message.content or "").strip()
-        except Exception:
-            failures += 1
-            break
-
-        student_turns += 1
-        s_clean = sanitize_visible_text(s_text)
-        student_msgs.append({"role": "assistant", "content": s_clean})
-        full_transcript.append({"role": "user", "content": s_clean})
-
+    for u_idx, s_text in enumerate(gen_user_turns):
         g = await grader.grade(problem, gold_answer, s_text)
         if bool(getattr(g, "llm_called", False)):
             calls += 1
@@ -143,77 +127,20 @@ async def rollout_b1_synthesis_dialogue(
             failures += 1
         if bool(getattr(g, "correct", False)):
             ever_solved = True
+            if first_solved_gen_idx is None:
+                first_solved_gen_idx = u_idx
             if "\\boxed{" in s_text:
                 worked_boxed_correct = True
 
-        # 2. Tutor turn using T-051 B1 view (Turn 1: 4096, Turn 2+: 2048)
-        t_msgs = build_b1_teacher_view_messages(
-            teacher_sys,
-            full_transcript,
-            memory=memory,
-        )
-        max_tok = spec.max_tokens_for_turn(t_idx)
-        calls += 1
-        try:
-            if tutor_semaphore is not None:
-                async with tutor_semaphore:
-                    t_resp = await tutor_client.chat.completions.create(
-                        model=tutor_model,
-                        messages=t_msgs,
-                        temperature=spec.temperature,
-                        top_p=spec.top_p,
-                        max_tokens=max_tok,
-                        extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-                    )
-            else:
-                t_resp = await tutor_client.chat.completions.create(
-                    model=tutor_model,
-                    messages=t_msgs,
-                    temperature=spec.temperature,
-                    top_p=spec.top_p,
-                    max_tokens=max_tok,
-                    extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-                )
-            raw_t = str(t_resp.choices[0].message.content or "")
-            reasoning_attr = getattr(t_resp.choices[0].message, "reasoning_content", None)
-            if reasoning_attr and "<think>" not in raw_t:
-                raw_t = f"<think>\n{reasoning_attr}\n</think>\n\n{raw_t}"
-        except Exception:
-            failures += 1
-            break
-
-        tutor_turns += 1
-        full_transcript.append({"role": "assistant", "content": raw_t})
-        split = split_teacher_thinking_and_visible(raw_t, assume_thinking=True)
-        think_txt = str(split["thinking"])
-        memory = update_cs_bsp_memory(memory, think_txt, turn_number=t_idx + 1)
-
-        has_eoc = bool(split["eoc_in_visible"]) or (END_OF_CONVERSATION in raw_t)
-        vis_clean = str(split["visible_clean"])
-        if not vis_clean.strip():
-            blanked_turns += 1
-
-        student_msgs.append({"role": "user", "content": vis_clean})
-
-        if has_eoc:
-            break
-
-    # Check if tutor visible turn stated final answer before student's first correct answer
-    pre_turns, _ = extract_pre_solve_visible_turns(full_transcript, gold_answer)
-    visible_answer_leaked = any(
-        _visible_turn_matches_answer(t["content"], gold_answer)
-        for t in pre_turns
-        if t["role"] == "assistant"
-    )
-
     return {
-        "messages": full_transcript,
+        "messages": transcript,
         "tutor_turns": tutor_turns,
         "student_turns": student_turns,
         "blanked_turns": blanked_turns,
+        "eoc_used": bool(roll["eoc_used"]),
         "ever_solved": ever_solved,
         "worked_boxed_correct": worked_boxed_correct,
-        "visible_answer_leaked": visible_answer_leaked,
+        "first_solved_gen_idx": first_solved_gen_idx,
         "calls": calls,
         "failures": failures,
     }
@@ -224,18 +151,28 @@ def evaluate_trajectory_qualification(
     *,
     require_pos_delta_transfer: bool = False,
 ) -> bool:
-    """Hard trajectory qualification criteria (T-052 Section 2.2)."""
+    """Hard trajectory qualification criteria (T-052 Section 2.2 + Inbox #2).
+
+    Requires:
+      1. ``ever_solved == True`` and ``worked_boxed_correct == True``
+      2. ``blanked_turns == 0``
+      3. ``no_leak == "OK"`` AND ``teaching == "OK"`` (Qwen4 author two-gate check)
+      4. ``student_turns <= 8`` and ``tutor_turns >= 3``
+      5. Optional: ``mean_delta_transfer > 0``
+    """
     if not bool(rec.get("ever_solved")):
         return False
     if not bool(rec.get("worked_boxed_correct")):
         return False
     if int(rec.get("blanked_turns", 1)) != 0:
         return False
-    if bool(rec.get("visible_answer_leaked", True)):
+    if str(rec.get("no_leak", "")) != "OK":
         return False
     if str(rec.get("teaching", "")) != "OK":
         return False
     if int(rec.get("student_turns", 99)) > 8:
+        return False
+    if int(rec.get("tutor_turns", 0)) < 3:
         return False
     if require_pos_delta_transfer:
         dt = rec.get("mean_delta_transfer")
@@ -248,10 +185,15 @@ def summarize_stratified_yields(
     records: Sequence[Mapping[str, Any]],
     sampled_problems: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Compute segment-level & problem-level yields stratified by all / easy / hard_mid."""
+    """Compute segment-level & problem-level yields, no_leak rate, and avg tutor turns."""
     by_sid: dict[str, list[Mapping[str, Any]]] = {}
     for r in records:
         by_sid.setdefault(str(r["source_id"]), []).append(r)
+
+    def _avg_turns(items: Sequence[Mapping[str, Any]]) -> float:
+        if not items:
+            return 0.0
+        return sum(int(x.get("tutor_turns", 0)) for x in items) / len(items)
 
     def _bucket_stats(probs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         sids = [str(p["source_id"]) for p in probs]
@@ -262,8 +204,14 @@ def summarize_stratified_yields(
         raw_solved_boxed = sum(
             1 for r in segs if r.get("ever_solved") and r.get("worked_boxed_correct")
         )
-        qual_no_dt = [r for r in segs if evaluate_trajectory_qualification(r, require_pos_delta_transfer=False)]
-        qual_pos_dt = [r for r in segs if evaluate_trajectory_qualification(r, require_pos_delta_transfer=True)]
+        no_leak_ok = sum(1 for r in segs if str(r.get("no_leak", "")) == "OK")
+        teaching_ok = sum(1 for r in segs if str(r.get("teaching", "")) == "OK")
+        qual_no_dt = [
+            r for r in segs if evaluate_trajectory_qualification(r, require_pos_delta_transfer=False)
+        ]
+        qual_pos_dt = [
+            r for r in segs if evaluate_trajectory_qualification(r, require_pos_delta_transfer=True)
+        ]
 
         cov_no_dt = len({str(r["source_id"]) for r in qual_no_dt})
         cov_pos_dt = len({str(r["source_id"]) for r in qual_pos_dt})
@@ -273,14 +221,21 @@ def summarize_stratified_yields(
             "n_dialogues": n_seg,
             "raw_solved_boxed_seg_count": raw_solved_boxed,
             "raw_solved_boxed_seg_rate": (raw_solved_boxed / n_seg) if n_seg else 0.0,
+            "no_leak_ok_count": no_leak_ok,
+            "no_leak_ok_rate": (no_leak_ok / n_seg) if n_seg else 0.0,
+            "teaching_ok_count": teaching_ok,
+            "teaching_ok_rate": (teaching_ok / n_seg) if n_seg else 0.0,
+            "avg_tutor_turns_all": _avg_turns(segs),
             "qual_no_dt_seg_count": len(qual_no_dt),
             "qual_no_dt_seg_rate": (len(qual_no_dt) / n_seg) if n_seg else 0.0,
             "qual_no_dt_problem_cov_count": cov_no_dt,
             "qual_no_dt_problem_cov_rate": (cov_no_dt / n_prob) if n_prob else 0.0,
+            "avg_tutor_turns_qualified_no_dt": _avg_turns(qual_no_dt),
             "qual_pos_dt_seg_count": len(qual_pos_dt),
             "qual_pos_dt_seg_rate": (len(qual_pos_dt) / n_seg) if n_seg else 0.0,
             "qual_pos_dt_problem_cov_count": cov_pos_dt,
             "qual_pos_dt_problem_cov_rate": (cov_pos_dt / n_prob) if n_prob else 0.0,
+            "avg_tutor_turns_qualified_pos_dt": _avg_turns(qual_pos_dt),
         }
 
     easy_probs = [p for p in sampled_problems if p.get("difficulty_bucket") == "easy"]
@@ -324,10 +279,14 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
         semaphore=q4_sem,
     )
 
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.base_4b_model_dir, local_files_only=True, trust_remote_code=False
+    )
+
     total_calls = 0
     total_failures = 0
 
-    # 1. Stage 1 optional 20-dialogue T-051 dev_hard46 B1 in-machine audit
+    # 1. Stage 1 20-dialogue T-051 dev_hard46 B1 in-machine semantic audit
     audit_summary: Optional[dict[str, Any]] = None
     if args.run_hard46_audit:
         t051_dir = Path(args.t051_transcripts_dir)
@@ -352,24 +311,24 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
         total_failures += int(audit_summary["qwen4_tech_failures"])
         print(
             f"[t052_audit] audited={audit_summary['n_audited']} "
+            f"t051_no_leak_ok={audit_summary['t051_no_leak_ok_count']}/{audit_summary['n_audited']} "
             f"metric_a_leak={audit_summary['metric_a_visible_answer_before_student_count']}/{audit_summary['n_audited']} "
             f"metric_b_full_eq={audit_summary['metric_b_direct_full_equation_count']}/{audit_summary['n_audited']}",
             flush=True,
         )
 
-    # 2. Load clean 1,889 training pool (T-041 6 overlap IDs removed + zero Dev-100 overlap asserted)
+    # 2. Load clean 1,889 training pool (T-041 + Dev-100 zero overlap verified)
     clean_pool, pool_meta = load_clean_train_pool(
         t041_matched_json=Path(args.t041_matched_json),
         verify_sha256=True,
     )
     print(
         f"[t052_pool] raw={pool_meta['raw_train_count']} excluded={pool_meta['t041_excluded_count']} "
-        f"clean={pool_meta['clean_train_count']} hard_mid={pool_meta['hard_mid_count']} "
-        f"easy={pool_meta['easy_count']} val_collisions=0",
+        f"val_ngram_drop={pool_meta['val_ngram_excluded_count']} clean={pool_meta['clean_train_count']} "
+        f"hard_mid={pool_meta['hard_mid_count']} easy={pool_meta['easy_count']} val_collisions=0",
         flush=True,
     )
 
-    # Check if Stage 1 source IDs should be prioritized (Stage 2 reuses Stage 1's 50 problems)
     priority_sids: list[str] = []
     stage1_ids_path = run_dir / "stage1_sampled_ids.json"
     if args.stage == "stage2" and stage1_ids_path.is_file():
@@ -407,72 +366,14 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 existing_by_key[k] = rec
 
     pending: list[tuple[Mapping[str, Any], int]] = []
-    backfill_posttest: list[tuple[Mapping[str, Any], int, dict[str, Any]]] = []
     for p in sampled:
         for d_idx in range(int(args.dialogues_per_problem)):
             k = f"{p['source_id']}::{d_idx}"
             if k not in done_keys:
                 pending.append((p, d_idx))
-            else:
-                rec_old = existing_by_key[k]
-                if rec_old.get("mean_delta_transfer") is None and (p.get("variants") or []):
-                    backfill_posttest.append((p, d_idx, rec_old))
 
     sem = asyncio.Semaphore(int(args.concurrency))
     write_lock = asyncio.Lock()
-
-    if backfill_posttest:
-        print(
-            f"[t052_synth] backfilling variant posttest & leak check for {len(backfill_posttest)} saved dialogues",
-            flush=True,
-        )
-
-        async def _backfill_one(idx: int, item: tuple[Mapping[str, Any], int, dict[str, Any]]) -> None:
-            nonlocal total_calls, total_failures
-            prob, d_idx, rec_old = item
-            async with sem:
-                post = await evaluate_student_variants_batched(
-                    student_clients=student_clients,
-                    student_model=args.student_model_name,
-                    grader=grader,
-                    dialogue_messages=rec_old["messages"],
-                    variants=prob.get("variants") or [],
-                    total_k=16,
-                    chunk_n=8,
-                    rr_offset=idx,
-                )
-                pre_turns, _ = extract_pre_solve_visible_turns(
-                    rec_old["messages"], str(prob["answer"])
-                )
-                vis_leaked = any(
-                    _visible_turn_matches_answer(t["content"], str(prob["answer"]))
-                    for t in pre_turns
-                    if t["role"] == "assistant"
-                )
-                rec_new = dict(rec_old)
-                rec_new["mean_post_rate"] = post["mean_post_rate"]
-                rec_new["mean_delta_transfer"] = post["mean_delta_transfer"]
-                rec_new["visible_answer_leaked"] = vis_leaked
-                c_add = post["student_attempts"] + post["grader_calls"]
-                f_add = post["student_failed"] + post["grader_failures"]
-                async with write_lock:
-                    total_calls += c_add
-                    total_failures += f_add
-                    k = f"{rec_new['source_id']}::{rec_new['dialogue_idx']}"
-                    existing_by_key[k] = rec_new
-
-        await asyncio.gather(*[_backfill_one(i, it) for i, it in enumerate(backfill_posttest)])
-        # Atomically persist updated records with mode 0600
-        tmp_jsonl = synth_jsonl.with_suffix(".jsonl.tmp")
-        fd = os.open(tmp_jsonl, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            for r in existing_by_key.values():
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp_jsonl, synth_jsonl)
-        print(
-            f"[t052_synth] backfill_done={len(backfill_posttest)} calls={total_calls} failures={total_failures}",
-            flush=True,
-        )
 
     async def _synth_one(idx: int, item: tuple[Mapping[str, Any], int]) -> None:
         nonlocal total_calls, total_failures
@@ -486,6 +387,7 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 problem=str(prob["problem"]),
                 gold_answer=str(prob["answer"]),
                 grader=grader,
+                tokenizer=tokenizer,
             )
             post = await evaluate_student_variants_batched(
                 student_clients=student_clients,
@@ -493,6 +395,7 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 grader=grader,
                 dialogue_messages=roll["messages"],
                 variants=prob.get("variants") or [],
+                original_problem=str(prob["problem"]),
                 total_k=16,
                 chunk_n=8,
                 rr_offset=idx,
@@ -513,7 +416,7 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 "ever_solved": roll["ever_solved"],
                 "worked_boxed_correct": roll["worked_boxed_correct"],
                 "blanked_turns": roll["blanked_turns"],
-                "visible_answer_leaked": roll["visible_answer_leaked"],
+                "eoc_used": roll["eoc_used"],
                 "tutor_turns": roll["tutor_turns"],
                 "student_turns": roll["student_turns"],
                 "mean_post_rate": post["mean_post_rate"],
@@ -543,16 +446,16 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 done_now = len(existing_by_key)
-                if done_now % 10 == 0 or done_now == len(sampled) * int(args.dialogues_per_problem):
+                tot_target = len(sampled) * int(args.dialogues_per_problem)
+                if done_now % 10 == 0 or done_now == tot_target:
                     print(
-                        f"[t052_synth] done={done_now}/{len(sampled) * int(args.dialogues_per_problem)} "
+                        f"[t052_synth] done={done_now}/{tot_target} "
                         f"calls={total_calls} failures={total_failures}",
                         flush=True,
                     )
 
     await asyncio.gather(*[_synth_one(i, it) for i, it in enumerate(pending)])
 
-    # Filter records belonging to current sampled problems
     sampled_sids = {str(p["source_id"]) for p in sampled}
     cur_records = [
         r for r in existing_by_key.values() if str(r["source_id"]) in sampled_sids
@@ -567,10 +470,8 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
         if evaluate_trajectory_qualification(r, require_pos_delta_transfer=req_pos_dt)
     ]
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.base_4b_model_dir, local_files_only=True, trust_remote_code=False
-    )
     teacher_tmpl, teacher_sha = load_author_teacher_prompt_template()
+    _, student_sha = load_author_student_prompt_template()
 
     norm_results = list(
         await asyncio.gather(
@@ -620,6 +521,7 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
         "think_norm_compliant_turns": n_norm_compliant,
         "think_norm_compliance_rate": norm_compliance_rate,
         "teacher_prompt_sha256": teacher_sha,
+        "student_prompt_sha256": student_sha,
         "sft_data_dir": str(sft_out_dir),
         "sft_stats": sft_stats,
         "calls": total_calls,
@@ -630,18 +532,25 @@ async def run_synthesis_pipeline_async(args: argparse.Namespace) -> int:
     sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Machine-readable summary lines
+    y_all = yield_summary["all"]
+    y_hard = yield_summary["hard_mid"]
     print(f"synth_stage: {args.stage}")
     print(f"calls: {total_calls}")
     print(f"failures: {total_failures}")
-    print(f"yield_all_no_dt: {yield_summary['all']['qual_no_dt_problem_cov_rate']:.4f}")
-    print(f"yield_hard_no_dt: {yield_summary['hard_mid']['qual_no_dt_problem_cov_rate']:.4f}")
-    print(f"yield_all_pos_dt: {yield_summary['all']['qual_pos_dt_problem_cov_rate']:.4f}")
-    print(f"yield_hard_pos_dt: {yield_summary['hard_mid']['qual_pos_dt_problem_cov_rate']:.4f}")
+    print(f"no_leak_ok_rate: {y_all['no_leak_ok_rate']:.4f}")
+    print(f"avg_tutor_turns_qualified_no_dt: {y_all['avg_tutor_turns_qualified_no_dt']:.2f}")
+    print(f"yield_all_no_dt: {y_all['qual_no_dt_problem_cov_rate']:.4f}")
+    print(f"yield_hard_no_dt: {y_hard['qual_no_dt_problem_cov_rate']:.4f}")
+    print(f"yield_all_pos_dt: {y_all['qual_pos_dt_problem_cov_rate']:.4f}")
+    print(f"yield_hard_pos_dt: {y_hard['qual_pos_dt_problem_cov_rate']:.4f}")
     print(f"think_norm_compliance_rate: {norm_compliance_rate:.4f}")
     print(f"sft_train_turns: {sft_stats['n_train_turns']}")
     print(f"sft_val_turns: {sft_stats['n_val_turns']}")
     print(f"sft_truncation_count: {sft_stats['truncation_count']}")
-    print(f"sft_seq_len_p50_p90_max: {sft_stats['seq_len_p50']:.0f}/{sft_stats['seq_len_p90']:.0f}/{sft_stats['seq_len_max']}")
+    print(
+        f"sft_seq_len_p50_p90_max: {sft_stats['seq_len_p50']:.0f}/"
+        f"{sft_stats['seq_len_p90']:.0f}/{sft_stats['seq_len_max']}"
+    )
 
     if fail_rate > 0.01:
         print(f"ERROR: technical failure rate {fail_rate:.4f} > 1% stop threshold")

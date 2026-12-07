@@ -11,6 +11,8 @@ import sys
 from typing import Any, Optional, Sequence
 import urllib.request
 
+from training.cs_bsp_t051.prompts_and_protocol import split_teacher_thinking_and_visible
+
 EXPECTED_REPRO_A_PREFIX = "35435951"
 EXPECTED_ROUTE_A2_SHA256 = (
     "5d7f39b440719a784fd4807cc06fe42e82b9df5c8df43670af75be2889d4cfa2"
@@ -113,8 +115,21 @@ def verify_exported_4b(
     }
 
 
+def evaluate_vllm_smoke_reply(content: str, reasoning_content: str = "") -> tuple[bool, bool]:
+    """Verify Qwen3.5 thinking closure (with or without opening <think>) and non-empty visible reply."""
+    raw = str(content or "")
+    reasoning = str(reasoning_content or "").strip()
+    if reasoning:
+        vis = raw.strip()
+        return True, bool(vis)
+    sp = split_teacher_thinking_and_visible(raw, assume_thinking=True)
+    has_closed_think = (not bool(sp["unterminated_think"])) and bool(str(sp["thinking"]).strip())
+    has_nonempty_vis = bool(str(sp["visible_clean"]).strip())
+    return has_closed_think, has_nonempty_vis
+
+
 def run_vllm_smoke_check(api_base: str, model_name: str) -> dict[str, Any]:
-    """Verify the 2-step SFT smoke checkpoint serves via vLLM and emits <think>...</think> + reply."""
+    """Verify the 2-step SFT smoke checkpoint serves via vLLM and emits closed thinking + reply."""
     url = f"{api_base.rstrip('/')}/chat/completions"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     prompts = [
@@ -136,7 +151,7 @@ def run_vllm_smoke_check(api_base: str, model_name: str) -> dict[str, Any]:
                     {"role": "user", "content": p},
                 ],
                 "temperature": 0.6,
-                "max_tokens": 512,
+                "max_tokens": 1024,
                 "chat_template_kwargs": {"enable_thinking": True},
             }
         ).encode("utf-8")
@@ -151,17 +166,21 @@ def run_vllm_smoke_check(api_base: str, model_name: str) -> dict[str, Any]:
         content = str(msg.get("content") or "")
         reasoning = str(msg.get("reasoning_content") or "")
         n_ok += 1
-        if reasoning or ("<think>" in content and "</think>" in content):
+        has_think, has_vis = evaluate_vllm_smoke_reply(content, reasoning)
+        if has_think:
             n_has_think += 1
-        vis = content.split("</think>")[-1].strip() if "</think>" in content else content.strip()
-        if vis:
+        if has_vis:
             n_nonempty_vis += 1
     return {
         "n_prompts": len(prompts),
         "n_ok": n_ok,
         "n_has_think": n_has_think,
         "n_nonempty_vis": n_nonempty_vis,
-        "vllm_smoke_ok": (n_ok == len(prompts) and n_nonempty_vis == len(prompts)),
+        "vllm_smoke_ok": (
+            n_ok == len(prompts)
+            and n_has_think == len(prompts)
+            and n_nonempty_vis == len(prompts)
+        ),
     }
 
 

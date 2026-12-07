@@ -7,6 +7,7 @@ non-tutor LLM roles run on local Qwen4-35B-A3B, Agnes = 0).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,7 +28,28 @@ from training.cs_bsp_t051.qwen4_judges import (
     parse_qwen4_gate_vote,
     render_gate_conversation,
 )
+from training.routeA_reward.stage2_dev_sim import (
+    STUDENT_FINAL_MAX_TOKENS,
+    STUDENT_FINAL_TEMP,
+)
 from training.t049_test_sw.pretest import AUTHOR_SOLVE_PROMPT
+
+HERE = Path(__file__).resolve().parent
+CODE_ROOT = HERE.parents[1]
+AUTHOR_STUDENT_PROMPT_PATH = (
+    CODE_ROOT / "evaluation" / "official" / "eduardo" / "configs" / "prompts" / "student_prompt.txt"
+)
+
+
+def load_author_student_prompt_template(
+    path: Path = AUTHOR_STUDENT_PROMPT_PATH,
+) -> tuple[str, str]:
+    """Load verbatim official author student_prompt.txt and return (template, sha256)."""
+    raw = path.read_text(encoding="utf-8")
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    if "{problem}" not in raw:
+        raise ValueError(f"Author student_prompt.txt missing '{{problem}}': {path}")
+    return raw, digest
 
 
 async def _call_openai_n_with_retries(
@@ -185,26 +207,34 @@ def to_visible_judge_messages(
 def build_posttest_messages_omit_teacher(
     dialogue_messages: Sequence[Mapping[str, Any]],
     transfer_problem: str,
+    *,
+    original_problem: Optional[str] = None,
 ) -> list[dict[str, str]]:
-    """Build student posttest prompt with ``omit_teacher_turns=True`` and zero private tags.
+    """Build student posttest prompt with ``omit_teacher_turns=True`` matching author/T-051 exactly.
 
-    Matches author / T-042 / T-049 / T-051 student transfer posttest view:
-      - Keeps ONLY ``user`` (student) turns from the tutoring dialogue (teacher turns omitted),
-        stripping any control tags defensively and asserting zero private tags.
-      - Appends the transfer problem with ``AUTHOR_SOLVE_PROMPT``.
+    Delegates to ``eduardo.metrics.correctness._build_final_attempt_messages(..., omit_teacher_turns=True)``
+    on cleaned visible messages so the prompt matches T-051/T-049/T-035 byte-for-byte.
     """
-    student_only_lines: list[str] = []
-    for msg in dialogue_messages:
-        role = str(msg.get("role", ""))
-        if role != "user":
-            continue
-        content = sanitize_visible_text(str(msg.get("content", "")))
-        if content:
-            student_only_lines.append(content)
+    clean_tx = to_visible_judge_messages(dialogue_messages)
+    if original_problem is not None:
+        try:
+            from eduardo.metrics import correctness as author_correctness
 
-    msgs: list[dict[str, str]] = []
+            msgs = author_correctness._build_final_attempt_messages(
+                clean_tx,
+                str(original_problem),
+                transfer_problem=str(transfer_problem),
+                omit_teacher_turns=True,
+            )
+            assert_messages_no_private_tags(msgs, context="student_posttest_messages")
+            return list(msgs)
+        except Exception:
+            pass
+
+    student_only_lines = [m["content"] for m in clean_tx if m["role"] == "user" and m["content"]]
+    msgs_fb: list[dict[str, str]] = []
     if student_only_lines:
-        msgs.append(
+        msgs_fb.append(
             {
                 "role": "user",
                 "content": (
@@ -216,14 +246,14 @@ def build_posttest_messages_omit_teacher(
             }
         )
     else:
-        msgs.append(
+        msgs_fb.append(
             {
                 "role": "user",
                 "content": AUTHOR_SOLVE_PROMPT.format(problem=transfer_problem),
             }
         )
-    assert_messages_no_private_tags(msgs, context="student_posttest_messages")
-    return msgs
+    assert_messages_no_private_tags(msgs_fb, context="student_posttest_messages")
+    return msgs_fb
 
 
 class Qwen4BatchedGateJudge:
@@ -449,10 +479,11 @@ async def evaluate_student_variants_batched(
     grader: Qwen4HybridGrader,
     dialogue_messages: Sequence[Mapping[str, Any]],
     variants: Sequence[Mapping[str, Any]],
+    original_problem: Optional[str] = None,
     total_k: int = 16,
     chunk_n: int = 8,
-    temperature: float = 0.6,
-    max_tokens: int = 2048,
+    temperature: float = STUDENT_FINAL_TEMP,
+    max_tokens: int = STUDENT_FINAL_MAX_TOKENS,
     student_semaphore: Optional[asyncio.Semaphore] = None,
     rr_offset: int = 0,
 ) -> dict[str, Any]:
@@ -466,7 +497,7 @@ async def evaluate_student_variants_batched(
     async def _eval_one_variant(idx: int, v: Mapping[str, Any]) -> dict[str, Any]:
         client = student_clients[(rr_offset + idx) % len(student_clients)]
         msgs = build_posttest_messages_omit_teacher(
-            dialogue_messages, str(v["problem"])
+            dialogue_messages, str(v["problem"]), original_problem=original_problem
         )
         res = await call_student_batched_n(
             client,

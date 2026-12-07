@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import zipfile
 
-KIT_NAME = "cs-bsp-t052-kit-v7.zip"
+KIT_NAME = "cs-bsp-t052-kit-v8.zip"
 
 # Strict code-only whitelist (zero data, logs, transcripts, or secrets)
 WHITELIST_PATHS = [
@@ -33,6 +33,7 @@ WHITELIST_PATHS = [
     "training/cs_bsp_t051/qwen36_27b_chat_template.jinja",
     # Unmodified author prompts (SHA-256 verified at runtime)
     "evaluation/official/eduardo/configs/prompts/teacher_prompt.txt",
+    "evaluation/official/eduardo/configs/prompts/student_prompt.txt",
     "evaluation/official/eduardo/configs/prompts/judge_leakage.txt",
     "evaluation/official/eduardo/configs/prompts/judge_quality.txt",
     # Shared code dependencies (no nested zips, no data)

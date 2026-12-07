@@ -1,14 +1,16 @@
-"""Stage 3B: Dev-100 100% Fair 3-Model Head-to-Head Evaluator (CS-BSP-4B vs Repro-A vs Route A-2).
+"""Stage 3B: Dev-100 100% Fair 3-Model Head-to-Head Evaluator (CS-BSP-4B vs Repro-A vs Route A-2), kit-v8.
 
-Dual-review Fairness Redline 3a:
+Dual-review Fairness Redline 3a + Inbox #2 Protocol Parity:
   - CS-BSP-4B, Repro-A (T-017 step_100), and Route A-2 (T-035 step_100) MUST share:
       * Verbatim 21-line author ``teacher_prompt.txt`` (ZERO <cs_bsp_protocol>, ZERO <cs_bsp_memory>)
-      * ``enable_thinking=True``
-      * Identical per-turn ``max_tokens=2048``
-      * Identical ``max_dialogue_tokens=16384``, ``max_user_turns=10``, ``temperature=0.6``, ``top_p=0.95``
-      * Identical ``omit_teacher_turns=True`` student posttest with T-039 ``n=8`` x 2 batching
+      * Verbatim official author ``student_prompt.txt`` & ``STUDENT_OPENING_TEMPLATE``
+      * Exact T-051 rollout loop (``rollout_t051_dialogue``): Turn 0 opening -> Tutor Turn 1 speaks first,
+        ``min_teacher_turns_before_eoc=3``, ``eoc_in_visible`` check only
+      * ``enable_thinking=True``, identical per-turn ``max_tokens=2048``, ``max_dialogue_tokens=16384``,
+        ``max_user_turns=10``, ``temperature=0.6``, ``top_p=0.95``
+      * Identical author ``omit_teacher_turns=True`` student posttest with T-039 ``n=8`` x 2 batching
       * Identical local Qwen4 judge (``n=3`` batching) & reused T-051 ``pretest_ckpt.jsonl``
-  - Runtime assertion verifies ONLY ``arm_id`` and ``model_path`` differ across the 3 specs.
+  - Runtime assertion verifies ONLY ``arm_id`` / ``display_name`` / ``model_path`` / endpoint identity differ.
 """
 from __future__ import annotations
 
@@ -19,7 +21,6 @@ import json
 import os
 from pathlib import Path
 import random
-import time
 from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t051.dataset_and_pretest import (
@@ -29,29 +30,26 @@ from training.cs_bsp_t051.dataset_and_pretest import (
     load_t023_variant_meta_map,
 )
 from training.cs_bsp_t051.prompts_and_protocol import (
-    END_OF_CONVERSATION,
-    assert_messages_no_private_tags,
+    T051ConditionSpec,
     assert_no_forbidden_test_paths,
     parse_cs_bsp_thinking_tags,
     split_teacher_thinking_and_visible,
-    strip_teacher_controls_local,
 )
 from training.cs_bsp_t051.qwen4_judges import (
     Qwen4HybridGrader,
     load_verified_author_gate_prompts,
 )
+from training.cs_bsp_t051.runner import rollout_t051_dialogue
 from training.cs_bsp_t052.batch_n_clients import (
     Qwen4BatchedGateJudge,
     evaluate_student_variants_batched,
-    sanitize_visible_text,
+    load_author_student_prompt_template,
     to_visible_judge_messages,
 )
 from training.cs_bsp_t052.think_causal_normalizer import load_author_teacher_prompt_template
 from training.headroom_test.headroom_runner import load_val_problems
-from training.routeA2_train.prepare_parquet import (
-    DEFAULT_T026_VAL_PARQUET,
-    EXPECTED_T026_VAL_PARQUET_SHA256,
-)
+from training.routeA_reward.stage2_dev_sim import STUDENT_OPENING_TEMPLATE
+from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
 from training.t049_test_sw.pretest import load_pretest_ckpt
 
 
@@ -64,10 +62,14 @@ class Fair4BEvalArmSpec:
     served_model_name: str
     system_prompt_template: str
     system_prompt_sha256: str
+    student_prompt_template: str
+    student_prompt_sha256: str
+    student_opening_template: str = STUDENT_OPENING_TEMPLATE
     enable_thinking: bool = True
     max_tokens: int = 2048
     max_dialogue_tokens: int = 16384
     max_user_turns: int = 10
+    min_teacher_turns_before_eoc: int = 3
     temperature: float = 0.6
     top_p: float = 0.95
     omit_teacher_turns: bool = True
@@ -75,6 +77,23 @@ class Fair4BEvalArmSpec:
     student_posttest_chunk_n: int = 8
     gate_num_votes: int = 3
     gate_batch_n: bool = True
+
+    def to_t051_condition_spec(self) -> T051ConditionSpec:
+        return T051ConditionSpec(
+            condition_id=self.arm_id,
+            display_name=self.display_name,
+            enable_thinking=self.enable_thinking,
+            assume_thinking=True,
+            max_tokens_turn1=self.max_tokens,
+            max_tokens_turn2plus=self.max_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            max_user_turns=self.max_user_turns,
+            min_teacher_turns_before_eoc=self.min_teacher_turns_before_eoc,
+            vllm_max_model_len=self.max_dialogue_tokens,
+            strip_history_think=True,
+            use_cs_bsp_memory=False,
+        )
 
 
 def build_fair_4b_eval_specs(
@@ -86,8 +105,9 @@ def build_fair_4b_eval_specs(
     repro_a_api_base: str = "",
     route_a2_api_base: str = "",
 ) -> dict[str, Fair4BEvalArmSpec]:
-    """Construct the 3 4B evaluation arm specs and assert 100% config parity."""
+    """Construct the 3 4B evaluation arm specs and assert 100% config & T-051 protocol parity."""
     tmpl, sha = load_author_teacher_prompt_template()
+    stu_tmpl, stu_sha = load_author_student_prompt_template()
     specs = {
         "cs_bsp_4b": Fair4BEvalArmSpec(
             arm_id="cs_bsp_4b",
@@ -97,6 +117,8 @@ def build_fair_4b_eval_specs(
             served_model_name="cs-bsp-4b",
             system_prompt_template=tmpl,
             system_prompt_sha256=sha,
+            student_prompt_template=stu_tmpl,
+            student_prompt_sha256=stu_sha,
         ),
         "repro_a": Fair4BEvalArmSpec(
             arm_id="repro_a",
@@ -106,6 +128,8 @@ def build_fair_4b_eval_specs(
             served_model_name="repro-a-4b",
             system_prompt_template=tmpl,
             system_prompt_sha256=sha,
+            student_prompt_template=stu_tmpl,
+            student_prompt_sha256=stu_sha,
         ),
         "route_a2": Fair4BEvalArmSpec(
             arm_id="route_a2",
@@ -115,6 +139,8 @@ def build_fair_4b_eval_specs(
             served_model_name="route-a2-4b",
             system_prompt_template=tmpl,
             system_prompt_sha256=sha,
+            student_prompt_template=stu_tmpl,
+            student_prompt_sha256=stu_sha,
         ),
     }
     assert_fair_4b_specs_parity(specs)
@@ -138,6 +164,12 @@ def assert_fair_4b_specs_parity(specs: Mapping[str, Fair4BEvalArmSpec]) -> None:
 
     if ref["max_tokens"] != 2048:
         raise AssertionError(f"Fairness redline requires max_tokens=2048, got {ref['max_tokens']}")
+    if ref["min_teacher_turns_before_eoc"] != 3:
+        raise AssertionError(
+            f"T-051 protocol parity requires min_teacher_turns_before_eoc=3, got {ref['min_teacher_turns_before_eoc']}"
+        )
+    if ref["student_opening_template"] != STUDENT_OPENING_TEMPLATE:
+        raise AssertionError("student_opening_template must match T-051 STUDENT_OPENING_TEMPLATE byte-for-byte")
     if not ref["enable_thinking"]:
         raise AssertionError("Fairness redline requires enable_thinking=True")
     if not ref["omit_teacher_turns"]:
@@ -162,71 +194,62 @@ async def rollout_pure_4b_dialogue(
     grader: Qwen4HybridGrader,
     tutor_semaphore: Optional[asyncio.Semaphore] = None,
     student_semaphore: Optional[asyncio.Semaphore] = None,
+    tokenizer: Any = None,
 ) -> dict[str, Any]:
-    """Run one pure-prompt 4B tutor <-> 8B student dialogue (zero external memory)."""
-    sys_prompt = render_4b_eval_system_prompt(spec, problem)
-    # Teacher sees system + alternating user/assistant (visible only in history)
-    teacher_msgs: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
-    # Student sees ONLY problem prompt + visible tutor turns (ZERO <think>)
-    student_msgs: list[dict[str, str]] = [
-        {
-            "role": "system",
-            "content": (
-                "You are a student working through a math problem with a tutor. "
-                "Respond naturally, show your work, and put your final answer inside \\boxed{...}.\n"
-                f"Problem: {problem}"
-            ),
-        }
-    ]
-    full_transcript: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+    """Run one pure-prompt 4B tutor <-> 8B student dialogue using exact ``rollout_t051_dialogue``.
 
-    calls = 0
-    failures = 0
+    CRITICAL ANTI-LEAKAGE: ``gold_answer`` is NEVER passed into ``rollout_t051_dialogue``.
+    """
+    teacher_sys = render_4b_eval_system_prompt(spec, problem)
+    student_sys = spec.student_prompt_template.format(problem=problem)
+    cond_spec = spec.to_t051_condition_spec()
+
+    roll = await rollout_t051_dialogue(
+        spec=cond_spec,
+        problem=problem,
+        teacher_sys=teacher_sys,
+        student_sys=student_sys,
+        tutor_client=tutor_client,
+        tutor_model=spec.served_model_name,
+        student_client=student_client,
+        student_model=student_model,
+        tutor_semaphore=tutor_semaphore,
+        student_semaphore=student_semaphore,
+        tokenizer=tokenizer,
+    )
+
+    transcript = list(roll["transcript"])
+    tutor_turns = int(roll["teacher_turns"])
+    student_turns = int(roll["student_turns"])
+    calls = tutor_turns + student_turns
+    failures = int(bool(roll["tutor_failed"])) + int(bool(roll["student_interaction_failed"]))
+
     blanked_turns = 0
     phase_parsed_turns = 0
-    tutor_turns = 0
-    student_turns = 0
     turn1_think_chars = 0
     turn2plus_think_chars: list[int] = []
+    t_idx = 0
+    for m in transcript:
+        if m.get("role") != "assistant":
+            continue
+        sp = split_teacher_thinking_and_visible(str(m.get("content") or ""), assume_thinking=True)
+        think_txt = str(sp["thinking"])
+        if t_idx == 0:
+            turn1_think_chars = len(think_txt)
+        else:
+            turn2plus_think_chars.append(len(think_txt))
+        t_idx += 1
+        if bool(sp["blanked"]):
+            blanked_turns += 1
+        tags = parse_cs_bsp_thinking_tags(think_txt)
+        if tags.get("phase_parsed"):
+            phase_parsed_turns += 1
+
+    # Grade generated student turns (skip Turn 0 opening) strictly offline
+    gen_user_turns = [str(m.get("content") or "") for m in transcript if m.get("role") == "user"][1:]
     ever_solved = False
     worked_boxed_correct = False
-    hit_max_turns = False
-
-    # Kick off student's initial attempt (or greeting)
-    student_msgs.append({"role": "user", "content": "Please begin working on the problem."})
-
-    for t_idx in range(spec.max_user_turns):
-        # 1. Student turn
-        calls += 1
-        try:
-            assert_messages_no_private_tags(student_msgs, context="eval_4b_student_in")
-            if student_semaphore is not None:
-                async with student_semaphore:
-                    s_resp = await student_client.chat.completions.create(
-                        model=student_model,
-                        messages=student_msgs,
-                        temperature=0.6,
-                        max_tokens=1024,
-                    )
-            else:
-                s_resp = await student_client.chat.completions.create(
-                    model=student_model,
-                    messages=student_msgs,
-                    temperature=0.6,
-                    max_tokens=1024,
-                )
-            s_text = str(s_resp.choices[0].message.content or "").strip()
-        except Exception:
-            failures += 1
-            break
-
-        student_turns += 1
-        s_clean = sanitize_visible_text(s_text)
-        student_msgs.append({"role": "assistant", "content": s_clean})
-        teacher_msgs.append({"role": "user", "content": s_clean})
-        full_transcript.append({"role": "user", "content": s_clean})
-
-        # Grade student turn against gold answer (offline metric only, never passed to tutor!)
+    for s_text in gen_user_turns:
         g = await grader.grade(problem, gold_answer, s_text)
         if bool(getattr(g, "llm_called", False)):
             calls += 1
@@ -237,74 +260,21 @@ async def rollout_pure_4b_dialogue(
             if "\\boxed{" in s_text:
                 worked_boxed_correct = True
 
-        # 2. Tutor turn (exact max_tokens=2048, enable_thinking=True)
-        calls += 1
-        try:
-            if tutor_semaphore is not None:
-                async with tutor_semaphore:
-                    t_resp = await tutor_client.chat.completions.create(
-                        model=spec.served_model_name,
-                        messages=teacher_msgs,
-                        temperature=spec.temperature,
-                        top_p=spec.top_p,
-                        max_tokens=spec.max_tokens,
-                        extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-                    )
-            else:
-                t_resp = await tutor_client.chat.completions.create(
-                    model=spec.served_model_name,
-                    messages=teacher_msgs,
-                    temperature=spec.temperature,
-                    top_p=spec.top_p,
-                    max_tokens=spec.max_tokens,
-                    extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-                )
-            raw_t = str(t_resp.choices[0].message.content or "")
-            reasoning_attr = getattr(t_resp.choices[0].message, "reasoning_content", None)
-            if reasoning_attr and "<think>" not in raw_t:
-                raw_t = f"<think>\n{reasoning_attr}\n</think>\n\n{raw_t}"
-        except Exception:
-            failures += 1
-            break
-
-        tutor_turns += 1
-        full_transcript.append({"role": "assistant", "content": raw_t})
-        split = split_teacher_thinking_and_visible(raw_t, assume_thinking=True)
-        think_txt = str(split["thinking"])
-        if t_idx == 0:
-            turn1_think_chars = len(think_txt)
-        else:
-            turn2plus_think_chars.append(len(think_txt))
-
-        tags = parse_cs_bsp_thinking_tags(think_txt)
-        if tags.get("phase_parsed"):
-            phase_parsed_turns += 1
-
-        has_eoc = bool(split["eoc_in_visible"]) or (END_OF_CONVERSATION in raw_t)
-        vis_clean = str(split["visible_clean"])
-        if not vis_clean.strip():
-            blanked_turns += 1
-
-        teacher_msgs.append({"role": "assistant", "content": vis_clean})
-        student_msgs.append({"role": "user", "content": vis_clean})
-
-        if has_eoc:
-            break
-        if t_idx == spec.max_user_turns - 1:
-            hit_max_turns = True
+    hit_10 = (student_turns >= spec.max_user_turns) and (not bool(roll["eoc_used"]))
 
     return {
         "arm_id": spec.arm_id,
-        "messages": full_transcript,
+        "messages": transcript,
         "tutor_turns": tutor_turns,
         "student_turns": student_turns,
         "blanked_turns": blanked_turns,
         "phase_parsed_turns": phase_parsed_turns,
         "turn1_think_chars": turn1_think_chars,
         "turn2plus_think_chars": turn2plus_think_chars,
+        "eoc_used": bool(roll["eoc_used"]),
         "ever_solved": ever_solved,
         "worked_boxed_correct": worked_boxed_correct,
-        "hit_10": hit_max_turns,
+        "hit_10": hit_10,
         "calls": calls,
         "failures": failures,
     }
@@ -400,9 +370,6 @@ def summarize_dev100_4b_results(
 
     def _subset_table(sids: list[str]) -> dict[str, Any]:
         arm_stats: dict[str, Any] = {}
-        per_sid_g: dict[str, list[float]] = {a: [] for a in arms}
-        per_sid_w: dict[str, list[float]] = {a: [] for a in arms}
-
         for a in arms:
             g_list, w_list = [], []
             solved_cnt = boxed_cnt = hit10_cnt = blank_turns = tot_turns = phase_turns = 0
@@ -415,8 +382,6 @@ def summarize_dev100_4b_results(
                 sw = sum(float(d["W"]) for d in dials) / len(dials)
                 g_list.append(sg)
                 w_list.append(sw)
-                per_sid_g[a].append(sg)
-                per_sid_w[a].append(sw)
                 for d in dials:
                     n_dial += 1
                     solved_cnt += int(bool(d.get("ever_solved")))
@@ -480,8 +445,8 @@ def summarize_dev100_4b_results(
 
 async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     from openai import AsyncOpenAI
+    from transformers import AutoTokenizer
 
-    base = Path(args.base)
     run_dir = Path(args.run_dir)
     out_dir = run_dir / "stage3_eval"
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -506,6 +471,10 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
         cs_bsp_api_base=args.cs_bsp_api_base,
         repro_a_api_base=args.repro_a_api_base,
         route_a2_api_base=args.route_a2_api_base,
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.cs_bsp_model, local_files_only=True, trust_remote_code=False
     )
 
     tutor_clients = {
@@ -570,6 +539,7 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
                 problem=str(prob["problem"]),
                 gold_answer=str(prob["answer"]),
                 grader=grader,
+                tokenizer=tokenizer,
             )
             post = await evaluate_student_variants_batched(
                 student_clients=student_clients,
@@ -577,6 +547,7 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
                 grader=grader,
                 dialogue_messages=roll["messages"],
                 variants=prob.get("variants") or [],
+                original_problem=str(prob["problem"]),
                 total_k=16,
                 chunk_n=8,
                 rr_offset=idx,
@@ -645,7 +616,6 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     sum_path = out_dir / "stage3_dev100_summary.json"
     sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Machine receipt
     full_arms = summary["full_dev100"]["arms"]
     hard_arms = summary["dev_hard46"]["arms"]
     print("status: T052_STAGE3_DONE")

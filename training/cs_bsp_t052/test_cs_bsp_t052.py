@@ -21,13 +21,18 @@ import unittest
 
 from training.cs_bsp_t051.prompts_and_protocol import assert_no_forbidden_test_paths
 from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
-from training.cs_bsp_t052.audit_t051_hard46 import run_hard46_20_audit_async
+from training.cs_bsp_t052.audit_t051_hard46 import (
+    extract_pre_solve_visible_turns_by_solved_turn,
+    run_hard46_20_audit_async,
+)
 from training.cs_bsp_t052.batch_n_clients import (
     Qwen4BatchedGateJudge,
     call_student_batched_n,
     evaluate_student_variants_batched,
+    load_author_student_prompt_template,
     to_visible_judge_messages,
 )
+from training.cs_bsp_t052.check_weights_and_vllm_smoke import evaluate_vllm_smoke_reply
 from training.cs_bsp_t052.dataset_train_pool import (
     assert_zero_overlap_with_val,
     load_t041_excluded_train_ids,
@@ -40,6 +45,7 @@ from training.cs_bsp_t052.eval_dev100_4b import (
     rollout_pure_4b_dialogue,
 )
 from training.cs_bsp_t052.synth_runner import (
+    evaluate_trajectory_qualification,
     rollout_b1_synthesis_dialogue,
     summarize_stratified_yields,
 )
@@ -49,6 +55,11 @@ from training.cs_bsp_t052.think_causal_normalizer import (
     load_author_teacher_prompt_template,
     normalize_dialogue_thinks_async,
     render_sft_turn_and_mask,
+)
+from training.routeA_reward.stage2_dev_sim import (
+    STUDENT_INTERACTION_MAX_TOKENS,
+    STUDENT_INTERACTION_TEMP,
+    STUDENT_OPENING_TEMPLATE,
 )
 
 
@@ -350,7 +361,12 @@ class TestT052Stage0Suite(unittest.TestCase):
         sentinel_ans = "SECRET_ANSWER_SENTINEL_4242"
         sentinel_dial = "SECRET_DIALOGUE_SENTINEL_TUTOR_MSG"
 
-        def _q4_audit_handler(_kwargs):
+        def _q4_audit_handler(kwargs):
+            prompt = kwargs["messages"][0]["content"]
+            if "tutor_revealed_final_answer" in prompt:
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content='{"tutor_revealed_final_answer": false}'))]
+                )
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content='{"wrote_full_equation": false}'))]
             )
@@ -362,8 +378,10 @@ class TestT052Stage0Suite(unittest.TestCase):
                 "source_id": "src_1",
                 "problem": sentinel_prob,
                 "answer": sentinel_ans,
+                "solved_turn": 2,
+                "t051_no_leak": "OK",
                 "messages": [
-                    {"role": "user", "content": "I am trying."},
+                    {"role": "user", "content": "Opening turn 1."},
                     {"role": "assistant", "content": f"<think>plan</think> {sentinel_dial}"},
                     {"role": "user", "content": f"\\boxed{{{sentinel_ans}}}"},
                 ],
@@ -383,7 +401,8 @@ class TestT052Stage0Suite(unittest.TestCase):
             )
             self.assertTrue(summary["metric_a_pass"])
             self.assertTrue(summary["metric_b_pass"])
-            # Regression check: turn 1 student did NOT solve, so 1 tutor turn MUST be audited
+            self.assertEqual(summary["t051_no_leak_ok_count"], 1)
+            # solved_turn=2 -> Turn 0 user + Turn 1 assistant audited (1 pre-solve tutor turn)
             self.assertEqual(summary["per_dialogue_flags"][0]["pre_solve_tutor_turns"], 1)
 
             raw_json = audit_path.read_text(encoding="utf-8")
@@ -394,22 +413,29 @@ class TestT052Stage0Suite(unittest.TestCase):
                 mode = stat.S_IMODE(audit_path.stat().st_mode)
                 self.assertEqual(mode, 0o600)
 
+            # Qualification filter MUST enforce no_leak == "OK" and tutor_turns >= 3
+            good_rec = {
+                "source_id": "src_1",
+                "ever_solved": True,
+                "worked_boxed_correct": True,
+                "blanked_turns": 0,
+                "no_leak": "OK",
+                "teaching": "OK",
+                "student_turns": 4,
+                "tutor_turns": 4,
+                "mean_delta_transfer": 0.125,
+            }
+            self.assertTrue(evaluate_trajectory_qualification(good_rec))
+            self.assertFalse(evaluate_trajectory_qualification({**good_rec, "no_leak": "REJECT"}))
+            self.assertFalse(evaluate_trajectory_qualification({**good_rec, "tutor_turns": 2}))
+
             # Yield summary & SFT split stats also emit zero plaintext
             yld = summarize_stratified_yields(
-                [
-                    {
-                        "source_id": "src_1",
-                        "ever_solved": True,
-                        "worked_boxed_correct": True,
-                        "blanked_turns": 0,
-                        "visible_answer_leaked": False,
-                        "teaching": "OK",
-                        "student_turns": 4,
-                        "mean_delta_transfer": 0.125,
-                    }
-                ],
+                [good_rec],
                 [{"source_id": "src_1", "difficulty_bucket": "hard_mid"}],
             )
+            self.assertAlmostEqual(yld["all"]["no_leak_ok_rate"], 1.0)
+            self.assertAlmostEqual(yld["all"]["avg_tutor_turns_qualified_no_dt"], 4.0)
             yld_txt = json.dumps(yld)
             for secret in (sentinel_prob, sentinel_ans, sentinel_dial):
                 self.assertNotIn(secret, yld_txt)
@@ -564,7 +590,139 @@ class TestT052Stage0Suite(unittest.TestCase):
             )
         )
         self.assertTrue(roll4["ever_solved"])
-        self.assertEqual(roll4["phase_parsed_turns"], 1)
+        self.assertGreaterEqual(roll4["phase_parsed_turns"], 4)
+        self.assertGreaterEqual(roll4["tutor_turns"], 4)
+
+    # ------------------------------------------------------------------
+    # Test 7: Inbox #2 mandatory T-051 protocol parity, EOC gate & vLLM smoke
+    # ------------------------------------------------------------------
+    def test_7_t051_protocol_parity_min3_eoc_and_vllm_think_check(self) -> None:
+        async def _no_sleep(_d: float) -> None:
+            return None
+
+        stu_tmpl, _ = load_author_student_prompt_template()
+        problem = "Solve 3x + 5 = 20."
+        expected_stu_sys = stu_tmpl.format(problem=problem)
+        expected_opening = STUDENT_OPENING_TEMPLATE.format(problem=problem)
+
+        # 7a. Verify Tutor speaks FIRST after Turn 0 STUDENT_OPENING_TEMPLATE,
+        #     exact student_prompt.txt, exact student sampling params, AND
+        #     visible <end_of_conversation> on turns 1..3 is IGNORED until turn 4 (min_prior=3).
+        call_order: list[str] = []
+
+        def _tutor_early_eoc(kwargs):
+            call_order.append("tutor")
+            if len(call_order) == 1:
+                # Turn 0 must be official STUDENT_OPENING_TEMPLATE
+                self.assertEqual(kwargs["messages"][1]["role"], "user")
+                self.assertEqual(kwargs["messages"][1]["content"], expected_opening)
+            txt = (
+                "Reasoning step.\n"
+                "[Spine] 1) 3x+5=20 -> 2) 3x=15 -> 3) x=5\n"
+                "[State] turn=1/10 | step=1/3 | diag=NO_ATTEMPT | conf=VERIFIED\n"
+                "[Phase] PHASE_3_CLOSE\n"
+                "[Plan] Try closing early.\n</think>\n\n"
+                "Let's close!\n<end_of_conversation>"
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=txt), finish_reason="stop")]
+            )
+
+        def _student_check(kwargs):
+            call_order.append("student")
+            self.assertEqual(kwargs["messages"][0]["role"], "system")
+            self.assertEqual(kwargs["messages"][0]["content"], expected_stu_sys)
+            self.assertEqual(kwargs["temperature"], STUDENT_INTERACTION_TEMP)
+            self.assertEqual(kwargs["max_tokens"], STUDENT_INTERACTION_MAX_TOKENS)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="I think x = \\boxed{5}."))]
+            )
+
+        q4_cli = _MockAsyncOpenAI(
+            lambda _k: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"equivalent": true}'))])
+        )
+        grader = Qwen4HybridGrader(
+            client=q4_cli,
+            rule_grader=lambda resp, gt: {"acc": int(f"\\boxed{{{gt}}}" in resp), "incorrect_format": 0},
+            sleep_fn=_no_sleep,
+        )
+
+        # Check synth_runner (B1)
+        roll_b1 = asyncio.run(
+            rollout_b1_synthesis_dialogue(
+                tutor_client=_MockAsyncOpenAI(_tutor_early_eoc),
+                tutor_model="tutor-27b",
+                student_client=_MockAsyncOpenAI(_student_check),
+                student_model="student-8b",
+                problem=problem,
+                gold_answer="5",
+                grader=grader,
+            )
+        )
+        self.assertEqual(call_order[0], "tutor")
+        self.assertEqual(call_order[1], "student")
+        # Must ignore EOC on tutor turns 1, 2, 3 and stop only at tutor turn 4 (3 prior tutor turns)
+        self.assertEqual(roll_b1["tutor_turns"], 4)
+        self.assertEqual(roll_b1["student_turns"], 3)
+        self.assertTrue(roll_b1["eoc_used"])
+
+        # Check eval_dev100_4b (pure 4B)
+        call_order.clear()
+        specs = build_fair_4b_eval_specs(
+            cs_bsp_model="/dev/shm/cs",
+            repro_a_model="/data/ra",
+            route_a2_model="/data/a2",
+        )
+        roll_4b = asyncio.run(
+            rollout_pure_4b_dialogue(
+                spec=specs["cs_bsp_4b"],
+                tutor_client=_MockAsyncOpenAI(_tutor_early_eoc),
+                student_client=_MockAsyncOpenAI(_student_check),
+                student_model="student-8b",
+                problem=problem,
+                gold_answer="5",
+                grader=grader,
+            )
+        )
+        self.assertEqual(call_order[0], "tutor")
+        self.assertEqual(roll_4b["tutor_turns"], 4)
+        self.assertEqual(roll_4b["student_turns"], 3)
+
+        # 7b. Verify <end_of_conversation> ONLY inside <think> NEVER terminates dialogue
+        think_only_eoc_turns = {"n": 0}
+
+        def _tutor_think_only_eoc(_kwargs):
+            think_only_eoc_turns["n"] += 1
+            txt = (
+                "I might emit <end_of_conversation> later.\n</think>\n\n"
+                "Please explain your next step."
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=txt), finish_reason="stop")]
+            )
+
+        roll_no_eoc = asyncio.run(
+            rollout_pure_4b_dialogue(
+                spec=specs["cs_bsp_4b"],
+                tutor_client=_MockAsyncOpenAI(_tutor_think_only_eoc),
+                student_client=_MockAsyncOpenAI(_student_check),
+                student_model="student-8b",
+                problem=problem,
+                gold_answer="5",
+                grader=grader,
+            )
+        )
+        self.assertFalse(roll_no_eoc["eoc_used"])
+        self.assertEqual(roll_no_eoc["tutor_turns"], 11)  # ran full 10 student turns + 11 tutor turns
+        self.assertEqual(roll_no_eoc["student_turns"], 10)
+
+        # 7c. Verify Qwen3.5 vLLM smoke thinking detection (missing opening <think>)
+        has_t, has_v = evaluate_vllm_smoke_reply("Internal reasoning here.\n</think>\n\nWhat is 3x?", "")
+        self.assertTrue(has_t)
+        self.assertTrue(has_v)
+        has_t_bad, has_v_bad = evaluate_vllm_smoke_reply("Truncated thinking without closing tag", "")
+        self.assertFalse(has_t_bad)
+        self.assertFalse(has_v_bad)
 
 
 if __name__ == "__main__":
