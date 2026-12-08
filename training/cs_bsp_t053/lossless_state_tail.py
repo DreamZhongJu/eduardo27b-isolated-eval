@@ -91,6 +91,7 @@ def normalize_think_tail(
             "derivation": derivation,
             "tail_action": "verbatim",
             "tail_complete_originally": False,
+            "missing_tags": [k for k in _ORDER if not found[k]],
             "missing_tail_policy": missing_tail_policy,
         }
 
@@ -125,6 +126,7 @@ def normalize_think_tail(
         "derivation": derivation,
         "tail_action": "moved" if not added else "added",
         "tail_complete_originally": not added,
+        "missing_tags": [k for k in _ORDER if not found[k]],
         "missing_tail_policy": missing_tail_policy,
     }
 
@@ -181,5 +183,6 @@ def build_sft_turn(
         "lines_moved": norm["lines_moved"],
         "tail_action": norm["tail_action"],
         "tail_complete_originally": norm["tail_complete_originally"],
+        "missing_tags": norm["missing_tags"],
         "missing_tail_policy": norm["missing_tail_policy"],
     }

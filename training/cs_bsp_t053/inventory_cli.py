@@ -8,6 +8,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any, Mapping
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
@@ -57,8 +58,29 @@ def make_turn_ok_fn(stats: Counter, missing_tail_policy: str = DEFAULT_MISSING_T
                 return False, {"reason": "turn_" + out["reason"]}
             stats["turns_ok"] += 1
             stats["turns_tail_" + out["tail_action"]] += 1
+            stats["turns_missing_%d_lines" % len(out.get("missing_tags") or [])] += 1
         return True, {}
     return fn
+
+
+def dpo_marginal_counts(pairs: Mapping[str, Any]) -> dict[str, Any]:
+    """Marginal negative-type counts, so a pair with several types is not hidden by its primary."""
+    marginal: Counter = Counter()
+    n_keep_det = 0
+    n_blanked = 0
+    for pr in pairs.get("pairs") or []:
+        types = list(pr.get("neg_types") or [])
+        for t in types:
+            marginal[t] += 1
+        if {"blanked", "no_boxed_or_hit10"} & set(types):
+            n_keep_det += 1
+        if "blanked" in types:
+            n_blanked += 1
+    return {
+        "neg_type_marginal_counts": dict(marginal),
+        "n_pairs_with_blanked_or_no_boxed": n_keep_det,
+        "n_pairs_with_blanked": n_blanked,
+    }
 
 
 def main() -> int:
@@ -77,6 +99,10 @@ def main() -> int:
     sft = sft_eligibility(rows, turn_ok_fn=make_turn_ok_fn(stats, a.missing_tail_policy))
     pairs = build_same_problem_pairs(rows)
     pairs_slim = {k: v for k, v in pairs.items() if k != "pairs"}
+    dpo_marginal = dpo_marginal_counts(pairs)
+    n_keep_det = int(dpo_marginal["n_pairs_with_blanked_or_no_boxed"])
+    n_blanked = int(dpo_marginal["n_pairs_with_blanked"])
+    marginal = dpo_marginal["neg_type_marginal_counts"]
     n_pos = sum(1 for r in rows if is_positive(r))
     bk = Counter(str(r.get("difficulty_bucket", "")) for r in rows)
     summary = {
@@ -88,6 +114,7 @@ def main() -> int:
         "sft": sft,
         "turn_stats": dict(stats),
         "dpo": pairs_slim,
+        "dpo_marginal": dpo_marginal,
     }
     out = Path(a.out_json)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +135,11 @@ def main() -> int:
     print(f"turns_tail_moved: {int(stats.get('turns_tail_moved', 0))}")
     print(f"turns_tail_verbatim: {int(stats.get('turns_tail_verbatim', 0))}")
     print(f"turns_tail_added: {int(stats.get('turns_tail_added', 0))}")
+    for n in range(5):
+        print(f"turns_missing_{n}_lines: {int(stats.get('turns_missing_%d_lines' % n, 0))}")
+    print(f"dpo_pairs_with_blanked_or_no_boxed: {n_keep_det}")
+    print(f"dpo_pairs_with_blanked: {n_blanked}")
+    print(f"dpo_neg_type_marginal: {json.dumps(dict(marginal), sort_keys=True)}")
     print(f"line2_sft_pass: {ok_sft}")
     print(f"line2_dpo_pass: {ok_dpo}")
     return 0

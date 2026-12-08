@@ -17,6 +17,7 @@ from training.cs_bsp_t053.eval_dev100_27b import (
     evaluate_stage1_lifeline,
     load_reused_arm_records_27b,
 )
+from training.cs_bsp_t053.inventory_cli import dpo_marginal_counts, make_turn_ok_fn
 from training.cs_bsp_t053.lossless_state_tail import (
     DEFAULT_MISSING_TAIL_POLICY,
     build_sft_turn,
@@ -411,6 +412,38 @@ class VerifyTests(unittest.TestCase):
             bad = verify_model_dir(d, pinned=pinned["files"])
             self.assertEqual(bad["status"], "PINNED_MISMATCH")
             self.assertTrue(any("config.json" in i for i in bad["issues"]))
+
+
+class InventoryCounterTests(unittest.TestCase):
+    def test_missing_tags_reported(self):
+        n = normalize_think_tail(LONG, turn_num=1, phase="PHASE_1_ALIGN")
+        self.assertEqual(n["missing_tags"], ["spine", "state", "phase", "plan"])
+        partial = normalize_think_tail("deriv\n[Phase] PHASE_1_ALIGN\nmore", turn_num=1, phase="PHASE_1_ALIGN")
+        self.assertEqual(partial["missing_tags"], ["spine", "state", "plan"])
+        full = normalize_think_tail(COMPLETE_TAIL, turn_num=1, phase="PHASE_1_ALIGN")
+        self.assertEqual(full["missing_tags"], [])
+
+    def test_turn_ok_fn_buckets_missing_lines(self):
+        from collections import Counter
+
+        stats = Counter()
+        ok, _ = make_turn_ok_fn(stats)(seg())
+        self.assertTrue(ok)
+        self.assertEqual(stats["turns_missing_4_lines"], 3)
+        self.assertEqual(stats["turns_tail_verbatim"], 3)
+
+    def test_dpo_marginal_counts(self):
+        pairs = {
+            "pairs": [
+                {"neg_types": ["gate_reject", "no_boxed_or_hit10"]},
+                {"neg_types": ["delta_gap"]},
+                {"neg_types": ["blanked", "gate_reject"]},
+            ]
+        }
+        out = dpo_marginal_counts(pairs)
+        self.assertEqual(out["neg_type_marginal_counts"], {"gate_reject": 2, "no_boxed_or_hit10": 1, "delta_gap": 1, "blanked": 1})
+        self.assertEqual(out["n_pairs_with_blanked_or_no_boxed"], 2)
+        self.assertEqual(out["n_pairs_with_blanked"], 1)
 
 
 class ReuseLoaderTests(unittest.TestCase):
