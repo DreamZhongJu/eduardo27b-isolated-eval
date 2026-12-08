@@ -1268,14 +1268,10 @@ def _emit_conversation_row(
                 "reward": reward_payload,
             }
             line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-            key = f"{raw_dir}::{os.getpid()}"
-            fobj = _CONV_FILES.get(key)
-            if fobj is None or fobj.closed:
-                fpath = dpath / f"conversations_{os.getpid()}.jsonl"
-                fobj = fpath.open("a", encoding="utf-8", buffering=1)
-                _CONV_FILES[key] = fobj
-                weakref.finalize(fobj, fobj.close)
-            fobj.write(line)
+            fpath = dpath / f"conversations_{os.getpid()}.jsonl"
+            fd = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fobj:
+                fobj.write(line)
     except Exception:
         return
 

@@ -1759,6 +1759,36 @@ class TestT052Stage0Suite(unittest.TestCase):
             self.assertIn("teach_reject_drop_ge_5pp", r_g2_bad["failed_checks"])
             self.assertIn("teach_reject_8_10_le_0p30", r_g2_bad["failed_checks"])
 
+            # (e) Multi-step conversation sink regression: unlinking after step 1 MUST NOT lose step 2/3!
+            import time as _t
+            from training.routeA_reward.reward_function import (
+                _emit_conversation_row,
+                finalize_conversation_step,
+            )
+
+            conv_reg_dir = root / "conv_multi_step"
+            for st_idx in (1, 2, 3):
+                t0 = _t.monotonic_ns()
+                _emit_conversation_row(
+                    {"score": 0.25, "judge_teaching": "OK", "judge_no_leak": "OK", "gated": 0, "gate_fail_type": "none"},
+                    msgs=[
+                        {"role": "user", "content": f"P{st_idx}"},
+                        {"role": "assistant", "content": "Thought.\n[Phase] PHASE_1_ALIGN\n</think>\n\nNext?"},
+                    ],
+                    mode="weighted_norm",
+                    split="train",
+                    source_id=f"s{st_idx}",
+                    extra_info={"step": st_idx},
+                    posttest_variants=[],
+                    conv_dir_arg=conv_reg_dir,
+                )
+                t1 = _t.monotonic_ns()
+                fin = finalize_conversation_step(conv_reg_dir, start_ns=t0, end_ns=t1, step=st_idx, split="train")
+                self.assertEqual(fin["step_rows"], 1)
+                step_file = conv_reg_dir / f"step_{st_idx:04d}.jsonl"
+                self.assertTrue(step_file.is_file(), f"Missing {step_file} after previous step unlink!")
+                self.assertEqual(len(step_file.read_text(encoding="utf-8").splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
