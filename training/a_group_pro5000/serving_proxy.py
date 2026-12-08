@@ -39,8 +39,11 @@ def summarize_proxy_window(jsonl_path: Path, spans: list[tuple[float, float]], n
     by_backend: dict[int, dict] = {
         idx: {
             'requests': 0,
+            'http_requests': 0,
             'chat_requests': 0,
+            'choice_count': 0,
             'non_2xx': 0,
+            'non_2xx_choices': 0,
             'errors': 0,
             'intervals': [],
             'duration_sum_s': 0.0,
@@ -60,6 +63,7 @@ def summarize_proxy_window(jsonl_path: Path, spans: list[tuple[float, float]], n
             if not isinstance(row, list) or len(row) < 7:
                 continue
             ts_s, ts_e, idx, status, is_chat, comp_tok, max_tok = row[:7]
+            choice_count = row[7] if (len(row) >= 8 and isinstance(row[7], int) and row[7] >= 0) else (1 if is_chat else 0)
             if idx not in by_backend or not (math.isfinite(ts_s) and math.isfinite(ts_e)):
                 continue
             # Check overlap with any span (or include all if spans is empty).
@@ -80,13 +84,17 @@ def summarize_proxy_window(jsonl_path: Path, spans: list[tuple[float, float]], n
 
             b = by_backend[idx]
             b['requests'] += 1
+            b['http_requests'] += 1
             if is_chat:
-                b['chat_requests'] += 1
+                b['chat_requests'] += choice_count
+                b['choice_count'] += choice_count
             if status <= 0:
                 b['errors'] += 1
                 b['non_2xx'] += 1
+                b['non_2xx_choices'] += choice_count
             elif not (200 <= status < 300):
                 b['non_2xx'] += 1
+                b['non_2xx_choices'] += choice_count
             b['duration_sum_s'] += max(0.0, ts_e - ts_s)
             if isinstance(comp_tok, int) and comp_tok >= 0:
                 b['completion_tokens_all'].append(comp_tok)
@@ -100,19 +108,25 @@ def summarize_proxy_window(jsonl_path: Path, spans: list[tuple[float, float]], n
 
     backends_out = {}
     all_toks, all_500, all_800 = [], [], []
-    total_req = total_chat = total_non2xx = total_err = 0
+    total_req = total_http = total_chat = total_choices = total_non2xx = total_non2xx_choices = total_err = 0
     for idx, b in by_backend.items():
         all_toks.extend(b['completion_tokens_all'])
         all_500.extend(b['completion_tokens_max500'])
         all_800.extend(b['completion_tokens_max800'])
         total_req += b['requests']
+        total_http += b['http_requests']
         total_chat += b['chat_requests']
+        total_choices += b['choice_count']
         total_non2xx += b['non_2xx']
+        total_non2xx_choices += b['non_2xx_choices']
         total_err += b['errors']
         backends_out[str(idx)] = {
             'requests': b['requests'],
+            'http_requests': b['http_requests'],
             'chat_requests': b['chat_requests'],
+            'choice_count': b['choice_count'],
             'non_2xx': b['non_2xx'],
+            'non_2xx_choices': b['non_2xx_choices'],
             'errors': b['errors'],
             'busy_wall_s': round(merge_busy_seconds(b['intervals']), 3),
             'active_sum_s': round(b['duration_sum_s'], 3),
@@ -123,8 +137,11 @@ def summarize_proxy_window(jsonl_path: Path, spans: list[tuple[float, float]], n
 
     return {
         'total_requests': total_req,
+        'total_http_requests': total_http,
         'total_chat_requests': total_chat,
+        'total_choice_count': total_choices,
         'non_2xx': total_non2xx,
+        'non_2xx_choices': total_non2xx_choices,
         'errors': total_err,
         'combined_busy_wall_s': round(merge_busy_seconds(intervals_all), 3),
         'avg_completion_tokens': _avg(all_toks),
@@ -165,11 +182,16 @@ class ProxyGroup:
         is_chat = int(request.method == 'POST' and path.startswith('/v1/chat/completions'))
         body = await request.read()
         max_tok = None
+        req_n = 1 if is_chat else 0
         if is_chat and body:
             try:
                 payload = json.loads(body)
-                if isinstance(payload, dict) and isinstance(payload.get('max_tokens'), int):
-                    max_tok = payload['max_tokens']
+                if isinstance(payload, dict):
+                    if isinstance(payload.get('max_tokens'), int):
+                        max_tok = payload['max_tokens']
+                    raw_n = payload.get('n')
+                    if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0:
+                        req_n = raw_n
             except ValueError:
                 pass
 
@@ -184,6 +206,7 @@ class ProxyGroup:
         t_start = time.time()
         status = 0
         comp_tok = None
+        choice_count = req_n
         try:
             async with self.session.request(
                 request.method, target, headers=headers, data=body, allow_redirects=False
@@ -193,9 +216,13 @@ class ProxyGroup:
                 if is_chat and 200 <= status < 300 and resp_body:
                     try:
                         parsed = json.loads(resp_body)
-                        usage = parsed.get('usage') if isinstance(parsed, dict) else None
-                        if isinstance(usage, dict) and isinstance(usage.get('completion_tokens'), int):
-                            comp_tok = usage['completion_tokens']
+                        if isinstance(parsed, dict):
+                            usage = parsed.get('usage')
+                            if isinstance(usage, dict) and isinstance(usage.get('completion_tokens'), int):
+                                comp_tok = usage['completion_tokens']
+                            choices = parsed.get('choices')
+                            if isinstance(choices, list):
+                                choice_count = len(choices)
                     except ValueError:
                         pass
                 resp_headers = {
@@ -209,7 +236,7 @@ class ProxyGroup:
             t_end = time.time()
             self.inflight[idx] -= 1
             if is_chat or path.startswith('/v1/'):
-                row = [round(t_start, 6), round(t_end, 6), idx, status, is_chat, comp_tok, max_tok]
+                row = [round(t_start, 6), round(t_end, 6), idx, status, is_chat, comp_tok, max_tok, choice_count]
                 self.log_file.write(json.dumps(row, separators=(',', ':')) + '\n')
 
 

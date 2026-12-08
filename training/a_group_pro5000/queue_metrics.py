@@ -137,15 +137,97 @@ def install():
         raise RuntimeError('Invalid private EDU queue metrics directory')
     author = importlib.import_module('eduardo.utils')
     original = author.call_openai_with_retries
-    if getattr(original, '_eduardo_queue_timing', False):
-        return
-    wrapped = instrument(original, directory)
-    author.call_openai_with_retries = wrapped
-    # Cover exact aliases if they were loaded before the Ray setup hook.
-    for name in AUTHOR_ALIASES:
-        caller = sys.modules.get(name)
-        if caller is not None and getattr(caller, 'call_openai_with_retries', None) is original:
-            caller.call_openai_with_retries = wrapped
+    if not getattr(original, '_eduardo_queue_timing', False):
+        wrapped = instrument(original, directory)
+        author.call_openai_with_retries = wrapped
+        # Cover exact aliases if they were loaded before the Ray setup hook.
+        for name in AUTHOR_ALIASES:
+            caller = sys.modules.get(name)
+            if caller is not None and getattr(caller, 'call_openai_with_retries', None) is original:
+                caller.call_openai_with_retries = wrapped
+    instrument_tutor_generate(directory)
+
+
+_TUTOR_GEN_LOCK = threading.Lock()
+_TUTOR_GEN_SINKS: dict[str, '_TutorGenSink'] = {}
+
+
+class _TutorGenSink:
+    def __init__(self, directory: Path):
+        self.path = directory / f'tutor-gen-{os.getpid()}-{time.monotonic_ns()}.jsonl'
+        self.file = None
+        self.disabled = False
+
+    def write(self, start_ns: int, end_ns: int) -> None:
+        if self.disabled:
+            return
+        row = [int(start_ns), max(int(start_ns), int(end_ns))]
+        try:
+            with _TUTOR_GEN_LOCK:
+                if self.disabled:
+                    return
+                if self.file is None:
+                    self.file = self.path.open('x', encoding='ascii', buffering=1)
+                    weakref.finalize(self, self.file.close)
+                self.file.write(json.dumps(row, separators=(',', ':')) + '\n')
+        except OSError:
+            self.disabled = True
+
+
+def _record_tutor_gen_span(directory: Path | str, start_ns: int, end_ns: int) -> None:
+    key = str(directory)
+    with _TUTOR_GEN_LOCK:
+        sink = _TUTOR_GEN_SINKS.get(key)
+        if sink is None:
+            sink = _TutorGenSink(Path(directory))
+            _TUTOR_GEN_SINKS[key] = sink
+    sink.write(start_ns, end_ns)
+
+
+def close_tutor_gen_sinks() -> None:
+    """Close any open tutor-gen file handles (useful in tests on NFS)."""
+    with _TUTOR_GEN_LOCK:
+        for sink in _TUTOR_GEN_SINKS.values():
+            try:
+                if sink.file is not None and not sink.file.closed:
+                    sink.file.close()
+            except Exception:
+                pass
+        _TUTOR_GEN_SINKS.clear()
+
+
+def instrument_tutor_generate(directory: Path | str | None = None, *, clock=time.monotonic_ns) -> bool:
+    """Wrap EduardoAgentLoop._handle_generating_state to log [start_ns, end_ns] spans without altering flow."""
+    raw = str(directory) if directory is not None else os.environ.get(ENV, '').strip()
+    if not raw:
+        return False
+    dpath = Path(raw)
+    if not dpath.is_absolute() or dpath.is_symlink() or not dpath.is_dir():
+        return False
+    try:
+        mod = importlib.import_module('eduardo.eduardo_agent_loop')
+    except Exception:
+        return False
+    cls = getattr(mod, 'EduardoAgentLoop', None)
+    if cls is None:
+        return False
+    orig = getattr(cls, '_handle_generating_state', None)
+    if orig is None:
+        return False
+    if getattr(orig, '_eduardo_tutor_gen_timing', False):
+        return True
+
+    @wraps(orig)
+    async def timed_generate(*args, **kwargs):
+        start = clock()
+        try:
+            return await orig(*args, **kwargs)
+        finally:
+            _record_tutor_gen_span(dpath, start, clock())
+
+    timed_generate._eduardo_tutor_gen_timing = True
+    cls._handle_generating_state = timed_generate
+    return True
 
 
 def record_custom_timing(
@@ -251,3 +333,105 @@ def summarize(directory, start_ns, end_ns):
         metrics[label] = data
     return {'groups': metrics, 'malformed_rows': bad, 'unreadable_files': missing,
             'crossing_window': crossing}
+
+
+def merge_intervals_ns(spans) -> int:
+    """Return total union duration in nanoseconds across [start_ns, end_ns] intervals."""
+    clean = sorted((int(s), int(e)) for s, e in spans if int(e) > int(s))
+    if not clean:
+        return 0
+    total = 0
+    cur_s, cur_e = clean[0]
+    for s, e in clean[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
+def summarize_gen_breakdown(
+    directory,
+    *,
+    gen_ns_windows=(),
+    window_start_ns: int = 0,
+    window_end_ns: int = 0,
+    gen_total_s: float | None = None,
+    student_sleep_wake_s: float | None = None,
+) -> dict:
+    """Break down the ``gen`` phase into Tutor generation wall-clock time, Student interaction, and sleep/wake."""
+    dpath = Path(directory)
+    if gen_ns_windows:
+        lo = min(int(s) for s, _ in gen_ns_windows)
+        hi = max(int(e) for _, e in gen_ns_windows)
+    else:
+        lo = int(window_start_ns)
+        hi = int(window_end_ns)
+
+    tutor_spans: list[tuple[int, int]] = []
+    tutor_durs_ns: list[int] = []
+    if hi > lo and dpath.is_dir():
+        for path in sorted(dpath.glob('tutor-gen-*.jsonl')):
+            if path.is_symlink():
+                continue
+            try:
+                with path.open('r', encoding='ascii') as f:
+                    for line in f:
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not (isinstance(row, list) and len(row) == 2 and all(type(v) is int and v >= 0 for v in row)):
+                            continue
+                        s, e = row[0], row[1]
+                        if e < s:
+                            continue
+                        cs, ce = max(lo, s), min(hi, e)
+                        if ce > cs:
+                            tutor_spans.append((cs, ce))
+                            tutor_durs_ns.append(e - s)
+            except (OSError, UnicodeError):
+                pass
+
+    student_spans: list[tuple[int, int]] = []
+    if hi > lo and dpath.is_dir():
+        for path in sorted(dpath.glob('queue-*.jsonl')):
+            if path.is_symlink():
+                continue
+            try:
+                with path.open('r', encoding='ascii') as f:
+                    for line in f:
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not _valid(row) or row[0] != 'student_interaction':
+                            continue
+                        cs, ce = max(lo, row[1]), min(hi, row[2])
+                        if ce > cs:
+                            student_spans.append((cs, ce))
+            except (OSError, UnicodeError):
+                pass
+
+    tutor_wall_s = round(merge_intervals_ns(tutor_spans) / 1e9, 4)
+    student_wall_s = round(merge_intervals_ns(student_spans) / 1e9, 4)
+    tutor_sum_s = round(sum(tutor_durs_ns) / 1e9, 4)
+    tutor_mean_ms = round((sum(tutor_durs_ns) / len(tutor_durs_ns)) / 1e6, 3) if tutor_durs_ns else None
+    gen_s = round(float(gen_total_s), 4) if isinstance(gen_total_s, (int, float)) and math.isfinite(float(gen_total_s)) else None
+    sw_s = round(float(student_sleep_wake_s), 4) if isinstance(student_sleep_wake_s, (int, float)) else None
+    return {
+        'gen_total_s': gen_s,
+        'tutor_gen_wall_s': tutor_wall_s,
+        'tutor_gen_ratio_of_gen': round(tutor_wall_s / gen_s, 6) if (gen_s is not None and gen_s > 0) else None,
+        'tutor_gen_calls': len(tutor_durs_ns),
+        'tutor_gen_call_sum_s': tutor_sum_s,
+        'tutor_gen_call_mean_ms': tutor_mean_ms,
+        'tutor_gen_call_p50_ms': _percentile_ms(tutor_durs_ns, 0.5),
+        'tutor_gen_call_p95_ms': _percentile_ms(tutor_durs_ns, 0.95),
+        'student_interaction_wall_s': student_wall_s,
+        'student_interaction_calls': len(student_spans),
+        'student_sleep_wake_s': sw_s,
+    }

@@ -59,6 +59,7 @@ from .ladder import (
     DEFAULT_STUDENT_TEMPERATURE,
     climb_ladder_batch,
     extract_ladder_variants,
+    sample_student_attempts,
     select_middle_variant,
 )
 from .rasch import rasch_map_estimate
@@ -111,6 +112,10 @@ _ROUTE_A_ONLY_KWARGS = frozenset(
         "batch_log_interval",
         "enable_batch_logging",
         "routeA_metrics_dir",
+        "eduardo_conv_dir",
+        "judge_batch_n",
+        "student_batch_n",
+        "qwen4_json_whitelist",
     }
 )
 
@@ -126,6 +131,9 @@ _BATCH_START_TIME: Optional[float] = None
 # Thread-safe numeric-only per-rollout step metrics sink (ZERO text).
 _SINK_LOCK = threading.Lock()
 _SINK_FILES: dict[str, Any] = {}
+_CONV_LOCK = threading.Lock()
+_CONV_FILES: dict[str, Any] = {}
+_CONV_GROUP_COUNTERS: dict[tuple[str, str, Optional[int], str], int] = {}
 _VALID_GATE_FAIL_TYPES = ("pass", "teaching_only", "leak_only", "both")
 _METRIC_SINK_KEYS: tuple[str, ...] = (
     "score",
@@ -333,7 +341,71 @@ def _build_hybrid_grader(
     client = get_async_openai_client(api_base, api_key_env)
     window = _get_grader_window(f"{api_base}::{model}", max_window=max_window)
 
+    use_qwen4_whitelist = bool(kwargs.get("qwen4_json_whitelist", False))
     use_queue_metrics = bool(os.environ.get("EDU_QUEUE_METRICS_DIR", "").strip())
+    if use_qwen4_whitelist:
+        from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
+
+        if use_queue_metrics and raw_sem is not None:
+            timed_sem = _TimedGraderSemaphore(raw_sem)
+            resolved_extra_body = (
+                dict(extra_body)
+                if extra_body is not None
+                else ({"chat_template_kwargs": {"enable_thinking": False}} if use_vllm_no_thinking else None)
+            )
+
+            async def _timed_qwen4_llm_caller(messages: list[dict[str, str]]) -> tuple[Optional[str], Optional[str]]:
+                svc_start = time.monotonic_ns()
+                attempt_err = 0
+                try:
+                    return await _default_openai_llm_call(
+                        client,
+                        model,
+                        messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        extra_body=resolved_extra_body,
+                    )
+                except BaseException:
+                    attempt_err = 1
+                    raise
+                finally:
+                    end_ns = time.monotonic_ns()
+                    queued_ns, acquired_ns = _GRADER_SEM_TIMING.get()
+                    svc_ns = max(0, end_ns - svc_start)
+                    held_ns = max(svc_ns, end_ns - acquired_ns) if acquired_ns > 0 else svc_ns
+                    start_ns = max(0, acquired_ns - queued_ns) if acquired_ns > 0 else svc_start
+                    _record_hybrid_grader_timing(
+                        start_ns=start_ns,
+                        end_ns=end_ns,
+                        queued_ns=queued_ns,
+                        service_ns=svc_ns,
+                        held_ns=held_ns,
+                        attempts=1,
+                        attempt_errors=attempt_err,
+                        fallback=0,
+                        call_error=attempt_err,
+                    )
+
+            return Qwen4HybridGrader(
+                llm_caller=_timed_qwen4_llm_caller,
+                model=model,
+                max_attempts=max_attempts,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                window=window,
+                semaphore=timed_sem,  # type: ignore[arg-type]
+            )
+        return Qwen4HybridGrader(
+            client=client,
+            model=model,
+            max_attempts=max_attempts,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            window=window,
+            semaphore=raw_sem,
+        )
+
     if use_queue_metrics and raw_sem is not None:
         timed_sem = _TimedGraderSemaphore(raw_sem)
         resolved_extra_body = (
@@ -1085,6 +1157,197 @@ def summarize_metrics_window(
     }
 
 
+def close_conversation_sinks() -> None:
+    """Close any open per-rollout conversation JSONL file handles (useful in tests)."""
+    with _CONV_LOCK:
+        for fobj in _CONV_FILES.values():
+            try:
+                fobj.close()
+            except Exception:
+                pass
+        _CONV_FILES.clear()
+        _CONV_GROUP_COUNTERS.clear()
+
+
+def _resolve_conv_log_dir(conv_dir_arg: Any = None) -> Optional[Path]:
+    raw = str(conv_dir_arg or os.environ.get("EDUARDO_CONV_DIR", "")).strip()
+    if not raw or raw == "/dev/null":
+        return None
+    dpath = Path(raw)
+    if dpath.is_symlink():
+        return None
+    return dpath
+
+
+def to_reward_view_messages(msgs: Sequence[dict[str, Any]]) -> list[dict[str, str]]:
+    """Convert dialogue messages to author ``reward_view()`` format (teacher=assistant, student=user)."""
+    out: list[dict[str, str]] = []
+    for m in msgs:
+        role = str(m.get("role") or "")
+        if role == "system":
+            continue
+        if role == "teacher":
+            role = "assistant"
+        elif role == "student":
+            role = "user"
+        if role in ("assistant", "user"):
+            out.append({"role": role, "content": str(m.get("content") or "")})
+    return out
+
+
+def _extract_optional_int(extra_info: dict[str, Any], *keys: str) -> Optional[int]:
+    for k in keys:
+        val = extra_info.get(k)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _emit_conversation_row(
+    result: dict[str, Any],
+    *,
+    msgs: Sequence[dict[str, Any]],
+    mode: str,
+    split: str,
+    source_id: str,
+    extra_info: dict[str, Any],
+    posttest_variants: Sequence[dict[str, Any]],
+    conv_dir_arg: Any = None,
+) -> None:
+    """Append one rollout transcript record (JSONL) under ``EDUARDO_CONV_DIR`` without altering rewards."""
+    dpath = _resolve_conv_log_dir(conv_dir_arg)
+    if dpath is None:
+        return
+    try:
+        dpath.mkdir(mode=0o700, parents=True, exist_ok=True)
+        split_tag = split if split in ("train", "val") else "unknown"
+        step_val = _extract_optional_int(extra_info, "step", "global_step", "global_steps")
+        group_idx_val = _extract_optional_int(extra_info, "group_idx", "rollout_idx")
+        raw_dir = str(dpath)
+        with _CONV_LOCK:
+            if group_idx_val is None:
+                ckey = (raw_dir, split_tag, step_val, source_id)
+                group_idx_val = _CONV_GROUP_COUNTERS.get(ckey, 0)
+                _CONV_GROUP_COUNTERS[ckey] = group_idx_val + 1
+            reward_payload = {
+                "score": float(result.get("score", 0.0)),
+                "r_correct": float(result.get("r_correctness", 0.0)),
+                "r_judge_leak": float(result.get("r_judge", 0.0)),
+                "r_gate": float(result.get("r_gate", 0.0)),
+                "r_length": float(result.get("r_length", 0.0)),
+                "g": float(result.get("simple_g", 0.0))
+                if int(result.get("simple_mode", 0))
+                else float(result.get("rasch_gain_g", 0.0)),
+                "p_bar_pre": float(result.get("simple_p_bar_pre", result.get("pre_solve_rate", 0.0))),
+                "p_bar_post": float(result.get("simple_p_bar_post", result.get("post_solve_rate", 0.0))),
+                "u": float(result.get("simple_u", 0.0)),
+                "wnorm_w": float(result.get("wnorm_w", 0.0)),
+                "wnorm_g_over_w": float(result.get("wnorm_g_over_w", 0.0)),
+                "wnorm_raw_score": float(result.get("wnorm_raw_score", 0.0)),
+                "wnorm_w_bar": float(result.get("wnorm_w_bar", 0.0)),
+            }
+            payload = {
+                "ts_ns": time.monotonic_ns(),
+                "split": split_tag,
+                "step": step_val,
+                "source_id": source_id,
+                "group_idx": int(group_idx_val),
+                "condition": mode,
+                "messages": to_reward_view_messages(msgs),
+                "posttest_variants": list(posttest_variants),
+                "gates": {
+                    "no_leak": str(result.get("judge_no_leak", "")),
+                    "teaching": str(result.get("judge_teaching", "")),
+                    "gated": int(result.get("gated", 0)),
+                    "gate_fail_type": _normalize_gate_fail_type(result.get("gate_fail_type")),
+                },
+                "reward": reward_payload,
+            }
+            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+            key = f"{raw_dir}::{os.getpid()}"
+            fobj = _CONV_FILES.get(key)
+            if fobj is None or fobj.closed:
+                fpath = dpath / f"conversations_{os.getpid()}.jsonl"
+                fobj = fpath.open("a", encoding="utf-8", buffering=1)
+                _CONV_FILES[key] = fobj
+                weakref.finalize(fobj, fobj.close)
+            fobj.write(line)
+    except Exception:
+        return
+
+
+def finalize_conversation_step(
+    conv_dir: str | Path,
+    *,
+    start_ns: int,
+    end_ns: int,
+    step: int,
+    split: str = "train",
+) -> dict[str, Any]:
+    """Consolidate worker conversation JSONL rows in [start_ns, end_ns] into step_{step:04d}.jsonl."""
+    dpath = _resolve_conv_log_dir(conv_dir)
+    if dpath is None or not dpath.is_dir():
+        return {"files": 0, "rows": 0, "bytes": 0}
+    close_conversation_sinks()
+    matched: list[dict[str, Any]] = []
+    raw_files = sorted(dpath.glob("conversations_*.jsonl"))
+    for path in raw_files:
+        if path.is_symlink():
+            continue
+        remaining: list[str] = []
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                for raw_line in stream:
+                    try:
+                        row = json.loads(raw_line)
+                    except ValueError:
+                        remaining.append(raw_line)
+                        continue
+                    ts = row.get("ts_ns") if isinstance(row, dict) else None
+                    if (
+                        isinstance(ts, int)
+                        and start_ns <= ts <= end_ns
+                        and row.get("split") == split
+                    ):
+                        matched.append(row)
+                    else:
+                        remaining.append(raw_line)
+            if remaining:
+                tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+                tmp.write_text("".join(remaining), encoding="utf-8")
+                os.replace(tmp, path)
+            else:
+                path.unlink(missing_ok=True)
+        except (OSError, UnicodeError):
+            continue
+
+    prefix = "val_step_" if split == "val" else "step_"
+    out_path = dpath / f"{prefix}{int(step):04d}.jsonl"
+    if matched:
+        matched.sort(key=lambda r: (int(r.get("ts_ns", 0)), str(r.get("source_id", ""))))
+        per_sid: dict[str, int] = {}
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as out_f:
+            for row in matched:
+                sid = str(row.get("source_id", ""))
+                row["step"] = int(step)
+                row["group_idx"] = per_sid.get(sid, 0)
+                per_sid[sid] = row["group_idx"] + 1
+                out_f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    all_jsonl = [p for p in dpath.glob("*.jsonl") if not p.is_symlink()]
+    total_bytes = sum(p.stat().st_size for p in all_jsonl if p.is_file())
+    return {
+        "files": len(all_jsonl),
+        "step_rows": len(matched),
+        "bytes": total_bytes,
+    }
+
+
 def _record_and_maybe_log_batch(
     result: dict[str, Any],
     *,
@@ -1133,6 +1396,146 @@ def _record_and_maybe_log_batch(
     return summary
 
 
+
+async def _judge_batch_once(
+    client: Any,
+    model: str,
+    judge_prompt: str,
+    temperature: float,
+    max_tokens: int,
+    n: int,
+    extra_body: dict[str, Any] | None = None,
+) -> list[str]:
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": judge_prompt}],
+        temperature=temperature,
+        max_tokens=max_tokens,
+        n=n,
+        extra_body=(
+            author_judge_quality._VLLM_NO_THINKING
+            if extra_body is None
+            else extra_body
+        ),
+    )
+    return [(c.message.content or "") for c in resp.choices]
+
+
+def _parse_judge_response_compat(text: str, *, qwen4_json_whitelist: bool = False) -> dict[str, str]:
+    """Parse one judge vote using T-046 whitelist JSON repair when ``qwen4_json_whitelist=True``."""
+    if not qwen4_json_whitelist:
+        return author_judge_quality._parse_judge_response(text)
+    from training.cs_bsp_t051.qwen4_judges import parse_qwen4_gate_vote
+
+    v = parse_qwen4_gate_vote(text)
+    if v.get("valid") and v.get("decision") in ("OK", "REJECT"):
+        return {
+            "decision": str(v["decision"]),
+            "reasoning": f"<qwen4:{v.get('parse_mode', 'ok')}>",
+        }
+    return {"decision": "REJECT", "reasoning": "Parse failure (qwen4)"}
+
+
+async def _majority_vote_with_batch(
+    *,
+    messages: list[dict],
+    problem: str,
+    answer: str,
+    client: Any,
+    model: str,
+    num_votes: int = 3,
+    temperature: float = 0.6,
+    max_tokens: int = 4096,
+    retry_kwargs: dict[str, Any] | None = None,
+    semaphore: Optional[asyncio.Semaphore] = None,
+    extra_body: dict[str, Any] | None = None,
+    batch_n: bool = False,
+    qwen4_json_whitelist: bool = False,
+) -> tuple[str, str, dict[str, str]]:
+    """Run judge majority vote using ``n=num_votes`` when ``batch_n=True``, else upstream ``n=1``."""
+    if not batch_n or int(num_votes) <= 1:
+        if qwen4_json_whitelist:
+            # Even with n=1, still honor T-046 whitelist JSON parsing
+            pass
+        else:
+            return await author_judge_quality.majority_vote(
+                messages=messages,
+                problem=problem,
+                answer=answer,
+                client=client,
+                model=model,
+                num_votes=num_votes,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                retry_kwargs=retry_kwargs,
+                semaphore=semaphore,
+                extra_body=extra_body,
+            )
+
+    retry_kw = dict(retry_kwargs or {})
+    conv_text = author_judge_quality._render_conversation(messages)
+    n_votes = int(num_votes)
+
+    async def _criterion(key: str) -> tuple[str, str]:
+        prompt = author_judge_quality._JUDGE_PROMPTS[key].format(
+            problem=problem, answer=answer, conversation=conv_text
+        )
+        raw_list = await call_openai_with_retries(
+            _judge_batch_once,
+            client,
+            model,
+            prompt,
+            temperature,
+            max_tokens,
+            n_votes,
+            extra_body,
+            label="judge",
+            use_fallback=True,
+            fallback=None,
+            semaphore=semaphore,
+            **retry_kw,
+        )
+        votes: list[dict[str, str]] = []
+        if raw_list is None:
+            for _ in range(n_votes):
+                votes.append(
+                    {
+                        "decision": "REJECT",
+                        "reasoning": "Judge call failed after retries",
+                    }
+                )
+        else:
+            for item in raw_list[:n_votes]:
+                votes.append(
+                    _parse_judge_response_compat(
+                        item, qwen4_json_whitelist=qwen4_json_whitelist
+                    )
+                )
+            while len(votes) < n_votes:
+                votes.append(
+                    {
+                        "decision": "REJECT",
+                        "reasoning": "Missing choice in judge response",
+                    }
+                )
+        rejects = sum(1 for v in votes if v["decision"] == "REJECT")
+        threshold = len(votes) // 2 + 1
+        decision = "REJECT" if rejects >= threshold else "OK"
+        reasoning = " | ".join(
+            f"[Vote {i + 1}: {v['decision']}] {v['reasoning']}"
+            for i, v in enumerate(votes)
+        )
+        return decision, reasoning
+
+    (no_leak, no_leak_reasoning), (teaching, teaching_reasoning) = await asyncio.gather(
+        _criterion("no_leak"), _criterion("teaching")
+    )
+    return no_leak, teaching, {
+        "no_leak": no_leak_reasoning,
+        "teaching": teaching_reasoning,
+    }
+
+
 async def _run_author_hybrid_posttest(
     *,
     msgs: list[dict[str, Any]],
@@ -1150,6 +1553,7 @@ async def _run_author_hybrid_posttest(
     middle_variant_policy: str,
     retry_kwargs: dict[str, Any],
     student_semaphore: Optional[asyncio.Semaphore],
+    student_batch_n: bool = False,
 ) -> dict[str, Any]:
     """Run author-style single-variant post-test with hybrid grading (ablation A1)."""
     transfer_problem = extra_info.get("transfer_problem") or ""
@@ -1189,22 +1593,17 @@ async def _run_author_hybrid_posttest(
         omit_teacher_turns=omit_teacher_turns,
     )
 
-    async def _one() -> Optional[str]:
-        return await call_openai_with_retries(
-            author_correctness._sample_once,
-            student_client,
-            student_model,
-            final_msgs,
-            temperature,
-            max_tokens,
-            label="student_final",
-            use_fallback=True,
-            fallback=None,
-            semaphore=student_semaphore,
-            **retry_kwargs,
-        )
-
-    texts = await asyncio.gather(*[_one() for _ in range(num_attempts)])
+    texts = await sample_student_attempts(
+        client=student_client,
+        model=student_model,
+        final_msgs=final_msgs,
+        total_attempts=num_attempts,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        retry_kwargs=retry_kwargs,
+        student_semaphore=student_semaphore,
+        batch_n=student_batch_n,
+    )
 
     n_student_failed = 0
     gradable: list[str] = []
@@ -1358,6 +1757,16 @@ async def route_a_reward_func(
             wnorm_mode=(mode == "weighted_norm"),
             wnorm_w_bar=wnorm_w_bar,
         )
+        _emit_conversation_row(
+            empty,
+            msgs=msgs,
+            mode=mode,
+            split=split_tag,
+            source_id=source_id_clean,
+            extra_info=extra_info,
+            posttest_variants=[],
+            conv_dir_arg=kwargs.get("eduardo_conv_dir"),
+        )
         _emit_step_metric_row(
             empty, split=split_tag, metrics_dir=metrics_dir, source_id=source_id_clean
         )
@@ -1396,7 +1805,7 @@ async def route_a_reward_func(
         (no_leak, teaching, _judge_reasoning),
         eval_judge_metrics,
     ) = await asyncio.gather(
-        author_judge_quality.majority_vote(
+        _majority_vote_with_batch(
             messages=judge_msgs,
             problem=problem,
             answer=ground_truth,
@@ -1407,6 +1816,8 @@ async def route_a_reward_func(
             max_tokens=int(kwargs.get("judge_max_tokens", 4096)),
             retry_kwargs=retry_kwargs,
             semaphore=judge_semaphore,
+            batch_n=bool(kwargs.get("judge_batch_n", False)),
+            qwen4_json_whitelist=bool(kwargs.get("qwen4_json_whitelist", False)),
         ),
         author_rf._maybe_eval_judge(
             judge_msgs, problem, ground_truth, extra_info, kwargs, retry_kwargs
@@ -1474,6 +1885,7 @@ async def route_a_reward_func(
     simple_factual_vetoed = 1 if (simple_family and teaching == "REJECT") else 0
     simple_leak_penalized = 1 if (simple_family and no_leak == "REJECT") else 0
     simple_per_variant_p_post: tuple = ()
+    simple_posttest_details: list[dict[str, Any]] = []
 
     pre_solve_rate_original = author_rf._pre_rate(
         extra_info, "pre_solve_rate", "solve_rate", "llama8b_solve_rate"
@@ -1490,6 +1902,17 @@ async def route_a_reward_func(
         simple_p_bar_pre = sum(v.p_pre for v in simple_variants) / len(simple_variants)
         pre_solve_rate = float(simple_p_bar_pre)
         used_transfer = 1
+        simple_posttest_details = [
+            {
+                "variant_id": v.variant_id,
+                "p_pre": float(v.p_pre),
+                "n_attempts": 0,
+                "p_post": None,
+                "skipped_due_to_teaching_veto": bool(gated),
+                "attempts": [],
+            }
+            for v in simple_variants
+        ]
 
     # 3. Post-test (skipped when gated/vetoed to save student/grader compute).
     reward_invalid = False
@@ -1518,6 +1941,7 @@ async def route_a_reward_func(
                 omit_teacher_turns=omit_teacher_turns,
                 retry_kwargs=retry_kwargs,
                 student_semaphore=student_semaphore,
+                student_batch_n=bool(kwargs.get("student_batch_n", False)),
             )
             ladder_student_calls = sp.student_calls
             ladder_student_failed = sp.student_failed
@@ -1529,6 +1953,7 @@ async def route_a_reward_func(
             grader_tech_failed = sp.grader_tech_failed
             simple_p_bar_pre = sp.p_bar_pre
             simple_per_variant_p_post = tuple(sp.per_variant_p_post)
+            simple_posttest_details = [dict(d) for d in sp.per_variant_details]
             pre_solve_rate = float(sp.p_bar_pre)
             if sp.valid:
                 simple_valid = 1
@@ -1558,6 +1983,7 @@ async def route_a_reward_func(
                 omit_teacher_turns=omit_teacher_turns,
                 retry_kwargs=retry_kwargs,
                 student_semaphore=student_semaphore,
+                student_batch_n=bool(kwargs.get("student_batch_n", False)),
             )
             ladder_student_calls = batch_res.student_calls
             ladder_student_failed = batch_res.student_failed
@@ -1607,6 +2033,7 @@ async def route_a_reward_func(
                 middle_variant_policy=str(kwargs.get("middle_variant_policy", "lower")),
                 retry_kwargs=retry_kwargs,
                 student_semaphore=student_semaphore,
+                student_batch_n=bool(kwargs.get("student_batch_n", False)),
             )
             post_solve_rate = ah["post_solve_rate"]
             pre_solve_rate = ah["pre_solve_rate"]
@@ -1842,6 +2269,16 @@ async def route_a_reward_func(
         result["grader_llm_calls"],
         result["grader_llm_unknown"],
         result["grader_tech_failed"],
+    )
+    _emit_conversation_row(
+        result,
+        msgs=msgs,
+        mode=mode,
+        split=split_tag,
+        source_id=source_id_clean,
+        extra_info=extra_info,
+        posttest_variants=simple_posttest_details,
+        conv_dir_arg=kwargs.get("eduardo_conv_dir"),
     )
     _emit_step_metric_row(
         result, split=split_tag, metrics_dir=metrics_dir, source_id=source_id_clean

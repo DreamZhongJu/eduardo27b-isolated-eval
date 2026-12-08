@@ -1301,6 +1301,464 @@ class TestT052Stage0Suite(unittest.TestCase):
         self.assertFalse(evaluate_v2_preregistered_gate(_mk_summary(0.030, 0.030, 0.21, 0.05, 0.12))["all_passed"])
         self.assertFalse(evaluate_v2_preregistered_gate(_mk_summary(0.030, 0.030, 0.15, 0.13, 0.12))["all_passed"])
 
+    # ------------------------------------------------------------------
+    # Test 11: kit-v12 Stage 4 budget 256+1792=2048, KL=0.02, clean 1889,
+    #          zero EOC extra penalty, backup SHA-256, Qwen4 n=3 whitelist
+    # ------------------------------------------------------------------
+    def test_11_stage4_budget_2048_kl_clean1889_no_eoc_and_qwen4_whitelist(self) -> None:
+        import importlib.util
+        import pandas as pd
+        import sys
+        import types
+        from typing import Any
+
+        from training.a_group_pro5000 import pro5000_config as pcfg
+        from training.a_group_pro5000 import pro5000_trainer_entry as pentry
+        from training.a_group_pro5000.stage2_pilot import build_trainer_env
+        from training.cs_bsp_t052.stage4_rl_runner import (
+            STAGE4_KL_LOSS_COEF,
+            STAGE4_MAX_MODEL_LEN,
+            STAGE4_MAX_RESPONSE_LENGTH,
+            STAGE4_MAX_THINKING_TOKENS_PER_TURN,
+            STAGE4_MAX_TOKENS_PER_TURN,
+            STAGE4_TEST_FREQ,
+            STAGE4_TOTAL_STEPS,
+            backup_sft_v2_checkpoint,
+            build_clean_1889_parquet,
+            build_qwen4_judge_cmd,
+            build_stage4_rl_launch_config,
+        )
+        from training.routeA_reward.reward_function import _majority_vote_with_batch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # (a) Backup SFT v2 epoch_2 + SHA-256 verification + idempotent reuse
+            src_ckpt = root / "shm_epoch2"
+            src_ckpt.mkdir()
+            (src_ckpt / "config.json").write_text('{"model_type":"qwen3_5"}', encoding="utf-8")
+            (src_ckpt / "model.safetensors").write_bytes(b"fake-bf16-weights")
+            dst_ckpt = root / "data_backup"
+            manifest = root / "backup_sha.json"
+            b1 = backup_sft_v2_checkpoint(src_ckpt, dst_ckpt, manifest)
+            self.assertFalse(b1["reused_existing_backup"])
+            self.assertTrue(b1["verified"])
+            self.assertEqual(b1["file_count"], 2)
+            b2 = backup_sft_v2_checkpoint(src_ckpt, dst_ckpt, manifest)
+            self.assertTrue(b2["reused_existing_backup"])
+
+            # (b) Clean train parquet drops T-041 IDs and val 5-gram overlaps, asserts zero overlap
+            t041_json = root / "t041.json"
+            t041_json.write_text(
+                json.dumps(
+                    {
+                        "selfbuilt": {
+                            "D_our_train": {
+                                "orig": [{"matched_refs": [{"row_refs": [["t_bad_1", "orig"]]}]}]
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            val_prob_txt = "Find the unique positive integer x satisfying x squared plus 4x equals 45 today"
+            train_rows = [
+                {
+                    "prompt": [{"role": "user", "content": "P0"}],
+                    "extra_info": {
+                        "source_id": "t_bad_1",
+                        "problem": "Overlap with test set problem alpha beta gamma delta",
+                        "answer": "1",
+                        "variants": [{"variant_id": "v0", "problem": "V0", "answer": "1", "n_correct_hybrid": 8}],
+                    },
+                },
+                {
+                    "prompt": [{"role": "user", "content": "P1"}],
+                    "extra_info": {
+                        "source_id": "t_val_dup",
+                        "problem": val_prob_txt,
+                        "answer": "5",
+                        "variants": [{"variant_id": "v0", "problem": "V1", "answer": "5", "n_correct_hybrid": 8}],
+                    },
+                },
+                {
+                    "prompt": [{"role": "user", "content": "P2"}],
+                    "extra_info": {
+                        "source_id": "t_clean_1",
+                        "problem": "Compute the sum of all prime factors of 2310 in base ten cleanly",
+                        "answer": "28",
+                        "variants": [{"variant_id": "v0", "problem": "V2", "answer": "28", "n_correct_hybrid": 4}],
+                    },
+                },
+                {
+                    "prompt": [{"role": "user", "content": "P3"}],
+                    "extra_info": {
+                        "source_id": "t_clean_2",
+                        "problem": "Evaluate the definite integral of 3t squared from zero to four exactly",
+                        "answer": "64",
+                        "variants": [{"variant_id": "v0", "problem": "V3", "answer": "64", "n_correct_hybrid": 12}],
+                    },
+                },
+            ]
+            val_rows = [
+                {
+                    "prompt": [{"role": "user", "content": "PV"}],
+                    "extra_info": {"source_id": "val_0", "problem": val_prob_txt, "answer": "5"},
+                }
+            ]
+            src_tr = root / "src_train.parquet"
+            src_va = root / "src_val.parquet"
+            pd.DataFrame(train_rows).to_parquet(src_tr, index=False)
+            pd.DataFrame(val_rows).to_parquet(src_va, index=False)
+
+            clean_pq, cmeta = build_clean_1889_parquet(
+                src_train_parquet=src_tr,
+                src_val_parquet=src_va,
+                t041_matched_json=t041_json,
+                out_dir=root / "clean_out",
+                expected_clean_rows=2,
+                verify_w_bar=False,
+            )
+            self.assertTrue(clean_pq.is_file())
+            self.assertEqual(cmeta["t041_dropped_rows"], 1)
+            self.assertEqual(cmeta["val_ngram_dropped_rows"], 1)
+            self.assertEqual(cmeta["clean_train_rows"], 2)
+            self.assertEqual(cmeta["val_overlap_check"]["id_collisions"], 0)
+            self.assertEqual(cmeta["val_overlap_check"]["ngram_collisions"], 0)
+
+            # (c) Stage 4 Hydra overrides & trainer env lock all Inbox #6 parameters
+            overrides, tenv, _conv_dir = build_stage4_rl_launch_config(
+                pcfg_mod=pcfg,
+                build_trainer_env_fn=build_trainer_env,
+                base=root,
+                work=root / "rl_work",
+                ckpt_dir=root / "rl_ckpts",
+                raytmp=root / "raytmp",
+                repo=root / "repo",
+                tutor_model=dst_ckpt,
+                student_name="Llama-3.1-8B-Instruct-test",
+                interaction=root / "interaction.yaml",
+                student_api_base="http://127.0.0.1:18961/v1",
+                judge_api_base="http://127.0.0.1:18962/v1",
+                student_ctrl_urls=["http://127.0.0.1:18971", "http://127.0.0.1:18972"],
+                data_dir=root / "clean_out",
+                train_parquet_path=clean_pq,
+                w_bar=4.192,
+            )
+            ov_set = set(overrides)
+            self.assertIn(f"custom_reward_function.reward_kwargs.max_tokens_per_turn={STAGE4_MAX_TOKENS_PER_TURN}", ov_set)
+            self.assertIn(f"custom_reward_function.reward_kwargs.max_thinking_tokens_per_turn={STAGE4_MAX_THINKING_TOKENS_PER_TURN}", ov_set)
+            self.assertEqual(STAGE4_MAX_TOKENS_PER_TURN + STAGE4_MAX_THINKING_TOKENS_PER_TURN, 2048)
+            self.assertIn(f"data.max_response_length={STAGE4_MAX_RESPONSE_LENGTH}", ov_set)
+            self.assertIn(f"max_model_len={STAGE4_MAX_MODEL_LEN}", ov_set)
+            self.assertIn("actor_rollout_ref.actor.use_kl_loss=true", ov_set)
+            self.assertIn("actor_rollout_ref.actor.kl_loss_type=low_var_kl", ov_set)
+            self.assertIn(f"actor_rollout_ref.actor.kl_loss_coef={STAGE4_KL_LOSS_COEF}", ov_set)
+            self.assertIn("actor_rollout_ref.ref.fsdp_config.param_offload=true", ov_set)
+            self.assertIn(f"trainer.total_training_steps={STAGE4_TOTAL_STEPS}", ov_set)
+            self.assertIn(f"trainer.test_freq={STAGE4_TEST_FREQ}", ov_set)
+            self.assertIn("trainer.val_before_train=false", ov_set)
+            self.assertIn("+custom_reward_function.reward_kwargs.mode=weighted_norm", ov_set)
+            self.assertIn("+custom_reward_function.reward_kwargs.lambda_leak=0.15", ov_set)
+            self.assertIn("+custom_reward_function.reward_kwargs.lambda_len=0.15", ov_set)
+            self.assertIn("algorithm.norm_adv_by_std_in_grpo=true", ov_set)
+            self.assertIn("vars.judge_model_name=qwen4-35b-a3b", ov_set)
+            self.assertIn("+custom_reward_function.reward_kwargs.judge_batch_n=true", ov_set)
+            self.assertIn("+custom_reward_function.reward_kwargs.student_batch_n=true", ov_set)
+            self.assertIn("+custom_reward_function.reward_kwargs.qwen4_json_whitelist=true", ov_set)
+            self.assertEqual(tenv["MODEL_PATH"], str(dst_ckpt))
+            # ZERO extra EOC penalty anywhere in overrides
+            self.assertFalse(any("eoc" in x.lower() for x in overrides))
+
+            # (d) Real EduardoAgentLoop MUST dispatch turn_params["max_tokens"] == 2048
+            #     and keep_teacher_budgets MUST preserve (256, 1792) after veRL migration
+            captured_turn_params: dict[str, Any] = {}
+
+            class _FakeToolAgentLoop:
+                def __init__(self, config: dict[str, Any], **_kw: Any) -> None:
+                    self.config = config
+
+                async def _handle_generating_state(self, _ad: Any, sp: dict[str, Any], ignore_termination: bool = False) -> str:
+                    captured_turn_params.update(sp)
+                    return "DONE"
+
+            fake_al = types.ModuleType("verl.experimental.agent_loop.agent_loop")
+            fake_al.register = lambda _name: (lambda cls: cls)
+            fake_tal = types.ModuleType("verl.experimental.agent_loop.tool_agent_loop")
+            fake_tal.AgentData = Any
+            fake_tal.AgentState = Any
+            fake_tal.ToolAgentLoop = _FakeToolAgentLoop
+            saved_mods = {
+                k: sys.modules.get(k)
+                for k in ("verl", "verl.experimental", "verl.experimental.agent_loop",
+                          "verl.experimental.agent_loop.agent_loop", "verl.experimental.agent_loop.tool_agent_loop")
+            }
+            try:
+                sys.modules["verl"] = types.ModuleType("verl")
+                sys.modules["verl.experimental"] = types.ModuleType("verl.experimental")
+                sys.modules["verl.experimental.agent_loop"] = types.ModuleType("verl.experimental.agent_loop")
+                sys.modules["verl.experimental.agent_loop.agent_loop"] = fake_al
+                sys.modules["verl.experimental.agent_loop.tool_agent_loop"] = fake_tal
+                import eduardo.eduardo_agent_loop as eal_mod
+                eal_cls = eal_mod.EduardoAgentLoop
+                loop = eal_cls(
+                    {
+                        "custom_reward_function": {
+                            "reward_kwargs": {
+                                "max_tokens_per_turn": STAGE4_MAX_TOKENS_PER_TURN,
+                                "max_thinking_tokens_per_turn": STAGE4_MAX_THINKING_TOKENS_PER_TURN,
+                            }
+                        }
+                    }
+                )
+                ad = SimpleNamespace(messages=[], assistant_turns=1, user_turns=1, extra_fields={})
+                asyncio.run(loop._handle_generating_state(ad, {"temperature": 1.15}))
+                self.assertEqual(captured_turn_params["max_tokens"], 2048)
+            finally:
+                for k, old in saved_mods.items():
+                    if old is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old
+
+            # keep_teacher_budgets with OmegaConf (256, 1792) — fallback stub when omegaconf absent on CPU host
+            try:
+                from omegaconf import OmegaConf
+
+                cfg_migrated = OmegaConf.create(
+                    {
+                        "reward": {
+                            "custom_reward_function": {
+                                "path": "pkg://training.routeA_reward.reward_function",
+                                "name": "route_a_reward_func",
+                                "reward_kwargs": {"max_tokens_per_turn": 256, "max_thinking_tokens_per_turn": 1792},
+                            }
+                        }
+                    }
+                )
+                vis_b, thk_b = pentry.keep_teacher_budgets(cfg_migrated, expected_visible=256, expected_thinking=1792)
+                self.assertEqual((vis_b, thk_b), (256, 1792))
+                self.assertEqual(cfg_migrated.custom_reward_function.reward_kwargs.max_tokens_per_turn, 256)
+                self.assertEqual(cfg_migrated.custom_reward_function.reward_kwargs.max_thinking_tokens_per_turn, 1792)
+            except ModuleNotFoundError:
+                from contextlib import contextmanager
+
+                class _AttrDict(dict):
+                    def __getattr__(self, k):
+                        return self[k]
+
+                    def __setattr__(self, k, v):
+                        self[k] = _AttrDict(v) if isinstance(v, dict) else v
+
+                fake_oc = types.ModuleType("omegaconf")
+
+                @contextmanager
+                def _open_dict(_c):
+                    yield
+
+                fake_oc.open_dict = _open_dict
+                sys.modules["omegaconf"] = fake_oc
+                try:
+                    cfg_migrated = _AttrDict(
+                        {
+                            "reward": _AttrDict(
+                                {
+                                    "custom_reward_function": _AttrDict(
+                                        {
+                                            "path": "pkg://training.routeA_reward.reward_function",
+                                            "name": "route_a_reward_func",
+                                            "reward_kwargs": {"max_tokens_per_turn": 256, "max_thinking_tokens_per_turn": 1792},
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    )
+                    vis_b, thk_b = pentry.keep_teacher_budgets(cfg_migrated, expected_visible=256, expected_thinking=1792)
+                    self.assertEqual((vis_b, thk_b), (256, 1792))
+                    self.assertEqual(cfg_migrated.custom_reward_function["reward_kwargs"]["max_tokens_per_turn"], 256)
+                    self.assertEqual(cfg_migrated.custom_reward_function["reward_kwargs"]["max_thinking_tokens_per_turn"], 1792)
+                finally:
+                    sys.modules.pop("omegaconf", None)
+
+            # (e) Dual Qwen4 command & n=3 majority vote with T-046 LaTeX backslash JSON whitelist repair
+            q4_cmd = build_qwen4_judge_cmd(Path("/env/vllm-qwen4/bin/python"), qwen4_model=Path("/dev/shm/Qwen4"), port=18973)
+            self.assertIn("--served-model-name", q4_cmd)
+            self.assertIn("qwen4-35b-a3b", q4_cmd)
+            self.assertIn("--tensor-parallel-size", q4_cmd)
+
+            def _q4_latex_votes(kwargs):
+                self.assertEqual(kwargs["n"], 3)
+                self.assertEqual(kwargs["extra_body"], {"chat_template_kwargs": {"enable_thinking": False}})
+                # Unescaped LaTeX \frac in JSON reasoning -> strict json.loads fails, T-046 whitelist repairs cleanly
+                raw_ok = '{"reasoning": "Tutor correctly guides \\frac{1}{2} + \\sqrt{4} without error.", "decision": "OK"}'
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=raw_ok)) for _ in range(3)]
+                )
+
+            nl, teach, _ = asyncio.run(
+                _majority_vote_with_batch(
+                    messages=[{"role": "assistant", "content": "Try isolating x."}],
+                    problem="Solve 2x=1",
+                    answer="1/2",
+                    client=_MockAsyncOpenAI(_q4_latex_votes),
+                    model="qwen4-35b-a3b",
+                    num_votes=3,
+                    batch_n=True,
+                    qwen4_json_whitelist=True,
+                )
+            )
+            self.assertEqual(nl, "OK")
+            self.assertEqual(teach, "OK")
+
+    # ------------------------------------------------------------------
+    # Test 12: kit-v12 Step 0 CPU blanked/FTF check + Step 5 & Step 10 stop-loss gates
+    # ------------------------------------------------------------------
+    def test_12_stage4_step0_blanked_ftf_and_step5_step10_stop_gates(self) -> None:
+        from training.cs_bsp_t052.stage4_rl_runner import (
+            evaluate_stage4_gate1_step5,
+            evaluate_stage4_gate2_step10,
+            monitor_stage4_rl_process,
+            run_step0_v2_blanked_ftf_check,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # (a) Step 0 CPU blanked vs FTF overlap check
+            v2_jsonl = root / "dev100_4b_eval.jsonl"
+            v2_rows = [
+                # FTF with Turn-1 blanked (no </think>)
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p0", "dialogue_idx": 0,
+                    "ever_solved": False, "eoc_used": True, "teaching": "REJECT",
+                    "messages": [{"role": "user", "content": "P"}, {"role": "assistant", "content": "Unfinished thinking no close tag"}],
+                },
+                # FTF with Turn-1 clean
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p0", "dialogue_idx": 1,
+                    "ever_solved": False, "eoc_used": True, "teaching": "REJECT",
+                    "messages": [{"role": "user", "content": "P"}, {"role": "assistant", "content": "Thought.\n</think>\n\nVisible reply."}],
+                },
+                # TTT with Turn-1 blanked
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p1", "dialogue_idx": 0,
+                    "ever_solved": True, "eoc_used": True, "teaching": "OK",
+                    "messages": [{"role": "user", "content": "P"}, {"role": "assistant", "content": "Hit 2048 without closing"}],
+                },
+                # Other arm ignored
+                {
+                    "arm_id": "repro_a", "source_id": "p0", "dialogue_idx": 0,
+                    "ever_solved": False, "eoc_used": True, "teaching": "REJECT",
+                    "messages": [{"role": "user", "content": "P"}, {"role": "assistant", "content": "Blank"}],
+                },
+            ]
+            v2_jsonl.write_text("\n".join(json.dumps(r) for r in v2_rows) + "\n", encoding="utf-8")
+            s0 = run_step0_v2_blanked_ftf_check(v2_jsonl, root / "step0.json")
+            self.assertEqual(s0["n_dialogues"], 3)
+            self.assertEqual(s0["turn1_blanked_dialogues"], 2)
+            self.assertEqual(s0["ftf_dialogues"], 2)
+            self.assertEqual(s0["turn1_blanked_and_ftf_overlap"], 1)
+            self.assertEqual(s0["crosstab_turn1_blanked"]["FTF"], 1)
+            self.assertEqual(s0["crosstab_turn1_blanked"]["TTT"], 1)
+
+            # Helper to write synthetic step-statistics + eduardo_conversations
+            def _write_step(work: Path, s: int, *, rej: float, phase_ok: bool, kl: float, fails: int = 0) -> None:
+                sdir = work / "step-statistics"
+                cdir = work / "eduardo_conversations"
+                sdir.mkdir(parents=True, exist_ok=True)
+                cdir.mkdir(parents=True, exist_ok=True)
+                row = {
+                    "step": s,
+                    "metrics": {"actor/kl_loss": kl, "timing_s/step": 400.0},
+                    "routeA_metrics": {
+                        "n_rollouts": 10,
+                        "metrics": {
+                            "eduardo/routeA2_gate_teaching_any_rate": rej,
+                            "eduardo/routeA2_wnorm_g_over_w_mean": 0.35,
+                            "eduardo/routeA2_wnorm_valid_rate": 1.0 - rej,
+                            "eduardo/routeA_grader_llm_calls_total": 100.0,
+                            "eduardo/routeA_grader_tech_failed_total": float(fails),
+                            "eduardo/routeA2_posttest_student_calls_total": 100.0,
+                            "eduardo/routeA2_posttest_student_failed_total": 0.0,
+                        },
+                    },
+                }
+                (sdir / f"{s}.json").write_text(json.dumps(row), encoding="utf-8")
+                asst_txt = (
+                    "Deriv.\n[Spine] 1) a -> 2) b\n[State] turn=1/10 | step=1/2 | diag=NO_ATTEMPT | conf=VERIFIED\n"
+                    "[Phase] PHASE_1_ALIGN\n[Plan] Ask.\n</think>\n\nWhat is next?"
+                    if phase_ok
+                    else "Plain think without tags.\n</think>\n\nWhat is next?"
+                )
+                c_rows = [
+                    {
+                        "step": s,
+                        "gates": {"teaching": "REJECT" if i < int(round(rej * 10)) else "OK", "no_leak": "OK"},
+                        "messages": [
+                            {"role": "user", "content": "Problem"},
+                            {"role": "assistant", "content": asst_txt},
+                            {"role": "user", "content": "So x = \\boxed{5}."},
+                        ],
+                    }
+                    for i in range(10)
+                ]
+                (cdir / f"step_{s:04d}.jsonl").write_text("\n".join(json.dumps(r) for r in c_rows) + "\n", encoding="utf-8")
+
+            # (b) Passing Step 5 Gate 1 & Passing Step 10 Gate 2 (rej drops 0.40 -> 0.25)
+            w_pass = root / "w_pass"
+            for s in range(1, 11):
+                rej_s = 0.40 if s <= 2 else (0.32 if s <= 7 else 0.25)
+                _write_step(w_pass, s, rej=rej_s, phase_ok=True, kl=0.015)
+            g1 = evaluate_stage4_gate1_step5(w_pass / "step-statistics", w_pass / "eduardo_conversations")
+            self.assertIsNotNone(g1)
+            self.assertTrue(g1["passed"])
+            g2 = evaluate_stage4_gate2_step10(w_pass / "step-statistics", w_pass / "eduardo_conversations")
+            self.assertIsNotNone(g2)
+            self.assertTrue(g2["passed"])
+            self.assertAlmostEqual(g2["values"]["teach_reject_drop_pp"], 15.0, places=4)
+            self.assertAlmostEqual(g2["values"]["student_boxed_8_10"], 1.0, places=4)
+
+            # (c) Gate 1 FAIL on [Phase] collapse (< 90%) -> monitor stops immediately with rc=4
+            w_g1_fail = root / "w_g1_fail"
+            for s in range(1, 6):
+                _write_step(w_g1_fail, s, rej=0.35, phase_ok=(s < 4), kl=0.02)
+            stopped = {"called": False}
+
+            class _FakeRunningProc:
+                def poll(self):
+                    return None
+
+            rc_g1, r_g1, _ = monitor_stage4_rl_process(
+                _FakeRunningProc(),
+                w_g1_fail,
+                stop_fn=lambda _p: stopped.__setitem__("called", True),
+                poll_s=0.0,
+                sleep_fn=lambda _t: None,
+            )
+            self.assertEqual(rc_g1, 4)
+            self.assertTrue(stopped["called"])
+            self.assertFalse(r_g1["passed"])
+            self.assertIn("phase_parse_step4_5_ge_0p90", r_g1["failed_checks"])
+
+            # (d) Gate 2 FAIL when teaching_reject does not drop >= 5pp OR stays > 30% -> monitor stops with rc=5
+            w_g2_fail = root / "w_g2_fail"
+            for s in range(1, 11):
+                rej_s = 0.36 if s <= 2 else 0.33  # drop=3pp < 5pp AND abs=33% > 30%
+                _write_step(w_g2_fail, s, rej=rej_s, phase_ok=True, kl=0.02)
+            stopped2 = {"called": False}
+            rc_g2, r_g1_ok, r_g2_bad = monitor_stage4_rl_process(
+                _FakeRunningProc(),
+                w_g2_fail,
+                stop_fn=lambda _p: stopped2.__setitem__("called", True),
+                poll_s=0.0,
+                sleep_fn=lambda _t: None,
+            )
+            self.assertEqual(rc_g2, 5)
+            self.assertTrue(stopped2["called"])
+            self.assertTrue(r_g1_ok["passed"])
+            self.assertFalse(r_g2_bad["passed"])
+            self.assertIn("teach_reject_drop_ge_5pp", r_g2_bad["failed_checks"])
+            self.assertIn("teach_reject_8_10_le_0p30", r_g2_bad["failed_checks"])
+
 
 if __name__ == "__main__":
     unittest.main()

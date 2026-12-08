@@ -28,6 +28,115 @@ from .rasch import difficulty_from_rate, difficulty_from_solve_count
 DEFAULT_LADDER_CLIMBS = 8
 DEFAULT_STUDENT_FINAL_MAX_TOKENS = 800
 DEFAULT_STUDENT_TEMPERATURE = 0.6
+DEFAULT_STUDENT_MAX_BATCH_N = 8
+
+
+def split_attempt_batches(
+    total_attempts: int,
+    *,
+    batch_n: bool = False,
+    max_batch_n: int = DEFAULT_STUDENT_MAX_BATCH_N,
+) -> list[int]:
+    """Split ``total_attempts`` into per-request ``n`` sizes (all 1 if ``batch_n=False``)."""
+    if total_attempts < 0:
+        raise ValueError(f"total_attempts must be >= 0, got {total_attempts}")
+    if total_attempts == 0:
+        return []
+    if not batch_n or max_batch_n <= 1:
+        return [1] * total_attempts
+    batches: list[int] = []
+    rem = int(total_attempts)
+    while rem > 0:
+        cur = min(rem, int(max_batch_n))
+        batches.append(cur)
+        rem -= cur
+    return batches
+
+
+async def _sample_student_n_once(
+    client: Any,
+    model: str,
+    msgs: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    n: int,
+) -> list[str]:
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=msgs,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        n=n,
+    )
+    return [(c.message.content or "") for c in resp.choices]
+
+
+async def sample_student_attempts(
+    *,
+    client: Any,
+    model: str,
+    final_msgs: list[dict[str, Any]],
+    total_attempts: int,
+    temperature: float,
+    max_tokens: int,
+    retry_kwargs: dict[str, Any],
+    student_semaphore: Optional[asyncio.Semaphore],
+    batch_n: bool = False,
+    max_batch_n: int = DEFAULT_STUDENT_MAX_BATCH_N,
+    student_sampler: Optional[
+        Callable[[list[dict[str, Any]]], Awaitable[Optional[str]]]
+    ] = None,
+) -> list[Optional[str]]:
+    """Sample ``total_attempts`` responses, batching with ``n<=max_batch_n`` when ``batch_n=True``."""
+    if total_attempts <= 0:
+        return []
+    if student_sampler is not None:
+        return list(await asyncio.gather(*[student_sampler(final_msgs) for _ in range(total_attempts)]))
+
+    chunks = split_attempt_batches(total_attempts, batch_n=batch_n, max_batch_n=max_batch_n)
+
+    async def _run_chunk(chunk_n: int) -> list[Optional[str]]:
+        if chunk_n == 1:
+            one = await call_openai_with_retries(
+                author_correctness._sample_once,
+                client,
+                model,
+                final_msgs,
+                temperature,
+                max_tokens,
+                label="student_final",
+                use_fallback=True,
+                fallback=None,
+                semaphore=student_semaphore,
+                **retry_kwargs,
+            )
+            return [one]
+        res = await call_openai_with_retries(
+            _sample_student_n_once,
+            client,
+            model,
+            final_msgs,
+            temperature,
+            max_tokens,
+            chunk_n,
+            label="student_final",
+            use_fallback=True,
+            fallback=None,
+            semaphore=student_semaphore,
+            **retry_kwargs,
+        )
+        if res is None:
+            return [None] * chunk_n
+        out: list[Optional[str]] = list(res[:chunk_n])
+        if len(out) < chunk_n:
+            out.extend([None] * (chunk_n - len(out)))
+        return out
+
+    groups = await asyncio.gather(*[_run_chunk(c) for c in chunks])
+    flat: list[Optional[str]] = []
+    for g in groups:
+        flat.extend(g)
+    return flat
 
 
 class AsyncGraderProtocol(Protocol):
@@ -191,6 +300,8 @@ async def climb_ladder_batch(
     student_sampler: Optional[
         Callable[[list[dict[str, Any]]], Awaitable[Optional[str]]]
     ] = None,
+    student_batch_n: bool = False,
+    max_batch_n: int = DEFAULT_STUDENT_MAX_BATCH_N,
 ) -> LadderBatchResult:
     """Execute ``num_climbs`` independent ladder climbs level-by-level.
 
@@ -236,30 +347,25 @@ async def climb_ladder_batch(
             omit_teacher_turns=omit_teacher_turns,
         )
 
-        async def _sample_one(msgs_payload: list[dict[str, Any]] = final_msgs) -> Optional[str]:
-            if student_sampler is not None:
-                return await student_sampler(msgs_payload)
-            return await call_openai_with_retries(
-                author_correctness._sample_once,
-                student_client,
-                student_model,
-                msgs_payload,
-                temperature,
-                max_tokens,
-                label="student_final",
-                use_fallback=True,
-                fallback=None,
-                semaphore=student_semaphore,
-                **retry_kw,
-            )
-
         reached_counts[lvl] = len(active_climbs)
         student_calls += len(active_climbs)
         for cid in active_climbs:
             levels_attempted[cid] = lvl + 1
 
-        # Fire all active climbs for this level concurrently.
-        responses = await asyncio.gather(*[_sample_one() for _ in active_climbs])
+        # Fire all active climbs for this level (batched n<=8 when student_batch_n=True).
+        responses = await sample_student_attempts(
+            client=student_client,
+            model=student_model,
+            final_msgs=final_msgs,
+            total_attempts=len(active_climbs),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            retry_kwargs=retry_kw,
+            student_semaphore=student_semaphore,
+            batch_n=student_batch_n,
+            max_batch_n=max_batch_n,
+            student_sampler=student_sampler,
+        )
 
         # Grade non-failed responses concurrently.
         gradable_indices: list[int] = []

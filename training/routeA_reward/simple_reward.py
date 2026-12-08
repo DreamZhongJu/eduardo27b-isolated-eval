@@ -41,12 +41,14 @@ import re
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from eduardo.metrics import correctness as author_correctness
-from eduardo.utils import call_openai_with_retries, strip_teacher_controls
+from eduardo.utils import strip_teacher_controls
 
 from .ladder import (
     AsyncGraderProtocol,
     DEFAULT_STUDENT_FINAL_MAX_TOKENS,
+    DEFAULT_STUDENT_MAX_BATCH_N,
     DEFAULT_STUDENT_TEMPERATURE,
+    sample_student_attempts,
 )
 
 DEFAULT_LAMBDA_LEAK = 0.05
@@ -89,6 +91,7 @@ class SimplePosttestResult:
     grader_llm_calls: int
     grader_llm_unknown: int
     grader_tech_failed: int
+    per_variant_details: tuple[dict[str, Any], ...] = ()
 
 
 def _variant_id_sort_key(variant_id: str) -> tuple[tuple[int, Any], ...]:
@@ -436,6 +439,8 @@ async def run_simple_posttest(
     student_sampler: Optional[
         Callable[[list[dict[str, Any]]], Awaitable[Optional[str]]]
     ] = None,
+    student_batch_n: bool = False,
+    max_batch_n: int = DEFAULT_STUDENT_MAX_BATCH_N,
 ) -> SimplePosttestResult:
     """Run all ``V`` variants independently with total ``total_attempts`` (16) student calls.
 
@@ -455,24 +460,19 @@ async def run_simple_posttest(
             omit_teacher_turns=omit_teacher_turns,
         )
 
-        async def _sample_one() -> Optional[str]:
-            if student_sampler is not None:
-                return await student_sampler(final_msgs)
-            return await call_openai_with_retries(
-                author_correctness._sample_once,
-                student_client,
-                student_model,
-                final_msgs,
-                temperature,
-                max_tokens,
-                label="student_final",
-                use_fallback=True,
-                fallback=None,
-                semaphore=student_semaphore,
-                **retry_kw,
-            )
-
-        texts = await asyncio.gather(*[_sample_one() for _ in range(n_att)])
+        texts = await sample_student_attempts(
+            client=student_client,
+            model=student_model,
+            final_msgs=final_msgs,
+            total_attempts=n_att,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            retry_kwargs=retry_kw,
+            student_semaphore=student_semaphore,
+            batch_n=student_batch_n,
+            max_batch_n=max_batch_n,
+            student_sampler=student_sampler,
+        )
         n_student_failed = 0
         gradable: list[str] = []
         for t in texts:
@@ -512,8 +512,38 @@ async def run_simple_posttest(
             if bool(getattr(g_res, "correct", False)):
                 n_correct += 1
 
+        attempts: list[dict[str, Any]] = []
+        g_idx = 0
+        for idx, t in enumerate(texts):
+            if t is None:
+                attempts.append({
+                    "attempt_idx": idx,
+                    "correct": None,
+                    "student_failed": True,
+                    "technical_failure": False,
+                    "incorrect_format": False,
+                    "rule_correct": False,
+                    "llm_called": False,
+                    "is_unknown": False,
+                })
+                continue
+            g_res = grade_results[g_idx]
+            g_idx += 1
+            tech_fail = bool(getattr(g_res, "technical_failure", False))
+            attempts.append({
+                "attempt_idx": idx,
+                "correct": (None if tech_fail else bool(getattr(g_res, "correct", False))),
+                "student_failed": False,
+                "technical_failure": tech_fail,
+                "incorrect_format": bool(getattr(g_res, "incorrect_format", 0)),
+                "rule_correct": bool(getattr(g_res, "rule_correct", False)),
+                "llm_called": bool(getattr(g_res, "llm_called", False)),
+                "is_unknown": bool(getattr(g_res, "is_unknown", False)),
+            })
+
         p_post: Optional[float] = (n_correct / n_scored) if n_scored > 0 else None
         return {
+            "variant_id": variant.variant_id,
             "p_post": p_post,
             "p_pre": variant.p_pre,
             "student_calls": n_att,
@@ -524,6 +554,7 @@ async def run_simple_posttest(
             "grader_llm_calls": n_llm_calls,
             "grader_llm_unknown": n_llm_unknown,
             "grader_tech_failed": n_grader_tech_failed,
+            "attempts": attempts,
         }
 
     variant_outcomes = await asyncio.gather(
@@ -561,4 +592,14 @@ async def run_simple_posttest(
         grader_llm_calls=sum(o["grader_llm_calls"] for o in variant_outcomes),
         grader_llm_unknown=sum(o["grader_llm_unknown"] for o in variant_outcomes),
         grader_tech_failed=sum(o["grader_tech_failed"] for o in variant_outcomes),
+        per_variant_details=tuple(
+            {
+                "variant_id": o["variant_id"],
+                "p_pre": o["p_pre"],
+                "n_attempts": o["student_calls"],
+                "p_post": o["p_post"],
+                "attempts": o["attempts"],
+            }
+            for o in variant_outcomes
+        ),
     )
