@@ -1201,7 +1201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "PATH": qwen4_path,
                 "PYTHONPATH": "",
             }
-            spawn(f"qwen4_{j_idx}", j_cmd, q4_env, f"qwen4_{j_idx}.log")
+            spawn(f"judge_{j_idx}", j_cmd, q4_env, f"judge_{j_idx}.log")
             judge_backends.append(f"http://127.0.0.1:{j_port}")
             time.sleep(3)
 
@@ -1241,8 +1241,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if name.startswith("student_"):
                 port = s0_port if name == "student_0" else s1_port
                 wait_for_http_health(f"http://127.0.0.1:{port}/health", proc, name, timeout_s=420)
-            elif name.startswith("qwen4_"):
-                port = j0_port if name == "qwen4_0" else j1_port
+            elif name.startswith("judge_"):
+                port = j0_port if name == "judge_0" else j1_port
                 wait_for_http_health(f"http://127.0.0.1:{port}/health", proc, name, timeout_s=600)
             elif name == "proxy":
                 wait_for_http_health(f"http://127.0.0.1:{s_lb_port}/health", proc, "proxy-student", timeout_s=30)
