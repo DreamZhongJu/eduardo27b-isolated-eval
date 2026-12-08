@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import zipfile
 
-KIT_NAME = "cs-bsp-t052-kit-v12.zip"
+KIT_NAME = "cs-bsp-t052-kit-v13.zip"
 
 # Strict code-only whitelist (zero data, logs, transcripts, or secrets)
 WHITELIST_PATHS = [
@@ -20,11 +20,13 @@ WHITELIST_PATHS = [
     "training/cs_bsp_t052/synth_runner.py",
     "training/cs_bsp_t052/build_sft_v2_data.py",
     "training/cs_bsp_t052/stage4_rl_runner.py",
+    "training/cs_bsp_t052/stage4_cpu_attribution_and_cleanup.py",
     "training/cs_bsp_t052/check_weights_and_vllm_smoke.py",
     "training/cs_bsp_t052/run_stage1.sh",
     "training/cs_bsp_t052/run_stage2_3.sh",
     "training/cs_bsp_t052/run_stage3_v2.sh",
     "training/cs_bsp_t052/run_stage4_rl.sh",
+    "training/cs_bsp_t052/run_stage4_cpu_wrapup.sh",
     "training/cs_bsp_t052/test_cs_bsp_t052.py",
     "training/cs_bsp_t052/README.md",
     # T-051 dependencies (reused read-only)

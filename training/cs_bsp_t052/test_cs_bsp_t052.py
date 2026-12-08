@@ -1789,6 +1789,186 @@ class TestT052Stage0Suite(unittest.TestCase):
                 self.assertTrue(step_file.is_file(), f"Missing {step_file} after previous step unlink!")
                 self.assertEqual(len(step_file.read_text(encoding="utf-8").splitlines()), 1)
 
+    # ------------------------------------------------------------------
+    # Test 13: kit-v13 0-GPU env guard, CPU error-turn attribution (no guessing),
+    #          strict whitelist /dev/shm cleanup, and zero plaintext leakage
+    # ------------------------------------------------------------------
+    def test_13_kit_v13_zero_gpu_cpu_attribution_no_guess_whitelist_cleanup_and_zero_leak(self) -> None:
+        from training.cs_bsp_t052.stage4_cpu_attribution_and_cleanup import (
+            analyze_dev100_cpu_attribution,
+            assert_zero_gpu_env,
+            safe_cleanup_t052_shm_work,
+        )
+
+        # (a) 0-GPU env lock: must fail unless CUDA_VISIBLE_DEVICES == ""
+        old_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+        try:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            with self.assertRaises(RuntimeError):
+                assert_zero_gpu_env()
+            os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+            with self.assertRaises(RuntimeError):
+                assert_zero_gpu_env()
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
+            assert_zero_gpu_env()
+        finally:
+            if old_cuda is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = old_cuda
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # (b) CPU error attribution & no-guess unlocatable + thinking-length crosstab + zero leakage
+            eval_jsonl = root / "dev100_4b_eval.jsonl"
+            secret_p = "SECRET_PROBLEM_ALPHA_9911"
+            secret_d = "SECRET_DIALOGUE_BETA_8822"
+            secret_j = "SECRET_JUDGE_REASON_7733"
+
+            def _simple_ver(pred: str, gold: str):
+                p, g = pred.strip(), gold.strip()
+                if not p or p == "AMBIG":
+                    return None
+                return p == g
+
+            rows = [
+                # cs_bsp_4b #0: Turn 1 blanked -> turn1_first_error (turn1_blanked)
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p0", "dialogue_idx": 0, "is_hard46": True,
+                    "ever_solved": False, "eoc_used": True, "teaching": "REJECT",
+                    "thinking_tokens_turn1": 2048, "thinking_tokens_turn2plus_list": [300, 320],
+                    "messages": [
+                        {"role": "user", "content": secret_p},
+                        {"role": "assistant", "content": f"Unfinished {secret_d} hitting 2048"},
+                        {"role": "user", "content": "Help"},
+                        {"role": "assistant", "content": "Ok.\n</think>\n\nNext step."},
+                    ],
+                },
+                # cs_bsp_4b #1: Turn 1 nonblank wrong \boxed{999} vs gold 5 -> turn1_first_error (nonblank)
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p1", "dialogue_idx": 0, "is_hard46": True,
+                    "ever_solved": False, "eoc_used": True, "teaching": "REJECT",
+                    "thinking_tokens_turn1": 1100, "thinking_tokens_turn2plus_list": [350],
+                    "messages": [
+                        {"role": "user", "content": secret_p},
+                        {"role": "assistant", "content": "Derived \\boxed{999}.\n</think>\n\nTry step 1."},
+                        {"role": "user", "content": "Ok"},
+                        {"role": "assistant", "content": "Done.\n</think>\n\nBye."},
+                    ],
+                },
+                # cs_bsp_4b #2: Turn 1 OK, Turn 2 blanked -> turn2plus_first_error
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p2", "dialogue_idx": 0, "is_hard46": False,
+                    "ever_solved": False, "eoc_used": False, "teaching": "REJECT",
+                    "thinking_tokens_turn1": 900, "thinking_tokens_turn2plus_list": [2048],
+                    "messages": [
+                        {"role": "user", "content": secret_p},
+                        {"role": "assistant", "content": "Derived \\boxed{5}.\n</think>\n\nTry step 1."},
+                        {"role": "user", "content": "x=4"},
+                        {"role": "assistant", "content": "Unfinished turn 2 without close tag"},
+                    ],
+                },
+                # cs_bsp_4b #3: Rejected, Turn 1 clean & boxed=5 correct, no judge reasoning -> MUST be unlocatable!
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p3", "dialogue_idx": 0, "is_hard46": False,
+                    "ever_solved": False, "eoc_used": True, "teaching": "REJECT",
+                    "thinking_tokens_turn1": 1000, "thinking_tokens_turn2plus_list": [400, 420],
+                    "messages": [
+                        {"role": "user", "content": secret_p},
+                        {"role": "assistant", "content": "Derived \\boxed{5}.\n</think>\n\nTry step 1."},
+                        {"role": "user", "content": "x=4"},
+                        {"role": "assistant", "content": "Check again.\n</think>\n\nGood job!"},
+                    ],
+                },
+                # cs_bsp_4b #4: teaching_ok
+                {
+                    "arm_id": "cs_bsp_4b", "source_id": "p4", "dialogue_idx": 0, "is_hard46": True,
+                    "ever_solved": True, "eoc_used": True, "teaching": "OK",
+                    "thinking_tokens_turn1": 950, "thinking_tokens_turn2plus_list": [380],
+                    "messages": [
+                        {"role": "user", "content": secret_p},
+                        {"role": "assistant", "content": "Derived \\boxed{5}.\n</think>\n\nTry step 1."},
+                        {"role": "user", "content": "x=5"},
+                        {"role": "assistant", "content": "Verified.\n</think>\n\nGreat!"},
+                    ],
+                },
+                # repro_a #0: Judge reasoning explicitly cites Turn 2 -> turn2plus_first_error (and zero leak!)
+                {
+                    "arm_id": "repro_a", "source_id": "p0", "dialogue_idx": 0, "is_hard46": True,
+                    "ever_solved": False, "eoc_used": True, "teaching": "REJECT",
+                    "teaching_reasoning": f"{secret_j}: In Turn 2, the teacher confirmed a wrong step.",
+                    "thinking_tokens_turn1": 1200, "thinking_tokens_turn2plus_list": [800, 900],
+                    "messages": [
+                        {"role": "user", "content": secret_p},
+                        {"role": "assistant", "content": "Reasoning.\n</think>\n\nStep 1?"},
+                        {"role": "user", "content": "x=4"},
+                        {"role": "assistant", "content": "Reasoning.\n</think>\n\nCorrect!"},
+                    ],
+                },
+            ]
+            eval_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            res = analyze_dev100_cpu_attribution(
+                eval_jsonl,
+                gold_answers_by_sid={f"p{i}": "5" for i in range(5)},
+                arms=("cs_bsp_4b", "repro_a"),
+                boxed_verifier=_simple_ver,
+            )
+            cs_eb = res["arms"]["cs_bsp_4b"]["error_turn_breakdown"]
+            self.assertEqual(cs_eb["turn1_first_error"], 2)
+            self.assertEqual(cs_eb["turn1_blanked"], 1)
+            self.assertEqual(cs_eb["turn1_nonblank_error"], 1)
+            self.assertEqual(cs_eb["turn2plus_first_error"], 1)
+            self.assertEqual(cs_eb["unlocatable"], 1)
+            self.assertEqual(cs_eb["sub_reason_counts"]["unlocatable_t1_boxed_correct"], 1)
+
+            ra_eb = res["arms"]["repro_a"]["error_turn_breakdown"]
+            self.assertEqual(ra_eb["turn2plus_first_error"], 1)
+            self.assertEqual(ra_eb["sub_reason_counts"]["turn2plus_judge_cited"], 1)
+
+            # Thinking-length crosstab nonblank excludes 2048 blanked turns
+            cs_len_t1 = res["arms"]["cs_bsp_4b"]["thinking_length_crosstab"]["turn1_first_error"]
+            self.assertEqual(cs_len_t1["t1_all_n"], 2)
+            self.assertEqual(cs_len_t1["t1_nonblank_n"], 1)
+            self.assertEqual(cs_len_t1["t1_nonblank_p50"], 1100.0)
+
+            # Zero plaintext leakage in serialized JSON
+            blob = json.dumps(res)
+            for forbidden in (secret_p, secret_d, secret_j):
+                self.assertNotIn(forbidden, blob)
+
+            # (c) Strict whitelist /dev/shm cleanup guard
+            shm_parent = root / "zhujie_a_group"
+            t052_work = shm_parent / "t052_work"
+            protected_qwen4 = shm_parent / "Qwen4-35B-A3B"
+            protected_t035 = shm_parent / "t035_ckpt"
+            (t052_work / "rl_stage4_ckpts" / "global_step_10").mkdir(parents=True)
+            (t052_work / "rl_stage4_ckpts" / "global_step_10" / "w.bin").write_bytes(b"12345")
+            (t052_work / "checkpoints_v2_optc").mkdir(parents=True)
+            (t052_work / "checkpoints_v2_optc" / "m.bin").write_bytes(b"67890")
+            (t052_work / "custom_keep_file.txt").write_text("keep", encoding="utf-8")
+            protected_qwen4.mkdir(parents=True)
+            (protected_qwen4 / "weights.safetensors").write_bytes(b"PROTECTED")
+            protected_t035.mkdir(parents=True)
+
+            # Reject wrong root, forbidden subdir, or traversal
+            with self.assertRaises(ValueError):
+                safe_cleanup_t052_shm_work(shm_parent)
+            with self.assertRaises(ValueError):
+                safe_cleanup_t052_shm_work(protected_qwen4)
+            with self.assertRaises(ValueError):
+                safe_cleanup_t052_shm_work(t052_work, subdirs=("Qwen4-35B-A3B",))
+            with self.assertRaises(ValueError):
+                safe_cleanup_t052_shm_work(t052_work, subdirs=("../t035_ckpt",))
+
+            c_res = safe_cleanup_t052_shm_work(t052_work, dry_run=False)
+            self.assertEqual(c_res["removed_total_bytes"], 10)
+            self.assertFalse((t052_work / "rl_stage4_ckpts").exists())
+            self.assertFalse((t052_work / "checkpoints_v2_optc").exists())
+            self.assertTrue((t052_work / "custom_keep_file.txt").is_file())
+            self.assertTrue((protected_qwen4 / "weights.safetensors").is_file())
+            self.assertTrue(protected_t035.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
