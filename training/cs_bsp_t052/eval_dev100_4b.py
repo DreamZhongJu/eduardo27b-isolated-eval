@@ -743,6 +743,84 @@ def summarize_dev100_4b_results(
     }
 
 
+def evaluate_v2_preregistered_gate(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Evaluate Inbox #4 pre-registered Stage 3 v2 passing criteria against same-run Repro-A.
+
+    Criteria:
+      1. Full Dev-100 all-dialogues self-built G/W diff (CS-BSP v2 - Repro-A) >= +0.02
+      2. Full Dev-100 all-dialogues author G diff (CS-BSP v2 - Repro-A) >= +0.02 (both positive)
+      3. CS-BSP v2 teaching_reject_rate <= 0.20
+      4. CS-BSP v2 blanked_turn_rate <= same-run Repro-A blanked_turn_rate
+    """
+    full = summary.get("full_dev100") or {}
+    arms = full.get("arms") or {}
+    paired = (full.get("paired") or {}).get("cs_bsp_4b_minus_repro_a") or {}
+
+    diff_self = (paired.get("self_all_gw") or {}).get("diff")
+    diff_auth = (paired.get("author_all_g") or {}).get("diff")
+    cs_teach_rej = ((arms.get("cs_bsp_4b") or {}).get("teaching_reject_rate") or {}).get("mean")
+    cs_blank = (arms.get("cs_bsp_4b") or {}).get("blanked_turn_rate")
+    ra_blank = (arms.get("repro_a") or {}).get("blanked_turn_rate")
+
+    c_self = (diff_self is not None) and (float(diff_self) >= 0.02)
+    c_auth = (diff_auth is not None) and (float(diff_auth) >= 0.02)
+    c_same_sign = (diff_self is not None) and (diff_auth is not None) and (float(diff_self) > 0.0) and (float(diff_auth) > 0.0)
+    c_teach = (cs_teach_rej is not None) and (float(cs_teach_rej) <= 0.20)
+    c_blank = (cs_blank is not None) and (ra_blank is not None) and (float(cs_blank) <= float(ra_blank))
+    checks = {
+        "diff_self_gw_ge_0p02": bool(c_self),
+        "diff_author_g_ge_0p02": bool(c_auth),
+        "both_lines_same_sign_positive": bool(c_same_sign),
+        "teaching_reject_le_0p20": bool(c_teach),
+        "blanked_le_same_run_repro_a": bool(c_blank),
+    }
+    return {
+        "all_passed": all(checks.values()),
+        "checks": checks,
+        "values": {
+            "diff_self_gw": float(diff_self) if diff_self is not None else None,
+            "diff_author_g": float(diff_auth) if diff_auth is not None else None,
+            "cs_bsp_teaching_reject_rate": float(cs_teach_rej) if cs_teach_rej is not None else None,
+            "cs_bsp_blanked_turn_rate": float(cs_blank) if cs_blank is not None else None,
+            "repro_a_blanked_turn_rate": float(ra_blank) if ra_blank is not None else None,
+        },
+    }
+
+
+def load_reused_arm_records(
+    jsonl_path: Path,
+    arm_id: str,
+    *,
+    expected_count: Optional[int] = 400,
+    expected_problems: Optional[int] = 100,
+) -> list[dict[str, Any]]:
+    """Load pre-recorded Dev-100 records for a reused reference arm (e.g., route_a2 in Stage 3 v2)."""
+    if not jsonl_path.is_file():
+        raise FileNotFoundError(f"Missing reused arm JSONL: {jsonl_path}")
+    by_key: dict[str, dict[str, Any]] = {}
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            if str(rec.get("arm_id")) != str(arm_id):
+                continue
+            k = f"{rec['arm_id']}::{rec['source_id']}::{rec['dialogue_idx']}"
+            by_key[k] = rec
+    recs = list(by_key.values())
+    n_probs = len({str(r["source_id"]) for r in recs})
+    if expected_count is not None and len(recs) != int(expected_count):
+        raise AssertionError(
+            f"Reused arm {arm_id} expected {expected_count} records in {jsonl_path}, got {len(recs)}"
+        )
+    if expected_problems is not None and n_probs != int(expected_problems):
+        raise AssertionError(
+            f"Reused arm {arm_id} expected {expected_problems} problems in {jsonl_path}, got {n_probs}"
+        )
+    return recs
+
+
 def _seed_t051_author_lookup_cache(base: Path, out_dir: Path) -> None:
     """Reuse T-051's existing Dev-100 author_transfer_lookup.json privately (0600) if present."""
     dst = out_dir / "author_transfer_lookup.json"
@@ -764,13 +842,22 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
 
     base_path = Path(args.base)
     run_dir = Path(args.run_dir)
-    out_dir = run_dir / "stage3_eval"
+    out_dir = run_dir / str(args.out_subdir)
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     transcripts_dir = out_dir / "transcripts"
     transcripts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    eval_arms = [a.strip() for a in str(args.eval_arms).split(",") if a.strip()]
+    if not eval_arms or any(a not in ARMS_ORDER for a in eval_arms):
+        raise ValueError(f"Invalid --eval-arms={args.eval_arms!r}; allowed: {ARMS_ORDER}")
+    reused_arms = [a for a in ARMS_ORDER if a not in eval_arms]
+    reuse_jsonl = Path(args.reuse_arm_jsonl) if str(args.reuse_arm_jsonl).strip() else None
+
     pretest_ckpt_path = Path(args.pretest_ckpt)
-    assert_no_forbidden_test_paths([base_path, run_dir, pretest_ckpt_path, DEFAULT_T026_VAL_PARQUET])
+    check_paths = [base_path, run_dir, pretest_ckpt_path, DEFAULT_T026_VAL_PARQUET]
+    if reuse_jsonl is not None:
+        check_paths.append(reuse_jsonl)
+    assert_no_forbidden_test_paths(check_paths)
     if not pretest_ckpt_path.is_file():
         raise FileNotFoundError(
             f"Missing T-051 pretest checkpoint (zero fallback allowed): {pretest_ckpt_path}"
@@ -790,7 +877,8 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
         f"[t052_eval] dataset_loaded n_problems={len(problems)} n_hard46={len(dev_hard46_ids)} "
         f"selfbuilt_vars={ds['stats']['num_selfbuilt_variants']} "
         f"author_vars={ds['stats']['num_author_variants']} "
-        f"pretest_ckpt_keys={len(pretest_map)} pretest_tiers={pretest_tier_counts}",
+        f"pretest_ckpt_keys={len(pretest_map)} pretest_tiers={pretest_tier_counts} "
+        f"eval_arms={eval_arms} reused_arms={reused_arms}",
         flush=True,
     )
 
@@ -805,15 +893,18 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
 
     tokenizers = {
         k: AutoTokenizer.from_pretrained(
-            sp.model_path, local_files_only=True, trust_remote_code=False
+            specs[k].model_path, local_files_only=True, trust_remote_code=False
         )
-        for k, sp in specs.items()
+        for k in eval_arms
     }
 
-    tutor_clients = {
-        k: AsyncOpenAI(base_url=sp.api_base, api_key=args.api_key, timeout=300.0, max_retries=0)
-        for k, sp in specs.items()
-    }
+    tutor_clients = {}
+    for k in eval_arms:
+        if not specs[k].api_base:
+            raise ValueError(f"Missing API base URL for live eval arm: {k}")
+        tutor_clients[k] = AsyncOpenAI(
+            base_url=specs[k].api_base, api_key=args.api_key, timeout=300.0, max_retries=0
+        )
     qwen4_client = AsyncOpenAI(
         base_url=args.qwen4_api_base, api_key=args.api_key, timeout=300.0, max_retries=0
     )
@@ -859,12 +950,12 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     tasks_list: list[tuple[str, Mapping[str, Any], int]] = []
     for d_idx in range(int(args.dialogues_per_problem)):
         for p in problems:
-            for arm_id in ARMS_ORDER:
+            for arm_id in eval_arms:
                 k = f"{arm_id}::{p['source_id']}::{d_idx}"
                 if k not in done_keys:
                     tasks_list.append((arm_id, p, d_idx))
 
-    total_expected = len(problems) * int(args.dialogues_per_problem) * len(ARMS_ORDER)
+    total_expected = len(problems) * int(args.dialogues_per_problem) * len(eval_arms)
     print(
         f"[t052_eval] schedule total={total_expected} resumed={len(records)} todo={len(tasks_list)}",
         flush=True,
@@ -1013,22 +1104,43 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
 
     await asyncio.gather(*[_run_one(i, it) for i, it in enumerate(tasks_list)])
 
+    all_summary_records = list(records)
+    reused_counts: dict[str, int] = {}
+    if reused_arms and reuse_jsonl is not None:
+        exp_cnt = len(problems) * int(args.dialogues_per_problem)
+        for r_arm in reused_arms:
+            r_recs = load_reused_arm_records(
+                reuse_jsonl,
+                r_arm,
+                expected_count=exp_cnt,
+                expected_problems=len(problems),
+            )
+            all_summary_records.extend(r_recs)
+            reused_counts[r_arm] = len(r_recs)
+
     summary = summarize_dev100_4b_results(
-        records,
+        all_summary_records,
         dev_hard46_ids=dev_hard46_ids,
         seed=int(args.seed),
         bootstrap_draws=int(args.bootstrap_draws),
     )
+    v2_gate = evaluate_v2_preregistered_gate(summary)
+    summary["v2_preregistered_gate"] = v2_gate
+    summary["eval_arms_live"] = eval_arms
+    summary["reused_arms"] = reused_counts
     summary["calls"] = total_calls
     summary["failures"] = total_failures
     summary["fail_rate"] = (total_failures / total_calls) if total_calls else 0.0
-    summary["n_records"] = len(records)
+    summary["n_live_records"] = len(records)
+    summary["n_records"] = len(all_summary_records)
     summary["dataset_stats"] = ds["stats"]
     summary["pretest_tier_counts"] = pretest_tier_counts
     summary["pretest_ckpt_path"] = str(pretest_ckpt_path)
 
     sum_path = out_dir / "stage3_dev100_summary.json"
-    sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    fd = os.open(sum_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, ensure_ascii=False)
 
     def _m(node: Mapping[str, Any], key: str) -> float:
         v = (node.get(key) or {}).get("mean")
@@ -1049,12 +1161,17 @@ async def run_dev100_eval_async(args: argparse.Namespace) -> int:
     print(f"dev100_author_norm_g_cs_bsp_4b: {_m(full_arms['cs_bsp_4b'], 'author_all_norm_g'):.6f}")
     print(f"dev100_author_norm_g_repro_a: {_m(full_arms['repro_a'], 'author_all_norm_g'):.6f}")
     print(f"dev100_author_norm_g_route_a2: {_m(full_arms['route_a2'], 'author_all_norm_g'):.6f}")
+    print(f"dev100_teach_reject_cs_bsp_4b: {_m(full_arms['cs_bsp_4b'], 'teaching_reject_rate'):.6f}")
+    print(f"dev100_teach_reject_repro_a: {_m(full_arms['repro_a'], 'teaching_reject_rate'):.6f}")
+    print(f"dev100_blanked_cs_bsp_4b: {float(full_arms['cs_bsp_4b'].get('blanked_turn_rate', 0.0)):.6f}")
+    print(f"dev100_blanked_repro_a: {float(full_arms['repro_a'].get('blanked_turn_rate', 0.0)):.6f}")
     print(f"hard46_self_gw_cs_bsp_4b: {_m(hard_arms['cs_bsp_4b'], 'self_all_gw'):.6f}")
     print(f"hard46_self_gw_repro_a: {_m(hard_arms['repro_a'], 'self_all_gw'):.6f}")
     print(f"hard46_self_gw_route_a2: {_m(hard_arms['route_a2'], 'self_all_gw'):.6f}")
     print(f"hard46_author_g_cs_bsp_4b: {_m(hard_arms['cs_bsp_4b'], 'author_all_g'):.6f}")
     print(f"hard46_author_g_repro_a: {_m(hard_arms['repro_a'], 'author_all_g'):.6f}")
     print(f"hard46_author_g_route_a2: {_m(hard_arms['route_a2'], 'author_all_g'):.6f}")
+    print(f"v2_preregistered_gate_all_passed: {v2_gate['all_passed']}")
     return 0
 
 
@@ -1068,7 +1185,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--route-a2-model", type=str, required=True)
     ap.add_argument("--cs-bsp-api-base", type=str, required=True)
     ap.add_argument("--repro-a-api-base", type=str, required=True)
-    ap.add_argument("--route-a2-api-base", type=str, required=True)
+    ap.add_argument("--route-a2-api-base", type=str, default="")
+    ap.add_argument("--eval-arms", type=str, default="cs_bsp_4b,repro_a,route_a2")
+    ap.add_argument("--reuse-arm-jsonl", type=str, default="")
+    ap.add_argument("--out-subdir", type=str, default="stage3_eval")
     ap.add_argument("--qwen4-api-base", type=str, required=True)
     ap.add_argument("--qwen4-model-name", type=str, default="qwen4-35b-a3b")
     ap.add_argument("--student-api-bases", type=str, required=True)

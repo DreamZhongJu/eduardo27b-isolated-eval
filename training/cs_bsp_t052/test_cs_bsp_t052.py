@@ -34,6 +34,12 @@ from training.cs_bsp_t052.batch_n_clients import (
     load_author_student_prompt_template,
     to_visible_judge_messages,
 )
+from training.cs_bsp_t052.build_sft_v2_data import (
+    judge_spine_consistency_n3,
+    sample_4b_self_solve_k4,
+    splice_and_normalize_v2_dialogue,
+    summarize_self_solve_stats,
+)
 from training.cs_bsp_t052.check_weights_and_vllm_smoke import evaluate_vllm_smoke_reply
 from training.cs_bsp_t052.dataset_train_pool import (
     assert_zero_overlap_with_val,
@@ -44,6 +50,8 @@ from training.cs_bsp_t052.eval_dev100_4b import (
     assert_fair_4b_specs_parity,
     attach_t051_pretest_strict,
     build_fair_4b_eval_specs,
+    evaluate_v2_preregistered_gate,
+    load_reused_arm_records,
     render_4b_eval_system_prompt,
     rollout_pure_4b_dialogue,
     score_dialogue_t051_parity,
@@ -926,6 +934,303 @@ class TestT052Stage0Suite(unittest.TestCase):
             self.assertAlmostEqual(summ["full_dev100"]["arms"]["cs_bsp_4b"]["phase_parse_rate"], 1.0, places=12)
             self.assertAlmostEqual(summ["full_dev100"]["arms"]["repro_a"]["phase_parse_rate"], 0.0, places=12)
             self.assertIn("hard", summ["table2_by_pretest_tier"])
+
+    # ------------------------------------------------------------------
+    # Test 9: kit-v10 SFT v2 k=4 (<=1700) self-solve, Qwen4 n=3 [Spine] consistency & splice
+    # ------------------------------------------------------------------
+    def test_9_sft_v2_self_solve_limit_spine_consistency_and_splice(self) -> None:
+        async def _no_sleep(_d: float) -> None:
+            return None
+
+        q4_equiv_cli = _MockAsyncOpenAI(
+            lambda _k: SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"equivalent": true}'))]
+            )
+        )
+        grader = Qwen4HybridGrader(
+            client=q4_equiv_cli,
+            rule_grader=lambda resp, gt: {"acc": int(f"\\boxed{{{gt}}}" in resp), "incorrect_format": 0},
+            sleep_fn=_no_sleep,
+        )
+
+        # (a) max_tokens > 1700 MUST hard-assert
+        with self.assertRaises(AssertionError):
+            asyncio.run(
+                sample_4b_self_solve_k4(
+                    client=_MockAsyncOpenAI(lambda _k: None),
+                    model="base-4b",
+                    problem="Solve 3x+5=20",
+                    gold_answer="5",
+                    grader=grader,
+                    max_tokens=1701,
+                    sleep_fn=_no_sleep,
+                )
+            )
+
+        # (b) n=4 merged self-solve: 1 blanked (no </think>), 1 wrong, 2 verified correct
+        def _solver_handler(kwargs):
+            self.assertEqual(kwargs["n"], 4)
+            self.assertEqual(kwargs["max_tokens"], 1700)
+            self.assertEqual(kwargs["extra_body"]["chat_template_kwargs"]["enable_thinking"], True)
+            outs = [
+                "Truncated chain without closing tag",
+                "Wrong algebra: 3x=25.\n</think>\n\nThe answer is \\boxed{8}.",
+                "Subtract 5 from 20 to get 3x=15, divide by 3 to get x=5. Check 3(5)+5=20.\n</think>\n\n\\boxed{5}",
+                "Here is a much longer step by step chain with extra words: first subtract five from both sides to get three x equals fifteen, then divide both sides by three to obtain x equals five, and finally verify three times five plus five equals twenty.\n</think>\n\n\\boxed{5}",
+            ]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=t)) for t in outs]
+            )
+
+        res_solve = asyncio.run(
+            sample_4b_self_solve_k4(
+                client=_MockAsyncOpenAI(_solver_handler),
+                model="base-4b",
+                problem="Solve 3x+5=20",
+                gold_answer="5",
+                grader=grader,
+                k_samples=4,
+                max_tokens=1700,
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertEqual(res_solve["total_attempts"], 4)
+        self.assertEqual(res_solve["failed_attempts"], 0)
+        self.assertEqual(res_solve["blanked_attempts"], 1)
+        self.assertEqual(res_solve["complete_attempts"], 3)
+        self.assertEqual(res_solve["correct_attempts"], 2)
+        self.assertEqual(len(res_solve["verified_chains"]), 2)
+
+        # HTTP failure accounts all 4 attempts to failed_attempts (T-039 failure accounting)
+        def _fail_handler(_kwargs):
+            raise RuntimeError("boom")
+
+        res_fail = asyncio.run(
+            sample_4b_self_solve_k4(
+                client=_MockAsyncOpenAI(_fail_handler),
+                model="base-4b",
+                problem="Solve 3x+5=20",
+                gold_answer="5",
+                grader=grader,
+                k_samples=4,
+                max_tokens=1700,
+                num_retries=0,
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertEqual(res_fail["failed_attempts"], 4)
+        self.assertEqual(len(res_fail["verified_chains"]), 0)
+
+        # Zero plaintext in self-solve summary
+        summ_ss = summarize_self_solve_stats(
+            [{"source_id": "s1", "difficulty_bucket": "hard_mid", **res_solve}]
+        )
+        self.assertAlmostEqual(summ_ss["all"]["pass_at_1"], 0.5, places=12)
+        self.assertAlmostEqual(summ_ss["all"]["pass_at_4"], 1.0, places=12)
+        self.assertNotIn("Subtract 5", json.dumps(summ_ss))
+
+        # (c) Qwen4 n=3 [Spine] consistency majority vote & failure accounting
+        def _q4_2of3_true(kwargs):
+            self.assertEqual(kwargs["n"], 3)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content='{"consistent": true}')),
+                    SimpleNamespace(message=SimpleNamespace(content='{"consistent": false}')),
+                    SimpleNamespace(message=SimpleNamespace(content='{"consistent": true}')),
+                ]
+            )
+
+        j_ok = asyncio.run(
+            judge_spine_consistency_n3(
+                qwen4_client=_MockAsyncOpenAI(_q4_2of3_true),
+                problem="Solve 3x+5=20",
+                chain_4b="Subtract 5 then divide by 3 to get 5.",
+                tail_4lines="[Spine] 1) 3x+5=20 -> 2) 3x=15 -> 3) x=5",
+                turn1_visible="What happens if you subtract 5 from both sides?",
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertTrue(j_ok["consistent"])
+        self.assertEqual(j_ok["yes_votes"], 2)
+        self.assertEqual(j_ok["total_votes"], 3)
+
+        j_fail = asyncio.run(
+            judge_spine_consistency_n3(
+                qwen4_client=_MockAsyncOpenAI(_fail_handler),
+                problem="P",
+                chain_4b="C",
+                tail_4lines="T",
+                turn1_visible="V",
+                num_retries=0,
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertFalse(j_fail["consistent"])
+        self.assertEqual(j_fail["tech_failed_votes"], 3)
+
+        # (d) Splice + discard rules + SFT render/loss-mask exactness
+        base_dialogue = {
+            "source_id": "s1",
+            "dialogue_idx": 0,
+            "problem": "Solve 3x+5=20.",
+            "difficulty_bucket": "hard_mid",
+            "messages": [
+                {"role": "user", "content": STUDENT_OPENING_TEMPLATE.format(problem="Solve 3x+5=20.")},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "Short 27B thought.\n"
+                        "[Spine] 1) 3x+5=20 -> 2) 3x=15 -> 3) x=5\n"
+                        "[State] turn=1/10 | step=1/3 | diag=NO_ATTEMPT | conf=VERIFIED\n"
+                        "[Phase] PHASE_1_ALIGN\n"
+                        "[Plan] Ask student to isolate 3x.\n</think>\n\n"
+                        "What operation isolates the 3x term?"
+                    ),
+                },
+                {"role": "user", "content": "Subtract 5 to get 3x=15, so x=\\boxed{5}."},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "Verified x=5.\n"
+                        "[Spine] 1) 3x+5=20 -> 2) 3x=15 -> 3) x=5\n"
+                        "[State] turn=2/10 | step=3/3 | diag=CONSOLIDATED | conf=VERIFIED\n"
+                        "[Phase] PHASE_3_CLOSE\n"
+                        "[Plan] Close cleanly.\n</think>\n\n"
+                        "Great job! That is completely right.\n<end_of_conversation>"
+                    ),
+                },
+            ],
+        }
+
+        # No 4B solve -> discarded
+        r_no = asyncio.run(
+            splice_and_normalize_v2_dialogue(
+                base_dialogue,
+                verified_chains=[],
+                qwen4_client=_MockAsyncOpenAI(_q4_2of3_true),
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertFalse(r_no["kept"])
+        self.assertEqual(r_no["status"], "discard_no_4b_solve")
+
+        # Over-budget Turn 1 -> discarded
+        r_over = asyncio.run(
+            splice_and_normalize_v2_dialogue(
+                base_dialogue,
+                verified_chains=[{"sample_idx": 0, "think_body": "word " * 2500, "think_tokens": 3000}],
+                qwen4_client=_MockAsyncOpenAI(_q4_2of3_true),
+                max_turn1_target_tokens=2000,
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertFalse(r_over["kept"])
+        self.assertEqual(r_over["status"], "discard_turn1_over_budget")
+
+        # Inconsistent [Spine] -> discarded
+        def _q4_false(kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content='{"consistent": false}'))
+                    for _ in range(int(kwargs.get("n", 3)))
+                ]
+            )
+
+        r_inc = asyncio.run(
+            splice_and_normalize_v2_dialogue(
+                base_dialogue,
+                verified_chains=res_solve["verified_chains"],
+                qwen4_client=_MockAsyncOpenAI(_q4_false),
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertFalse(r_inc["kept"])
+        self.assertEqual(r_inc["status"], "discard_spine_inconsistent")
+
+        # Consistent -> spliced cleanly & passes render_sft_turn_and_mask with Qwen3.5 tokenizer
+        r_kept = asyncio.run(
+            splice_and_normalize_v2_dialogue(
+                base_dialogue,
+                verified_chains=res_solve["verified_chains"],
+                qwen4_client=_MockAsyncOpenAI(_q4_2of3_true),
+                sleep_fn=_no_sleep,
+            )
+        )
+        self.assertTrue(r_kept["kept"])
+        t1 = r_kept["dialogue"]["normalized_turns"][0]
+        self.assertIn("Subtract 5 from 20 to get 3x=15", t1["think_body"])
+        self.assertIn("[Spine] 1) 3x+5=20 -> 2) 3x=15 -> 3) x=5", t1["think_body"])
+        self.assertEqual(t1["visible_reply"], "What operation isolates the 3x term?")
+
+        tmpl, _ = load_author_teacher_prompt_template()
+        tok = _MockQwen35Tokenizer()
+        rend = render_sft_turn_and_mask(
+            problem="Solve 3x+5=20.",
+            history_visible=t1["history_visible"],
+            think_body=t1["think_body"],
+            visible_reply=t1["visible_reply"],
+            teacher_prompt_template=tmpl,
+            tokenizer=tok,
+            max_seq_length=8192,
+        )
+        self.assertFalse(rend["truncated"])
+        self.assertTrue(all(x == -100 for x in rend["labels"][: rend["prompt_len"]]))
+        self.assertEqual(rend["labels"][rend["prompt_len"] :], rend["input_ids"][rend["prompt_len"] :])
+        dec = tok.decode(rend["labels"][rend["prompt_len"] :])
+        self.assertTrue(dec.startswith("<think>\nSubtract 5 from 20"))
+        self.assertIn("[Phase] PHASE_1_ALIGN", dec)
+        self.assertIn("What operation isolates the 3x term?", dec)
+
+    # ------------------------------------------------------------------
+    # Test 10: kit-v10 two-arm same-run + reused route_a2 & pre-registered gate
+    # ------------------------------------------------------------------
+    def test_10_eval_v2_two_arm_reuse_a2_and_preregistered_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dev100_4b_eval.jsonl"
+            rows = []
+            for s in range(3):
+                for d in range(2):
+                    rows.append({"arm_id": "route_a2", "source_id": f"p{s}", "dialogue_idx": d})
+                    rows.append({"arm_id": "repro_a", "source_id": f"p{s}", "dialogue_idx": d})
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            reused = load_reused_arm_records(p, "route_a2", expected_count=6, expected_problems=3)
+            self.assertEqual(len(reused), 6)
+            self.assertTrue(all(r["arm_id"] == "route_a2" for r in reused))
+
+            with self.assertRaises(AssertionError):
+                load_reused_arm_records(p, "route_a2", expected_count=400, expected_problems=100)
+
+        def _mk_summary(d_self: float, d_auth: float, t_rej: float, cs_bl: float, ra_bl: float) -> dict:
+            return {
+                "full_dev100": {
+                    "arms": {
+                        "cs_bsp_4b": {
+                            "teaching_reject_rate": {"mean": t_rej},
+                            "blanked_turn_rate": cs_bl,
+                        },
+                        "repro_a": {
+                            "teaching_reject_rate": {"mean": 0.12},
+                            "blanked_turn_rate": ra_bl,
+                        },
+                    },
+                    "paired": {
+                        "cs_bsp_4b_minus_repro_a": {
+                            "self_all_gw": {"diff": d_self},
+                            "author_all_g": {"diff": d_auth},
+                        }
+                    },
+                }
+            }
+
+        g_pass = evaluate_v2_preregistered_gate(_mk_summary(0.025, 0.021, 0.18, 0.05, 0.12))
+        self.assertTrue(g_pass["all_passed"])
+
+        # Each single boundary violation MUST fail the pre-registered gate
+        self.assertFalse(evaluate_v2_preregistered_gate(_mk_summary(0.019, 0.030, 0.15, 0.05, 0.12))["all_passed"])
+        self.assertFalse(evaluate_v2_preregistered_gate(_mk_summary(0.030, 0.019, 0.15, 0.05, 0.12))["all_passed"])
+        self.assertFalse(evaluate_v2_preregistered_gate(_mk_summary(0.030, 0.030, 0.21, 0.05, 0.12))["all_passed"])
+        self.assertFalse(evaluate_v2_preregistered_gate(_mk_summary(0.030, 0.030, 0.15, 0.13, 0.12))["all_passed"])
 
 
 if __name__ == "__main__":
