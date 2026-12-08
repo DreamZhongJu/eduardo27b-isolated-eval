@@ -24,10 +24,16 @@ def seg(sid, idx, **kw):
 
 class TailTests(unittest.TestCase):
     def test_missing_tags_derivation_untouched(self):
-        n = normalize_think_tail(LONG, turn_num=2, phase="PHASE_2_SYNTHESIZE")
+        n = normalize_think_tail(LONG, turn_num=2, phase="PHASE_2_SYNTHESIZE", missing_tail_policy="add")
         self.assertEqual(len(n["lines_added"]), 4)
         self.assertTrue(n["think"].startswith(LONG.rstrip()))
         self.assertTrue(derivation_preserved(LONG, n["think"]))
+
+    def test_missing_tags_default_is_verbatim(self):
+        n = normalize_think_tail(LONG, turn_num=2, phase="PHASE_2_SYNTHESIZE")
+        self.assertEqual(n["lines_added"], [])
+        self.assertEqual(n["tail_action"], "verbatim")
+        self.assertEqual(n["think"], LONG.rstrip())
 
     def test_existing_tags_moved_to_end(self):
         body = ("[Spine] 1) a -> 2) b -> 3) c\nmiddle derivation text\n"

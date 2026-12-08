@@ -12,7 +12,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 
-from training.cs_bsp_t053.lossless_state_tail import PHASES, build_sft_turn  # noqa: E402
+from training.cs_bsp_t053.lossless_state_tail import (  # noqa: E402
+    DEFAULT_MISSING_TAIL_POLICY, MISSING_TAIL_POLICIES, PHASES, build_sft_turn,
+)
 from training.cs_bsp_t053.pairs_inventory import (  # noqa: E402
     build_same_problem_pairs, is_positive, load_jsonl, sft_eligibility,
 )
@@ -30,7 +32,7 @@ def split_turn(content: str):
     return think, vis
 
 
-def make_turn_ok_fn(stats: Counter):
+def make_turn_ok_fn(stats: Counter, missing_tail_policy: str = DEFAULT_MISSING_TAIL_POLICY):
     def fn(rec):
         asst = [m for m in rec.get("messages", []) if m.get("role") == "assistant"]
         n = len(asst)
@@ -43,12 +45,18 @@ def make_turn_ok_fn(stats: Counter):
                 stats["turns_without_think"] += 1
                 return False, {"reason": "no_think_in_messages"}
             phase = PHASES[2] if i == n - 1 else (PHASES[0] if i == 0 else PHASES[1])
-            out = build_sft_turn(think_body=think, visible_clean=vis, turn_num=i + 1, phase=phase)
+            out = build_sft_turn(
+                think_body=think,
+                visible_clean=vis,
+                turn_num=i + 1,
+                phase=phase,
+                missing_tail_policy=missing_tail_policy,
+            )
             if not out["ok"]:
                 stats["turns_rejected_" + out["reason"]] += 1
                 return False, {"reason": "turn_" + out["reason"]}
             stats["turns_ok"] += 1
-            stats["turns_tail_complete" if out["tail_complete_originally"] else "turns_tail_added"] += 1
+            stats["turns_tail_" + out["tail_action"]] += 1
         return True, {}
     return fn
 
@@ -57,10 +65,16 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--train-jsonl", required=True)
     ap.add_argument("--out-json", required=True)
+    ap.add_argument(
+        "--missing-tail-policy",
+        choices=list(MISSING_TAIL_POLICIES),
+        default=DEFAULT_MISSING_TAIL_POLICY,
+        help="skip = turns without all four status lines are trained verbatim (audit recommendation)",
+    )
     a = ap.parse_args()
     rows = load_jsonl(Path(a.train_jsonl))
     stats: Counter = Counter()
-    sft = sft_eligibility(rows, turn_ok_fn=make_turn_ok_fn(stats))
+    sft = sft_eligibility(rows, turn_ok_fn=make_turn_ok_fn(stats, a.missing_tail_policy))
     pairs = build_same_problem_pairs(rows)
     pairs_slim = {k: v for k, v in pairs.items() if k != "pairs"}
     n_pos = sum(1 for r in rows if is_positive(r))
@@ -70,6 +84,7 @@ def main() -> int:
         "n_problems": len({r["source_id"] for r in rows}),
         "n_positive_segments": n_pos,
         "bucket_segment_counts": dict(bk),
+        "missing_tail_policy": a.missing_tail_policy,
         "sft": sft,
         "turn_stats": dict(stats),
         "dpo": pairs_slim,
@@ -84,11 +99,15 @@ def main() -> int:
     print(json.dumps(summary, indent=1, sort_keys=True))
     print("status: DONE")
     print("rc: 0")
-    print(f"calls: 0")
+    print("calls: 0")
     print("failures: 0")
+    print(f"tail_policy: {a.missing_tail_policy}")
     print(f"sft_problems_covered: {sft['n_problems_covered']}")
     print(f"sft_mid_hard_share: {sft['mid_hard_share']:.4f}")
     print(f"dpo_pairs: {pairs['n_pairs']}")
+    print(f"turns_tail_moved: {int(stats.get('turns_tail_moved', 0))}")
+    print(f"turns_tail_verbatim: {int(stats.get('turns_tail_verbatim', 0))}")
+    print(f"turns_tail_added: {int(stats.get('turns_tail_added', 0))}")
     print(f"line2_sft_pass: {ok_sft}")
     print(f"line2_dpo_pass: {ok_dpo}")
     return 0
