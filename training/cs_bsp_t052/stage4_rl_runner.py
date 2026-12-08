@@ -1084,8 +1084,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         flush=True,
     )
 
-    py_exe = Path(sys.executable).resolve()
-    qwen4_py = (args.qwen4_env_dir / "bin" / "python").resolve()
+    py_exe = Path(sys.executable)
+    qwen4_py = args.qwen4_env_dir / "bin" / "python"
     repo = ensure_eduardo_repo(base)
     ckpt_dir = args.rl_ckpt_dir.resolve()
     ckpt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1175,10 +1175,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return p
 
         # 5. Start dual Qwen4-35B-A3B TP=2 on GPU 4,5 & GPU 6,7 (Agnes=0)
-        qwen4_ld = f"{args.qwen4_env_dir / 'lib'}" + (
-            f":{env_base['LD_LIBRARY_PATH']}" if env_base.get("LD_LIBRARY_PATH") else ""
-        )
-        qwen4_probe_env = dict(env_base, LD_LIBRARY_PATH=qwen4_ld)
+        qwen4_ld = f"{args.qwen4_env_dir / 'lib'}"
+        qwen4_path = f"{args.qwen4_env_dir / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        qwen4_probe_env = dict(env_base, LD_LIBRARY_PATH=qwen4_ld, PATH=qwen4_path)
+        qwen4_probe_env.pop("PYTHONPATH", None)
         q4_has_lm_only = _vllm_supports_flag(qwen4_py, "--language-model-only", env=qwen4_probe_env)
         q4_has_log_cfg = _vllm_supports_flag(qwen4_py, "--log-config-file", env=qwen4_probe_env)
 
@@ -1194,16 +1194,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 language_model_only=q4_has_lm_only,
                 served_model_name=STAGE4_QWEN4_SERVED_NAME,
             )
-            spawn(
-                f"qwen4_{j_idx}",
-                j_cmd,
-                {
-                    "CUDA_VISIBLE_DEVICES": ",".join(map(str, j_pair)),
-                    "VLLM_USE_FLASHINFER_SAMPLER": "0",
-                    "LD_LIBRARY_PATH": qwen4_ld,
-                },
-                f"qwen4_{j_idx}.log",
-            )
+            q4_env = {
+                "CUDA_VISIBLE_DEVICES": ",".join(map(str, j_pair)),
+                "VLLM_USE_FLASHINFER_SAMPLER": "0",
+                "LD_LIBRARY_PATH": qwen4_ld,
+                "PATH": qwen4_path,
+                "PYTHONPATH": "",
+            }
+            spawn(f"qwen4_{j_idx}", j_cmd, q4_env, f"qwen4_{j_idx}.log")
             judge_backends.append(f"http://127.0.0.1:{j_port}")
             time.sleep(3)
 
