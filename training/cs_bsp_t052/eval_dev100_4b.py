@@ -560,6 +560,17 @@ def _summarize_arm_subset_t051(
         for r in recs
         for x in (r.get("thinking_tokens_turn2plus_list") or [])
     )
+    crosstab: dict[str, int] = {
+        "TTT": 0, "TTF": 0, "TFT": 0, "TFF": 0,
+        "FTT": 0, "FTF": 0, "FFT": 0, "FFF": 0,
+    }
+    for r in recs:
+        k_ct = (
+            ("T" if bool(r.get("ever_solved")) else "F")
+            + ("T" if bool(r.get("eoc_used")) else "F")
+            + ("T" if str(r.get("teaching")) == "OK" else "F")
+        )
+        crosstab[k_ct] = crosstab.get(k_ct, 0) + 1
 
     return {
         "arm_id": arm_id,
@@ -602,6 +613,7 @@ def _summarize_arm_subset_t051(
         "total_teacher_turns": tot_turns,
         "blanked_teacher_turns": blank_turns,
         "phase_parsed_turns": phase_turns,
+        "outcome_crosstab_solved_eoc_teachok": crosstab,
     }
 
 

@@ -1,18 +1,27 @@
-"""Stage 3 v2 Offline SFT Data Builder (T-052 Inbox #4, kit-v10).
+"""Stage 3 v2 Option-C Offline SFT Data Builder (T-052 Inbox #5, kit-v11).
 
 Zero 27B re-synthesis! Reuses ``runs/t052_cs_bsp_4b_v1/transcripts/train_synth_b1.jsonl``
-(Option B: 902 dialogues across 574 unique training problems) and implements:
-  1. Same-base ``Qwen3.5-4B`` (``bf16``, ``enable_thinking=True``, ``max_tokens <= 1700``,
-     ``k=4`` via T-039 ``n=4`` merged request) self-solve rejection sampling on the 574
-     training problems, graded with ``Qwen4HybridGrader`` (``math-verify==0.8.0`` + Qwen4).
-  2. Turn-1 splicing (``4B verified <think> chain + 27B 4-line status tail + 27B Turn-1 visible``)
-     with hard target budget ``<= 2000`` tokens (strictly inside eval ``max_tokens=2048``).
-  3. Local ``Qwen4`` (``n=3`` merged majority vote, strict JSON) ``[Spine]`` consistency filter:
-     checks whether 27B's ``[Spine]`` and Turn-1 opening can be logically derived from the 4B
-     reasoning chain; inconsistent dialogues are DISCARDED (zero broken causal chains).
-  4. Turn 2+ retains compact causal ``<think>`` (``<= 450`` tokens) + untouched 27B visible replies.
-  5. Renders per-turn SFT splits under ``/dev/shm/zhujie_a_group/t052_work/sft_data_v2/`` using
-     verbatim 21-line author ``teacher_prompt.txt`` and native ``apply_chat_template(enable_thinking=True)``.
+(Option B: 902 dialogues across 574 unique training problems: 355 hard_mid + 219 easy):
+  1. Uses local ``Qwen4-35B-A3B`` (``enable_thinking=False``, ``n=2`` merged sampling)
+     to forward-expand 27B's terse Turn-1 draft into a natural, first-person, step-by-step
+     internal math derivation for ``Qwen3.5-4B`` (NEVER passes ``gold_answer`` into the
+     expansion prompt!).
+  2. Hard deterministic regex rejects any backward-solving / meta-language leakage
+     (``spine``, ``reference``, ``provided note``, ``given hint``, ``tutor note``,
+     ``working backwards``, early ``[Spine]/[State]/[Phase]/[Plan]``, ``<think>``).
+  3. Hard objective mathematical correctness check via ``Qwen4HybridGrader``
+     (``math-verify==0.8.0`` + local Qwen4 fallback) against training ``gold_answer``.
+  4. Golden length windows:
+       - ``hard_mid`` Turn-1 body: ``450 <= tokens <= 1200``
+       - ``easy`` Turn-1 body:     ``300 <= tokens <= 1100``
+       - Complete Turn-1 target (``<think>body + 4-line tail</think> + visible + eos``): ``<= 1750`` tokens
+  5. Fixed ``judge_spine_consistency_n3`` (``n=3``, ``temperature=0.6 > 0`` hard-asserted)
+     verifies 27B's ``[Spine]`` & Turn-1 visible reply logically follow from the expanded chain.
+  6. Hard Pre-SFT Quality Gate before training:
+       - All-problem coverage >= 85% (>= 488/574)
+       - Hard/mid-problem coverage >= 85% (>= 302/355)
+       - Spliced Turn-1 ``<think>`` token median p50 in [600, 1200]
+       - Technical failure rate <= 1%
 """
 from __future__ import annotations
 
@@ -28,7 +37,6 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from training.cs_bsp_t051.prompts_and_protocol import (
     assert_no_forbidden_test_paths,
     extract_cs_bsp_status_lines,
-    split_teacher_thinking_and_visible,
 )
 from training.cs_bsp_t051.qwen4_judges import (
     QWEN4_NO_THINKING_EXTRA_BODY,
@@ -51,22 +59,27 @@ from training.cs_bsp_t052.think_causal_normalizer import (
     load_author_teacher_prompt_template,
     normalize_dialogue_thinks_async,
 )
-from training.t049_test_sw.pretest import AUTHOR_SOLVE_PROMPT
 
-SPINE_CONSISTENCY_PROMPT = (
-    "You are a strict mathematical pedagogy consistency verifier.\n"
-    "Given a math problem, a 4B model's private solution derivation chain, "
-    "a 27B tutor's canonical [Spine] summary, and the tutor's Turn-1 visible reply:\n"
-    "Determine whether the 27B tutor's [Spine] (and the mathematical setup/direction of "
-    "the Turn-1 visible reply) can be logically derived from this 4B derivation chain "
-    "WITHOUT contradicting the 4B chain's method, key equations, intermediate values, or final answer.\n"
-    "Answer false if the 4B chain uses an incompatible method/decomposition that does not lead to the [Spine], "
-    "or contains any mathematical contradiction with the [Spine] or Turn-1 visible reply.\n\n"
-    "Problem:\n{problem}\n\n"
-    "4B Solver Private Derivation Chain:\n{chain_4b}\n\n"
-    "27B Tutor [Spine] & Status Tail:\n{tail_4lines}\n\n"
-    "27B Tutor Turn-1 Visible Reply:\n{turn1_visible}\n\n"
-    'Respond ONLY with a single JSON object: {{"consistent": true}} or {{"consistent": false}}.'
+# Golden length windows (Inbox #5 Constraint 2)
+HARD_MID_BODY_MIN_TOKENS = 450
+HARD_MID_BODY_MAX_TOKENS = 1200
+EASY_BODY_MIN_TOKENS = 300
+EASY_BODY_MAX_TOKENS = 1100
+MAX_TURN1_TARGET_TOKENS = 1750
+CONSISTENCY_DEFAULT_TEMP = 0.6
+
+# Hard deterministic regex blocking meta-language / backward-solving / leaked tags (Inbox #5 Constraint 1)
+_META_LANGUAGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("spine_word", re.compile(r"\bspine\b", re.IGNORECASE)),
+    ("reference_word", re.compile(r"\breference\b", re.IGNORECASE)),
+    ("provided_note", re.compile(r"\bprovided\s+note\b", re.IGNORECASE)),
+    ("given_hint", re.compile(r"\bgiven\s+hint\b", re.IGNORECASE)),
+    ("tutor_note", re.compile(r"\btutor\s+note\b", re.IGNORECASE)),
+    ("working_backwards", re.compile(r"\bwork(?:ing)?\s+backwards?\b", re.IGNORECASE)),
+    ("from_the_hint_or_note", re.compile(r"\bfrom\s+the\s+(?:hint|note|solution\s+outline)\b", re.IGNORECASE)),
+    ("early_status_tag", re.compile(r"\[(?:Spine|State|Phase|Plan)\]", re.IGNORECASE)),
+    ("think_xml_tag", re.compile(r"</?think>", re.IGNORECASE)),
+    ("cs_bsp_xml_tag", re.compile(r"</?cs_bsp_(?:protocol|memory)>", re.IGNORECASE)),
 )
 
 _TAIL_4LINE_RE = re.compile(
@@ -75,6 +88,47 @@ _TAIL_4LINE_RE = re.compile(
     r"\[Phase\]\s*(?:PHASE_1_ALIGN|PHASE_2_SYNTHESIZE|PHASE_3_CLOSE)\s*\n"
     r"\[Plan\]\s*[^\n]+)\s*$",
     re.IGNORECASE,
+)
+
+OPTC_EXPAND_PROMPT = (
+    "You are writing a math tutor's private first-person internal scratchpad for Turn 1, "
+    "before speaking to the student.\n"
+    "Your goal is to solve the problem completely from scratch, forward from the given conditions, "
+    "with explicit step-by-step algebra and arithmetic (no skipped steps) so a 4B model can follow "
+    "every transformation reliably.\n\n"
+    "Problem:\n{problem}\n\n"
+    "High-level mathematical approach to follow (use this method naturally in your own forward derivation, "
+    "NEVER mention or cite it as a note/hint/outline):\n"
+    "Approach: {spine_anchor}\n"
+    "Brief draft thoughts: {draft_anchor}\n\n"
+    "Strict writing rules:\n"
+    "1. Write ONLY in natural first-person internal reasoning (e.g., 'Let us carefully analyze the problem...', "
+    "'Setting up the equation...', 'Let me verify by substituting back...').\n"
+    "2. Show EVERY equation setup, algebraic manipulation, intermediate calculation, case check, and final "
+    "verification explicitly — do NOT skip arithmetic steps.\n"
+    "3. Target length: {length_guidance}.\n"
+    "4. End your scratchpad with a final verification sentence stating the derived final answer inside "
+    "\\boxed{{...}}.\n"
+    "5. FORBIDDEN: Do NOT include <think>, </think>, [Spine], [State], [Phase], [Plan], or any meta-phrases "
+    "like 'spine', 'reference', 'provided note', 'given hint', 'tutor note', or 'working backwards'. "
+    "Output ONLY the raw internal scratchpad text.\n"
+    "{extra_nudge}"
+)
+
+SPINE_CONSISTENCY_PROMPT = (
+    "You are a strict mathematical pedagogy consistency verifier.\n"
+    "Given a math problem, a tutor's Turn-1 private derivation scratchpad, "
+    "a canonical [Spine] summary, and the tutor's Turn-1 visible reply:\n"
+    "Determine whether the [Spine] (and the mathematical setup/direction of "
+    "the Turn-1 visible reply) can be logically derived from this private derivation scratchpad "
+    "WITHOUT contradicting its method, key equations, intermediate values, or final answer.\n"
+    "Answer false if the scratchpad uses an incompatible method that does not lead to the [Spine], "
+    "or contains any mathematical contradiction with the [Spine] or Turn-1 visible reply.\n\n"
+    "Problem:\n{problem}\n\n"
+    "Turn-1 Private Derivation Scratchpad:\n{chain_body}\n\n"
+    "Canonical [Spine] & Status Tail:\n{tail_4lines}\n\n"
+    "Tutor Turn-1 Visible Reply:\n{turn1_visible}\n\n"
+    'Respond ONLY with a single JSON object: {{"consistent": true}} or {{"consistent": false}}.'
 )
 
 
@@ -91,6 +145,43 @@ def extract_4line_tail(think_body: str) -> tuple[str, str]:
     return tail, spine
 
 
+def check_optc_meta_language(text: str) -> tuple[bool, list[str]]:
+    """Return ``(is_clean, hit_names)`` checking forbidden meta-language & leaked tags."""
+    s = str(text or "")
+    hits = [name for name, pat in _META_LANGUAGE_PATTERNS if pat.search(s)]
+    return (len(hits) == 0), hits
+
+
+def get_body_length_window(difficulty_bucket: str) -> tuple[int, int]:
+    """Return ``(min_tokens, max_tokens)`` golden window for Turn-1 expanded body."""
+    if str(difficulty_bucket).lower() == "easy":
+        return (EASY_BODY_MIN_TOKENS, EASY_BODY_MAX_TOKENS)
+    return (HARD_MID_BODY_MIN_TOKENS, HARD_MID_BODY_MAX_TOKENS)
+
+
+def build_optc_expand_prompt(
+    *,
+    problem: str,
+    spine_anchor: str,
+    draft_anchor: str,
+    difficulty_bucket: str,
+    extra_nudge: str = "",
+) -> str:
+    """Build Option-C forward expansion prompt (STRICTLY NEVER accepts ``gold_answer``)."""
+    if str(difficulty_bucket).lower() == "easy":
+        lg = "roughly 380 to 620 words (about 500 to 850 tokens)"
+    else:
+        lg = "roughly 520 to 820 words (about 680 to 1,050 tokens)"
+    nudge_line = f"\nAdditional length adjustment: {extra_nudge}\n" if extra_nudge.strip() else ""
+    return OPTC_EXPAND_PROMPT.format(
+        problem=str(problem),
+        spine_anchor=str(spine_anchor),
+        draft_anchor=str(draft_anchor)[:1200],
+        length_guidance=lg,
+        extra_nudge=nudge_line,
+    )
+
+
 def _pct(vals: Sequence[float], q: float) -> Optional[float]:
     if not vals:
         return None
@@ -103,117 +194,14 @@ def _pct(vals: Sequence[float], q: float) -> Optional[float]:
     return round(s[lo] + (idx - lo) * (s[hi] - s[lo]), 2)
 
 
-async def sample_4b_self_solve_k4(
-    *,
-    client: Any,
-    model: str,
-    problem: str,
-    gold_answer: str,
-    grader: Qwen4HybridGrader,
-    k_samples: int = 4,
-    max_tokens: int = 1700,
-    temperature: float = 0.6,
-    top_p: float = 0.95,
+def _estimate_turn1_target_tokens(
+    body: str,
+    tail_4lines: str,
+    turn1_visible: str,
     tokenizer: Any = None,
-    semaphore: Optional[asyncio.Semaphore] = None,
-    num_retries: int = 2,
-    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> dict[str, Any]:
-    """Run ``k`` self-solve attempts via T-039 ``n=k`` merged request under hard ``max_tokens <= 1700``."""
-    k = int(k_samples)
-    if int(max_tokens) > 1700:
-        raise AssertionError(
-            f"Inbox #4 Constraint 1 requires self-solve max_tokens <= 1700, got {max_tokens}"
-        )
-
-    msgs = [{"role": "user", "content": AUTHOR_SOLVE_PROMPT.format(problem=problem)}]
-    ok, raw_texts = await _call_openai_n_with_retries(
-        client,
-        model=model,
-        messages=msgs,
-        n=k,
-        temperature=float(temperature),
-        max_tokens=int(max_tokens),
-        top_p=float(top_p),
-        extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-        semaphore=semaphore,
-        num_retries=num_retries,
-        sleep_fn=sleep_fn,
-    )
-
-    if not ok:
-        return {
-            "total_attempts": k,
-            "failed_attempts": k,
-            "complete_attempts": 0,
-            "blanked_attempts": 0,
-            "correct_attempts": 0,
-            "grader_calls": 0,
-            "grader_failures": 0,
-            "verified_chains": [],
-        }
-
-    complete_attempts = 0
-    blanked_attempts = 0
-    correct_attempts = 0
-    grader_calls = 0
-    grader_failures = 0
-    verified_chains: list[dict[str, Any]] = []
-
-    for idx, raw in enumerate(raw_texts):
-        sp = split_teacher_thinking_and_visible(str(raw or ""), assume_thinking=True)
-        think_body = str(sp["thinking"] or "").strip()
-        vis_clean = str(sp["visible_clean"] or "").strip()
-        is_blanked = (
-            bool(sp["blanked"])
-            or bool(sp["unterminated_think"])
-            or (not think_body)
-            or (not vis_clean)
-        )
-        if is_blanked:
-            blanked_attempts += 1
-            continue
-        complete_attempts += 1
-        g = await grader.grade(problem, gold_answer, vis_clean)
-        used_llm = bool(
-            getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False)
-        )
-        tech_fail = bool(
-            getattr(
-                g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False
-            )
-        )
-        is_ok = bool(
-            getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False)
-        )
-        if used_llm:
-            grader_calls += 1
-        if tech_fail:
-            grader_failures += 1
-        if is_ok:
-            correct_attempts += 1
-            t_tok = approx_token_count(think_body, tokenizer=tokenizer)
-            tot_tok = approx_token_count(str(raw or ""), tokenizer=tokenizer)
-            if t_tok <= int(max_tokens):
-                verified_chains.append(
-                    {
-                        "sample_idx": idx,
-                        "think_body": think_body,
-                        "think_tokens": int(t_tok),
-                        "total_tokens": int(tot_tok),
-                    }
-                )
-
-    return {
-        "total_attempts": k,
-        "failed_attempts": max(0, k - len(raw_texts)),
-        "complete_attempts": complete_attempts,
-        "blanked_attempts": blanked_attempts,
-        "correct_attempts": correct_attempts,
-        "grader_calls": grader_calls,
-        "grader_failures": grader_failures,
-        "verified_chains": verified_chains,
-    }
+) -> int:
+    target = f"<think>\n{body.strip()}\n{tail_4lines.strip()}\n</think>\n\n{turn1_visible.strip()}<|im_end|>\n"
+    return int(approx_token_count(target, tokenizer=tokenizer))
 
 
 async def judge_spine_consistency_n3(
@@ -221,19 +209,25 @@ async def judge_spine_consistency_n3(
     qwen4_client: Any,
     qwen4_model: str = "qwen4-35b-a3b",
     problem: str,
-    chain_4b: str,
+    chain_body: str,
     tail_4lines: str,
     turn1_visible: str,
     num_votes: int = 3,
+    temperature: float = CONSISTENCY_DEFAULT_TEMP,
     semaphore: Optional[asyncio.Semaphore] = None,
     num_retries: int = 2,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict[str, Any]:
-    """Judge via local Qwen4 (``n=3`` merged majority vote) whether 27B ``[Spine]`` follows from ``chain_4b``."""
+    """Judge via local Qwen4 (``n=3`` merged majority vote, ``temperature=0.6 > 0``) whether ``[Spine]`` follows."""
     n = int(num_votes)
+    temp = float(temperature)
+    if n > 1 and temp <= 0.0:
+        raise ValueError(
+            f"vLLM forbids n={n} > 1 with greedy temperature={temp}; must use temperature > 0 (e.g. 0.6)"
+        )
     prompt = SPINE_CONSISTENCY_PROMPT.format(
         problem=problem,
-        chain_4b=chain_4b,
+        chain_body=chain_body,
         tail_4lines=tail_4lines,
         turn1_visible=turn1_visible,
     )
@@ -242,8 +236,9 @@ async def judge_spine_consistency_n3(
         model=qwen4_model,
         messages=[{"role": "user", "content": prompt}],
         n=n,
-        temperature=0.0,
+        temperature=temp,
         max_tokens=128,
+        top_p=0.95,
         extra_body=dict(QWEN4_NO_THINKING_EXTRA_BODY),
         semaphore=semaphore,
         num_retries=num_retries,
@@ -285,46 +280,224 @@ async def judge_spine_consistency_n3(
     }
 
 
-def _estimate_turn1_target_tokens(
-    chain_4b: str,
-    tail_4lines: str,
-    turn1_visible: str,
-    tokenizer: Any = None,
-) -> int:
-    target = f"<think>\n{chain_4b.strip()}\n{tail_4lines.strip()}\n</think>\n\n{turn1_visible.strip()}<|im_end|>\n"
-    return int(approx_token_count(target, tokenizer=tokenizer))
-
-
-async def splice_and_normalize_v2_dialogue(
-    dialogue: Mapping[str, Any],
+async def expand_and_verify_turn1_optc(
     *,
-    verified_chains: Sequence[Mapping[str, Any]],
     qwen4_client: Any,
     qwen4_model: str = "qwen4-35b-a3b",
-    max_turn1_target_tokens: int = 2000,
-    turn2plus_max_think_tokens: int = 450,
+    grader: Qwen4HybridGrader,
+    problem: str,
+    gold_answer: str,
+    spine_anchor: str,
+    draft_anchor: str,
+    tail_4lines: str,
+    turn1_visible: str,
+    difficulty_bucket: str,
+    n_candidates: int = 2,
+    max_expand_tokens: int = 1350,
+    max_turn1_target_tokens: int = MAX_TURN1_TARGET_TOKENS,
     consistency_num_votes: int = 3,
+    consistency_temperature: float = CONSISTENCY_DEFAULT_TEMP,
+    allow_length_retry: bool = True,
     tokenizer: Any = None,
     semaphore: Optional[asyncio.Semaphore] = None,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict[str, Any]:
-    """Splice a verified 4B Turn-1 chain onto 27B's Turn-1 status tail & Turn 2+ dialogue.
-
-    Returns dict with ``kept: bool``, ``status: str``, ``dialogue`` (when kept), and call/failure counts.
-    """
-    if int(max_turn1_target_tokens) > 2048:
+    """Expand Turn-1 forward derivation (zero ``gold_answer`` in prompt), check meta/length/answer/consistency."""
+    if int(max_turn1_target_tokens) > MAX_TURN1_TARGET_TOKENS:
         raise AssertionError(
-            f"max_turn1_target_tokens must be <= 2048, got {max_turn1_target_tokens}"
+            f"Inbox #5 Constraint 2 requires max_turn1_target_tokens <= {MAX_TURN1_TARGET_TOKENS}, "
+            f"got {max_turn1_target_tokens}"
         )
-    if not verified_chains:
+    min_body, max_body = get_body_length_window(difficulty_bucket)
+    n_cand = max(1, int(n_candidates))
+    calls = 0
+    failures = 0
+    reject_reasons: dict[str, int] = {}
+
+    async def _sample_and_screen(extra_nudge: str) -> tuple[list[tuple[int, int, str]], list[str]]:
+        nonlocal calls, failures
+        prompt = build_optc_expand_prompt(
+            problem=problem,
+            spine_anchor=spine_anchor,
+            draft_anchor=draft_anchor,
+            difficulty_bucket=difficulty_bucket,
+            extra_nudge=extra_nudge,
+        )
+        ok, texts = await _call_openai_n_with_retries(
+            qwen4_client,
+            model=qwen4_model,
+            messages=[{"role": "user", "content": prompt}],
+            n=n_cand,
+            temperature=0.6 if n_cand > 1 else 0.3,
+            max_tokens=int(max_expand_tokens),
+            top_p=0.95,
+            extra_body=dict(QWEN4_NO_THINKING_EXTRA_BODY),
+            semaphore=semaphore,
+            sleep_fn=sleep_fn,
+        )
+        calls += n_cand
+        if not ok:
+            failures += n_cand
+            reject_reasons["expand_http_fail"] = reject_reasons.get("expand_http_fail", 0) + n_cand
+            return [], ["http_fail"]
+
+        passed_screen: list[tuple[int, int, str]] = []
+        round_hints: list[str] = []
+        for raw_txt in texts:
+            cand = str(raw_txt or "").strip()
+            if not cand:
+                reject_reasons["empty"] = reject_reasons.get("empty", 0) + 1
+                continue
+
+            clean_meta, meta_hits = check_optc_meta_language(cand)
+            if not clean_meta:
+                reject_reasons["meta_language"] = reject_reasons.get("meta_language", 0) + 1
+                round_hints.append(f"avoid_meta:{meta_hits[0]}")
+                continue
+
+            b_tok = int(approx_token_count(cand, tokenizer=tokenizer))
+            if b_tok < min_body:
+                reject_reasons["too_short"] = reject_reasons.get("too_short", 0) + 1
+                round_hints.append("too_short")
+                continue
+            if b_tok > max_body:
+                reject_reasons["too_long"] = reject_reasons.get("too_long", 0) + 1
+                round_hints.append("too_long")
+                continue
+
+            tgt_tok = _estimate_turn1_target_tokens(cand, tail_4lines, turn1_visible, tokenizer=tokenizer)
+            if tgt_tok > int(max_turn1_target_tokens):
+                reject_reasons["turn1_over_1750"] = reject_reasons.get("turn1_over_1750", 0) + 1
+                round_hints.append("too_long")
+                continue
+
+            # Objective mathematical correctness check against training gold_answer
+            g = await grader.grade(problem, gold_answer, cand)
+            used_llm = bool(
+                getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False)
+            )
+            tech_fail = bool(
+                getattr(
+                    g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False
+                )
+            )
+            is_ok = bool(
+                getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False)
+            )
+            if used_llm:
+                calls += 1
+            if tech_fail:
+                failures += 1
+            if not is_ok:
+                reject_reasons["wrong_answer"] = reject_reasons.get("wrong_answer", 0) + 1
+                round_hints.append("wrong_answer")
+                continue
+
+            passed_screen.append((abs(b_tok - (min_body + max_body) // 2), tgt_tok, cand))
+
+        return passed_screen, round_hints
+
+    screened, hints = await _sample_and_screen("")
+    if not screened and allow_length_retry:
+        nudge = ""
+        if "too_short" in hints:
+            nudge = (
+                f"Your previous draft was too short. Expand every algebraic manipulation, intermediate "
+                f"calculation, and verification check explicitly so the draft reaches {min_body + 150}–{max_body - 150} tokens."
+            )
+        elif "too_long" in hints:
+            nudge = (
+                f"Your previous draft was too long. Keep each step crisp and eliminate repetition so "
+                f"the draft stays cleanly within {min_body + 100}–{max_body - 200} tokens."
+            )
+        elif any(h.startswith("avoid_meta:") for h in hints):
+            nudge = (
+                "Write purely as your own forward first-person math scratchpad without any meta-words "
+                "or bracketed status tags."
+            )
+        elif "wrong_answer" in hints:
+            nudge = (
+                "Double-check every single arithmetic step carefully and put the verified final result "
+                "inside \\boxed{...} at the end."
+            )
+        if nudge:
+            screened, _ = await _sample_and_screen(nudge)
+
+    if not screened:
+        # Pick dominant rejection status for clean accounting
+        top_reason = max(reject_reasons.items(), key=lambda kv: kv[1])[0] if reject_reasons else "unknown"
         return {
-            "kept": False,
-            "status": "discard_no_4b_solve",
-            "calls": 0,
-            "failures": 0,
+            "accepted": False,
+            "status": f"discard_{top_reason}",
+            "calls": calls,
+            "failures": failures,
+            "reject_reasons": reject_reasons,
             "first_candidate_consistent": False,
         }
 
+    # Prefer candidate closest to center of the golden window
+    screened.sort(key=lambda x: (x[0], x[1]))
+
+    first_cand_ok = False
+    for idx, (_dist, tgt_tok, cand_body) in enumerate(screened):
+        j = await judge_spine_consistency_n3(
+            qwen4_client=qwen4_client,
+            qwen4_model=qwen4_model,
+            problem=problem,
+            chain_body=cand_body,
+            tail_4lines=tail_4lines,
+            turn1_visible=turn1_visible,
+            num_votes=int(consistency_num_votes),
+            temperature=float(consistency_temperature),
+            semaphore=semaphore,
+            sleep_fn=sleep_fn,
+        )
+        calls += int(j["total_votes"])
+        failures += int(j["tech_failed_votes"])
+        if idx == 0:
+            first_cand_ok = bool(j["consistent"])
+        if j["consistent"]:
+            b_tok = int(approx_token_count(cand_body, tokenizer=tokenizer))
+            return {
+                "accepted": True,
+                "status": "kept",
+                "chain_body": cand_body,
+                "body_tokens": b_tok,
+                "turn1_target_tokens": int(tgt_tok),
+                "calls": calls,
+                "failures": failures,
+                "reject_reasons": reject_reasons,
+                "first_candidate_consistent": first_cand_ok,
+            }
+
+    return {
+        "accepted": False,
+        "status": "discard_spine_inconsistent",
+        "calls": calls,
+        "failures": failures,
+        "reject_reasons": reject_reasons,
+        "first_candidate_consistent": first_cand_ok,
+    }
+
+
+async def process_optc_dialogue(
+    dialogue: Mapping[str, Any],
+    *,
+    gold_answer: str,
+    difficulty_bucket: str,
+    qwen4_client: Any,
+    qwen4_model: str = "qwen4-35b-a3b",
+    grader: Qwen4HybridGrader,
+    n_candidates: int = 2,
+    max_turn1_target_tokens: int = MAX_TURN1_TARGET_TOKENS,
+    turn2plus_max_think_tokens: int = 450,
+    consistency_num_votes: int = 3,
+    consistency_temperature: float = CONSISTENCY_DEFAULT_TEMP,
+    tokenizer: Any = None,
+    semaphore: Optional[asyncio.Semaphore] = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict[str, Any]:
+    """Normalize Turn 2+ and forward-expand + verify Turn-1 for one Option-B dialogue."""
     norm = await normalize_dialogue_thinks_async(
         dialogue,
         qwen4_client=qwen4_client,
@@ -347,7 +520,7 @@ async def splice_and_normalize_v2_dialogue(
 
     t1 = dict(turns[0])
     try:
-        tail_4lines, _spine = extract_4line_tail(str(t1["think_body"]))
+        tail_4lines, spine_anchor = extract_4line_tail(str(t1["think_body"]))
     except ValueError:
         return {
             "kept": False,
@@ -357,63 +530,42 @@ async def splice_and_normalize_v2_dialogue(
             "first_candidate_consistent": False,
         }
 
+    # Extract 27B raw Turn-1 reasoning body (without tags) as approach anchor
+    raw_t1_body = str(t1["think_body"]).split("[Spine]")[0].strip()
     turn1_visible = str(t1["visible_reply"])
-    eligible: list[tuple[int, Mapping[str, Any]]] = []
-    for ch in verified_chains:
-        c_txt = str(ch["think_body"]).strip()
-        if not c_txt:
-            continue
-        tgt_tok = _estimate_turn1_target_tokens(c_txt, tail_4lines, turn1_visible, tokenizer=tokenizer)
-        if tgt_tok <= int(max_turn1_target_tokens):
-            eligible.append((tgt_tok, ch))
 
-    if not eligible:
+    exp = await expand_and_verify_turn1_optc(
+        qwen4_client=qwen4_client,
+        qwen4_model=qwen4_model,
+        grader=grader,
+        problem=str(dialogue["problem"]),
+        gold_answer=str(gold_answer),
+        spine_anchor=spine_anchor,
+        draft_anchor=raw_t1_body,
+        tail_4lines=tail_4lines,
+        turn1_visible=turn1_visible,
+        difficulty_bucket=str(difficulty_bucket),
+        n_candidates=int(n_candidates),
+        max_turn1_target_tokens=int(max_turn1_target_tokens),
+        consistency_num_votes=int(consistency_num_votes),
+        consistency_temperature=float(consistency_temperature),
+        tokenizer=tokenizer,
+        semaphore=semaphore,
+        sleep_fn=sleep_fn,
+    )
+    calls += int(exp["calls"])
+    failures += int(exp["failures"])
+
+    if not exp["accepted"]:
         return {
             "kept": False,
-            "status": "discard_turn1_over_budget",
+            "status": str(exp["status"]),
             "calls": calls,
             "failures": failures,
-            "first_candidate_consistent": False,
+            "first_candidate_consistent": bool(exp.get("first_candidate_consistent", False)),
         }
 
-    # Prefer shortest complete verified 4B chain that fits comfortably inside <= 2000 target tokens
-    eligible.sort(key=lambda x: (x[0], int(x[1].get("sample_idx", 0))))
-
-    chosen_chain: Optional[str] = None
-    chosen_tgt_tok = 0
-    first_cand_ok = False
-    for cand_idx, (tgt_tok, ch) in enumerate(eligible):
-        c_txt = str(ch["think_body"]).strip()
-        j = await judge_spine_consistency_n3(
-            qwen4_client=qwen4_client,
-            qwen4_model=qwen4_model,
-            problem=str(dialogue["problem"]),
-            chain_4b=c_txt,
-            tail_4lines=tail_4lines,
-            turn1_visible=turn1_visible,
-            num_votes=int(consistency_num_votes),
-            semaphore=semaphore,
-            sleep_fn=sleep_fn,
-        )
-        calls += int(j["total_votes"])
-        failures += int(j["tech_failed_votes"])
-        if cand_idx == 0:
-            first_cand_ok = bool(j["consistent"])
-        if j["consistent"]:
-            chosen_chain = c_txt
-            chosen_tgt_tok = int(tgt_tok)
-            break
-
-    if chosen_chain is None:
-        return {
-            "kept": False,
-            "status": "discard_spine_inconsistent",
-            "calls": calls,
-            "failures": failures,
-            "first_candidate_consistent": first_cand_ok,
-        }
-
-    spliced_t1_think = f"{chosen_chain}\n{tail_4lines}"
+    spliced_t1_think = f"{exp['chain_body'].strip()}\n{tail_4lines}"
     ok_t1, info_t1 = is_causal_think_compliant(
         spliced_t1_think, max_tokens=int(max_turn1_target_tokens), tokenizer=tokenizer
     )
@@ -423,19 +575,22 @@ async def splice_and_normalize_v2_dialogue(
             "status": "discard_noncompliant_splice",
             "calls": calls,
             "failures": failures,
-            "first_candidate_consistent": first_cand_ok,
+            "first_candidate_consistent": bool(exp.get("first_candidate_consistent", False)),
         }
 
     t1["think_body"] = spliced_t1_think
     t1["think_tokens"] = int(info_t1.get("tokens", 0))
-    t1["turn1_target_tokens"] = chosen_tgt_tok
-    t1["spliced_4b_turn1"] = True
+    t1["body_tokens"] = int(exp["body_tokens"])
+    t1["turn1_target_tokens"] = int(exp["turn1_target_tokens"])
+    t1["optc_expanded_turn1"] = True
     turns[0] = t1
 
     out_dialogue = dict(norm)
     out_dialogue["normalized_turns"] = turns
+    out_dialogue["difficulty_bucket"] = str(difficulty_bucket)
+    out_dialogue["turn1_body_tokens"] = int(exp["body_tokens"])
     out_dialogue["turn1_think_tokens"] = int(t1["think_tokens"])
-    out_dialogue["turn1_target_tokens"] = chosen_tgt_tok
+    out_dialogue["turn1_target_tokens"] = int(exp["turn1_target_tokens"])
     out_dialogue["turn2plus_think_tokens"] = [int(x.get("think_tokens", 0)) for x in turns[1:]]
     return {
         "kept": True,
@@ -443,49 +598,51 @@ async def splice_and_normalize_v2_dialogue(
         "dialogue": out_dialogue,
         "calls": calls,
         "failures": failures,
-        "first_candidate_consistent": first_cand_ok,
+        "first_candidate_consistent": bool(exp.get("first_candidate_consistent", False)),
     }
 
 
-def summarize_self_solve_stats(
-    rows: Sequence[Mapping[str, Any]],
+def evaluate_optc_pre_sft_gate(
+    *,
+    kept_unique_problems: int,
+    total_option_b_problems: int,
+    kept_hard_mid_problems: int,
+    total_option_b_hard_mid_problems: int,
+    turn1_think_tokens_p50: Optional[float],
+    fail_rate: float,
 ) -> dict[str, Any]:
-    """Summarize k=4 self-solve pass@1 / pass@4 and think token length by bucket (zero plaintext)."""
-    def _agg(sub: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        n_p = len(sub)
-        tot_att = sum(int(r.get("total_attempts", 0)) for r in sub)
-        comp_att = sum(int(r.get("complete_attempts", 0)) for r in sub)
-        blank_att = sum(int(r.get("blanked_attempts", 0)) for r in sub)
-        corr_att = sum(int(r.get("correct_attempts", 0)) for r in sub)
-        solved_p = sum(1 for r in sub if len(r.get("verified_chains") or []) > 0)
-        v_toks = [
-            int(ch["think_tokens"])
-            for r in sub
-            for ch in (r.get("verified_chains") or [])
-        ]
-        return {
-            "n_problems": n_p,
-            "total_attempts": tot_att,
-            "complete_attempts": comp_att,
-            "blanked_attempts": blank_att,
-            "blanked_attempt_rate": (blank_att / tot_att) if tot_att else 0.0,
-            "correct_attempts": corr_att,
-            "pass_at_1": (corr_att / tot_att) if tot_att else 0.0,
-            "solved_problems": solved_p,
-            "pass_at_4": (solved_p / n_p) if n_p else 0.0,
-            "verified_think_tokens_p50": _pct(v_toks, 0.50),
-            "verified_think_tokens_p90": _pct(v_toks, 0.90),
-            "verified_think_tokens_max": max(v_toks) if v_toks else None,
-        }
-
+    """Evaluate Inbox #5 Constraint 2 hard pre-SFT quality gate."""
+    all_cov = (
+        kept_unique_problems / float(total_option_b_problems)
+        if total_option_b_problems > 0
+        else 0.0
+    )
+    hard_cov = (
+        kept_hard_mid_problems / float(total_option_b_hard_mid_problems)
+        if total_option_b_hard_mid_problems > 0
+        else 0.0
+    )
+    p50_ok = (turn1_think_tokens_p50 is not None) and (600.0 <= float(turn1_think_tokens_p50) <= 1200.0)
+    checks = {
+        "all_problem_cov_ge_0p85": bool(all_cov >= 0.85),
+        "hard_mid_problem_cov_ge_0p85": bool(hard_cov >= 0.85),
+        "turn1_think_p50_in_600_1200": bool(p50_ok),
+        "tech_fail_rate_le_0p01": bool(float(fail_rate) <= 0.01),
+    }
     return {
-        "all": _agg(rows),
-        "easy": _agg([r for r in rows if r.get("difficulty_bucket") == "easy"]),
-        "hard_mid": _agg([r for r in rows if r.get("difficulty_bucket") == "hard_mid"]),
+        "passed": all(checks.values()),
+        "failed_checks": [k for k, v in checks.items() if not v],
+        "checks": checks,
+        "values": {
+            "all_problem_cov": round(all_cov, 6),
+            "hard_mid_problem_cov": round(hard_cov, 6),
+            "turn1_think_tokens_p50": turn1_think_tokens_p50,
+            "tech_fail_rate": round(float(fail_rate), 6),
+        },
     }
 
 
-async def run_build_sft_v2_async(args: argparse.Namespace) -> int:
+async def run_build_sft_v2_optc_async(args: argparse.Namespace) -> int:
     from openai import AsyncOpenAI
     from transformers import AutoTokenizer
 
@@ -493,7 +650,7 @@ async def run_build_sft_v2_async(args: argparse.Namespace) -> int:
     shm_work_dir = Path(args.shm_work_dir)
     out_dir = run_dir / args.out_subdir
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sft_v2_dir = shm_work_dir / "sft_data_v2"
+    sft_v2_dir = shm_work_dir / "sft_data_v2_optc"
     sft_v2_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     synth_jsonl = run_dir / "transcripts" / "train_synth_b1.jsonl"
@@ -501,14 +658,12 @@ async def run_build_sft_v2_async(args: argparse.Namespace) -> int:
     if not synth_jsonl.is_file():
         raise FileNotFoundError(f"Missing Stage 2 transcripts: {synth_jsonl}")
 
-    # 1. Load clean train pool (for ground-truth answers & difficulty buckets; zero test/val overlap)
     pool, pool_meta = load_clean_train_pool(
         t041_matched_json=DEFAULT_T041_MATCHED_IDS_JSON,
         verify_sha256=True,
     )
     pool_by_sid = {str(p["source_id"]): p for p in pool}
 
-    # 2. Load existing 1,800 Stage 2 dialogues & select Option B (902 dialogues across 574 problems)
     dedup: dict[str, dict[str, Any]] = {}
     with synth_jsonl.open("r", encoding="utf-8") as f:
         for line in f:
@@ -516,8 +671,7 @@ async def run_build_sft_v2_async(args: argparse.Namespace) -> int:
             if not raw:
                 continue
             rec = json.loads(raw)
-            k = f"{rec['source_id']}::{rec['dialogue_idx']}"
-            dedup[k] = rec
+            dedup[f"{rec['source_id']}::{rec['dialogue_idx']}"] = rec
 
     all_recs = list(dedup.values())
     option_b_recs = [
@@ -534,13 +688,8 @@ async def run_build_sft_v2_async(args: argparse.Namespace) -> int:
     opt_b_easy_sids = {
         s for s in option_b_sids if str(pool_by_sid[s]["difficulty_bucket"]) == "easy"
     }
-    sampled_hard_sids = {
-        str(r["source_id"])
-        for r in all_recs
-        if str(r.get("difficulty_bucket")) == "hard_mid"
-    }
     print(
-        f"[t052_v2_data] loaded_stage2_dialogues={len(all_recs)} "
+        f"[t052_optc] loaded_stage2_dialogues={len(all_recs)} "
         f"option_b_dialogues={len(option_b_recs)} option_b_problems={len(option_b_sids)} "
         f"(hard_mid={len(opt_b_hard_sids)}, easy={len(opt_b_easy_sids)})",
         flush=True,
@@ -550,216 +699,185 @@ async def run_build_sft_v2_async(args: argparse.Namespace) -> int:
         args.base_4b_model_dir, local_files_only=True, trust_remote_code=False
     )
 
-    solver_bases = [x.strip() for x in args.solver_api_bases.split(",") if x.strip()]
-    if not solver_bases:
-        raise ValueError("--solver-api-bases must be non-empty")
-    solver_clients = [
+    qwen4_bases = [x.strip() for x in args.qwen4_api_bases.split(",") if x.strip()]
+    if not qwen4_bases:
+        raise ValueError("--qwen4-api-bases must be non-empty")
+    qwen4_clients = [
         AsyncOpenAI(base_url=b, api_key=args.api_key, timeout=300.0, max_retries=0)
-        for b in solver_bases
+        for b in qwen4_bases
     ]
-    qwen4_client = AsyncOpenAI(
-        base_url=args.qwen4_api_base, api_key=args.api_key, timeout=300.0, max_retries=0
-    )
-    qwen4_sem = asyncio.Semaphore(24)
-    grader = Qwen4HybridGrader(
-        client=qwen4_client,
-        model=args.qwen4_model_name,
-        semaphore=qwen4_sem,
-    )
+    qwen4_sems = [asyncio.Semaphore(24) for _ in qwen4_clients]
+    graders = [
+        Qwen4HybridGrader(client=cli, model=args.qwen4_model_name, semaphore=sem)
+        for cli, sem in zip(qwen4_clients, qwen4_sems)
+    ]
 
-    # 3. Step A: Same-base Qwen3.5-4B k=4 (max_tokens <= 1700) self-solve on the 574 training problems
-    self_solve_ckpt = out_dir / "self_solve_574.jsonl"
-    solve_by_sid: dict[str, dict[str, Any]] = {}
-    if self_solve_ckpt.is_file():
-        with self_solve_ckpt.open("r", encoding="utf-8") as f:
+    # Resumable per-dialogue Option-C cache (0600)
+    optc_ckpt = out_dir / "optc_expanded_dialogues.jsonl"
+    done_by_key: dict[str, dict[str, Any]] = {}
+    if optc_ckpt.is_file():
+        with optc_ckpt.open("r", encoding="utf-8") as f:
             for line in f:
                 raw = line.strip()
                 if raw:
                     r = json.loads(raw)
-                    solve_by_sid[str(r["source_id"])] = r
+                    done_by_key[str(r["dialogue_key"])] = r
 
-    pending_sids = [s for s in option_b_sids if s not in solve_by_sid]
-    total_calls = sum(
-        int(r.get("total_attempts", 0)) + int(r.get("grader_calls", 0))
-        for r in solve_by_sid.values()
-    )
-    total_failures = sum(
-        int(r.get("failed_attempts", 0)) + int(r.get("grader_failures", 0))
-        for r in solve_by_sid.values()
-    )
+    pending_recs = [
+        r for r in option_b_recs if f"{r['source_id']}::{r['dialogue_idx']}" not in done_by_key
+    ]
+    total_calls = sum(int(r.get("calls", 0)) for r in done_by_key.values())
+    total_failures = sum(int(r.get("failures", 0)) for r in done_by_key.values())
 
-    solve_sem = asyncio.Semaphore(int(args.concurrency))
+    sem = asyncio.Semaphore(int(args.concurrency))
     write_lock = asyncio.Lock()
 
-    async def _solve_one(idx: int, sid: str) -> None:
+    async def _run_one(idx: int, rec: Mapping[str, Any]) -> None:
         nonlocal total_calls, total_failures
+        sid = str(rec["source_id"])
+        d_idx = int(rec.get("dialogue_idx", 0))
+        dkey = f"{sid}::{d_idx}"
         p = pool_by_sid[sid]
-        async with solve_sem:
-            res = await sample_4b_self_solve_k4(
-                client=solver_clients[idx % len(solver_clients)],
-                model=args.solver_model_name,
-                problem=str(p["problem"]),
+        slot = idx % len(qwen4_clients)
+        async with sem:
+            res = await process_optc_dialogue(
+                rec,
                 gold_answer=str(p["answer"]),
-                grader=grader,
-                k_samples=int(args.k_samples),
-                max_tokens=int(args.max_solve_tokens),
+                difficulty_bucket=str(p["difficulty_bucket"]),
+                qwen4_client=qwen4_clients[slot],
+                qwen4_model=args.qwen4_model_name,
+                grader=graders[slot],
+                n_candidates=int(args.n_candidates),
+                max_turn1_target_tokens=int(args.max_turn1_target_tokens),
+                turn2plus_max_think_tokens=int(args.turn2plus_max_think_tokens),
+                consistency_num_votes=3,
+                consistency_temperature=float(args.consistency_temperature),
                 tokenizer=tokenizer,
+                semaphore=qwen4_sems[slot],
             )
             row = {
+                "dialogue_key": dkey,
                 "source_id": sid,
+                "dialogue_idx": d_idx,
                 "difficulty_bucket": str(p["difficulty_bucket"]),
                 **res,
             }
             async with write_lock:
-                solve_by_sid[sid] = row
-                total_calls += int(res["total_attempts"]) + int(res["grader_calls"])
-                total_failures += int(res["failed_attempts"]) + int(res["grader_failures"])
-                fd = os.open(self_solve_ckpt, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                done_by_key[dkey] = row
+                total_calls += int(res["calls"])
+                total_failures += int(res["failures"])
+                fd = os.open(optc_ckpt, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                done_n = len(solve_by_sid)
-                if done_n % 50 == 0 or done_n == len(option_b_sids):
+                n_done = len(done_by_key)
+                n_kept_now = sum(1 for x in done_by_key.values() if x.get("kept"))
+                if n_done % 50 == 0 or n_done == len(option_b_recs):
                     print(
-                        f"[t052_v2_solve] done={done_n}/{len(option_b_sids)} "
+                        f"[t052_optc] done={n_done}/{len(option_b_recs)} kept={n_kept_now} "
                         f"calls={total_calls} failures={total_failures}",
                         flush=True,
                     )
 
-    await asyncio.gather(*[_solve_one(i, s) for i, s in enumerate(pending_sids)])
+    await asyncio.gather(*[_run_one(i, r) for i, r in enumerate(pending_recs)])
 
-    ordered_solve_rows = [solve_by_sid[s] for s in option_b_sids]
-    self_solve_stats = summarize_self_solve_stats(ordered_solve_rows)
-    print(
-        f"[t052_v2_solve] summary all_pass1={self_solve_stats['all']['pass_at_1']:.4f} "
-        f"all_pass4={self_solve_stats['all']['pass_at_4']:.4f} "
-        f"hard_pass4={self_solve_stats['hard_mid']['pass_at_4']:.4f} "
-        f"easy_pass4={self_solve_stats['easy']['pass_at_4']:.4f} "
-        f"blank_rate={self_solve_stats['all']['blanked_attempt_rate']:.4f} "
-        f"think_p50_p90={self_solve_stats['all']['verified_think_tokens_p50']}/"
-        f"{self_solve_stats['all']['verified_think_tokens_p90']}",
-        flush=True,
-    )
-
-    # 4. Step B: Turn-1 splice + Qwen4 n=3 [Spine] consistency filter + Turn 2+ normalization
-    splice_sem = asyncio.Semaphore(int(args.concurrency))
-    kept_dialogues: list[dict[str, Any]] = []
     status_counts: dict[str, int] = {}
+    kept_dialogues: list[dict[str, Any]] = []
     first_cand_ok_cnt = 0
-    tested_consistency_cnt = 0
-    splice_done = 0
+    tested_cons_cnt = 0
+    for rec in option_b_recs:
+        dkey = f"{rec['source_id']}::{rec.get('dialogue_idx', 0)}"
+        row = done_by_key[dkey]
+        st = str(row["status"])
+        status_counts[st] = status_counts.get(st, 0) + 1
+        if st in ("kept", "discard_spine_inconsistent", "discard_noncompliant_splice"):
+            tested_cons_cnt += 1
+            if row.get("first_candidate_consistent"):
+                first_cand_ok_cnt += 1
+        if row.get("kept"):
+            kept_dialogues.append(row["dialogue"])
 
-    async def _splice_one(rec: Mapping[str, Any]) -> None:
-        nonlocal total_calls, total_failures, first_cand_ok_cnt, tested_consistency_cnt, splice_done
-        sid = str(rec["source_id"])
-        chains = list((solve_by_sid.get(sid) or {}).get("verified_chains") or [])
-        async with splice_sem:
-            res = await splice_and_normalize_v2_dialogue(
-                rec,
-                verified_chains=chains,
-                qwen4_client=qwen4_client,
-                qwen4_model=args.qwen4_model_name,
-                max_turn1_target_tokens=int(args.max_turn1_target_tokens),
-                turn2plus_max_think_tokens=int(args.turn2plus_max_think_tokens),
-                consistency_num_votes=3,
-                tokenizer=tokenizer,
-                semaphore=qwen4_sem,
-            )
-            async with write_lock:
-                total_calls += int(res["calls"])
-                total_failures += int(res["failures"])
-                st = str(res["status"])
-                status_counts[st] = status_counts.get(st, 0) + 1
-                if st in ("kept", "discard_spine_inconsistent", "discard_noncompliant_splice"):
-                    tested_consistency_cnt += 1
-                    if res.get("first_candidate_consistent"):
-                        first_cand_ok_cnt += 1
-                if res["kept"]:
-                    kept_dialogues.append(res["dialogue"])
-                splice_done += 1
-                if splice_done % 100 == 0 or splice_done == len(option_b_recs):
-                    print(
-                        f"[t052_v2_splice] done={splice_done}/{len(option_b_recs)} "
-                        f"kept={len(kept_dialogues)} calls={total_calls} failures={total_failures}",
-                        flush=True,
-                    )
-
-    await asyncio.gather(*[_splice_one(r) for r in option_b_recs])
-
-    if not kept_dialogues:
-        raise RuntimeError(f"Zero dialogues survived SFT v2 splicing/consistency filter: {status_counts}")
-
-    # Deterministic order for reproducible 95%/5% split
     kept_dialogues.sort(key=lambda d: (str(d["source_id"]), int(d.get("dialogue_idx", 0))))
-
-    teacher_tmpl, teacher_sha = load_author_teacher_prompt_template()
-    _, student_sha = load_author_student_prompt_template()
-    sft_stats = build_sft_dataset_splits(
-        kept_dialogues,
-        teacher_prompt_template=teacher_tmpl,
-        tokenizer=tokenizer,
-        max_seq_length=8192,
-        val_problem_ratio=0.05,
-        seed=int(args.seed),
-        out_dir=sft_v2_dir,
-    )
-
     kept_sids = {str(d["source_id"]) for d in kept_dialogues}
     kept_hard_sids = kept_sids & opt_b_hard_sids
     kept_easy_sids = kept_sids & opt_b_easy_sids
-    n_in = len(option_b_recs)
-    n_kept = len(kept_dialogues)
-    discard_rate = (n_in - n_kept) / float(n_in) if n_in else 0.0
 
+    t1_body_toks = [int(d["turn1_body_tokens"]) for d in kept_dialogues]
     t1_think_toks = [int(d["turn1_think_tokens"]) for d in kept_dialogues]
     t1_tgt_toks = [int(d["turn1_target_tokens"]) for d in kept_dialogues]
     t2p_think_toks = [
         int(x) for d in kept_dialogues for x in (d.get("turn2plus_think_tokens") or [])
     ]
+    t1_think_p50 = _pct(t1_think_toks, 0.50)
+    fail_rate = (total_failures / float(total_calls)) if total_calls else 0.0
 
+    gate = evaluate_optc_pre_sft_gate(
+        kept_unique_problems=len(kept_sids),
+        total_option_b_problems=len(option_b_sids),
+        kept_hard_mid_problems=len(kept_hard_sids),
+        total_option_b_hard_mid_problems=len(opt_b_hard_sids),
+        turn1_think_tokens_p50=t1_think_p50,
+        fail_rate=fail_rate,
+    )
+
+    teacher_tmpl, teacher_sha = load_author_teacher_prompt_template()
+    _, student_sha = load_author_student_prompt_template()
+    sft_stats = (
+        build_sft_dataset_splits(
+            kept_dialogues,
+            teacher_prompt_template=teacher_tmpl,
+            tokenizer=tokenizer,
+            max_seq_length=8192,
+            val_problem_ratio=0.05,
+            seed=int(args.seed),
+            out_dir=sft_v2_dir,
+        )
+        if kept_dialogues
+        else {}
+    )
+
+    n_in = len(option_b_recs)
+    n_kept = len(kept_dialogues)
+    discard_rate = (n_in - n_kept) / float(n_in) if n_in else 0.0
     summary = {
-        "stage": "stage3_v2_data",
+        "stage": "stage3_v2_optc_data",
         "base_model_dir": str(args.base_4b_model_dir),
         "pool_meta": pool_meta,
-        "self_solve_config": {
-            "k_samples": int(args.k_samples),
-            "max_solve_tokens": int(args.max_solve_tokens),
+        "optc_config": {
+            "n_candidates": int(args.n_candidates),
+            "hard_mid_body_window": [HARD_MID_BODY_MIN_TOKENS, HARD_MID_BODY_MAX_TOKENS],
+            "easy_body_window": [EASY_BODY_MIN_TOKENS, EASY_BODY_MAX_TOKENS],
             "max_turn1_target_tokens": int(args.max_turn1_target_tokens),
             "turn2plus_max_think_tokens": int(args.turn2plus_max_think_tokens),
             "consistency_num_votes": 3,
+            "consistency_temperature": float(args.consistency_temperature),
         },
-        "self_solve_574": self_solve_stats,
-        "splicing_filter": {
+        "expansion_filter": {
             "input_option_b_dialogues": n_in,
             "input_option_b_problems": len(option_b_sids),
             "input_option_b_hard_mid_problems": len(opt_b_hard_sids),
             "input_option_b_easy_problems": len(opt_b_easy_sids),
-            "sampled_stage2_hard_mid_problems": len(sampled_hard_sids),
             "kept_dialogues": n_kept,
             "discarded_dialogues": n_in - n_kept,
             "discard_rate": discard_rate,
             "status_counts": dict(sorted(status_counts.items())),
-            "tested_consistency_dialogues": tested_consistency_cnt,
+            "tested_consistency_dialogues": tested_cons_cnt,
             "first_candidate_consistency_rate": (
-                first_cand_ok_cnt / float(tested_consistency_cnt)
-                if tested_consistency_cnt
-                else 0.0
-            ),
-            "any_candidate_consistency_rate": (
-                n_kept / float(tested_consistency_cnt) if tested_consistency_cnt else 0.0
+                first_cand_ok_cnt / float(tested_cons_cnt) if tested_cons_cnt else 0.0
             ),
             "kept_unique_problems": len(kept_sids),
             "kept_hard_mid_problems": len(kept_hard_sids),
             "kept_easy_problems": len(kept_easy_sids),
-            "kept_hard_mid_cov_of_option_b": (
+            "all_problem_cov": (len(kept_sids) / float(len(option_b_sids))) if option_b_sids else 0.0,
+            "hard_mid_problem_cov": (
                 len(kept_hard_sids) / float(len(opt_b_hard_sids)) if opt_b_hard_sids else 0.0
             ),
-            "kept_hard_mid_cov_of_stage2_585": (
-                len(kept_hard_sids) / float(len(sampled_hard_sids)) if sampled_hard_sids else 0.0
-            ),
-            "kept_easy_cov_of_option_b": (
+            "easy_problem_cov": (
                 len(kept_easy_sids) / float(len(opt_b_easy_sids)) if opt_b_easy_sids else 0.0
             ),
-            "turn1_think_tokens_p50": _pct(t1_think_toks, 0.50),
+            "turn1_body_tokens_p50": _pct(t1_body_toks, 0.50),
+            "turn1_body_tokens_p90": _pct(t1_body_toks, 0.90),
+            "turn1_body_tokens_max": max(t1_body_toks) if t1_body_toks else None,
+            "turn1_think_tokens_p50": t1_think_p50,
             "turn1_think_tokens_p90": _pct(t1_think_toks, 0.90),
             "turn1_think_tokens_max": max(t1_think_toks) if t1_think_toks else None,
             "turn1_target_tokens_p50": _pct(t1_tgt_toks, 0.50),
@@ -769,64 +887,68 @@ async def run_build_sft_v2_async(args: argparse.Namespace) -> int:
             "turn2plus_think_tokens_p90": _pct(t2p_think_toks, 0.90),
             "turn2plus_think_tokens_max": max(t2p_think_toks) if t2p_think_toks else None,
         },
+        "pre_sft_gate": gate,
         "teacher_prompt_sha256": teacher_sha,
         "student_prompt_sha256": student_sha,
         "sft_data_dir": str(sft_v2_dir),
         "sft_stats": sft_stats,
         "calls": total_calls,
         "failures": total_failures,
-        "fail_rate": (total_failures / float(total_calls)) if total_calls else 0.0,
+        "fail_rate": fail_rate,
     }
 
-    sum_path = out_dir / "sft_v2_data_summary.json"
+    sum_path = out_dir / "sft_v2_optc_data_summary.json"
     fd = os.open(sum_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
-    print("v2_data_status: SFT_V2_DATA_DONE")
-    print(f"v2_data_calls: {total_calls}")
-    print(f"v2_data_failures: {total_failures}")
-    print(f"v2_self_solve_pass1_all: {self_solve_stats['all']['pass_at_1']:.4f}")
-    print(f"v2_self_solve_pass4_all: {self_solve_stats['all']['pass_at_4']:.4f}")
-    print(f"v2_self_solve_pass4_hard: {self_solve_stats['hard_mid']['pass_at_4']:.4f}")
-    print(f"v2_self_solve_pass4_easy: {self_solve_stats['easy']['pass_at_4']:.4f}")
-    print(f"v2_splice_kept_dialogues: {n_kept}/{n_in}")
-    print(f"v2_splice_discard_rate: {discard_rate:.4f}")
+    print(f"optc_data_calls: {total_calls}")
+    print(f"optc_data_failures: {total_failures}")
+    print(f"optc_kept_dialogues: {n_kept}/{n_in}")
+    print(f"optc_discard_rate: {discard_rate:.4f}")
+    print(f"optc_all_prob_cov: {len(kept_sids)}/{len(option_b_sids)} ({gate['values']['all_problem_cov']:.4f})")
+    print(f"optc_hard_prob_cov: {len(kept_hard_sids)}/{len(opt_b_hard_sids)} ({gate['values']['hard_mid_problem_cov']:.4f})")
     print(
-        f"v2_splice_hard_cov_optb: {len(kept_hard_sids)}/{len(opt_b_hard_sids)} "
-        f"({summary['splicing_filter']['kept_hard_mid_cov_of_option_b']:.4f})"
+        f"optc_turn1_think_p50_p90_max: "
+        f"{t1_think_p50}/{summary['expansion_filter']['turn1_think_tokens_p90']}/"
+        f"{summary['expansion_filter']['turn1_think_tokens_max']}"
     )
     print(
-        f"v2_turn1_target_p50_p90_max: "
-        f"{summary['splicing_filter']['turn1_target_tokens_p50']}/"
-        f"{summary['splicing_filter']['turn1_target_tokens_p90']}/"
-        f"{summary['splicing_filter']['turn1_target_tokens_max']}"
+        f"optc_turn1_target_p50_p90_max: "
+        f"{summary['expansion_filter']['turn1_target_tokens_p50']}/"
+        f"{summary['expansion_filter']['turn1_target_tokens_p90']}/"
+        f"{summary['expansion_filter']['turn1_target_tokens_max']}"
     )
-    print(f"v2_sft_train_turns: {sft_stats['n_train_turns']}")
-    print(f"v2_sft_val_turns: {sft_stats['n_val_turns']}")
-    print(f"v2_sft_truncation_count: {sft_stats['truncation_count']}")
+    print(f"optc_pre_sft_gate_passed: {gate['passed']}")
+    if not gate["passed"]:
+        print(f"optc_pre_sft_gate_failed_checks: {gate['failed_checks']}")
+        print("optc_data_status: PRE_SFT_GATE_FAILED_STOP")
+        return 3
+
+    print("optc_data_status: SFT_V2_OPTC_DATA_DONE")
+    print(f"optc_sft_train_turns: {sft_stats.get('n_train_turns', 0)}")
+    print(f"optc_sft_val_turns: {sft_stats.get('n_val_turns', 0)}")
+    print(f"optc_sft_truncation_count: {sft_stats.get('truncation_count', 0)}")
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="T-052 Stage 3 v2 SFT Data Builder (Zero 27B Re-Synthesis)")
+    ap = argparse.ArgumentParser(description="T-052 Stage 3 v2 Option-C Data Builder (kit-v11)")
     ap.add_argument("--run-dir", type=str, required=True)
     ap.add_argument("--shm-work-dir", type=str, required=True)
-    ap.add_argument("--out-subdir", type=str, default="stage3_v2_qwen35")
+    ap.add_argument("--out-subdir", type=str, default="stage3_v2_optc")
     ap.add_argument("--base-4b-model-dir", type=str, required=True)
-    ap.add_argument("--solver-api-bases", type=str, required=True)
-    ap.add_argument("--solver-model-name", type=str, default="base-4b")
-    ap.add_argument("--qwen4-api-base", type=str, required=True)
+    ap.add_argument("--qwen4-api-bases", type=str, required=True)
     ap.add_argument("--qwen4-model-name", type=str, default="qwen4-35b-a3b")
     ap.add_argument("--api-key", type=str, default="EMPTY")
-    ap.add_argument("--k-samples", type=int, default=4)
-    ap.add_argument("--max-solve-tokens", type=int, default=1700)
-    ap.add_argument("--max-turn1-target-tokens", type=int, default=2000)
+    ap.add_argument("--n-candidates", type=int, default=2)
+    ap.add_argument("--max-turn1-target-tokens", type=int, default=MAX_TURN1_TARGET_TOKENS)
     ap.add_argument("--turn2plus-max-think-tokens", type=int, default=450)
-    ap.add_argument("--concurrency", type=int, default=24)
+    ap.add_argument("--consistency-temperature", type=float, default=CONSISTENCY_DEFAULT_TEMP)
+    ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
-    return asyncio.run(run_build_sft_v2_async(args))
+    return asyncio.run(run_build_sft_v2_optc_async(args))
 
 
 if __name__ == "__main__":

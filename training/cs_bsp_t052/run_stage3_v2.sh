@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pro 5000 Stage 3 v2 runner for T-052 (Inbox #4, kit-v10 — same-base Qwen3.5-4B SFT v2):
+# Pro 5000 Stage 3 v2 Option-C runner for T-052 (Inbox #5, kit-v11 — same-base Qwen3.5-4B SFT v2):
 #   - Zero 27B re-synthesis! Reuses runs/t052_cs_bsp_4b_v1/transcripts/train_synth_b1.jsonl (Option B: 574 probs / 902 dlgs)
-#   - Step 1: 6x Qwen3.5-4B (k=4, max_tokens<=1700) self-solve + Qwen4 n=3 [Spine] consistency filter -> /dev/shm/sft_data_v2
-#   - Step 2: 8-GPU full-param FSDP SFT v2 (bf16 + fp32 master/lm_head, 3 epochs, /dev/shm checkpoints_v2_qwen35)
-#   - Step 3: Dev-100 same-run fair head-to-head (CS-BSP-4B v2 + Repro-A live on 800 dlgs; Route A-2 reused from v1)
+#   - Step 1: 2x Qwen4-35B-A3B (TP=2 on GPUs 0,1 & 2,3) forward Turn-1 expansion + meta/gold_answer/length/consistency
+#             (n=3, temp=0.6) + hard >=85% all/hard coverage & p50 in [600,1200] pre-SFT gate -> /dev/shm/sft_data_v2_optc
+#   - Step 2: 8-GPU full-param FSDP SFT v2 (Qwen3.5-4B, bf16 + fp32 master/lm_head, 3 epochs, /dev/shm/checkpoints_v2_optc;
+#             retains ONLY best val_loss export in /dev/shm for potential Stage 4 warm-start)
+#   - Step 3: Dev-100 same-run fair head-to-head (CS-BSP-4B v2 + Repro-A live 800 dlgs; Route A-2 reused from v1)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -20,14 +22,14 @@ REPRO_A_MODEL_DIR="${BASE}/runs/stage3_formal_20261121_144311/exports/step_100"
 ROUTE_A2_MODEL_DIR="${BASE}/runs/t035_stage4_formal_20261130_164515/exports/step_100"
 PRETEST_CKPT="${BASE}/runs/t051_cs_bsp_dev100_v1/pretest/pretest_ckpt.jsonl"
 RUN_DIR="${T052_RUN_DIR:-${BASE}/runs/t052_cs_bsp_4b_v1}"
-OUT_SUBDIR="stage3_v2_qwen35"
+OUT_SUBDIR="stage3_v2_optc"
 V2_DIR="${RUN_DIR}/${OUT_SUBDIR}"
 REUSE_A2_JSONL="${RUN_DIR}/stage3_eval/transcripts/dev100_4b_eval.jsonl"
 SHM_WORK_DIR="${T052_SHM_WORK_DIR:-/dev/shm/zhujie_a_group/t052_work}"
 
 umask 077
 mkdir -p "${RUN_DIR}/logs" "${V2_DIR}" "${SHM_WORK_DIR}"
-LOG="${RUN_DIR}/stage3_v2.log"
+LOG="${RUN_DIR}/stage3_v2_optc.log"
 
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -115,7 +117,7 @@ while time.monotonic() < deadline:
     try:
         with opener.open(url, timeout=5) as resp:
             if resp.status == 200:
-                print(f"[t052_s3v2] server_ready={label}", flush=True)
+                print(f"[t052_optc] server_ready={label}", flush=True)
                 sys.exit(0)
     except Exception:
         pass
@@ -126,7 +128,7 @@ PY
 
 exec > >(tee -a "${LOG}") 2>&1
 
-echo "[t052_s3v2] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) kit=kit-v10"
+echo "[t052_optc] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) kit=kit-v11 option=C"
 
 # Fail-fast preflight BEFORE spinning up any vLLM server
 for req_f in \
@@ -173,68 +175,63 @@ assert shm_gb >= 60.0, f"/dev/shm free too low for SFT v2 checkpoints: {shm_gb:.
 PY
 
 wait_gpus_released "${ALLOC_GPUS}"
-echo "[t052_s3v2] preflight_ok base_4b=${BASE_4B_DIR} pretest_ckpt=${PRETEST_CKPT}"
+echo "[t052_optc] preflight_ok base_4b=${BASE_4B_DIR} pretest_ckpt=${PRETEST_CKPT}"
 
 EXTRA_Q4_FLAGS=()
 if "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
   EXTRA_Q4_FLAGS+=("--language-model-only")
 fi
 
-# === STEP 1: 6x Qwen3.5-4B self-solve (k=4, <=1700) + Qwen4 n=3 [Spine] consistency filter ===
-read -r P_Q4 P_B0 P_B1 P_B2 P_B3 P_B4 P_B5 <<< "$(pick_ports 7)"
+# === STEP 1: 2x Qwen4-35B-A3B (TP=2 on GPUs 0,1 & 2,3) Option-C Turn-1 expansion + hard gates ===
+read -r P_Q4A P_Q4B <<< "$(pick_ports 2)"
+
+setsid env CUDA_VISIBLE_DEVICES="0,1" VLLM_USE_FLASHINFER_SAMPLER=0 \
+  LD_LIBRARY_PATH="${QWEN4_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+  "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server \
+  --model "${QWEN4_MODEL_DIR}" --served-model-name "qwen4-35b-a3b" --host 127.0.0.1 --port "${P_Q4A}" \
+  --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
+  --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
+  --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4_FLAGS[@]}" \
+  >"${RUN_DIR}/logs/v2_optc_step1_vllm_qwen4_0.log" 2>&1 < /dev/null &
+PID_Q4A="$!"; PIDS+=("${PID_Q4A}")
+sleep 3
 
 setsid env CUDA_VISIBLE_DEVICES="2,3" VLLM_USE_FLASHINFER_SAMPLER=0 \
   LD_LIBRARY_PATH="${QWEN4_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
   "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server \
-  --model "${QWEN4_MODEL_DIR}" --served-model-name "qwen4-35b-a3b" --host 127.0.0.1 --port "${P_Q4}" \
+  --model "${QWEN4_MODEL_DIR}" --served-model-name "qwen4-35b-a3b" --host 127.0.0.1 --port "${P_Q4B}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
   --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
   --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4_FLAGS[@]}" \
-  >"${RUN_DIR}/logs/v2_step1_vllm_qwen4.log" 2>&1 < /dev/null &
-PID_Q4="$!"; PIDS+=("${PID_Q4}")
+  >"${RUN_DIR}/logs/v2_optc_step1_vllm_qwen4_1.log" 2>&1 < /dev/null &
+PID_Q4B="$!"; PIDS+=("${PID_Q4B}")
 
-SOLVER_PORTS=("${P_B0}" "${P_B1}" "${P_B2}" "${P_B3}" "${P_B4}" "${P_B5}")
-SOLVER_GPUS=(0 1 4 5 6 7)
-SOLVER_PIDS=()
-for i in 0 1 2 3 4 5; do
-  setsid env CUDA_VISIBLE_DEVICES="${SOLVER_GPUS[$i]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
-    --model "${BASE_4B_DIR}" --served-model-name "base-4b" --host 127.0.0.1 --port "${SOLVER_PORTS[$i]}" \
-    --dtype bfloat16 --gpu-memory-utilization 0.88 --max-model-len 8192 --max-num-seqs 256 \
-    --tensor-parallel-size 1 --enable-chunked-prefill --enable-prefix-caching \
-    >"${RUN_DIR}/logs/v2_step1_vllm_base4b_${i}.log" 2>&1 < /dev/null &
-  bpid="$!"; SOLVER_PIDS+=("${bpid}"); PIDS+=("${bpid}")
-  sleep 2
-done
+wait_url "http://127.0.0.1:${P_Q4A}/v1/models" 600 "${PID_Q4A}" "qwen4-0"
+wait_url "http://127.0.0.1:${P_Q4B}/v1/models" 600 "${PID_Q4B}" "qwen4-1"
 
-wait_url "http://127.0.0.1:${P_Q4}/v1/models" 600 "${PID_Q4}" "qwen4-35b-a3b"
-for i in 0 1 2 3 4 5; do
-  wait_url "http://127.0.0.1:${SOLVER_PORTS[$i]}/v1/models" 300 "${SOLVER_PIDS[$i]}" "base-4b-${i}"
-done
-
-SOLVER_BASES="http://127.0.0.1:${P_B0}/v1,http://127.0.0.1:${P_B1}/v1,http://127.0.0.1:${P_B2}/v1,http://127.0.0.1:${P_B3}/v1,http://127.0.0.1:${P_B4}/v1,http://127.0.0.1:${P_B5}/v1"
 "${PY_EXE}" -B "${SCRIPT_DIR}/build_sft_v2_data.py" \
   --run-dir "${RUN_DIR}" \
   --shm-work-dir "${SHM_WORK_DIR}" \
   --out-subdir "${OUT_SUBDIR}" \
   --base-4b-model-dir "${BASE_4B_DIR}" \
-  --solver-api-bases "${SOLVER_BASES}" \
-  --solver-model-name "base-4b" \
-  --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
-  --k-samples 4 --max-solve-tokens 1700 --max-turn1-target-tokens 2000 \
-  --turn2plus-max-think-tokens 450 --concurrency 24 --seed 42
+  --qwen4-api-bases "http://127.0.0.1:${P_Q4A}/v1,http://127.0.0.1:${P_Q4B}/v1" \
+  --n-candidates 2 --max-turn1-target-tokens 1750 \
+  --turn2plus-max-think-tokens 450 --consistency-temperature 0.6 \
+  --concurrency 32 --seed 42
 
 stop_active_servers
 wait_gpus_released "${ALLOC_GPUS}"
 
 # === STEP 2: 8-GPU full-param FSDP SFT v2 (Qwen3.5-4B, 3 epochs, /dev/shm) ===
 read -r PORT_DIST <<< "$(pick_ports 1)"
+CKPT_DIR="${SHM_WORK_DIR}/checkpoints_v2_optc"
 TORCH_NCCL_ASYNC_ERROR_HANDLING=1 CUDA_VISIBLE_DEVICES="${ALLOC_GPUS}" "${PY_EXE}" -B -m torch.distributed.run \
   --nproc_per_node=8 --master_addr=127.0.0.1 --master_port="${PORT_DIST}" \
   "${SCRIPT_DIR}/sft_train_4b.py" \
   --model-dir "${BASE_4B_DIR}" \
-  --train-jsonl "${SHM_WORK_DIR}/sft_data_v2/train_sft.jsonl" \
-  --val-jsonl "${SHM_WORK_DIR}/sft_data_v2/val_sft.jsonl" \
-  --output-dir "${SHM_WORK_DIR}/checkpoints_v2_qwen35" \
+  --train-jsonl "${SHM_WORK_DIR}/sft_data_v2_optc/train_sft.jsonl" \
+  --val-jsonl "${SHM_WORK_DIR}/sft_data_v2_optc/val_sft.jsonl" \
+  --output-dir "${CKPT_DIR}" \
   --metrics-json "${V2_DIR}/stage3_v2_sft_metrics.json" \
   --max-seq-length 8192 --global-batch-size 32 --micro-batch-size 1 \
   --lr 1.5e-5 --warmup-ratio 0.10 --weight-decay 0.01 --max-grad-norm 1.0 \
@@ -244,20 +241,28 @@ wait_gpus_released "${ALLOC_GPUS}"
 BEST_CS_BSP_4B_V2="$("${PY_EXE}" -B -c "import json; print(json.load(open('${V2_DIR}/stage3_v2_sft_metrics.json'))['best_checkpoint'])")"
 echo "selected_cs_bsp_4b_v2_ckpt: ${BEST_CS_BSP_4B_V2}"
 
-# === STEP 3: Dev-100 same-run fair head-to-head (CS-BSP-4B v2 + Repro-A live; Route A-2 reused) ===
+# Retain best val_loss export in /dev/shm (for potential Stage 4 warm-start); prune non-best epoch dirs
+for d in "${CKPT_DIR}"/epoch_*; do
+  if [[ -d "${d}" ]] && [[ "$(realpath "${d}")" != "$(realpath "${BEST_CS_BSP_4B_V2}")" ]]; then
+    echo "[t052_optc] pruning non-best checkpoint: ${d}"
+    rm -rf "${d}"
+  fi
+done
+
+# === STEP 3: Dev-100 same-run fair head-to-head (CS-BSP-4B v2 + Repro-A live 800 dlgs; Route A-2 reused) ===
 read -r P_CS P_RA P_Q4_E P_S0 P_S1 P_S2 P_S3 <<< "$(pick_ports 7)"
 
 setsid env CUDA_VISIBLE_DEVICES="0" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${BEST_CS_BSP_4B_V2}" --served-model-name "cs-bsp-4b" --host 127.0.0.1 --port "${P_CS}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 16384 --tensor-parallel-size 1 \
-  --enable-chunked-prefill --enable-prefix-caching >"${RUN_DIR}/logs/v2_step3_vllm_cs_bsp_4b.log" 2>&1 < /dev/null &
+  --enable-chunked-prefill --enable-prefix-caching >"${RUN_DIR}/logs/v2_optc_step3_vllm_cs_bsp_4b.log" 2>&1 < /dev/null &
 PID_CS="$!"; PIDS+=("${PID_CS}")
 sleep 2
 
 setsid env CUDA_VISIBLE_DEVICES="1" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${REPRO_A_MODEL_DIR}" --served-model-name "repro-a-4b" --host 127.0.0.1 --port "${P_RA}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 16384 --tensor-parallel-size 1 \
-  --enable-chunked-prefill --enable-prefix-caching >"${RUN_DIR}/logs/v2_step3_vllm_repro_a.log" 2>&1 < /dev/null &
+  --enable-chunked-prefill --enable-prefix-caching >"${RUN_DIR}/logs/v2_optc_step3_vllm_repro_a.log" 2>&1 < /dev/null &
 PID_RA="$!"; PIDS+=("${PID_RA}")
 sleep 2
 
@@ -268,7 +273,7 @@ setsid env CUDA_VISIBLE_DEVICES="2,3" VLLM_USE_FLASHINFER_SAMPLER=0 \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
   --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
   --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4_FLAGS[@]}" \
-  >"${RUN_DIR}/logs/v2_step3_vllm_qwen4.log" 2>&1 < /dev/null &
+  >"${RUN_DIR}/logs/v2_optc_step3_vllm_qwen4.log" 2>&1 < /dev/null &
 PID_Q4_E="$!"; PIDS+=("${PID_Q4_E}")
 
 S3_PORTS=("${P_S0}" "${P_S1}" "${P_S2}" "${P_S3}")
@@ -279,7 +284,7 @@ for i in 0 1 2 3; do
     --model "${STUDENT8B_MODEL_DIR}" --served-model-name "student-8b" --host 127.0.0.1 --port "${S3_PORTS[$i]}" \
     --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 12288 --max-num-seqs 256 \
     --tensor-parallel-size 1 --enable-chunked-prefill --enable-prefix-caching \
-    >"${RUN_DIR}/logs/v2_step3_vllm_student_${i}.log" 2>&1 < /dev/null &
+    >"${RUN_DIR}/logs/v2_optc_step3_vllm_student_${i}.log" 2>&1 < /dev/null &
   spid="$!"; S3_PIDS+=("${spid}"); PIDS+=("${spid}")
   sleep 2
 done
@@ -304,4 +309,4 @@ done
   --dialogues-per-problem 4 --concurrency 24 --seed 42 --bootstrap-draws 10000
 
 cleanup
-echo "[t052_s3v2] end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "[t052_optc] end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
