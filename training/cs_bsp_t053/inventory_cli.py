@@ -8,7 +8,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
@@ -21,6 +21,9 @@ from training.cs_bsp_t053.pairs_inventory import (  # noqa: E402
 )
 
 _STATUS_RE = re.compile(r"(?im)^[ \t]*\[(?:Spine|State|Phase|Plan)\][^\n]*(?:\n|$)")
+SFT_MIN_PROBLEMS = 500
+SFT_MIN_MID_HARD_SHARE = 0.5
+DPO_MIN_PAIRS = 250
 
 
 def split_turn(content: str):
@@ -33,7 +36,11 @@ def split_turn(content: str):
     return think, vis
 
 
-def make_turn_ok_fn(stats: Counter, missing_tail_policy: str = DEFAULT_MISSING_TAIL_POLICY):
+def make_turn_ok_fn(
+    stats: Counter,
+    missing_tail_policy: str = DEFAULT_MISSING_TAIL_POLICY,
+    tokenizer: Any = None,
+):
     def fn(rec):
         asst = [m for m in rec.get("messages", []) if m.get("role") == "assistant"]
         n = len(asst)
@@ -51,6 +58,7 @@ def make_turn_ok_fn(stats: Counter, missing_tail_policy: str = DEFAULT_MISSING_T
                 visible_clean=vis,
                 turn_num=i + 1,
                 phase=phase,
+                tokenizer=tokenizer,
                 missing_tail_policy=missing_tail_policy,
             )
             if not out["ok"]:
@@ -83,7 +91,70 @@ def dpo_marginal_counts(pairs: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def main() -> int:
+def run_inventory(
+    *,
+    train_jsonl: Path,
+    missing_tail_policy: str = DEFAULT_MISSING_TAIL_POLICY,
+    tokenizer: Any = None,
+) -> dict[str, Any]:
+    """Aggregate inventory summary; ``tokenizer`` makes the 3,800-token turn limit exact."""
+    rows = load_jsonl(Path(train_jsonl))
+    stats: Counter = Counter()
+    sft = sft_eligibility(
+        rows,
+        turn_ok_fn=make_turn_ok_fn(stats, missing_tail_policy, tokenizer),
+    )
+    pairs = build_same_problem_pairs(rows)
+    pairs_slim = {k: v for k, v in pairs.items() if k != "pairs"}
+    dpo_marginal = dpo_marginal_counts(pairs)
+    n_pos = sum(1 for r in rows if is_positive(r))
+    bk = Counter(str(r.get("difficulty_bucket", "")) for r in rows)
+    return {
+        "n_segments": len(rows),
+        "n_problems": len({r["source_id"] for r in rows}),
+        "n_positive_segments": n_pos,
+        "bucket_segment_counts": dict(bk),
+        "missing_tail_policy": missing_tail_policy,
+        "tokenizer_used": tokenizer is not None,
+        "sft": sft,
+        "turn_stats": dict(stats),
+        "dpo": pairs_slim,
+        "dpo_marginal": dpo_marginal,
+    }
+
+
+def print_receipt(summary: Mapping[str, Any]) -> None:
+    stats = summary.get("turn_stats") or {}
+    sft = summary.get("sft") or {}
+    dpo = summary.get("dpo") or {}
+    dm = summary.get("dpo_marginal") or {}
+    ok_sft = (
+        int(sft.get("n_problems_covered", 0)) >= SFT_MIN_PROBLEMS
+        and float(sft.get("mid_hard_share", 0.0)) >= SFT_MIN_MID_HARD_SHARE
+    )
+    ok_dpo = int(dpo.get("n_pairs", 0)) >= DPO_MIN_PAIRS
+    print("status: DONE")
+    print("rc: 0")
+    print("calls: 0")
+    print("failures: 0")
+    print(f"tail_policy: {summary.get('missing_tail_policy')}")
+    print(f"tokenizer_used: {bool(summary.get('tokenizer_used'))}")
+    print(f"sft_problems_covered: {int(sft.get('n_problems_covered', 0))}")
+    print(f"sft_mid_hard_share: {float(sft.get('mid_hard_share', 0.0)):.4f}")
+    print(f"dpo_pairs: {int(dpo.get('n_pairs', 0))}")
+    print(f"turns_tail_moved: {int(stats.get('turns_tail_moved', 0))}")
+    print(f"turns_tail_verbatim: {int(stats.get('turns_tail_verbatim', 0))}")
+    print(f"turns_tail_added: {int(stats.get('turns_tail_added', 0))}")
+    for n in range(5):
+        print(f"turns_missing_{n}_lines: {int(stats.get('turns_missing_%d_lines' % n, 0))}")
+    print(f"dpo_pairs_with_blanked_or_no_boxed: {int(dm.get('n_pairs_with_blanked_or_no_boxed', 0))}")
+    print(f"dpo_pairs_with_blanked: {int(dm.get('n_pairs_with_blanked', 0))}")
+    print(f"dpo_neg_type_marginal: {json.dumps(dict(dm.get('neg_type_marginal_counts') or {}), sort_keys=True)}")
+    print(f"line2_sft_pass: {ok_sft}")
+    print(f"line2_dpo_pass: {ok_dpo}")
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--train-jsonl", required=True)
     ap.add_argument("--out-json", required=True)
@@ -93,55 +164,31 @@ def main() -> int:
         default=DEFAULT_MISSING_TAIL_POLICY,
         help="skip = turns without all four status lines are trained verbatim (audit recommendation)",
     )
-    a = ap.parse_args()
-    rows = load_jsonl(Path(a.train_jsonl))
-    stats: Counter = Counter()
-    sft = sft_eligibility(rows, turn_ok_fn=make_turn_ok_fn(stats, a.missing_tail_policy))
-    pairs = build_same_problem_pairs(rows)
-    pairs_slim = {k: v for k, v in pairs.items() if k != "pairs"}
-    dpo_marginal = dpo_marginal_counts(pairs)
-    n_keep_det = int(dpo_marginal["n_pairs_with_blanked_or_no_boxed"])
-    n_blanked = int(dpo_marginal["n_pairs_with_blanked"])
-    marginal = dpo_marginal["neg_type_marginal_counts"]
-    n_pos = sum(1 for r in rows if is_positive(r))
-    bk = Counter(str(r.get("difficulty_bucket", "")) for r in rows)
-    summary = {
-        "n_segments": len(rows),
-        "n_problems": len({r["source_id"] for r in rows}),
-        "n_positive_segments": n_pos,
-        "bucket_segment_counts": dict(bk),
-        "missing_tail_policy": a.missing_tail_policy,
-        "sft": sft,
-        "turn_stats": dict(stats),
-        "dpo": pairs_slim,
-        "dpo_marginal": dpo_marginal,
-    }
+    ap.add_argument(
+        "--tokenizer-dir",
+        default="",
+        help="optional local model dir; makes the per-turn token limit exact instead of approximate",
+    )
+    a = ap.parse_args(argv)
+    tokenizer = None
+    if a.tokenizer_dir:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            a.tokenizer_dir, local_files_only=True, trust_remote_code=False
+        )
+    summary = run_inventory(
+        train_jsonl=Path(a.train_jsonl),
+        missing_tail_policy=a.missing_tail_policy,
+        tokenizer=tokenizer,
+    )
     out = Path(a.out_json)
     out.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(summary, f, indent=1, sort_keys=True)
-    ok_sft = sft["n_problems_covered"] >= 500 and sft["mid_hard_share"] >= 0.5
-    ok_dpo = pairs["n_pairs"] >= 250
     print(json.dumps(summary, indent=1, sort_keys=True))
-    print("status: DONE")
-    print("rc: 0")
-    print("calls: 0")
-    print("failures: 0")
-    print(f"tail_policy: {a.missing_tail_policy}")
-    print(f"sft_problems_covered: {sft['n_problems_covered']}")
-    print(f"sft_mid_hard_share: {sft['mid_hard_share']:.4f}")
-    print(f"dpo_pairs: {pairs['n_pairs']}")
-    print(f"turns_tail_moved: {int(stats.get('turns_tail_moved', 0))}")
-    print(f"turns_tail_verbatim: {int(stats.get('turns_tail_verbatim', 0))}")
-    print(f"turns_tail_added: {int(stats.get('turns_tail_added', 0))}")
-    for n in range(5):
-        print(f"turns_missing_{n}_lines: {int(stats.get('turns_missing_%d_lines' % n, 0))}")
-    print(f"dpo_pairs_with_blanked_or_no_boxed: {n_keep_det}")
-    print(f"dpo_pairs_with_blanked: {n_blanked}")
-    print(f"dpo_neg_type_marginal: {json.dumps(dict(marginal), sort_keys=True)}")
-    print(f"line2_sft_pass: {ok_sft}")
-    print(f"line2_dpo_pass: {ok_dpo}")
+    print_receipt(summary)
     return 0
 
 

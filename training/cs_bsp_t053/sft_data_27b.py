@@ -2,17 +2,18 @@
 
 Builds per-turn training examples from the T-052 landed 27B on-policy trajectories:
   * system prompt = byte-verbatim author 21-line ``teacher_prompt.txt`` (zero protocol tags),
-  * every tutor turn is rendered by ``Qwen3.6-27B``'s own ``apply_chat_template(...,
-    enable_thinking=True)`` so the training prompt is byte-aligned with the eval loop,
+  * every tutor turn is rendered by ``author_render.render_teacher_prompt`` -- the same function the
+    Dev-100 evaluation loop calls -- so the training prompt is token-identical to the eval prompt,
   * the loss covers only the current tutor turn ``<think>...</think>visible<eos>``,
   * the original 27B derivation inside ``<think>`` is never truncated or rewritten; only the
     four status lines are moved to the end when all four already exist
     (``missing_tail_policy`` decides what happens to turns that lack them).
 
-``--history-think`` selects how previous tutor turns are rendered into the prompt:
-  * ``keep``  (default) = the raw generated text including ``<think>`` is kept, which is what the
-    official raw token-continuation eval loop feeds back;
-  * ``strip`` = previous turns carry visible text only.
+``--history-think`` is deliberately REQUIRED on the CLI (收件箱 T-053 第 3 条 C: the default is not
+fixed until the template probe has answered how each model's template treats old ``<think>``):
+  * ``template`` = history assistant messages keep their raw content and the model's own template
+    decides whether old thinking survives (this is what the author eval loop feeds back);
+  * ``strip``   = history assistant messages carry visible text only (measurement only).
 """
 from __future__ import annotations
 
@@ -24,6 +25,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from training.cs_bsp_t053.author_render import (
+    prompt_expects_think_open,
+    render_teacher_prompt,
+    visible_only,
+)
 from training.cs_bsp_t053.lossless_state_tail import (
     DEFAULT_MISSING_TAIL_POLICY,
     MISSING_TAIL_POLICIES,
@@ -32,7 +38,7 @@ from training.cs_bsp_t053.lossless_state_tail import (
 )
 from training.cs_bsp_t053.pairs_inventory import is_mid_hard, load_jsonl
 
-HISTORY_THINK_MODES = ("keep", "strip")
+HISTORY_THINK_MODES = ("template", "strip")
 
 
 def _eligible_segment(rec: Mapping[str, Any]) -> bool:
@@ -46,22 +52,13 @@ def _eligible_segment(rec: Mapping[str, Any]) -> bool:
     )
 
 
-def _history_assistant_text(content: str, mode: str) -> str:
-    if mode == "keep":
-        return content
-    from training.cs_bsp_t053.inventory_cli import split_turn
-
-    think, vis = split_turn(content)
-    return vis if vis is not None else content
-
-
 def build_examples(
     rows: Sequence[Mapping[str, Any]],
     *,
     tokenizer: Any,
     teacher_prompt_tmpl: str,
     missing_tail_policy: str = DEFAULT_MISSING_TAIL_POLICY,
-    history_think: str = "keep",
+    history_think: str = "template",
     max_seq_len: int = 16384,
     eos_text: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -113,20 +110,22 @@ def build_examples(
                 break
             stats["turns_tail_" + str(out["tail_action"])] += 1
 
-            history: list[dict[str, str]] = [{"role": "system", "content": teacher_sys}]
+            history: list[dict[str, str]] = []
             for m in msgs[:mi]:
                 role = str(m.get("role"))
                 content = str(m.get("content") or "")
-                if role == "assistant":
-                    content = _history_assistant_text(content, history_think)
+                if role == "assistant" and history_think == "strip":
+                    content = visible_only(content)
                 history.append({"role": role, "content": content})
 
-            prompt_text = str(
-                tokenizer.apply_chat_template(
-                    history, tokenize=False, add_generation_prompt=True, enable_thinking=True
-                )
+            prompt_text = render_teacher_prompt(
+                tokenizer, teacher_sys, history, enable_thinking=True
             )
-            completion_text = out["completion"] + eos
+            completion_text = out["completion"]
+            if not prompt_expects_think_open(prompt_text):
+                completion_text = "<think>\n" + completion_text
+                stats["examples_think_open_added"] += 1
+            completion_text = completion_text + eos
             p_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
             f_ids = tokenizer.encode(prompt_text + completion_text, add_special_tokens=False)
             if f_ids[: len(p_ids)] != p_ids:
@@ -202,7 +201,12 @@ def main() -> int:
     ap.add_argument("--out-val-jsonl", default="")
     ap.add_argument("--out-stats-json", required=True)
     ap.add_argument("--missing-tail-policy", choices=list(MISSING_TAIL_POLICIES), default=DEFAULT_MISSING_TAIL_POLICY)
-    ap.add_argument("--history-think", choices=list(HISTORY_THINK_MODES), default="keep")
+    ap.add_argument(
+        "--history-think",
+        choices=list(HISTORY_THINK_MODES),
+        required=True,
+        help="required: template = model template decides old <think>; strip = visible-only history",
+    )
     ap.add_argument("--max-seq-len", type=int, default=16384)
     ap.add_argument("--val-share", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=42)
@@ -251,6 +255,7 @@ def main() -> int:
     print(f"turns_tail_added: {int(stats.get('turns_tail_added', 0))}")
     print(f"examples_rejected_too_long: {int(stats.get('examples_rejected_too_long', 0))}")
     print(f"examples_rejected_prefix_violation: {int(stats.get('examples_rejected_prefix_violation', 0))}")
+    print(f"examples_think_open_added: {int(stats.get('examples_think_open_added', 0))}")
     return 0
 
 

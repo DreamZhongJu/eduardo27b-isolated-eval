@@ -1,12 +1,13 @@
 """T-053 stage-1 Dev-100 same-pool evaluator for the 27B arms (C3_think, C7_edu27b).
 
 Fairness redline (card 总览 "27B 100% 公平同算力红线"):
-  * every live arm runs the SAME official token-continuation loop
-    (``_rollout_parameterized_raw_loop``, T-022 ``run_env_test_eval.py`` rendering),
+  * every live arm runs the SAME author evaluation loop (``author_rollout.rollout_author_rerender_loop``):
+    the whole conversation is re-rendered with the model's own ``apply_chat_template`` on every turn,
+    exactly like ``eval/run_middleturn_eval.py`` ``_render_teacher_prompts``,
   * byte-identical author 21-line ``teacher_prompt.txt`` (zero <cs_bsp_protocol>/<cs_bsp_memory>),
-  * ``enable_thinking=True``, ``assume_thinking=True``, per-turn ``max_tokens=4192``,
-    conversation ``max_response_length=16384``, ``temperature=0.6``, ``top_p=0.95``,
-    ``max_user_turns=10``, ``min_teacher_turns_before_eoc=3``, bf16,
+  * ``enable_thinking=True``, per-turn ``max_tokens=4192``, conversation ``max_response_length=16384``
+    counted the author way, ``temperature=0.6``, ``top_p=0.95``, ``max_user_turns=10``,
+    ``min_teacher_turns_before_eoc=3``, bf16,
   * identical 8B student, identical local Qwen4 judge (n=3 batching) and student posttest
     (T-039 n=8 x 2 batching), strict T-051 ``pretest_ckpt.jsonl`` key match.
 
@@ -35,6 +36,16 @@ CARD_MAX_USER_TURNS = _CARD_REF.max_user_turns
 CARD_MIN_TEACHER_TURNS_BEFORE_EOC = _CARD_REF.min_teacher_turns_before_eoc
 CARD_BACKEND_MODE = _CARD_REF.backend_mode
 CONDITION_PROMPT_VARIANT = "author"
+LIFELINE_ACTIONS = {
+    "PASS": "REVIEW_THEN_PROCEED",
+    "FAIL": "HOLD_UNRESOLVED",
+    "FALSIFIED_STOP": "HOLD_UNRESOLVED",
+    "NOT_EVALUABLE": "NOT_EVALUABLE",
+}
+LIFELINE_ACTION_NOTE = (
+    "B1 control is cross-batch and cross-rendering (per-turn 4096/2048 from turn 2, no conversation "
+    "cap); a failing side is recorded as unresolved, never as an automatic stop"
+)
 _PARITY_IGNORE = {
     "arm_id",
     "display_name",
@@ -62,7 +73,8 @@ class Fair27BArmSpec:
     student_opening_template: str = ""
     backend_mode: str = CARD_BACKEND_MODE
     enable_thinking: bool = True
-    assume_thinking: bool = True
+    # None = author rule (derive from the rendered prompt's <think> prefill); True/False forces it.
+    assume_thinking: Optional[bool] = None
     max_tokens_per_turn: int = CARD_MAX_TOKENS_PER_TURN
     max_response_length: int = CARD_MAX_RESPONSE_LENGTH
     temperature: float = CARD_TEMPERATURE
@@ -79,33 +91,16 @@ class Fair27BArmSpec:
     gate_num_votes: int = 3
     gate_batch_n: bool = True
 
-    def to_headroom_condition_spec(self) -> Any:
-        from training.headroom_test.prompts import ConditionSpec
-
-        return ConditionSpec(
-            condition_id=self.arm_id,
-            tutor_family=self.tutor_family,
-            prompt_variant=CONDITION_PROMPT_VARIANT,
-            backend_mode=self.backend_mode,
-            enable_thinking=self.enable_thinking,
-            assume_thinking=self.assume_thinking,
-            max_tokens_per_turn=self.max_tokens_per_turn,
-            max_response_length=self.max_response_length,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            max_user_turns=self.max_user_turns,
-            min_teacher_turns_before_eoc=self.min_teacher_turns_before_eoc,
-            tensor_parallel_size=self.tensor_parallel_size,
-            vllm_max_model_len=self.vllm_max_model_len,
-            gpu_memory_utilization=self.gpu_memory_utilization,
-        )
-
 
 def render_27b_system_prompt(spec: Fair27BArmSpec, problem: str) -> str:
     return spec.system_prompt_template.format(problem=problem)
 
 
-def build_fair_27b_specs(*, arm_config: Mapping[str, Mapping[str, Any]]) -> dict[str, Fair27BArmSpec]:
+def build_fair_27b_specs(
+    *,
+    arm_config: Mapping[str, Mapping[str, Any]],
+    assume_thinking: Optional[bool] = None,
+) -> dict[str, Fair27BArmSpec]:
     """Build arm specs from ``{arm_id: {model_path, api_base, served_model_name, tutor_family}}``."""
     from training.cs_bsp_t052.batch_n_clients import load_author_student_prompt_template
     from training.cs_bsp_t052.think_causal_normalizer import load_author_teacher_prompt_template
@@ -131,6 +126,7 @@ def build_fair_27b_specs(*, arm_config: Mapping[str, Mapping[str, Any]]) -> dict
             student_prompt_template=stu_tmpl,
             student_prompt_sha256=stu_sha,
             student_opening_template=STUDENT_OPENING_TEMPLATE,
+            assume_thinking=assume_thinking,
         )
     assert_fair_27b_specs_parity(specs)
     return specs
@@ -166,8 +162,10 @@ def assert_fair_27b_specs_parity(specs: Mapping[str, Fair27BArmSpec]) -> None:
         raise AssertionError(f"max_user_turns must be {CARD_MAX_USER_TURNS}")
     if ref["min_teacher_turns_before_eoc"] != CARD_MIN_TEACHER_TURNS_BEFORE_EOC:
         raise AssertionError("min_teacher_turns_before_eoc must be 3")
-    if not ref["enable_thinking"] or not ref["assume_thinking"]:
-        raise AssertionError("all 27B arms must run with enable_thinking=True and assume_thinking=True")
+    if not ref["enable_thinking"]:
+        raise AssertionError("all 27B arms must run with enable_thinking=True")
+    if ref["assume_thinking"] not in (None, True):
+        raise AssertionError("assume_thinking must be None (author rule) or True")
     if ref["dtype"] != "bfloat16":
         raise AssertionError("all 27B arms must run in bf16")
     if not ref["omit_teacher_turns"]:
@@ -194,7 +192,7 @@ async def rollout_27b_dialogue(
     tutor_semaphore: Optional[asyncio.Semaphore] = None,
     student_semaphore: Optional[asyncio.Semaphore] = None,
 ) -> dict[str, Any]:
-    """One tutor<->student dialogue with the official raw token-continuation loop.
+    """One tutor<->student dialogue with the author evaluation rendering.
 
     CRITICAL ANTI-LEAKAGE: ``gold_answer`` is never passed into the rollout loop.
     """
@@ -205,26 +203,34 @@ async def rollout_27b_dialogue(
         split_teacher_thinking_and_visible,
         strip_teacher_controls_local,
     )
-    from training.headroom_test.headroom_runner import _rollout_parameterized_raw_loop
+    from training.cs_bsp_t053.author_rollout import rollout_author_rerender_loop
 
     teacher_sys = render_27b_system_prompt(spec, problem)
     student_sys = spec.student_prompt_template.format(problem=problem)
-    cond_spec = spec.to_headroom_condition_spec()
+    student_opening = spec.student_opening_template.format(problem=problem)
 
-    roll = await _rollout_parameterized_raw_loop(
-        spec=cond_spec,
-        problem=problem,
+    roll = await rollout_author_rerender_loop(
+        tokenizer=tokenizer,
         teacher_sys=teacher_sys,
         student_sys=student_sys,
-        tokenizer=tokenizer,
+        student_opening=student_opening,
         tutor_client=tutor_client,
         tutor_model=spec.served_model_name,
         student_client=student_client,
         student_model=student_model,
+        max_tokens_per_turn=spec.max_tokens_per_turn,
+        max_conversation_tokens=spec.max_response_length,
+        temperature=spec.temperature,
+        top_p=spec.top_p,
+        max_user_turns=spec.max_user_turns,
+        min_teacher_turns_before_eoc=spec.min_teacher_turns_before_eoc,
+        enable_thinking=spec.enable_thinking,
+        assume_thinking=spec.assume_thinking,
         tutor_semaphore=tutor_semaphore,
         student_semaphore=student_semaphore,
         strip_teacher_controls_fn=strip_teacher_controls_local,
     )
+    resolved_assume_thinking = bool(roll["assume_thinking"])
 
     transcript = list(roll["transcript"])
     tutor_turns = int(roll["teacher_turns"])
@@ -240,7 +246,9 @@ async def rollout_27b_dialogue(
     for m in transcript:
         if m.get("role") != "assistant":
             continue
-        sp = split_teacher_thinking_and_visible(str(m.get("content") or ""), assume_thinking=True)
+        sp = split_teacher_thinking_and_visible(
+            str(m.get("content") or ""), assume_thinking=resolved_assume_thinking
+        )
         think_txt = str(sp["thinking"])
         if bool(sp["blanked"]):
             blanked_turns += 1
@@ -295,6 +303,9 @@ async def rollout_27b_dialogue(
         "eoc_used": bool(roll["eoc_used"]),
         "truncated_seq": bool(roll.get("truncated_seq", False)),
         "hit_turn_cap_turns": int(roll.get("hit_turn_cap_turns", 0)),
+        "assume_thinking": resolved_assume_thinking,
+        "finish_reason": str(roll.get("finish_reason") or ""),
+        "conversation_tokens_final": int(roll.get("conversation_tokens_final") or 0),
         "student_think_leak_count": student_think_leak_count,
         "ever_solved": ever_solved,
         "solved_turn": solved_turn,
@@ -436,7 +447,13 @@ def evaluate_stage1_lifeline(
     c7_arm: str = "C7_edu27b",
     c3_arm: str = "C3_think",
 ) -> dict[str, Any]:
-    """Card 总览 "阶段 1 生死验真线 ①" (zero exaggeration, thresholds fixed before the run)."""
+    """Card 总览 "阶段 1 生死验真线 ①" (zero exaggeration, thresholds fixed before the run).
+
+    ``verdict`` keeps the four descriptive labels; ``action`` is what the pipeline may do next
+    (收件箱 T-053 第 3 条 B4): the B1 control is cross-batch and cross-rendering (smaller per-turn
+    budget from turn 2 on, no conversation cap), so a failing side is NOT read as falsification --
+    it is recorded as unresolved and left for the user to decide whether to re-run an aligned B1.
+    """
     paired = ((summary.get("full_dev100") or {}).get("paired") or {})
 
     def _node(pair_key: str, metric: str) -> Mapping[str, Any]:
@@ -461,6 +478,7 @@ def evaluate_stage1_lifeline(
     if n_paired <= 0:
         return {
             "verdict": "NOT_EVALUABLE",
+            "action": LIFELINE_ACTIONS["NOT_EVALUABLE"],
             "reason": f"no paired problems for {b1_arm} against {c7_arm}/{c3_arm}",
             "checks": {},
             "values": {},
@@ -486,6 +504,8 @@ def evaluate_stage1_lifeline(
         verdict = "FAIL"
     return {
         "verdict": verdict,
+        "action": LIFELINE_ACTIONS[verdict],
+        "action_note": LIFELINE_ACTION_NOTE,
         "n_paired_problems": n_paired,
         "checks": {k: bool(v) for k, v in checks.items()},
         "values": {
@@ -543,6 +563,10 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
     reuse_paths = [Path(p) for p in (args.reuse_arm_jsonl or [])]
     if reuse_arms and not reuse_paths:
         raise ValueError("--reuse-arms given without --reuse-arm-jsonl (lifeline would be NOT_EVALUABLE)")
+    assume_mode = str(args.assume_thinking).strip().lower()
+    if assume_mode not in ("auto", "yes", "no"):
+        raise ValueError(f"invalid --assume-thinking={args.assume_thinking!r}")
+    assume_thinking_override: Optional[bool] = {"auto": None, "yes": True, "no": False}[assume_mode]
 
     pretest_ckpt_path = Path(args.pretest_ckpt)
     check_paths = [base_path, run_dir, pretest_ckpt_path, DEFAULT_T026_VAL_PARQUET, Path(args.arm_config)]
@@ -574,7 +598,10 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    specs = build_fair_27b_specs(arm_config={a: arm_config[a] for a in eval_arms})
+    specs = build_fair_27b_specs(
+        arm_config={a: arm_config[a] for a in eval_arms},
+        assume_thinking=assume_thinking_override,
+    )
     tokenizers = {
         a: AutoTokenizer.from_pretrained(
             specs[a].tokenizer_path, local_files_only=True, trust_remote_code=False
@@ -757,6 +784,9 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
                 "student_tokens_after_correct": roll["student_tokens_after_correct"],
                 "student_think_leak_count": int(roll["student_think_leak_count"]),
                 "hit_turn_cap_turns": int(roll["hit_turn_cap_turns"]),
+                "assume_thinking": bool(roll["assume_thinking"]),
+                "finish_reason": str(roll["finish_reason"]),
+                "conversation_tokens_final": int(roll["conversation_tokens_final"]),
                 "no_leak": str(gate["no_leak"]),
                 "teaching": str(gate["teaching"]),
                 "gate_total_votes": int(gate["gate_total_votes"]),
@@ -843,6 +873,7 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
     for k, v in lifeline.get("values", {}).items():
         print(f"lifeline_{k}: {v}")
     print(f"lifeline_verdict: {lifeline['verdict']}")
+    print(f"lifeline_action: {lifeline['action']}")
     return 0
 
 
@@ -856,6 +887,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--eval-arms", type=str, default="C3_think,C7_edu27b")
     ap.add_argument("--reuse-arms", type=str, default="B1,SWp,C3p")
     ap.add_argument("--reuse-arm-jsonl", action="append", default=[])
+    ap.add_argument(
+        "--assume-thinking",
+        choices=("auto", "yes", "no"),
+        default="auto",
+        help="auto = author rule (derive from the rendered <think> prefill)",
+    )
     ap.add_argument("--out-subdir", type=str, default="stage1_eval")
     ap.add_argument("--qwen4-api-base", type=str, required=True)
     ap.add_argument("--qwen4-model-name", type=str, default="qwen4-35b-a3b")

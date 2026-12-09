@@ -4,6 +4,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from training.cs_bsp_t053.author_render import (
+    compare_template_probes,
+    count_conversation_tokens,
+    probe_three_turn_template,
+    prompt_expects_think_open,
+    prompt_has_think_prefill,
+    render_teacher_prompt,
+    resolve_assume_thinking,
+    synthetic_probe_transcript,
+    teacher_view,
+)
 from training.cs_bsp_t053.eval_dev100_27b import (
     CARD_BACKEND_MODE,
     CARD_MAX_RESPONSE_LENGTH,
@@ -12,12 +23,14 @@ from training.cs_bsp_t053.eval_dev100_27b import (
     CARD_MIN_TEACHER_TURNS_BEFORE_EOC,
     CARD_TEMPERATURE,
     CARD_TOP_P,
+    CONDITION_PROMPT_VARIANT,
+    LIFELINE_ACTIONS,
     Fair27BArmSpec,
     assert_fair_27b_specs_parity,
     evaluate_stage1_lifeline,
     load_reused_arm_records_27b,
 )
-from training.cs_bsp_t053.inventory_cli import dpo_marginal_counts, make_turn_ok_fn
+from training.cs_bsp_t053.inventory_cli import dpo_marginal_counts, make_turn_ok_fn, run_inventory
 from training.cs_bsp_t053.lossless_state_tail import (
     DEFAULT_MISSING_TAIL_POLICY,
     build_sft_turn,
@@ -211,7 +224,8 @@ class Fair27BParityTests(unittest.TestCase):
         self.assertEqual(s.max_tokens_per_turn, 4192)
         self.assertEqual(s.max_response_length, 16384)
         self.assertEqual((s.temperature, s.top_p), (0.6, 0.95))
-        self.assertTrue(s.enable_thinking and s.assume_thinking and s.omit_teacher_turns)
+        self.assertTrue(s.enable_thinking and s.omit_teacher_turns)
+        self.assertIsNone(s.assume_thinking)
 
     def test_card_literal_values(self):
         self.assertEqual(
@@ -231,12 +245,11 @@ class Fair27BParityTests(unittest.TestCase):
         from training.headroom_test.prompts import CONDITIONS
 
         c7 = [c for c in CONDITIONS if c.condition_id == "C7"][0]
-        cond = self._spec("C7_edu27b", "/m/eduardo").to_headroom_condition_spec()
+        s = self._spec("C7_edu27b", "/m/eduardo")
+        self.assertEqual(CONDITION_PROMPT_VARIANT, c7.prompt_variant)
         for field in (
-            "prompt_variant",
             "backend_mode",
             "enable_thinking",
-            "assume_thinking",
             "max_tokens_per_turn",
             "max_response_length",
             "temperature",
@@ -247,7 +260,11 @@ class Fair27BParityTests(unittest.TestCase):
             "vllm_max_model_len",
             "gpu_memory_utilization",
         ):
-            self.assertEqual(getattr(cond, field), getattr(c7, field), field)
+            self.assertEqual(getattr(s, field), getattr(c7, field), field)
+        # T-038 C7 pinned assume_thinking=True; the author loop derives it from the rendered
+        # <think> prefill instead (收件箱 T-053 第 3 条 C), so this one field deliberately differs.
+        self.assertTrue(c7.assume_thinking)
+        self.assertIsNone(s.assume_thinking)
 
 
 def _summary(pair_values):
@@ -276,6 +293,7 @@ class LifelineTests(unittest.TestCase):
         )
         out = evaluate_stage1_lifeline(s)
         self.assertEqual(out["verdict"], "PASS")
+        self.assertEqual(out["action"], "REVIEW_THEN_PROCEED")
         self.assertTrue(all(out["checks"].values()))
 
     def test_fail_when_c7_gap_too_small(self):
@@ -293,6 +311,7 @@ class LifelineTests(unittest.TestCase):
         )
         out = evaluate_stage1_lifeline(s)
         self.assertEqual(out["verdict"], "FAIL")
+        self.assertEqual(out["action"], "HOLD_UNRESOLVED")
         self.assertFalse(out["checks"]["b1_minus_c7_self_ge_0p030"])
 
     def test_falsified_when_c3_think_closes_gap(self):
@@ -310,12 +329,25 @@ class LifelineTests(unittest.TestCase):
         )
         out = evaluate_stage1_lifeline(s)
         self.assertEqual(out["verdict"], "FALSIFIED_STOP")
+        self.assertEqual(out["action"], "HOLD_UNRESOLVED")
         self.assertTrue(out["falsified_by_c3_think"])
 
     def test_not_evaluable_without_b1(self):
         s = _summary({})
         out = evaluate_stage1_lifeline(s)
         self.assertEqual(out["verdict"], "NOT_EVALUABLE")
+        self.assertEqual(out["action"], "NOT_EVALUABLE")
+
+    def test_action_map_covers_every_verdict(self):
+        self.assertEqual(
+            LIFELINE_ACTIONS,
+            {
+                "PASS": "REVIEW_THEN_PROCEED",
+                "FAIL": "HOLD_UNRESOLVED",
+                "FALSIFIED_STOP": "HOLD_UNRESOLVED",
+                "NOT_EVALUABLE": "NOT_EVALUABLE",
+            },
+        )
 
 
 class SftDataTests(unittest.TestCase):
@@ -334,20 +366,59 @@ class SftDataTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             build_input_and_labels(BadTok(), "abc", "def")
 
-    def test_build_examples_keep_vs_strip_history(self):
+    def test_build_examples_template_vs_strip_history(self):
         tok = FakeTok()
         tmpl = "sys {problem}"
-        keep, stats_keep = build_examples([seg()], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="keep")
-        strip, stats_strip = build_examples([seg()], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="strip")
-        self.assertEqual(len(keep), 3)
+        tmpl_ex, stats_tmpl = build_examples(
+            [seg()], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="template"
+        )
+        strip, stats_strip = build_examples(
+            [seg()], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="strip"
+        )
+        self.assertEqual(len(tmpl_ex), 3)
         self.assertEqual(len(strip), 3)
-        self.assertEqual(stats_keep["problems_covered"], 1)
-        self.assertEqual(stats_keep["turns_tail_verbatim"], 3)
-        turn3_keep = [e for e in keep if e["turn_num"] == 3][0]
+        self.assertEqual(stats_tmpl["problems_covered"], 1)
+        self.assertEqual(stats_tmpl["turns_tail_verbatim"], 3)
+        turn3_tmpl = [e for e in tmpl_ex if e["turn_num"] == 3][0]
         turn3_strip = [e for e in strip if e["turn_num"] == 3][0]
-        self.assertIn("deriv two", turn3_keep["prompt_text"])
+        self.assertIn("deriv two", turn3_tmpl["prompt_text"])
         self.assertNotIn("deriv two", turn3_strip["prompt_text"])
         self.assertIn("visible two", turn3_strip["prompt_text"])
+
+    def test_history_think_mode_must_be_known(self):
+        with self.assertRaises(ValueError):
+            build_examples([seg()], tokenizer=FakeTok(), teacher_prompt_tmpl="s {problem}", history_think="keep")
+
+    def test_completion_opens_think_when_template_does_not(self):
+        ex, stats = build_examples(
+            [seg()],
+            tokenizer=FakeTok(honor_thinking=False),
+            teacher_prompt_tmpl="sys {problem}",
+            history_think="template",
+        )
+        self.assertEqual(len(ex), 3)
+        self.assertEqual(stats["examples_think_open_added"], 3)
+        self.assertTrue(all(e["completion_text"].startswith("<think>\n") for e in ex))
+
+    def test_train_and_eval_prompts_are_token_identical(self):
+        tok = FakeTok()
+        tmpl = "sys {problem}"
+        rec = seg()
+        msgs = rec["messages"]
+        asst_idx = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
+        ex, _ = build_examples(
+            [rec], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="template"
+        )
+        teacher_sys = tmpl.format(problem=rec["problem"])
+        self.assertEqual(len(ex), len(asst_idx))
+        for e in ex:
+            mi = asst_idx[int(e["turn_num"]) - 1]
+            history = [{"role": m["role"], "content": m["content"]} for m in msgs[:mi]]
+            eval_prompt = render_teacher_prompt(tok, teacher_sys, history, enable_thinking=True)
+            self.assertEqual(
+                tok.encode(e["prompt_text"], add_special_tokens=False),
+                tok.encode(eval_prompt, add_special_tokens=False),
+            )
 
     def test_segment_filter_and_too_long(self):
         tok = FakeTok()
@@ -461,6 +532,244 @@ class ReuseLoaderTests(unittest.TestCase):
             self.assertTrue(all(r["arm_id"] == "B1" for r in recs))
             with self.assertRaises(AssertionError):
                 load_reused_arm_records_27b([p], "B1", expected_count=400, expected_problems=100)
+
+
+class AuthorRenderTests(unittest.TestCase):
+    def test_teacher_view_maps_roles(self):
+        v = teacher_view("sys", [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}])
+        self.assertEqual([m["role"] for m in v], ["system", "user", "assistant"])
+        self.assertEqual(v[0]["content"], "sys")
+
+    def test_render_opens_generation_prefix_with_think(self):
+        p = render_teacher_prompt(FakeTok(), "sys", [{"role": "user", "content": "u"}])
+        self.assertTrue(p.endswith("<|im_start|>assistant\n<think>\n"))
+        self.assertTrue(prompt_has_think_prefill(p))
+        self.assertTrue(prompt_expects_think_open(p))
+        self.assertTrue(resolve_assume_thinking(p))
+
+    def test_template_without_prefill(self):
+        p = render_teacher_prompt(FakeTok(honor_thinking=False), "sys", [{"role": "user", "content": "u"}])
+        self.assertFalse(prompt_has_think_prefill(p))
+        self.assertFalse(prompt_expects_think_open(p))
+        self.assertFalse(resolve_assume_thinking(p))
+        self.assertTrue(resolve_assume_thinking(p, True))
+        self.assertFalse(resolve_assume_thinking(p, False))
+
+    def test_count_conversation_tokens_uses_contents_only(self):
+        tr = [{"role": "user", "content": "abc"}, {"role": "assistant", "content": "de"}]
+        self.assertEqual(count_conversation_tokens(FakeTok(), tr), 5)
+
+    def test_probe_flags_and_no_plaintext(self):
+        probe = probe_three_turn_template(FakeTok())
+        self.assertEqual(probe["n_history_teacher_turns"], 3)
+        self.assertEqual(probe["history_think_kept_per_turn"], [True, True, True])
+        self.assertTrue(probe["history_think_kept_all"])
+        self.assertTrue(probe["gen_prefix_has_think_open"])
+        self.assertTrue(probe["system_header_detected"])
+        self.assertEqual(probe["system_blocks_with_our_system"], 1)
+        self.assertFalse(probe["default_system_injected_with_our_system"])
+        self.assertFalse(probe["default_system_injected_when_absent"])
+        self.assertEqual(len(synthetic_probe_transcript(3)), 7)
+        blob = json.dumps(probe)
+        self.assertNotIn("__T053_SENTINEL_THINK_1__", blob)
+        self.assertNotIn("<|im_start|>system", blob)
+
+    def test_probe_detects_default_system_injection(self):
+        class InjectingTok(FakeTok):
+            def apply_chat_template(
+                self, msgs, tokenize=False, add_generation_prompt=False, enable_thinking=True
+            ):
+                msgs = list(msgs)
+                if not any(m["role"] == "system" for m in msgs):
+                    msgs = [{"role": "system", "content": "DEFAULT"}] + msgs
+                return super().apply_chat_template(
+                    msgs,
+                    tokenize=tokenize,
+                    add_generation_prompt=add_generation_prompt,
+                    enable_thinking=enable_thinking,
+                )
+
+        probe = probe_three_turn_template(InjectingTok())
+        self.assertTrue(probe["default_system_injected_when_absent"])
+        self.assertFalse(probe["default_system_injected_with_our_system"])
+
+    def test_compare_probes(self):
+        a = probe_three_turn_template(FakeTok())
+        b = probe_three_turn_template(FakeTok(honor_thinking=False))
+        cmp = compare_template_probes(a, b)
+        self.assertFalse(cmp["templates_behave_the_same"])
+        self.assertIn("gen_prefix_has_think_open", cmp["differing_fields"])
+        same = compare_template_probes(a, probe_three_turn_template(FakeTok()))
+        self.assertTrue(same["templates_behave_the_same"])
+
+
+class CharTok:
+    """Reversible char-level tokenizer with a Qwen-like chat template (rollout tests only)."""
+
+    eos_token = "<|im_end|>"
+
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, enable_thinking=True):
+        out = ""
+        for m in msgs:
+            out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+        if add_generation_prompt:
+            out += "<|im_start|>assistant\n"
+            if enable_thinking:
+                out += "<think>\n"
+        return out
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) for c in (text or "")]
+
+    def decode(self, ids, skip_special_tokens=False):
+        s = "".join(chr(i) for i in ids)
+        if skip_special_tokens:
+            for special in ("<|im_start|>", "<|im_end|>"):
+                s = s.replace(special, "")
+        return s
+
+
+class _FakeChoice:
+    def __init__(self, text=None, content=None, finish_reason="stop"):
+        self.text = text
+        self.finish_reason = finish_reason
+        self.message = type("M", (), {"content": content})()
+
+
+class _FakeResp:
+    def __init__(self, choices):
+        self.choices = choices
+
+
+class _FakeTutorCompletions:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        text = self.replies[min(len(self.calls) - 1, len(self.replies) - 1)]
+        return _FakeResp([_FakeChoice(text=text)])
+
+
+class _FakeStudentCompletions:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        text = self.replies[min(len(self.calls) - 1, len(self.replies) - 1)]
+        return _FakeResp([_FakeChoice(content=text)])
+
+
+class AuthorRolloutTests(unittest.TestCase):
+    def _skip_if_unavailable(self):
+        try:
+            import eduardo.utils  # noqa: F401
+            from training.routeA_reward.stage2_dev_sim import END_OF_CONVERSATION  # noqa: F401
+        except Exception:  # noqa: BLE001
+            self.skipTest("eduardo / stage2_dev_sim unavailable")
+
+    def _rollout(self, **kw):
+        import asyncio
+
+        from training.cs_bsp_t053.author_rollout import rollout_author_rerender_loop
+
+        tutor_replies = kw.pop("tutor_replies", ["<think>t1</think>\n\nv1", "<think>t2</think>\n\nv2"])
+        student_replies = kw.pop("student_replies", ["r1", "r2"])
+        tutor = type("C", (), {})()
+        tutor.completions = _FakeTutorCompletions(tutor_replies)
+        student = type("C", (), {})()
+        student.chat = type("C", (), {})()
+        student.chat.completions = _FakeStudentCompletions(student_replies)
+        params = dict(
+            tokenizer=CharTok(),
+            teacher_sys="sys",
+            student_sys="stu",
+            student_opening="open",
+            tutor_client=tutor,
+            tutor_model="m",
+            student_client=student,
+            student_model="s",
+            max_tokens_per_turn=4192,
+            max_conversation_tokens=16384,
+            temperature=0.6,
+            top_p=0.95,
+            max_user_turns=1,
+            min_teacher_turns_before_eoc=3,
+            enable_thinking=True,
+            assume_thinking=None,
+            strip_teacher_controls_fn=lambda c, assume_thinking=True: c,
+        )
+        params.update(kw)
+        out = asyncio.run(rollout_author_rerender_loop(**params))
+        return out, tutor, student
+
+    def test_every_turn_is_rerendered_with_fixed_budget(self):
+        self._skip_if_unavailable()
+        out, tutor, student = self._rollout()
+        self.assertEqual(out["teacher_turns"], 2)
+        self.assertEqual(out["student_turns"], 1)
+        self.assertEqual(out["finish_reason"], "max_teacher_turns")
+        self.assertTrue(out["assume_thinking"])
+        self.assertEqual([c["max_tokens"] for c in tutor.completions.calls], [4192, 4192])
+        self.assertEqual(tutor.completions.calls[0]["temperature"], 0.6)
+        self.assertEqual(tutor.completions.calls[0]["top_p"], 0.95)
+        self.assertTrue(tutor.completions.calls[0]["extra_body"]["skip_special_tokens"] is False)
+        first_prompt = tutor.completions.calls[0]["prompt"]
+        second_prompt = tutor.completions.calls[1]["prompt"]
+        self.assertNotEqual(first_prompt, second_prompt)
+        self.assertIn("r1", second_prompt)
+        self.assertIn("v1", second_prompt)
+        self.assertEqual(len(student.chat.completions.calls), 1)
+
+    def test_conversation_budget_stops_after_tutor_turn(self):
+        self._skip_if_unavailable()
+        out, _tutor, _student = self._rollout(max_conversation_tokens=3)
+        self.assertTrue(out["truncated_seq"])
+        self.assertEqual(out["finish_reason"], "token_budget")
+        self.assertEqual(out["teacher_turns"], 1)
+        self.assertEqual(out["student_turns"], 0)
+
+    def test_eoc_needs_min_teacher_turns(self):
+        self._skip_if_unavailable()
+        from training.routeA_reward.stage2_dev_sim import END_OF_CONVERSATION
+
+        out, _tutor, _student = self._rollout(
+            tutor_replies=[f"bye {END_OF_CONVERSATION}"], min_teacher_turns_before_eoc=0
+        )
+        self.assertTrue(out["eoc_used"])
+        self.assertEqual(out["finish_reason"], "end_of_conversation")
+        self.assertEqual(out["teacher_turns"], 1)
+
+        out2, _t2, _s2 = self._rollout(
+            tutor_replies=[f"bye {END_OF_CONVERSATION}"], min_teacher_turns_before_eoc=3
+        )
+        self.assertFalse(out2["eoc_used"])
+
+
+class InventoryRunTests(unittest.TestCase):
+    def test_run_inventory_summary(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rows.jsonl"
+            rows = [seg("s1", 0), seg("s2", 1)]
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            summary = run_inventory(train_jsonl=p, missing_tail_policy="skip", tokenizer=FakeTok())
+            self.assertTrue(summary["tokenizer_used"])
+            self.assertEqual(summary["n_segments"], 2)
+            self.assertEqual(summary["n_problems"], 2)
+            self.assertEqual(summary["turn_stats"]["turns_tail_verbatim"], 6)
+            self.assertEqual(summary["sft"]["n_problems_covered"], 2)
+            self.assertEqual(summary["dpo_marginal"]["n_pairs_with_blanked"], 0)
+
+    def test_run_inventory_without_tokenizer_flags_approximate_lengths(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rows.jsonl"
+            p.write_text(json.dumps(seg("s1", 0)) + "\n", encoding="utf-8")
+            summary = run_inventory(train_jsonl=p, missing_tail_policy="skip")
+            self.assertFalse(summary["tokenizer_used"])
+            self.assertEqual(summary["missing_tail_policy"], "skip")
 
 
 if __name__ == "__main__":
