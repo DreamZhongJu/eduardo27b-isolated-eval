@@ -18,6 +18,7 @@ Strict invariants (Inbox #9 Items 2 & 4):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,128 @@ V2_EXPECTED_COUNTS: dict[str, int] = {
 }
 
 MAX_SEQ_CANDIDATES: tuple[int, ...] = (8192, 10240, 12288, 16384, 24576, 32768)
+QWEN35_NATIVE_LAST_QUERY_IF = "{%- if loop.index0 > ns.last_query_index %}"
+QWEN36_PRESERVE_THINKING_IF = (
+    "{%- if (preserve_thinking is defined and preserve_thinking is true) "
+    "or (loop.index0 > ns.last_query_index) %}"
+)
+
+
+def derive_qwen35_preserve_thinking_template(
+    native_template: str,
+) -> tuple[str, dict[str, Any]]:
+    """Derive Option-A single-line Qwen3.6-compatible ``preserve_thinking`` Jinja template.
+
+    If ``native_template`` already defines ``preserve_thinking``, returns it unchanged.
+    Otherwise replaces the SINGLE line ``{%- if loop.index0 > ns.last_query_index %}`` with
+    Qwen3.6's official ``{%- if (preserve_thinking is defined and preserve_thinking is true)
+    or (loop.index0 > ns.last_query_index) %}``. Hard-fails if that line is absent or ambiguous.
+    """
+    src = str(native_template or "")
+    native_sha = hashlib.sha256(src.encode("utf-8")).hexdigest()
+    if "preserve_thinking" in src:
+        return src, {
+            "patched": False,
+            "native_sha256": native_sha,
+            "patched_sha256": native_sha,
+            "native_len": len(src),
+            "patched_len": len(src),
+        }
+
+    cnt = src.count(QWEN35_NATIVE_LAST_QUERY_IF)
+    if cnt != 1:
+        raise RuntimeError(
+            f"Cannot safely patch Qwen3.5 chat_template: expected exactly 1 occurrence of "
+            f"{QWEN35_NATIVE_LAST_QUERY_IF!r}, found {cnt}."
+        )
+    patched = src.replace(QWEN35_NATIVE_LAST_QUERY_IF, QWEN36_PRESERVE_THINKING_IF, 1)
+    patched_sha = hashlib.sha256(patched.encode("utf-8")).hexdigest()
+    return patched, {
+        "patched": True,
+        "native_sha256": native_sha,
+        "patched_sha256": patched_sha,
+        "native_len": len(src),
+        "patched_len": len(patched),
+    }
+
+
+def verify_patched_template_strip_parity(
+    tokenizer: Any,
+    native_template: str,
+    patched_template: str,
+    *,
+    label: str = "qwen35_4b",
+) -> dict[str, Any]:
+    """Hard-assert patched template with ``preserve_thinking=False`` (and default omitted)
+    is 100% byte-identical to the unmodified native template on multi-turn dialogues.
+    """
+    msgs = [
+        {"role": "system", "content": "You are a math tutor."},
+        {"role": "user", "content": "Help me solve 2x + 3 = 7."},
+        {
+            "role": "assistant",
+            "content": format_keep_think_assistant_content(
+                "SENTINEL_T1_STRIP_PARITY", "Subtract 3 from both sides."
+            ),
+        },
+        {"role": "user", "content": "I get 2x = 4."},
+        {
+            "role": "assistant",
+            "content": format_keep_think_assistant_content(
+                "SENTINEL_T2_STRIP_PARITY", "Now divide by 2."
+            ),
+        },
+        {"role": "user", "content": "So x = 2?"},
+    ]
+    orig_tmpl = getattr(tokenizer, "chat_template", None)
+    try:
+        for add_gen in (True, False):
+            test_msgs = (
+                msgs
+                if add_gen
+                else msgs
+                + [
+                    {
+                        "role": "assistant",
+                        "content": format_keep_think_assistant_content(
+                            "SENTINEL_T3_TARGET", "Correct, x = 2!"
+                        ),
+                    }
+                ]
+            )
+            tokenizer.chat_template = native_template
+            out_native = tokenizer.apply_chat_template(
+                test_msgs,
+                tokenize=False,
+                add_generation_prompt=add_gen,
+                enable_thinking=True,
+            )
+            tokenizer.chat_template = patched_template
+            out_patched_false = tokenizer.apply_chat_template(
+                test_msgs,
+                tokenize=False,
+                add_generation_prompt=add_gen,
+                enable_thinking=True,
+                preserve_thinking=False,
+            )
+            out_patched_default = tokenizer.apply_chat_template(
+                test_msgs,
+                tokenize=False,
+                add_generation_prompt=add_gen,
+                enable_thinking=True,
+            )
+            if out_patched_false != out_native or out_patched_default != out_native:
+                raise AssertionError(
+                    f"Patched template strip-mode parity FAILED for '{label}' (add_gen={add_gen})"
+                )
+    finally:
+        tokenizer.chat_template = orig_tmpl
+
+    return {
+        "label": label,
+        "strip_false_byte_identical_to_native": True,
+        "strip_default_byte_identical_to_native": True,
+    }
 
 
 def choose_min_max_seq_length(seq_len_max: int) -> int:
@@ -469,9 +592,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     assert_no_forbidden_test_paths([run_dir, shm_work_dir, optc_cache])
 
-    # 1. Probe ALL THREE 4B tokenizers for native preserve_thinking support
+    # 1. Load all 3 4B tokenizers, assert identical native template, derive Option-A single-line
+    #    preserve_thinking Jinja template, verify strip-mode byte parity vs native, and probe keep/strip.
     probes: dict[str, Any] = {}
+    strip_parities: dict[str, Any] = {}
+    native_shas: dict[str, str] = {}
     tok_base = None
+    patched_template = ""
+    patch_meta: dict[str, Any] = {}
+
     for lbl, mdir in (
         ("base_4b", args.base_4b_model_dir),
         ("v2_backup", args.v2_model_dir),
@@ -480,11 +609,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         tok = AutoTokenizer.from_pretrained(
             str(mdir), local_files_only=True, trust_remote_code=False
         )
+        nat = str(getattr(tok, "chat_template", "") or "")
+        ptmpl, pmeta = derive_qwen35_preserve_thinking_template(nat)
+        native_shas[lbl] = str(pmeta["native_sha256"])
+        if not patched_template:
+            patched_template = ptmpl
+            patch_meta = pmeta
+        elif pmeta["native_sha256"] != patch_meta["native_sha256"]:
+            raise AssertionError(
+                f"Native chat_template SHA mismatch on '{lbl}': "
+                f"{pmeta['native_sha256']} != {patch_meta['native_sha256']}"
+            )
+        strip_parities[lbl] = verify_patched_template_strip_parity(
+            tok, nat, ptmpl, label=lbl
+        )
+        tok.chat_template = ptmpl
         probes[lbl] = probe_qwen35_preserve_thinking_template(tok, label=lbl)
         if lbl == "base_4b":
             tok_base = tok
 
     assert tok_base is not None
+    patched_tmpl_path = out_dir / "qwen35_4b_preserve_thinking.jinja"
+    fd_t = os.open(patched_tmpl_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd_t, "w", encoding="utf-8") as ft:
+        ft.write(patched_template)
+
     teacher_tmpl, teacher_sha = load_author_teacher_prompt_template()
 
     # 2. Rebuild v2 (verify exact counts vs 结果/T-052_阶段3_v2.md) & build v3 (zero LLM calls)
@@ -512,6 +661,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "teacher_prompt_sha256": teacher_sha,
         "optc_cache_jsonl": str(optc_cache),
+        "chat_template_patch": {
+            **patch_meta,
+            "patched_chat_template_path": str(patched_tmpl_path),
+            "native_sha256_by_model": native_shas,
+        },
+        "strip_mode_native_parity": strip_parities,
         "template_probes": probes,
         "train_eval_parity": parity_res,
         **build_res,
@@ -524,7 +679,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("status: STEP0_AND_V3_DATA_OK")
     print(f"summary_json: {sum_path}")
     print(
-        f"template_probes: base_4b=OK v2_backup=OK repro_a=OK | "
+        f"chat_template_patch: patched={patch_meta['patched']} "
+        f"native_sha={patch_meta['native_sha256'][:12]} patched_sha={patch_meta['patched_sha256'][:12]} "
+        f"path={patched_tmpl_path}"
+    )
+    print(
+        f"template_probes: base_4b=OK v2_backup=OK repro_a=OK strip_native_parity=EXACT | "
         f"train_eval_parity=EXACT (turns={parity_res['checked_turns']})"
     )
     print(

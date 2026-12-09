@@ -687,6 +687,26 @@ def evaluate_v3_attribution_verdict(summary: Mapping[str, Any]) -> dict[str, Any
     }
 
 
+def evaluate_token_budget_asymmetry(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Qoder review Condition #2: check if any keep arm stops via token_budget >5pp more than v2_strip."""
+    arms = summary["full_dev100"]["arms"]
+    strip_rate = float(arms["v2_strip"].get("token_budget_stop_rate", 0.0))
+    diffs: dict[str, float] = {}
+    flagged: list[str] = []
+    for aid in ("v3_keep", "repro_a_keep", "v2_keep"):
+        r = float(arms[aid].get("token_budget_stop_rate", 0.0))
+        d = round(r - strip_rate, 6)
+        diffs[aid] = d
+        if d > 0.05:
+            flagged.append(aid)
+    return {
+        "v2_strip_token_budget_stop_rate": round(strip_rate, 6),
+        "keep_minus_strip_pp_diffs": diffs,
+        "exceeds_5pp_arms": flagged,
+        "requires_asymmetry_caveat": bool(flagged),
+    }
+
+
 def summarize_dev100_v3_4arm_results(
     records: Sequence[dict[str, Any]],
     *,
@@ -767,6 +787,7 @@ def summarize_dev100_v3_4arm_results(
     }
     summary["v3_preregistered_gate"] = evaluate_v3_preregistered_gate(summary)
     summary["v3_attribution_verdict"] = evaluate_v3_attribution_verdict(summary)
+    summary["token_budget_asymmetry"] = evaluate_token_budget_asymmetry(summary)
     return summary
 
 
@@ -818,15 +839,29 @@ async def run_dev100_v3_4arm_eval_async(args: argparse.Namespace) -> int:
         v2_api_base=args.v2_api_base,
     )
 
-    # Load tokenizers once per distinct model path
+    # Load tokenizers once per distinct model path (and apply patched --chat-template-file if provided)
+    override_chat_template: Optional[str] = None
+    if str(getattr(args, "chat_template_file", "") or "").strip():
+        ct_path = Path(args.chat_template_file).resolve()
+        if not ct_path.is_file():
+            raise FileNotFoundError(f"Missing --chat-template-file: {ct_path}")
+        override_chat_template = ct_path.read_text(encoding="utf-8")
+        if "preserve_thinking" not in override_chat_template:
+            raise AssertionError(
+                f"--chat-template-file {ct_path} does not define preserve_thinking"
+            )
+
     tok_by_path: dict[str, Any] = {}
     tokenizers: dict[str, Any] = {}
     for aid in V3_ARMS_ORDER:
         mp = specs[aid].model_path
         if mp not in tok_by_path:
-            tok_by_path[mp] = AutoTokenizer.from_pretrained(
+            tok = AutoTokenizer.from_pretrained(
                 mp, local_files_only=True, trust_remote_code=False
             )
+            if override_chat_template is not None:
+                tok.chat_template = override_chat_template
+            tok_by_path[mp] = tok
         tokenizers[aid] = tok_by_path[mp]
 
     # Share AsyncOpenAI client across v2_keep and v2_strip (same vLLM server)
@@ -841,6 +876,39 @@ async def run_dev100_v3_4arm_eval_async(args: argparse.Namespace) -> int:
                 base_url=ab, api_key=args.api_key, timeout=300.0, max_retries=0
             )
         tutor_clients[aid] = client_by_base[ab]
+
+    # Fast 2-second live vLLM chat_template_kwargs smoke check across all 4 arms before 1,600 dlgs
+    smoke_msgs_keep = [
+        {"role": "system", "content": "You are a tutor."},
+        {"role": "user", "content": "What is 1+1?"},
+        {
+            "role": "assistant",
+            "content": format_keep_think_assistant_content("1+1=2.", "Think about adding 1 and 1."),
+        },
+        {"role": "user", "content": "Is it 2?"},
+    ]
+    for aid in V3_ARMS_ORDER:
+        sp = specs[aid]
+        resp = await tutor_clients[aid].chat.completions.create(
+            model=sp.served_model_name,
+            messages=smoke_msgs_keep if sp.preserve_thinking else [
+                {"role": "system", "content": "You are a tutor."},
+                {"role": "user", "content": "What is 1+1?"},
+                {"role": "assistant", "content": "Think about adding 1 and 1."},
+                {"role": "user", "content": "Is it 2?"},
+            ],
+            temperature=0.0,
+            max_tokens=16,
+            extra_body={
+                "chat_template_kwargs": {
+                    "enable_thinking": True,
+                    "preserve_thinking": bool(sp.preserve_thinking),
+                }
+            },
+        )
+        if not getattr(resp, "choices", None):
+            raise RuntimeError(f"Live vLLM preserve_thinking smoke failed for arm {aid}")
+    print("[t052_v3_eval] live_vllm_preserve_thinking_smoke_ok arms=4", flush=True)
 
     qwen4_client = AsyncOpenAI(
         base_url=args.qwen4_api_base, api_key=args.api_key, timeout=300.0, max_retries=0
@@ -1107,6 +1175,10 @@ async def run_dev100_v3_4arm_eval_async(args: argparse.Namespace) -> int:
         )
     print(f"v3_preregistered_gate_all_passed: {gate['all_passed']}")
     print(f"v3_attribution_verdict: {attr['verdict']}")
+    print(
+        f"token_budget_asymmetry_caveat: {summary['token_budget_asymmetry']['requires_asymmetry_caveat']} "
+        f"exceeds_5pp={summary['token_budget_asymmetry']['exceeds_5pp_arms']}"
+    )
     return 0
 
 
@@ -1121,6 +1193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--v3-api-base", type=str, required=True)
     ap.add_argument("--repro-a-api-base", type=str, required=True)
     ap.add_argument("--v2-api-base", type=str, required=True)
+    ap.add_argument("--chat-template-file", type=str, default="")
     ap.add_argument("--out-subdir", type=str, default="stage3_v3_keep")
     ap.add_argument("--qwen4-api-base", type=str, required=True)
     ap.add_argument("--qwen4-model-name", type=str, default="qwen4-35b-a3b")

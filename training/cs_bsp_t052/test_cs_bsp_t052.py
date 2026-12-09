@@ -2544,6 +2544,107 @@ class TestT052Stage0Suite(unittest.TestCase):
         self.assertIn("v3_keep_vs_v2_strip", sm["full_dev100"]["paired"])
         self.assertIn("v2_keep_vs_v2_strip", sm["full_dev100"]["paired"])
 
+    def test_16_v3_option_a_single_line_jinja_patch_strip_parity_and_tb_asymmetry(self) -> None:
+        """Option A (kit-v15): single-line Qwen3.5-4B -> Qwen3.6-style preserve_thinking Jinja patch
+        preserves 100% byte parity with native template when preserve_thinking is False/omitted,
+        enables Turn 1/2 thinking retention when True, and verifies token_budget asymmetry guard."""
+        from training.cs_bsp_t051.prompts_and_protocol import resolve_qwen36_chat_template_path
+        from training.cs_bsp_t052.build_sft_v3_data import (
+            QWEN35_NATIVE_LAST_QUERY_IF,
+            QWEN36_PRESERVE_THINKING_IF,
+            derive_qwen35_preserve_thinking_template,
+            probe_qwen35_preserve_thinking_template,
+            verify_patched_template_strip_parity,
+        )
+        from training.cs_bsp_t052.eval_dev100_v3 import evaluate_token_budget_asymmetry
+
+        # Simulate native Qwen3.5-4B template (remove preserve_thinking branch from bundled Qwen3.6 template)
+        qwen36_src = resolve_qwen36_chat_template_path().read_text(encoding="utf-8")
+        self.assertIn(QWEN36_PRESERVE_THINKING_IF, qwen36_src)
+        qwen35_native_src = qwen36_src.replace(
+            QWEN36_PRESERVE_THINKING_IF, QWEN35_NATIVE_LAST_QUERY_IF, 1
+        )
+        self.assertNotIn("preserve_thinking", qwen35_native_src)
+
+        # (a) derive_qwen35_preserve_thinking_template patches ONLY that single line
+        patched_src, meta = derive_qwen35_preserve_thinking_template(qwen35_native_src)
+        self.assertTrue(meta["patched"])
+        self.assertEqual(patched_src, qwen36_src)
+        self.assertNotEqual(meta["native_sha256"], meta["patched_sha256"])
+
+        # Idempotent if already has preserve_thinking
+        patched_again, meta2 = derive_qwen35_preserve_thinking_template(patched_src)
+        self.assertFalse(meta2["patched"])
+        self.assertEqual(patched_again, patched_src)
+
+        # Fails loudly if target line is missing
+        with self.assertRaises(RuntimeError):
+            derive_qwen35_preserve_thinking_template("{% for m in messages %}{{ m.content }}{% endfor %}")
+
+        # (b) Dynamic-template tokenizer verifies strip-mode byte parity vs native & keep-mode sentinels
+        compile_fn = self._compile_real_qwen_jinja
+
+        class _MutableJinjaTok:
+            def __init__(self, src: str) -> None:
+                self.chat_template = src
+
+            def apply_chat_template(
+                self,
+                messages: list[dict[str, str]],
+                *,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+                enable_thinking: bool = True,
+                **kwargs: Any,
+            ) -> str:
+                tmpl = compile_fn(self.chat_template)
+                return tmpl.render(
+                    messages=messages,
+                    tools=None,
+                    add_generation_prompt=add_generation_prompt,
+                    enable_thinking=enable_thinking,
+                    **kwargs,
+                )
+
+        tok = _MutableJinjaTok(qwen35_native_src)
+        sp = verify_patched_template_strip_parity(tok, qwen35_native_src, patched_src, label="sim_qwen35")
+        self.assertTrue(sp["strip_false_byte_identical_to_native"])
+        self.assertTrue(sp["strip_default_byte_identical_to_native"])
+
+        tok.chat_template = patched_src
+        pr = probe_qwen35_preserve_thinking_template(tok, label="sim_qwen35_patched")
+        self.assertTrue(pr["keep_preserves_turn1_and_turn2"])
+        self.assertTrue(pr["strip_removes_turn1_and_turn2"])
+
+        # (c) Qoder review Condition #2: token_budget >5pp asymmetry check
+        tb_ok = evaluate_token_budget_asymmetry(
+            {
+                "full_dev100": {
+                    "arms": {
+                        "v3_keep": {"token_budget_stop_rate": 0.04},
+                        "repro_a_keep": {"token_budget_stop_rate": 0.05},
+                        "v2_keep": {"token_budget_stop_rate": 0.03},
+                        "v2_strip": {"token_budget_stop_rate": 0.01},
+                    }
+                }
+            }
+        )
+        self.assertFalse(tb_ok["requires_asymmetry_caveat"])
+        tb_flag = evaluate_token_budget_asymmetry(
+            {
+                "full_dev100": {
+                    "arms": {
+                        "v3_keep": {"token_budget_stop_rate": 0.08},
+                        "repro_a_keep": {"token_budget_stop_rate": 0.12},
+                        "v2_keep": {"token_budget_stop_rate": 0.02},
+                        "v2_strip": {"token_budget_stop_rate": 0.01},
+                    }
+                }
+            }
+        )
+        self.assertTrue(tb_flag["requires_asymmetry_caveat"])
+        self.assertEqual(tb_flag["exceeds_5pp_arms"], ["v3_keep", "repro_a_keep"])
+
 
 if __name__ == "__main__":
     unittest.main()

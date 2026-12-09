@@ -137,7 +137,7 @@ PY
 
 exec > >(tee -a "${LOG}") 2>&1
 
-echo "[t052_v3] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) kit=kit-v14 stage=3_v3_keep_think step0_only=${STEP0_ONLY}"
+echo "[t052_v3] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) kit=kit-v15 stage=3_v3_keep_think step0_only=${STEP0_ONLY}"
 
 # === STEP 0 (PURE CPU, 0 GPU, FAIL-FAST BEFORE STARTING ANY GPU SERVER) ===
 for req_f in \
@@ -200,7 +200,12 @@ CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B "${SCRIPT_DIR}/build_sft_v3_data.py" \
   --seed 42
 
 V3_MAX_SEQ_LEN="$("${PY_EXE}" -B -c "import json; print(json.load(open('${V3_DIR}/step0_and_data_summary.json'))['v3_build']['effective_max_seq_length'])")"
-echo "[t052_v3] step0_all_ok base_4b=${BASE_4B_DIR} v2_backup=${V2_MODEL_DIR} effective_max_seq_length=${V3_MAX_SEQ_LEN}"
+PATCHED_CHAT_TEMPLATE="$("${PY_EXE}" -B -c "import json; print(json.load(open('${V3_DIR}/step0_and_data_summary.json'))['chat_template_patch']['patched_chat_template_path'])")"
+if [[ ! -s "${PATCHED_CHAT_TEMPLATE}" ]]; then
+  echo "ERROR: patched chat template missing: ${PATCHED_CHAT_TEMPLATE}" >&2
+  exit 2
+fi
+echo "[t052_v3] step0_all_ok base_4b=${BASE_4B_DIR} v2_backup=${V2_MODEL_DIR} effective_max_seq_length=${V3_MAX_SEQ_LEN} chat_template=${PATCHED_CHAT_TEMPLATE}"
 
 if [[ "${STEP0_ONLY}" == "1" ]]; then
   echo "[t052_v3] step0_only_done end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -247,10 +252,11 @@ fi
 
 read -r P_V3 P_RA P_V2 P_Q4 P_S0 P_S1 P_S2 <<< "$(pick_ports 7)"
 
-# GPU 0: v3_keep
+# GPU 0: v3_keep (Option-A single-line preserve_thinking Jinja --chat-template)
 setsid env CUDA_VISIBLE_DEVICES="0" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${BEST_CS_BSP_4B_V3}" --served-model-name "cs-bsp-4b-v3" --host 127.0.0.1 --port "${P_V3}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --tensor-parallel-size 1 \
+  --chat-template "${PATCHED_CHAT_TEMPLATE}" \
   --enable-chunked-prefill --enable-prefix-caching >"${RUN_DIR}/logs/v3_step2_vllm_v3.log" 2>&1 < /dev/null &
 PID_V3="$!"; PIDS+=("${PID_V3}")
 sleep 2
@@ -259,6 +265,7 @@ sleep 2
 setsid env CUDA_VISIBLE_DEVICES="1" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${REPRO_A_MODEL_DIR}" --served-model-name "repro-a-4b" --host 127.0.0.1 --port "${P_RA}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --tensor-parallel-size 1 \
+  --chat-template "${PATCHED_CHAT_TEMPLATE}" \
   --enable-chunked-prefill --enable-prefix-caching >"${RUN_DIR}/logs/v3_step2_vllm_repro_a.log" 2>&1 < /dev/null &
 PID_RA="$!"; PIDS+=("${PID_RA}")
 sleep 2
@@ -267,6 +274,7 @@ sleep 2
 setsid env CUDA_VISIBLE_DEVICES="2" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${V2_MODEL_DIR}" --served-model-name "cs-bsp-4b-v2" --host 127.0.0.1 --port "${P_V2}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --tensor-parallel-size 1 \
+  --chat-template "${PATCHED_CHAT_TEMPLATE}" \
   --enable-chunked-prefill --enable-prefix-caching >"${RUN_DIR}/logs/v3_step2_vllm_v2.log" 2>&1 < /dev/null &
 PID_V2="$!"; PIDS+=("${PID_V2}")
 sleep 2
@@ -313,6 +321,7 @@ done
   --v3-api-base "http://127.0.0.1:${P_V3}/v1" \
   --repro-a-api-base "http://127.0.0.1:${P_RA}/v1" \
   --v2-api-base "http://127.0.0.1:${P_V2}/v1" \
+  --chat-template-file "${PATCHED_CHAT_TEMPLATE}" \
   --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
   --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1,http://127.0.0.1:${P_S2}/v1" \
   --dialogues-per-problem 4 --concurrency 24 --seed 42 --bootstrap-draws 10000
