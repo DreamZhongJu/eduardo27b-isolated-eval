@@ -6,6 +6,7 @@ reference answers, or student/tutor utterances: only ids, counts, ratios and sta
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -73,13 +74,17 @@ DEFECT_FLAGS: tuple[str, ...] = (
 )
 
 SCHEMA_CANDIDATE_RELPATHS: tuple[str, ...] = (
-    "runs/t042_stage1_dev94/stage1a/qualified_schemas.jsonl",
     "runs/t042_stage1_dev94_v2/stage1a/qualified_schemas.jsonl",
+    "runs/t042_stage1_dev94/stage1a/qualified_schemas.jsonl",
     "runs/t042_smoke_run2/stage1a/qualified_schemas.jsonl",
 )
 REF_SOLUTION_CANDIDATE_RELPATHS: tuple[str, ...] = (
     "runs/t042_smoke_run2/selfsolve/ref_solutions.jsonl",
 )
+
+# SHA-256 of the T-042 artefacts as recorded in 组织/结果/T-042_阶段1.md (89/94 qualified; 94 ref solutions).
+EXPECTED_SCHEMA_SHA256 = "ad47d801e7415ffd6f265a500aae549f3e4251b5894de3c3205e3592e34faec1"
+EXPECTED_REF_SHA256 = "2816082b0eb4136b5716c2d217e46e7aeedf84a90900ea25e07636ad08a35279"
 
 MIN_FORBIDDEN_LEN = 12
 
@@ -87,6 +92,14 @@ MIN_FORBIDDEN_LEN = 12
 # ---------------------------------------------------------------------------
 # small utilities
 # ---------------------------------------------------------------------------
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def atomic_write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -286,6 +299,9 @@ def run_preflight(
     row_sids = {str(r["source_id"]) for r in rows}
     answer_sids = set(answers_by_sid.keys())
 
+    schema_sha = file_sha256(schema_path) if schema_path else None
+    ref_sha = file_sha256(ref_path) if ref_path else None
+
     preflight = {
         "status": "PREFLIGHT_DONE",
         "packages": dict(pkg_versions),
@@ -294,12 +310,16 @@ def run_preflight(
         "condition_structure": cond_stats,
         "ref_solutions": {
             "path": str(ref_path) if ref_path else None,
+            "sha256": ref_sha,
+            "sha256_matches_t042": (ref_sha == EXPECTED_REF_SHA256) if ref_sha else None,
             "n_rows": len(refs),
             "n_overlap_with_segments": len(set(refs.keys()) & row_sids),
             "candidates": scan_named_files(runs_root, ("ref_solutions.jsonl",)),
         },
         "schema": {
             "path": str(schema_path) if schema_path else None,
+            "sha256": schema_sha,
+            "sha256_matches_t042": (schema_sha == EXPECTED_SCHEMA_SHA256) if schema_sha else None,
             "n_rows": len(schemas),
             "n_overlap_with_segments": len(set(schemas.keys()) & row_sids),
             "n_overlap_with_dev_answers": len(set(schemas.keys()) & answer_sids),
@@ -322,6 +342,10 @@ def run_preflight(
         )
         for name in m.get("dir_listing") or []:
             lines.append(f"      listing: {name}")
+        for name in m.get("jsonl_candidates") or []:
+            lines.append(f"      jsonl_candidate: {name}")
+        if m.get("records_discovered"):
+            lines.append("      records_discovered: True")
     for e in entries:
         lines.append(
             f"  task={e['source_task']} dir={e['run_dir_name']} cond={e['condition']} "
@@ -339,14 +363,16 @@ def run_preflight(
         )
     lines.append(
         f"  schema path={preflight['schema']['path']} rows={preflight['schema']['n_rows']} "
-        f"overlap_segments={preflight['schema']['n_overlap_with_segments']}"
+        f"overlap_segments={preflight['schema']['n_overlap_with_segments']} "
+        f"sha256_matches_t042={preflight['schema']['sha256_matches_t042']}"
     )
     for cand in preflight["schema"]["candidates"]:
         lines.append(f"      schema_candidate: {cand}")
     lines.append(
         f"  ref_solutions path={preflight['ref_solutions']['path']} "
         f"rows={preflight['ref_solutions']['n_rows']} "
-        f"overlap_segments={preflight['ref_solutions']['n_overlap_with_segments']}"
+        f"overlap_segments={preflight['ref_solutions']['n_overlap_with_segments']} "
+        f"sha256_matches_t042={preflight['ref_solutions']['sha256_matches_t042']}"
     )
     for cand in preflight["ref_solutions"]["candidates"]:
         lines.append(f"      ref_candidate: {cand}")
@@ -476,6 +502,31 @@ def run_stage1(
         for key in ("messages", "record_answer", "source_answer", "_final_text"):
             r.pop(key, None)
 
+    cond_struct: dict[str, dict[str, int]] = {}
+    for r in rows:
+        key = f"{r['run_dir_name']}::{r['condition']}"
+        st = cond_struct.setdefault(
+            key,
+            {
+                "n_rows": 0,
+                "n_final": 0,
+                "n_think_tags": 0,
+                "n_think_unbalanced": 0,
+                "n_boxed": 0,
+                "n_struct_ok": 0,
+                "n_schema_available": 0,
+                "n_answer_available": 0,
+            },
+        )
+        st["n_rows"] += 1
+        st["n_final"] += int(bool(r.get("has_final_solution")))
+        st["n_think_tags"] += int((int(r.get("think_open") or 0) + int(r.get("think_close") or 0)) > 0)
+        st["n_think_unbalanced"] += int(not bool(r.get("think_balanced", True)))
+        st["n_boxed"] += int(bool(r.get("has_boxed")))
+        st["n_struct_ok"] += int(bool(r.get("struct_ok")))
+        st["n_schema_available"] += int(bool(r.get("schema_available")))
+        st["n_answer_available"] += int(r.get("final_answer_correct") is not None)
+
     extract_missing_rate = (n_missing_final / n_rows) if n_rows else 1.0
     grading_fail_rate = (grading_failures / grading_calls) if grading_calls else 0.0
 
@@ -485,6 +536,7 @@ def run_stage1(
         "packages": dict(pkg_versions),
         "inventory": entries,
         "runs": list(metas),
+        "condition_structure": cond_struct,
         "counts": {
             "n_rows": n_rows,
             "n_usable_conditions": sum(1 for e in entries if e["included"]),
@@ -733,6 +785,14 @@ def run_stage1(
         f"  rows={c['n_rows']} missing_final={c['n_missing_final_solution']} "
         f"missing_answer={c['n_missing_answer']} missing_schema={c['n_missing_schema']}"
     )
+    for key in sorted(cond_struct.keys()):
+        st = cond_struct[key]
+        lines.append(
+            f"  struct {key} rows={st['n_rows']} final={st['n_final']} "
+            f"think_tags={st['n_think_tags']} think_unbalanced={st['n_think_unbalanced']} "
+            f"boxed={st['n_boxed']} struct_ok={st['n_struct_ok']} "
+            f"schema_avail={st['n_schema_available']} answer_avail={st['n_answer_available']}"
+        )
 
     for version, label in (
         ("full", "TASK 1 / FULL PROXY (schema_cov + final_answer + struct)"),
@@ -942,6 +1002,13 @@ def main() -> int:
         )
     schemas = load_jsonl_by_key(schema_path, "problem_id")
     refs = load_ref_solutions(ref_path)
+
+    schema_sha = file_sha256(schema_path)
+    ref_sha = file_sha256(ref_path)
+    print(f"schema_path: {schema_path}", flush=True)
+    print(f"schema_sha256_matches_t042: {schema_sha == EXPECTED_SCHEMA_SHA256}", flush=True)
+    print(f"ref_solutions_path: {ref_path}", flush=True)
+    print(f"ref_solutions_sha256_matches_t042: {ref_sha == EXPECTED_REF_SHA256}", flush=True)
 
     grader = CachedMathGrader()
 

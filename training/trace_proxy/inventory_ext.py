@@ -155,6 +155,35 @@ def _dir_listing(run_dir: Path, *, max_depth: int = 2, limit: int = 40) -> list[
     return sorted(out)[:limit]
 
 
+def _discover_records(run_dir: Path) -> tuple[Optional[Path], list[str]]:
+    """Locate a records file inside the same pre-registered run dir when the fixed name misses.
+
+    Only an unambiguous ``*records*.jsonl`` is auto-used; every ``*.jsonl`` under the run dir is
+    returned as names-only candidates so a wrong pick is visible in the preflight log.
+    """
+    skip_dir_tokens = ("smoke", "pretest", "logs", "__pycache__")
+    records_hits: list[Path] = []
+    jsonl_hits: list[str] = []
+    stack: list[tuple[Path, int]] = [(run_dir, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            children = sorted(cur.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            rel = str(child.relative_to(run_dir))
+            if child.is_dir():
+                if depth + 1 <= 3 and not any(tok in child.name.lower() for tok in skip_dir_tokens):
+                    stack.append((child, depth + 1))
+            elif child.suffix == ".jsonl":
+                jsonl_hits.append(rel)
+                if "records" in child.name.lower():
+                    records_hits.append(child)
+    chosen = records_hits[0] if len(records_hits) == 1 else None
+    return chosen, sorted(jsonl_hits)
+
+
 def load_run(
     runs_root: Path,
     spec: Mapping[str, Any],
@@ -178,6 +207,12 @@ def load_run(
 
     rec_path = _resolve_first_existing(run_dir, spec["records_relpaths"])
     tx_dir = _resolve_first_existing(run_dir, spec["transcripts_relpaths"])
+    if rec_path is None:
+        discovered, jsonl_candidates = _discover_records(run_dir)
+        meta["jsonl_candidates"] = jsonl_candidates
+        if discovered is not None:
+            rec_path = discovered
+            meta["records_discovered"] = True
     meta["records_path"] = str(rec_path.relative_to(run_dir)) if rec_path else None
     meta["transcripts_dir"] = str(tx_dir.relative_to(run_dir)) if tx_dir else None
 
