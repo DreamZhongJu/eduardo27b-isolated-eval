@@ -199,14 +199,19 @@ CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest \
 tail -n 5 "${RUN_DIR}/logs/stage2_3_tests.log"
 echo "stage2_3_tests_gate: PASS"
 
-CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B - "${TRAIN_SYNTH}" "${STAGE1_EVAL_JSONL}" "${RUN_DIR}/stage3_eval/stage1_c3_think_budget_split.json" <<'PY'
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B - "${TRAIN_SYNTH}" "${STAGE1_EVAL_JSONL}" "${RUN_DIR}/stage3_eval/stage1_c3_think_budget_split.json" "${BASE}" "${RUN_DIR}" <<'PY'
 import json, sys
 from pathlib import Path
 from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
 from training.cs_bsp_t053.eval_dev100_27b import analyze_c3_think_budget_split
 from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
 
-ds = load_t051_dev100_dataset(DEFAULT_T026_VAL_PARQUET)
+ds = load_t051_dev100_dataset(
+    base=Path(sys.argv[4]),
+    run_dir=Path(sys.argv[5]),
+    val_parquet=DEFAULT_T026_VAL_PARQUET,
+    verify_sha256=True,
+)
 dev_sids = {str(p["source_id"]) for p in ds["problems"]}
 train_sids = set()
 with open(sys.argv[1], "r", encoding="utf-8") as f:
