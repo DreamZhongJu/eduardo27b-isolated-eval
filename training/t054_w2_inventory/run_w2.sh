@@ -6,7 +6,7 @@ BASE="${PRO5000_BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
 PY_EXE="${PRO5000_PY:-${BASE}/envs/pro5000-fast/bin/python}"
 RUN_DIR="${T054_W2_RUN_DIR:-${BASE}/runs/t054_w2_inventory_v1}"
 CODE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-export PYTHONPATH="${CODE_ROOT}"
+export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL${PYTHONPATH:+:${PYTHONPATH}}"
 mkdir -p "${RUN_DIR}/logs"
 LOG="${RUN_DIR}/logs/w2_inventory.log"
 set +e
