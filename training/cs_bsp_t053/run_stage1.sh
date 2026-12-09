@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # T-053 stage 1 (inbox item 5): history-think = keep, bf16, Agnes 0, speedup off.
 #   bash run_stage1.sh step0   -> pure CPU step 0 only (0 GPU, no vLLM)
+#   bash run_stage1.sh smoke   -> 8-GPU 2-step 27B SFT smoke + merge + vLLM TP=2 load + cleanup only
+#                                 (skips already-completed Dev-100 eval)
 #   bash run_stage1.sh full    -> step 0, then 8-GPU Dev-100 eval (C3_think + C7_edu27b) and the
 #                                 2-step 27B SFT smoke; exits before any service if step 0 fails.
 # Stops after the receipt; never starts stage 2.
 set -euo pipefail
 
 MODE="${1:-full}"
-case "${MODE}" in step0|full) ;; *) echo "usage: run_stage1.sh step0|full"; exit 2;; esac
+case "${MODE}" in step0|smoke|full) ;; *) echo "usage: run_stage1.sh step0|smoke|full"; exit 2;; esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -169,6 +171,7 @@ if mem < 80.0:
     raise SystemExit(f"ERROR: MemAvailable {mem:.1f} GiB < 80 GiB")
 PY
 
+if [[ "${MODE}" != "smoke" ]]; then
 echo "== step0: imports + unit tests + template probes + close-only gate + keep inventory =="
 set +e
 CUDA_VISIBLE_DEVICES="" nice -n 10 "${PY_EXE}" -B "${SCRIPT_DIR}/precheck_cli.py" \
@@ -216,6 +219,10 @@ CUDA_VISIBLE_DEVICES="" nice -n 10 "${PY_EXE}" -B "${SCRIPT_DIR}/verify_weights_
   tail -n 15 "${RUN_DIR}/logs/step0_weights.log"; echo "step0_weights_gate: FAIL"; exit 4; }
 grep -E '^(status|rc|eduardo27b_|qwen27b_|template_|enable_thinking|think_open|eval_loop|preflight_ok)' "${RUN_DIR}/logs/step0_weights.log"
 echo "step0_weights_gate: PASS"
+else
+  SEQ_LEN="${T053_SMOKE_SEQ_LEN:-14080}"
+  echo "sft_max_seq_len_chosen: ${SEQ_LEN}"
+fi
 
 echo "== step0: SFT data under keep (CPU) =="
 mkdir -p "${SMOKE}"
@@ -253,6 +260,7 @@ IFS=',' read -r -a G <<< "${FREE_LINE#free_gpus: }"
 if [[ "${#G[@]}" -lt 8 ]]; then echo "ERROR: expected 8 free GPUs, got ${#G[@]}"; exit 3; fi
 ALLOC_GPUS="${G[0]},${G[1]},${G[2]},${G[3]},${G[4]},${G[5]},${G[6]},${G[7]}"
 
+if [[ "${MODE}" == "full" ]]; then
 read -r P_Q P_E P_4 P_S0 P_S1 <<< "$(pick_ports 5)"
 setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${QWEN_DIR}" --served-model-name tutor-qwen27b --host 127.0.0.1 --port "${P_Q}" --dtype bfloat16 \
@@ -328,6 +336,7 @@ grep -E '^(status|rc|calls|failures|dev100_|hard46_|lifeline_|token_budget|conte
 stop_servers
 wait_gpus_released "${ALLOC_GPUS}"
 [ "${EVAL_RC}" -eq 0 ] || { echo "stage1_eval_gate: FAIL"; exit 5; }
+fi
 
 # ---------------------------------------------------------------- 2-step 27B SFT smoke
 echo "== stage1: 2-step 8-GPU 27B LoRA SFT smoke (SFT only; DPO smoke not part of this stage) =="
@@ -384,7 +393,13 @@ grep -E '^(status|rc|failures|think_closed|vllm_)|^peak_alloc' "${RUN_DIR}/logs/
 
 "${PY_EXE}" -B "${SCRIPT_DIR}/sft_smoke_27b.py" cleanup --dir "${SMOKE}"
 wait_gpus_released "${ALLOC_GPUS}"
-FINAL_STATUS="STAGE1_DONE"; FINAL_RC=0
-echo "calls: $(grep -E '^calls:' "${RUN_DIR}/logs/stage1_eval.log" | tail -n1 | awk '{print $2}')"
-echo "failures: $(grep -E '^failures:' "${RUN_DIR}/logs/stage1_eval.log" | tail -n1 | awk '{print $2}')"
+if [[ "${MODE}" == "smoke" ]]; then
+  FINAL_STATUS="STAGE1_SMOKE_DONE"; FINAL_RC=0
+  echo "calls: 0"
+  echo "failures: 0"
+else
+  FINAL_STATUS="STAGE1_DONE"; FINAL_RC=0
+  echo "calls: $(grep -E '^calls:' "${RUN_DIR}/logs/stage1_eval.log" | tail -n1 | awk '{print $2}')"
+  echo "failures: $(grep -E '^failures:' "${RUN_DIR}/logs/stage1_eval.log" | tail -n1 | awk '{print $2}')"
+fi
 echo "stage1_stop: done, nothing else is started (stage 2 needs review)"

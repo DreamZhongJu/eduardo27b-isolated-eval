@@ -188,10 +188,21 @@ def _copy_non_weight_hf_files(src_dir: Path, dst_dir: Path) -> None:
 
 
 def _compute_fp32_lm_loss(model: Any, input_ids: Any, labels: Any, attention_mask: Any) -> Any:
-    """Compute exact fp32 cross-entropy strictly over active target tokens (no full-seq vocab OOM)."""
+    """Compute exact fp32 cross-entropy strictly over active target tokens (no full-seq vocab OOM).
+
+    Forward runs inside ``torch.amp.autocast("cuda", dtype=torch.bfloat16)`` so PEFT's
+    ``x.to(lora_A.weight.dtype)`` (which sees the sharded fp32 master param dtype before FSDP's
+    pre-forward cast to bf16) matches the bf16 unsharded LoRA weights seamlessly.
+    """
+    import torch
     import torch.nn.functional as F
 
-    out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    device_type = input_ids.device.type
+    if device_type == "cuda":
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    else:
+        out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
     shift_logits = out.logits[:, :-1, :]
     shift_labels = labels[:, 1:]
     valid_mask = shift_labels != -100
@@ -205,7 +216,7 @@ def _compute_fp32_lm_loss(model: Any, input_ids: Any, labels: Any, attention_mas
 def _cmd_train(a: argparse.Namespace) -> int:
     import torch
     import torch.distributed as dist
-    from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+    from peft import LoraConfig, get_peft_model
     from transformers import AutoTokenizer
 
     _assert_inside_work(Path(a.adapter_dir))
@@ -334,9 +345,16 @@ def _cmd_train(a: argparse.Namespace) -> int:
         with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_cfg):
             full_sd = model.state_dict()
         if rank == 0:
-            peft_sd = get_peft_model_state_dict(model.module, state_dict=full_sd)
-            model.module.save_pretrained(a.adapter_dir, state_dict=peft_sd, safe_serialization=True)
-            del full_sd, peft_sd
+            # Pass raw state_dict (retaining .default. keys) because save_pretrained calls
+            # get_peft_model_state_dict() internally; calling it twice would drop all LoRA weights.
+            lora_raw_sd = {k: v for k, v in full_sd.items() if "lora_" in k}
+            if not lora_raw_sd:
+                raise RuntimeError("FSDP FULL_STATE_DICT contained 0 lora_ tensors")
+            model.module.save_pretrained(a.adapter_dir, state_dict=lora_raw_sd, safe_serialization=True)
+            adapter_file = Path(a.adapter_dir) / "adapter_model.safetensors"
+            if not adapter_file.is_file() or adapter_file.stat().st_size < 1024:
+                raise RuntimeError(f"Saved adapter file missing or empty: {adapter_file}")
+            del full_sd, lora_raw_sd
     else:
         if rank == 0:
             Path(a.adapter_dir).mkdir(parents=True, exist_ok=True)
@@ -401,13 +419,16 @@ def _cmd_vllm_smoke(a: argparse.Namespace) -> int:
     from training.cs_bsp_t052.think_causal_normalizer import load_author_teacher_prompt_template
 
     tmpl, _ = load_author_teacher_prompt_template()
-    teacher_sys = tmpl.format(problem=SENTINEL_PROBLEM)
+    smoke_pairs = [
+        ("Solve 2x + 3 = 11 for x.", "I subtracted 3 from 11 and got 2x = 8, is x = 4?"),
+        ("Solve 3y - 5 = 10 for y.", "I added 5 to 10 and got 3y = 15, so y = 5?"),
+    ]
     prompts = [
         str(
             tok.apply_chat_template(
                 [
-                    {"role": "system", "content": teacher_sys},
-                    {"role": "user", "content": f"__T053_SENTINEL_OPENING_{i}__"},
+                    {"role": "system", "content": tmpl.format(problem=smoke_pairs[i % len(smoke_pairs)][0])},
+                    {"role": "user", "content": smoke_pairs[i % len(smoke_pairs)][1]},
                 ],
                 tokenize=False,
                 add_generation_prompt=True,

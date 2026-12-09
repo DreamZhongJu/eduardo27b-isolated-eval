@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "cs-bsp-t053-kit-v1.zip"
+DEFAULT_KIT = "cs-bsp-t053-kit-v2.zip"
 
 CODE_DIRS = (
     "training/cs_bsp_t053",
