@@ -992,6 +992,73 @@ class KeepDefaultAndStage1Tests(unittest.TestCase):
         self.assertGreater(st_keep["ctx_max_tokens"], 0)
         self.assertEqual(st_keep["ctx_n_over_16384"], 0)
 
+    def test_load_reused_backfills_ever_solved(self):
+        import tempfile
+
+        from training.cs_bsp_t053.eval_dev100_27b import load_reused_arm_records_27b
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dialogues_ckpt.jsonl"
+            rows = [
+                {"condition": "B1", "source_id": "p1", "dialogue_idx": 0, "solved_turn": 3},
+                {"condition": "B1", "source_id": "p2", "dialogue_idx": 0, "solved_turn": None},
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            got = load_reused_arm_records_27b([p], "B1", expected_count=2, expected_problems=2)
+            by_sid = {r["source_id"]: r for r in got}
+            self.assertTrue(by_sid["p1"]["ever_solved"])
+            self.assertFalse(by_sid["p2"]["ever_solved"])
+
+    def test_build_stage1_kit_import_no_side_effects(self):
+        import sys
+
+        path = Path(__file__).resolve().parent / "build_stage1_kit.py"
+        src = path.read_text(encoding="utf-8")
+        before = sorted(p.name for p in path.parent.iterdir())
+        argv_backup = list(sys.argv)
+        sys.argv = ["prog", "--train-jsonl", "rows.jsonl"]
+        try:
+            ns = {"__file__": str(path), "__name__": "build_stage1_kit_probe"}
+            exec(compile(src, str(path), "exec"), ns)
+        finally:
+            sys.argv = argv_backup
+        after = sorted(p.name for p in path.parent.iterdir())
+        self.assertEqual(before, after)
+        self.assertTrue(callable(ns.get("main")))
+
+    def test_lora_targets_and_fsdp_policy_exclude_vision_and_split_dtypes(self):
+        try:
+            import torch
+            import torch.nn as nn
+        except ImportError:
+            self.skipTest("torch missing")
+        from training.cs_bsp_t053.sft_smoke_27b import (
+            _make_fsdp_lora_wrap_policy,
+            select_lm_lora_target_modules,
+        )
+
+        class DummyDecoderLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+                self.q_proj.weight.requires_grad = False
+                self.lora_a = nn.Linear(8, 2, bias=False, dtype=torch.float32)
+
+        class DummyVLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.visual = nn.Module()
+                self.visual.q_proj = nn.Linear(8, 8, bias=False)
+                self.language_model = DummyDecoderLayer()
+
+        m = DummyVLM()
+        targets = select_lm_lora_target_modules(m)
+        self.assertEqual(targets, ["language_model.q_proj"])
+        pol = _make_fsdp_lora_wrap_policy({DummyDecoderLayer})
+        self.assertTrue(pol(m.language_model, False, 0))
+        self.assertTrue(pol(m.language_model.lora_a, False, 0))
+        self.assertFalse(pol(m.language_model.q_proj, False, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -248,6 +248,28 @@ def step_close_only_gate(qwen_dir: Path, eduardo_dir: Path) -> dict[str, Any]:
     return out
 
 
+def step_sft_runtime_check(qwen_dir: Path) -> dict[str, Any]:
+    """Verify peft is installed and Qwen3.6-27B HF model class resolves (0 GPU, no weight load)."""
+    out: dict[str, Any] = {"peft_available": False, "model_class_resolved": False}
+    try:
+        import peft
+
+        out["peft_available"] = True
+        out["peft_version"] = str(getattr(peft, "__version__", "unknown"))
+    except Exception as exc:  # noqa: BLE001
+        out["peft_error"] = type(exc).__name__
+    try:
+        from training.cs_bsp_t053.sft_smoke_27b import resolve_hf_model_class
+
+        cls_name, _cls = resolve_hf_model_class(qwen_dir)
+        out["model_class_resolved"] = True
+        out["qwen_model_class"] = cls_name
+    except Exception as exc:  # noqa: BLE001
+        out["model_class_error"] = type(exc).__name__
+    out["gate_pass"] = bool(out["peft_available"] and out["model_class_resolved"])
+    return out
+
+
 def step_probe(qwen_dir: Path, eduardo_dir: Path) -> dict[str, Any]:
     from transformers import AutoTokenizer
 
@@ -384,6 +406,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         _run("probe", lambda: step_probe(Path(a.qwen_dir), Path(a.eduardo_dir)))
     if not a.skip_close_only:
         _run("close_only", lambda: step_close_only_gate(Path(a.qwen_dir), Path(a.eduardo_dir)))
+        _run("sft_runtime", lambda: step_sft_runtime_check(Path(a.qwen_dir)))
     if not a.skip_inventory:
         def _inv() -> dict[str, Any]:
             from transformers import AutoTokenizer
@@ -411,6 +434,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     co = report["steps"].get("close_only") or {}
     if co and co.get("status") != "STEP_FAILED" and not co.get("gate_pass"):
         failed.append("close_only_gate")
+    rt = report["steps"].get("sft_runtime") or {}
+    if rt and rt.get("status") != "STEP_FAILED" and not rt.get("gate_pass"):
+        failed.append("sft_runtime")
     report["status"] = "DONE" if not failed else "FAILED"
     report["failed_steps"] = sorted(set(failed))
 
@@ -455,8 +481,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"info_think_close_special_qwen: {co['qwen']['think_close_is_special_token']}")
         print(f"info_skip_special_eats_close_qwen: {co['qwen']['skip_special_decode_eats_close']}")
         print(f"info_eduardo_system_extra_tokens: {co['eduardo']['with_system_extra_tokens']}")
+        print(f"info_eduardo_system_text_tokens: {co['eduardo']['system_text_tokens']}")
         print(f"info_qwen_system_extra_tokens: {co['qwen']['with_system_extra_tokens']}")
         print(f"gate_close_only_pass: {co['gate_pass']}")
+    if rt and rt.get("status") != "STEP_FAILED":
+        print(f"gate_peft_available: {rt.get('peft_available')}")
+        print(f"info_peft_version: {rt.get('peft_version', 'missing')}")
+        print(f"info_qwen_model_class: {rt.get('qwen_model_class', 'unresolved')}")
+        print(f"gate_sft_runtime_pass: {rt.get('gate_pass')}")
     if inv and inv.get("status") != "STEP_FAILED":
         print(f"inv_sft_segments_eligible: {inv.get('sft_n_segments_eligible', 0)}")
         print(f"inv_sft_problems_covered: {inv.get('sft_n_problems_covered', 0)}")

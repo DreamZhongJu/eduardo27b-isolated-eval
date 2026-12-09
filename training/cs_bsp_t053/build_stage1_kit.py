@@ -1,12 +1,13 @@
 """Build the code-only T-053 stage-1 kit (step 0 + 8-GPU eval + SFT smoke)."""
 from __future__ import annotations
 
+import argparse
 import hashlib
-import sys
 import zipfile
 from pathlib import Path
+from typing import Optional, Sequence
 
-KIT = sys.argv[1] if len(sys.argv) > 1 else "cs-bsp-t053-kit-v1.zip"
+DEFAULT_KIT = "cs-bsp-t053-kit-v1.zip"
 
 CODE_DIRS = (
     "training/cs_bsp_t053",
@@ -24,7 +25,10 @@ CODE_DIRS = (
 CODE_SUFFIXES = (".py", ".jinja")
 PROMPT_DIR = "evaluation/official/eduardo/configs/prompts"
 PROMPT_SUFFIXES = (".txt",)
-EXTRA_FILES = ("training/cs_bsp_t053/run_precheck.sh", "training/cs_bsp_t053/run_stage1.sh")
+EXTRA_FILES = (
+    "training/cs_bsp_t053/run_precheck.sh",
+    "training/cs_bsp_t053/run_stage1.sh",
+)
 
 
 def _collect(root: Path) -> list[str]:
@@ -52,16 +56,19 @@ def _collect(root: Path) -> list[str]:
     return rels
 
 
-def main() -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Build code-only T-053 stage-1 kit zip")
+    ap.add_argument("--kit", default=DEFAULT_KIT)
+    args = ap.parse_args(argv)
     here = Path(__file__).resolve().parent
     root = here.parents[1]
     rels = _collect(root)
-    zp = here / KIT
+    zp = here / str(args.kit)
     with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel in rels:
             zf.write(root / rel, rel)
     digest = hashlib.sha256(zp.read_bytes()).hexdigest()
-    (here / f"{KIT}.sha256").write_text(f"{digest}  {KIT}\n", encoding="utf-8")
+    (here / f"{args.kit}.sha256").write_text(f"{digest}  {args.kit}\n", encoding="utf-8")
     print(f"kit={zp}")
     print(f"files={len(rels)}")
     print(f"bytes={zp.stat().st_size}")

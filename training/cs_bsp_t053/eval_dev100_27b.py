@@ -349,6 +349,9 @@ def load_reused_arm_records_27b(
                     continue
                 rec = dict(rec)
                 rec["arm_id"] = rid
+                if "ever_solved" not in rec and "solved_turn" in rec:
+                    st = rec.get("solved_turn")
+                    rec["ever_solved"] = isinstance(st, int) and not isinstance(st, bool)
                 k = f"{rid}::{rec['source_id']}::{rec['dialogue_idx']}"
                 by_key[k] = rec
     recs = list(by_key.values())

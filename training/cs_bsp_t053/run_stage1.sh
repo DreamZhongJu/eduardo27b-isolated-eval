@@ -189,12 +189,26 @@ pr = rep["steps"].get("probe") or {}
 if not (pr.get("train_eval_parity") or {}).get("all_tokens_identical"): bad.append("train_eval_tokens_not_identical")
 co = rep["steps"].get("close_only") or {}
 if not co.get("gate_pass"): bad.append("close_only_gate")
+rt = rep["steps"].get("sft_runtime") or {}
+if not rt.get("gate_pass"): bad.append("sft_runtime")
 keep = ((rep["steps"].get("inventory") or {}).get("context_token_lengths") or {}).get("keep") or {}
-if keep.get("n_over_max_seq_len", 1) != 0: bad.append("keep_truncation_nonzero")
+if int(keep.get("max_tokens", 0)) <= 0 or int(keep.get("max_tokens", 999999)) > 32768: bad.append("keep_max_tokens_out_of_range")
 if keep.get("history_anchor_turns_stripped", 1) != 0: bad.append("keep_history_anchor_stripped")
 print("step0_precheck_gate: " + ("PASS" if not bad else "FAIL " + ",".join(bad)))
 sys.exit(0 if not bad else 4)
 PY
+
+SEQ_LEN="$("${PY_EXE}" -B - "${RUN_DIR}/precheck/precheck_report.json" <<'PY'
+import json, math, sys
+rep = json.load(open(sys.argv[1]))
+keep = ((rep["steps"].get("inventory") or {}).get("context_token_lengths") or {}).get("keep") or {}
+mx = int(keep.get("max_tokens", 0))
+if mx <= 0 or mx > 32768:
+    raise SystemExit(f"ERROR: invalid keep max_tokens={mx}")
+print(int(math.ceil(mx / 256.0) * 256))
+PY
+)"
+echo "sft_max_seq_len_chosen: ${SEQ_LEN}"
 
 CUDA_VISIBLE_DEVICES="" nice -n 10 "${PY_EXE}" -B "${SCRIPT_DIR}/verify_weights_templates.py" \
   --qwen-dir "${QWEN_DIR}" --eduardo-dir "${EDU_DIR}" \
@@ -210,20 +224,19 @@ CUDA_VISIBLE_DEVICES="" nice -n 10 "${PY_EXE}" -B "${SCRIPT_DIR}/sft_data_27b.py
   --train-jsonl "${TRAIN}" --tokenizer-dir "${QWEN_DIR}" \
   --out-train-jsonl "${SMOKE}/train_full.jsonl" --out-val-jsonl "${SMOKE}/val_full.jsonl" \
   --out-stats-json "${RUN_DIR}/precheck/sft_data_stats_keep.json" \
-  --missing-tail-policy skip --history-think keep --max-seq-len 16384 > "${RUN_DIR}/logs/step0_sft_data.log" 2>&1
+  --missing-tail-policy skip --history-think keep --max-seq-len "${SEQ_LEN}" > "${RUN_DIR}/logs/step0_sft_data.log" 2>&1
 DATA_RC=$?
 set -e
 grep -E '^(status|rc|sft_|tail_policy|history_think|turns_tail|examples_|ctx_tokens|history_anchor)' "${RUN_DIR}/logs/step0_sft_data.log" || tail -n 15 "${RUN_DIR}/logs/step0_sft_data.log"
 [ "${DATA_RC}" -eq 0 ] || { echo "step0_sft_data_gate: FAIL"; exit 4; }
-SEQ_LEN="$("${PY_EXE}" -B - "${RUN_DIR}/precheck/sft_data_stats_keep.json" <<'PY'
-import json, math, sys
+"${PY_EXE}" -B - "${RUN_DIR}/precheck/sft_data_stats_keep.json" <<'PY'
+import json, sys
 s = json.load(open(sys.argv[1]))
-if s.get("examples_rejected_too_long", 0) != 0 or s.get("ctx_n_over_16384", 0) != 0:
-    raise SystemExit("ERROR: truncation/rejection nonzero")
-print(int(math.ceil(max(1, s["ctx_max_tokens"]) / 256.0) * 256))
+if s.get("examples_rejected_too_long", 0) != 0:
+    raise SystemExit(f"ERROR: truncation/rejection nonzero: {s.get('examples_rejected_too_long')}")
+if s.get("history_anchor_turns_stripped", 0) != 0:
+    raise SystemExit(f"ERROR: history anchors stripped: {s.get('history_anchor_turns_stripped')}")
 PY
-)" || { echo "step0_sft_data_gate: FAIL (truncation)"; exit 4; }
-echo "sft_max_seq_len_chosen: ${SEQ_LEN}"
 echo "step0_sft_data_gate: PASS"
 
 if [[ "${MODE}" == "step0" ]]; then
@@ -241,16 +254,19 @@ if [[ "${#G[@]}" -lt 8 ]]; then echo "ERROR: expected 8 free GPUs, got ${#G[@]}"
 ALLOC_GPUS="${G[0]},${G[1]},${G[2]},${G[3]},${G[4]},${G[5]},${G[6]},${G[7]}"
 
 read -r P_Q P_E P_4 P_S0 P_S1 <<< "$(pick_ports 5)"
-vllm27() {  # name gpus port model_dir logfile [extra flag]
-  setsid env CUDA_VISIBLE_DEVICES="$2" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
-    --model "$4" --served-model-name "$1" --host 127.0.0.1 --port "$3" --dtype bfloat16 \
-    --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
-    --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching ${6:-} \
-    > "$5" 2>&1 < /dev/null &
-  echo $!
-}
-PID_Q="$(vllm27 tutor-qwen27b "${G[0]},${G[1]}" "${P_Q}" "${QWEN_DIR}" "${RUN_DIR}/logs/vllm_qwen27b.log")"; PIDS+=("${PID_Q}")
-PID_E="$(vllm27 tutor-eduardo27b "${G[2]},${G[3]}" "${P_E}" "${EDU_DIR}" "${RUN_DIR}/logs/vllm_eduardo27b.log" --trust-remote-code)"; PIDS+=("${PID_E}")
+setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
+  --model "${QWEN_DIR}" --served-model-name tutor-qwen27b --host 127.0.0.1 --port "${P_Q}" --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
+  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
+  > "${RUN_DIR}/logs/vllm_qwen27b.log" 2>&1 < /dev/null &
+PID_Q=$!; PIDS+=("${PID_Q}")
+
+setsid env CUDA_VISIBLE_DEVICES="${G[2]},${G[3]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
+  --model "${EDU_DIR}" --served-model-name tutor-eduardo27b --host 127.0.0.1 --port "${P_E}" --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
+  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching --trust-remote-code \
+  > "${RUN_DIR}/logs/vllm_eduardo27b.log" 2>&1 < /dev/null &
+PID_E=$!; PIDS+=("${PID_E}")
 
 EXTRA_Q4=()
 if "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then EXTRA_Q4+=("--language-model-only"); fi
@@ -296,9 +312,7 @@ set +e
 "${PY_EXE}" -B "${SCRIPT_DIR}/eval_dev100_27b.py" \
   --base "${BASE}" --run-dir "${RUN_DIR}" --pretest-ckpt "${PRETEST_CKPT}" --expect-pretest-keys 278 \
   --arm-config "${ARMCFG}" --eval-arms C3_think,C7_edu27b --reuse-arms B1,SWp,C3p \
-  --reuse-arm-jsonl "${T051_DIR}/full/transcripts/B1.jsonl" \
-  --reuse-arm-jsonl "${T051_DIR}/full/transcripts/SWp.jsonl" \
-  --reuse-arm-jsonl "${T051_DIR}/full/transcripts/C3p.jsonl" \
+  --reuse-arm-jsonl "${T051_DIR}/full/dialogues_ckpt.jsonl" \
   --history-think keep --out-subdir stage1_eval \
   --qwen4-api-base "http://127.0.0.1:${P_4}/v1" \
   --student-api-bases "http://127.0.0.1:${SPORTS[0]}/v1,http://127.0.0.1:${SPORTS[1]}/v1" \
