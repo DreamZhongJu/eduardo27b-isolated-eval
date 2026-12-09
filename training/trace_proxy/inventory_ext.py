@@ -92,6 +92,7 @@ T054_RUN_SPECS: tuple[dict[str, Any], ...] = (
         "source_task": "T-051",
         "run_dir_name": "t051_cs_bsp_dev100_v1",
         "records_relpaths": (
+            "full/dialogues_ckpt.jsonl",
             "full/stage1_records.jsonl",
             "full/records.jsonl",
             "stage1_records.jsonl",
