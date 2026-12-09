@@ -75,6 +75,9 @@ class Fair27BArmSpec:
     enable_thinking: bool = True
     # None = author rule (derive from the rendered prompt's <think> prefill); True/False forces it.
     assume_thinking: Optional[bool] = None
+    # "template" = author default (each model's template decides old <think>); "keep" = ask the
+    # template for preserve_thinking=True. No default is fixed yet (收件箱 T-053 第 4 条).
+    history_think: str = "keep"
     max_tokens_per_turn: int = CARD_MAX_TOKENS_PER_TURN
     max_response_length: int = CARD_MAX_RESPONSE_LENGTH
     temperature: float = CARD_TEMPERATURE
@@ -82,7 +85,7 @@ class Fair27BArmSpec:
     max_user_turns: int = CARD_MAX_USER_TURNS
     min_teacher_turns_before_eoc: int = CARD_MIN_TEACHER_TURNS_BEFORE_EOC
     tensor_parallel_size: int = 2
-    vllm_max_model_len: int = 20000
+    vllm_max_model_len: int = 32768
     gpu_memory_utilization: float = 0.85
     dtype: str = "bfloat16"
     omit_teacher_turns: bool = True
@@ -100,6 +103,7 @@ def build_fair_27b_specs(
     *,
     arm_config: Mapping[str, Mapping[str, Any]],
     assume_thinking: Optional[bool] = None,
+    history_think: str = "keep",
 ) -> dict[str, Fair27BArmSpec]:
     """Build arm specs from ``{arm_id: {model_path, api_base, served_model_name, tutor_family}}``."""
     from training.cs_bsp_t052.batch_n_clients import load_author_student_prompt_template
@@ -127,6 +131,7 @@ def build_fair_27b_specs(
             student_prompt_sha256=stu_sha,
             student_opening_template=STUDENT_OPENING_TEMPLATE,
             assume_thinking=assume_thinking,
+            history_think=history_think,
         )
     assert_fair_27b_specs_parity(specs)
     return specs
@@ -226,6 +231,7 @@ async def rollout_27b_dialogue(
         min_teacher_turns_before_eoc=spec.min_teacher_turns_before_eoc,
         enable_thinking=spec.enable_thinking,
         assume_thinking=spec.assume_thinking,
+        preserve_thinking=(spec.history_think == "keep"),
         tutor_semaphore=tutor_semaphore,
         student_semaphore=student_semaphore,
         strip_teacher_controls_fn=strip_teacher_controls_local,
@@ -304,6 +310,9 @@ async def rollout_27b_dialogue(
         "truncated_seq": bool(roll.get("truncated_seq", False)),
         "hit_turn_cap_turns": int(roll.get("hit_turn_cap_turns", 0)),
         "assume_thinking": resolved_assume_thinking,
+        "history_think": spec.history_think,
+        "clamped_turns": int(roll.get("clamped_turns", 0)),
+        "requested_max_tokens_min": int(roll.get("requested_max_tokens_min", 0)),
         "finish_reason": str(roll.get("finish_reason") or ""),
         "conversation_tokens_final": int(roll.get("conversation_tokens_final") or 0),
         "student_think_leak_count": student_think_leak_count,
@@ -522,6 +531,45 @@ def evaluate_stage1_lifeline(
     }
 
 
+def budget_stop_stats(
+    records: Sequence[Mapping[str, Any]],
+    arms: Sequence[str],
+    *,
+    gap_pp_limit: float = 5.0,
+) -> dict[str, Any]:
+    """Per-arm stop-reason counts (收件箱 T-053 第 5 条 B4).
+
+    ``clamped_turns`` must be 0 (per-turn ``max_tokens`` is fixed at 4192, never shrunk);
+    ``token_budget`` is the 16,384 content-token stop; if two arms differ by >= ``gap_pp_limit``
+    percentage points the lifeline reading gets an extra qualifier.
+    """
+    out: dict[str, Any] = {"arms": {}}
+    rates: dict[str, float] = {}
+    for a in arms:
+        recs = [r for r in records if str(r.get("arm_id")) == str(a) and "finish_reason" in r]
+        n = len(recs)
+        reasons: dict[str, int] = {}
+        for r in recs:
+            k = str(r.get("finish_reason") or "")
+            reasons[k] = reasons.get(k, 0) + 1
+        tb = int(reasons.get("token_budget", 0))
+        rates[a] = (100.0 * tb / n) if n else 0.0
+        out["arms"][a] = {
+            "n_dialogues": n,
+            "finish_reason_counts": reasons,
+            "token_budget_stops": tb,
+            "token_budget_stop_pct": rates[a],
+            "context_length_stops": int(reasons.get("context_length", 0)),
+            "clamped_turns": int(sum(int(r.get("clamped_turns", 0)) for r in recs)),
+        }
+    live = [a for a in arms if out["arms"][a]["n_dialogues"] > 0]
+    gap = (max(rates[a] for a in live) - min(rates[a] for a in live)) if len(live) >= 2 else 0.0
+    out["token_budget_gap_pp"] = gap
+    out["gap_qualifier_needed"] = bool(gap >= gap_pp_limit)
+    out["all_clamped_zero"] = bool(all(out["arms"][a]["clamped_turns"] == 0 for a in live))
+    return out
+
+
 async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
     from openai import AsyncOpenAI
     from transformers import AutoTokenizer
@@ -567,6 +615,9 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
     if assume_mode not in ("auto", "yes", "no"):
         raise ValueError(f"invalid --assume-thinking={args.assume_thinking!r}")
     assume_thinking_override: Optional[bool] = {"auto": None, "yes": True, "no": False}[assume_mode]
+    history_think = str(args.history_think).strip().lower()
+    if history_think not in ("template", "keep"):
+        raise ValueError(f"invalid --history-think={args.history_think!r}")
 
     pretest_ckpt_path = Path(args.pretest_ckpt)
     check_paths = [base_path, run_dir, pretest_ckpt_path, DEFAULT_T026_VAL_PARQUET, Path(args.arm_config)]
@@ -601,6 +652,7 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
     specs = build_fair_27b_specs(
         arm_config={a: arm_config[a] for a in eval_arms},
         assume_thinking=assume_thinking_override,
+        history_think=history_think,
     )
     tokenizers = {
         a: AutoTokenizer.from_pretrained(
@@ -786,6 +838,9 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
                 "hit_turn_cap_turns": int(roll["hit_turn_cap_turns"]),
                 "assume_thinking": bool(roll["assume_thinking"]),
                 "finish_reason": str(roll["finish_reason"]),
+                "clamped_turns": int(roll.get("clamped_turns", 0)),
+                "requested_max_tokens_min": int(roll.get("requested_max_tokens_min", 0)),
+                "history_think": spec.history_think,
                 "conversation_tokens_final": int(roll["conversation_tokens_final"]),
                 "no_leak": str(gate["no_leak"]),
                 "teaching": str(gate["teaching"]),
@@ -836,6 +891,13 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
         bootstrap_draws=int(args.bootstrap_draws),
     )
     lifeline = evaluate_stage1_lifeline(summary)
+    budget = budget_stop_stats(records, eval_arms)
+    lifeline["limitations"] = [
+        "cross-batch: B1 comes from T-051",
+        "cross-rendering: T-051 B1/C3'/SW' strip history think, new arms keep it",
+        "unequal budget: B1 has 4096/2048 per turn and no conversation cap",
+    ] + (["token_budget stop rate differs by >=5pp between live arms"] if budget["gap_qualifier_needed"] else [])
+    summary["budget_stop_stats"] = budget
     summary["stage1_lifeline"] = lifeline
     summary["eval_arms_live"] = eval_arms
     summary["reused_arms"] = reused_counts
@@ -874,6 +936,14 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
         print(f"lifeline_{k}: {v}")
     print(f"lifeline_verdict: {lifeline['verdict']}")
     print(f"lifeline_action: {lifeline['action']}")
+    for a in eval_arms:
+        node = budget["arms"][a]
+        print(f"token_budget_stops_{a}: {node['token_budget_stops']}/{node['n_dialogues']}")
+        print(f"context_length_stops_{a}: {node['context_length_stops']}")
+        print(f"clamped_turns_{a}: {node['clamped_turns']}")
+    print(f"token_budget_gap_pp: {budget['token_budget_gap_pp']:.2f}")
+    print(f"gap_qualifier_needed: {budget['gap_qualifier_needed']}")
+    print(f"all_clamped_zero: {budget['all_clamped_zero']}")
     return 0
 
 
@@ -892,6 +962,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         choices=("auto", "yes", "no"),
         default="auto",
         help="auto = author rule (derive from the rendered <think> prefill)",
+    )
+    ap.add_argument(
+        "--history-think",
+        choices=("template", "keep"),
+        default="keep",
+        help="keep (default, 收件箱 T-053 第 5 条) = pass preserve_thinking=True; template = author default",
     )
     ap.add_argument("--out-subdir", type=str, default="stage1_eval")
     ap.add_argument("--qwen4-api-base", type=str, required=True)

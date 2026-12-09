@@ -53,16 +53,21 @@ def render_teacher_prompt(
     transcript: Sequence[Mapping[str, str]],
     *,
     enable_thinking: bool = True,
+    preserve_thinking: bool = False,
 ) -> str:
-    """Re-render the whole conversation exactly like the author eval loop does per turn."""
-    return str(
-        tokenizer.apply_chat_template(
-            teacher_view(system_prompt, transcript),
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-        )
-    )
+    """Re-render the whole conversation exactly like the author eval loop does per turn.
+
+    ``preserve_thinking`` is the template's own switch for keeping history ``<think>`` blocks.
+    It is only forwarded when True, so the default path stays byte-identical to the author script.
+    """
+    kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": True,
+        "enable_thinking": enable_thinking,
+    }
+    if preserve_thinking:
+        kwargs["preserve_thinking"] = True
+    return str(tokenizer.apply_chat_template(teacher_view(system_prompt, transcript), **kwargs))
 
 
 def prompt_has_think_prefill(rendered: str) -> bool:
@@ -94,16 +99,21 @@ def visible_only(content: str) -> str:
     return vis if vis is not None else str(content or "")
 
 
-def synthetic_probe_transcript(n_turns: int = 3) -> list[dict[str, str]]:
-    """Sentinel-only conversation ending on a student reply (next tutor turn is generated)."""
+def synthetic_probe_transcript(n_turns: int = 3, *, close_only: bool = False) -> list[dict[str, str]]:
+    """Sentinel-only conversation ending on a student reply (next tutor turn is generated).
+
+    ``close_only`` stores each tutor turn the way the eval loop archives it: the continuation after
+    the prefilled ``<think>``, i.e. ``thinking</think>visible`` with no opening tag.
+    """
     pad = SENTINEL_PAD * _PAD_REPEATS
     tr: list[dict[str, str]] = [{"role": "user", "content": f"{SENTINEL_OPENING}{pad}"}]
     for i in range(1, int(n_turns) + 1):
+        open_tag = "" if close_only else "<think>"
         tr.append(
             {
                 "role": "assistant",
                 "content": (
-                    f"<think>{SENTINEL_THINK.format(i=i)}</think>\n\n"
+                    f"{open_tag}{SENTINEL_THINK.format(i=i)}</think>\n\n"
                     f"{SENTINEL_VISIBLE.format(i=i)}{pad}"
                 ),
             }

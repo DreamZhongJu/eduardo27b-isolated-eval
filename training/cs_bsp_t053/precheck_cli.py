@@ -36,7 +36,7 @@ TEST_MODULES = (
     "training.cs_bsp_t053.test_cs_bsp_t053_stage0",
 )
 DPO_GRADIENT_TEST = "test_dpo_nll_margin_rises"
-HISTORY_MODES = ("template", "strip")
+HISTORY_MODES = ("template", "strip", "keep")
 MAX_SEQ_LEN_REPORT = 16384
 
 
@@ -141,16 +141,32 @@ def step_train_eval_parity(tokenizer: Any, teacher_prompt_tmpl: str) -> dict[str
         [rec],
         tokenizer=tokenizer,
         teacher_prompt_tmpl=teacher_prompt_tmpl,
-        history_think="template",
+        history_think="keep",
         missing_tail_policy="skip",
         max_seq_len=10**9,
     )
     teacher_sys = teacher_prompt_tmpl.format(problem=rec["problem"])
+    eos = str(getattr(tokenizer, "eos_token", "") or "")
+    decoded_by_turn: dict[int, str] = {}
+    for ex in examples:
+        c = str(ex["completion_text"])
+        if eos and c.endswith(eos):
+            c = c[: -len(eos)]
+        if c.startswith("<think>\n"):
+            c = c[len("<think>\n"):]
+        decoded_by_turn[int(ex["turn_num"])] = c.strip()
     per_turn: list[dict[str, Any]] = []
     for ex in examples:
         mi = asst_idx[int(ex["turn_num"]) - 1]
-        history = [{"role": m["role"], "content": m["content"]} for m in msgs[:mi]]
-        eval_prompt = render_teacher_prompt(tokenizer, teacher_sys, history, enable_thinking=True)
+        history: list[dict[str, str]] = []
+        for hi, m in enumerate(msgs[:mi]):
+            content = m["content"]
+            if m["role"] == "assistant":
+                content = decoded_by_turn.get(asst_idx.index(hi) + 1, content)
+            history.append({"role": m["role"], "content": content})
+        eval_prompt = render_teacher_prompt(
+            tokenizer, teacher_sys, history, enable_thinking=True, preserve_thinking=True
+        )
         eval_ids = tokenizer.encode(eval_prompt, add_special_tokens=False)
         train_ids = tokenizer.encode(ex["prompt_text"], add_special_tokens=False)
         per_turn.append(
@@ -165,6 +181,71 @@ def step_train_eval_parity(tokenizer: Any, teacher_prompt_tmpl: str) -> dict[str
         "all_tokens_identical": bool(per_turn and all(p["tokens_identical"] for p in per_turn)),
         "per_turn": per_turn,
     }
+
+
+def step_close_only_gate(qwen_dir: Path, eduardo_dir: Path) -> dict[str, Any]:
+    """Close-only history form, ``</think>`` token facts, Eduardo parity (inbox T-053 item 5, C6/C7/C9).
+
+    Booleans and counts only; the transcript holds sentinels, never data.
+    """
+    from transformers import AutoTokenizer
+
+    from training.cs_bsp_t053.author_render import (
+        SENTINEL_SYSTEM,
+        SENTINEL_THINK,
+        render_teacher_prompt,
+        synthetic_probe_transcript,
+        teacher_view,
+    )
+
+    tr = synthetic_probe_transcript(3, close_only=True)
+    out: dict[str, Any] = {}
+
+    def _kept(rendered: str) -> bool:
+        return all(SENTINEL_THINK.format(i=i) in rendered for i in (1, 2, 3))
+
+    for key, path in (("qwen", qwen_dir), ("eduardo", eduardo_dir)):
+        tok = AutoTokenizer.from_pretrained(str(path), local_files_only=True, trust_remote_code=False)
+        keep = render_teacher_prompt(tok, SENTINEL_SYSTEM, tr, enable_thinking=True, preserve_thinking=True)
+        dflt = render_teacher_prompt(tok, SENTINEL_SYSTEM, tr, enable_thinking=True, preserve_thinking=False)
+        no_sys = str(
+            tok.apply_chat_template(
+                [m for m in teacher_view(SENTINEL_SYSTEM, tr) if m["role"] != "system"],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=True,
+                preserve_thinking=True,
+            )
+        )
+        n_keep = len(tok.encode(keep, add_special_tokens=False))
+        n_nosys = len(tok.encode(no_sys, add_special_tokens=False))
+        sys_only = len(tok.encode(SENTINEL_SYSTEM, add_special_tokens=False))
+        close_id = tok.convert_tokens_to_ids("</think>")
+        unk = getattr(tok, "unk_token_id", None)
+        added = getattr(tok, "added_tokens_decoder", {}) or {}
+        is_special = bool(
+            (close_id in set(getattr(tok, "all_special_ids", []) or []))
+            or bool(getattr(added.get(close_id), "special", False))
+        )
+        ids = tok.encode("a</think>b", add_special_tokens=False)
+        decoded = tok.decode(ids, skip_special_tokens=True)
+        out[key] = {
+            "close_only_keep_sentinels_kept_all": bool(_kept(keep)),
+            "close_only_default_sentinels_kept_all": bool(_kept(dflt)),
+            "preserve_thinking_changes_render": bool(keep != dflt),
+            "think_close_is_known_token": bool(close_id is not None and close_id != unk),
+            "think_close_is_special_token": bool(is_special),
+            "skip_special_decode_eats_close": bool("</think>" not in decoded),
+            "with_system_extra_tokens": int(n_keep - n_nosys),
+            "system_text_tokens": int(sys_only),
+        }
+    out["eduardo_preserve_render_identical"] = bool(
+        out["eduardo"]["preserve_thinking_changes_render"] is False
+    )
+    out["gate_pass"] = bool(
+        out["qwen"]["close_only_keep_sentinels_kept_all"] and out["eduardo_preserve_render_identical"]
+    )
+    return out
 
 
 def step_probe(qwen_dir: Path, eduardo_dir: Path) -> dict[str, Any]:
@@ -263,6 +344,8 @@ def step_inventory(train_jsonl: Path, tokenizer: Any) -> dict[str, Any]:
             "turns_tail_moved": int(ex_stats.get("turns_tail_moved", 0)),
             "turns_tail_verbatim": int(ex_stats.get("turns_tail_verbatim", 0)),
             "examples_think_open_added": int(ex_stats.get("examples_think_open_added", 0)),
+            "history_anchor_turns": int(ex_stats.get("history_anchor_turns", 0)),
+            "history_anchor_turns_stripped": int(ex_stats.get("history_anchor_turns_stripped", 0)),
             "examples_rejected_prefix_violation": int(
                 ex_stats.get("examples_rejected_prefix_violation", 0)
             ),
@@ -282,6 +365,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--skip-tests", action="store_true")
     ap.add_argument("--skip-probe", action="store_true")
     ap.add_argument("--skip-inventory", action="store_true")
+    ap.add_argument("--skip-close-only", action="store_true")
     a = ap.parse_args(argv)
 
     report: dict[str, Any] = {"steps": {}, "failed_steps": []}
@@ -298,6 +382,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         _run("tests", step_tests)
     if not a.skip_probe:
         _run("probe", lambda: step_probe(Path(a.qwen_dir), Path(a.eduardo_dir)))
+    if not a.skip_close_only:
+        _run("close_only", lambda: step_close_only_gate(Path(a.qwen_dir), Path(a.eduardo_dir)))
     if not a.skip_inventory:
         def _inv() -> dict[str, Any]:
             from transformers import AutoTokenizer
@@ -320,6 +406,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     probes = probe.get("probes") or {}
     if probe and any(p.get("status") != "OK" for p in probes.values()):
         failed.append("probe")
+    if probe and probe.get("train_eval_parity") is not None and not probe["train_eval_parity"].get("all_tokens_identical"):
+        failed.append("train_eval_parity")
+    co = report["steps"].get("close_only") or {}
+    if co and co.get("status") != "STEP_FAILED" and not co.get("gate_pass"):
+        failed.append("close_only_gate")
     report["status"] = "DONE" if not failed else "FAILED"
     report["failed_steps"] = sorted(set(failed))
 
@@ -357,6 +448,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"probe_templates_behave_the_same: {bool(cmp_.get('templates_behave_the_same'))}")
         print(f"probe_train_eval_tokens_identical: {bool(tep.get('all_tokens_identical'))}")
     inv = report["steps"].get("inventory") or {}
+    if co and co.get("status") != "STEP_FAILED":
+        print(f"gate_close_only_keep_kept_qwen: {co['qwen']['close_only_keep_sentinels_kept_all']}")
+        print(f"gate_eduardo_preserve_render_identical: {co['eduardo_preserve_render_identical']}")
+        print(f"gate_close_only_default_kept_qwen: {co['qwen']['close_only_default_sentinels_kept_all']}")
+        print(f"info_think_close_special_qwen: {co['qwen']['think_close_is_special_token']}")
+        print(f"info_skip_special_eats_close_qwen: {co['qwen']['skip_special_decode_eats_close']}")
+        print(f"info_eduardo_system_extra_tokens: {co['eduardo']['with_system_extra_tokens']}")
+        print(f"info_qwen_system_extra_tokens: {co['qwen']['with_system_extra_tokens']}")
+        print(f"gate_close_only_pass: {co['gate_pass']}")
     if inv and inv.get("status") != "STEP_FAILED":
         print(f"inv_sft_segments_eligible: {inv.get('sft_n_segments_eligible', 0)}")
         print(f"inv_sft_problems_covered: {inv.get('sft_n_problems_covered', 0)}")
@@ -369,7 +469,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(
                 f"inv_ctx_tokens_{mode}: n={node.get('n_examples', 0)} "
                 f"p50={node.get('p50_tokens', 0)} p90={node.get('p90_tokens', 0)} "
-                f"max={node.get('max_tokens', 0)} over16384={node.get('n_over_max_seq_len', 0)}"
+                f"max={node.get('max_tokens', 0)} over16384={node.get('n_over_max_seq_len', 0)} "
+                f"history_anchor_stripped={node.get('history_anchor_turns_stripped', 0)}/{node.get('history_anchor_turns', 0)}"
             )
     print(f"report: {out}")
     return 0 if report["status"] == "DONE" else 2

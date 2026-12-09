@@ -60,7 +60,7 @@ class FakeTok:
     def __init__(self, honor_thinking=True):
         self.honor_thinking = honor_thinking
 
-    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, enable_thinking=True):
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, enable_thinking=True, preserve_thinking=False):
         out = ""
         for m in msgs:
             out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
@@ -72,6 +72,43 @@ class FakeTok:
 
     def encode(self, text, add_special_tokens=False):
         return [ord(c) % 97 for c in (text or "")]
+
+
+class KeepThinkTok:
+    """Qwen-like template: a history assistant turn loses everything up to ``</think>`` unless
+    ``preserve_thinking=True`` is forwarded (models the ``</think>``-only form the eval loop stores)."""
+
+    eos_token = "<|im_end|>"
+
+    def apply_chat_template(
+        self,
+        msgs,
+        tokenize=False,
+        add_generation_prompt=False,
+        enable_thinking=True,
+        preserve_thinking=False,
+    ):
+        out = ""
+        for m in msgs:
+            content = m["content"]
+            if m["role"] == "assistant" and not preserve_thinking and "</think>" in content:
+                content = content.split("</think>", 1)[1].lstrip("\n")
+            out += f"<|im_start|>{m['role']}\n{content}<|im_end|>\n"
+        if add_generation_prompt:
+            out += "<|im_start|>assistant\n"
+            if enable_thinking:
+                out += "<think>\n"
+        return out
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) for c in (text or "")]
+
+    def decode(self, ids, skip_special_tokens=False):
+        s = "".join(chr(i) for i in ids)
+        if skip_special_tokens:
+            for special in ("<|im_start|>", "<|im_end|>"):
+                s = s.replace(special, "")
+        return s
 
 
 def seg(sid="s1", idx=0, **kw):
@@ -218,6 +255,21 @@ class Fair27BParityTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             assert_fair_27b_specs_parity(specs)
 
+    def test_parity_ok_with_keep_history(self):
+        specs = {
+            "C3_think": self._spec("C3_think", "/m/qwen", history_think="keep"),
+            "C7_edu27b": self._spec("C7_edu27b", "/m/eduardo", history_think="keep"),
+        }
+        assert_fair_27b_specs_parity(specs)
+
+    def test_parity_detects_history_think_drift(self):
+        specs = {
+            "C3_think": self._spec("C3_think", "/m/qwen", history_think="keep"),
+            "C7_edu27b": self._spec("C7_edu27b", "/m/eduardo", history_think="template"),
+        }
+        with self.assertRaises(AssertionError):
+            assert_fair_27b_specs_parity(specs)
+
     def test_card_constants(self):
         self.assertEqual(CARD_BACKEND_MODE, "raw_completions")
         s = self._spec("C3_think", "/m/qwen")
@@ -257,10 +309,13 @@ class Fair27BParityTests(unittest.TestCase):
             "max_user_turns",
             "min_teacher_turns_before_eoc",
             "tensor_parallel_size",
-            "vllm_max_model_len",
             "gpu_memory_utilization",
         ):
             self.assertEqual(getattr(s, field), getattr(c7, field), field)
+        # inbox T-053 item 5 B4: keep-history prompts are longer, so serving uses 32,768 (T-038 C7: 20,000).
+        self.assertEqual(s.vllm_max_model_len, 32768)
+        self.assertEqual(s.history_think, "keep")
+        self.assertEqual(s.max_tokens_per_turn, 4192)
         # T-038 C7 pinned assume_thinking=True; the author loop derives it from the rendered
         # <think> prefill instead (收件箱 T-053 第 3 条 C), so this one field deliberately differs.
         self.assertTrue(c7.assume_thinking)
@@ -387,7 +442,7 @@ class SftDataTests(unittest.TestCase):
 
     def test_history_think_mode_must_be_known(self):
         with self.assertRaises(ValueError):
-            build_examples([seg()], tokenizer=FakeTok(), teacher_prompt_tmpl="s {problem}", history_think="keep")
+            build_examples([seg()], tokenizer=FakeTok(), teacher_prompt_tmpl="s {problem}", history_think="bogus")
 
     def test_completion_opens_think_when_template_does_not(self):
         ex, stats = build_examples(
@@ -419,6 +474,49 @@ class SftDataTests(unittest.TestCase):
                 tok.encode(e["prompt_text"], add_special_tokens=False),
                 tok.encode(eval_prompt, add_special_tokens=False),
             )
+
+    def test_keep_history_is_the_training_target_and_matches_eval_tokens(self):
+        tok = KeepThinkTok()
+        tmpl = "sys {problem}"
+        rec = seg()
+        msgs = rec["messages"]
+        asst_idx = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
+        ex, _stats = build_examples(
+            [rec], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="keep"
+        )
+        self.assertEqual(len(ex), len(asst_idx))
+        teacher_sys = tmpl.format(problem=rec["problem"])
+        target_by_idx = {
+            asst_idx[int(e["turn_num"]) - 1]: e["completion_text"][: -len(tok.eos_token)]
+            for e in ex
+        }
+        for e in ex:
+            mi = asst_idx[int(e["turn_num"]) - 1]
+            history = [
+                {"role": m["role"], "content": target_by_idx.get(i, m["content"])}
+                for i, m in enumerate(msgs[:mi])
+            ]
+            eval_prompt = render_teacher_prompt(
+                tok, teacher_sys, history, enable_thinking=True, preserve_thinking=True
+            )
+            self.assertEqual(
+                tok.encode(e["prompt_text"], add_special_tokens=False),
+                tok.encode(eval_prompt, add_special_tokens=False),
+            )
+
+    def test_keep_keeps_history_thinking_that_template_drops(self):
+        tok = KeepThinkTok()
+        tmpl = "sys {problem}"
+        keep, _ = build_examples([seg()], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="keep")
+        tmpl_ex, _ = build_examples(
+            [seg()], tokenizer=tok, teacher_prompt_tmpl=tmpl, history_think="template"
+        )
+        keep_turn2 = [e for e in keep if e["turn_num"] == 2][0]["prompt_text"]
+        tmpl_turn2 = [e for e in tmpl_ex if e["turn_num"] == 2][0]["prompt_text"]
+        self.assertIn("deriv one\n</think>", keep_turn2)
+        self.assertNotIn("<think>deriv one", keep_turn2)
+        self.assertNotIn("deriv one", tmpl_turn2)
+        self.assertIn("visible one", tmpl_turn2)
 
     def test_segment_filter_and_too_long(self):
         tok = FakeTok()
@@ -608,7 +706,7 @@ class CharTok:
 
     eos_token = "<|im_end|>"
 
-    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, enable_thinking=True):
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, enable_thinking=True, preserve_thinking=False):
         out = ""
         for m in msgs:
             out += f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
@@ -748,6 +846,24 @@ class AuthorRolloutTests(unittest.TestCase):
         )
         self.assertFalse(out2["eoc_used"])
 
+    def test_tutor_text_is_stripped_before_archiving(self):
+        self._skip_if_unavailable()
+        out, tutor, _student = self._rollout(
+            tutor_replies=["\n\n  <think>t1</think>\n\nv1   \n"]
+        )
+        self.assertEqual(out["transcript"][1]["content"], "<think>t1</think>\n\nv1")
+        self.assertNotIn("  <think>", tutor.completions.calls[1]["prompt"])
+
+    def test_preserve_thinking_reaches_template(self):
+        self._skip_if_unavailable()
+        replies = ["t1 body\n</think>\n\nv1", "t2 body\n</think>\n\nv2"]
+        _out, tutor_keep, _s = self._rollout(
+            tokenizer=KeepThinkTok(), preserve_thinking=True, tutor_replies=replies
+        )
+        _out2, tutor_tmpl, _s2 = self._rollout(tokenizer=KeepThinkTok(), tutor_replies=replies)
+        self.assertIn("t1 body", tutor_keep.completions.calls[1]["prompt"])
+        self.assertNotIn("t1 body", tutor_tmpl.completions.calls[1]["prompt"])
+
 
 class InventoryRunTests(unittest.TestCase):
     def test_run_inventory_summary(self):
@@ -770,6 +886,111 @@ class InventoryRunTests(unittest.TestCase):
             summary = run_inventory(train_jsonl=p, missing_tail_policy="skip")
             self.assertFalse(summary["tokenizer_used"])
             self.assertEqual(summary["missing_tail_policy"], "skip")
+
+
+class KitBuilderImportTests(unittest.TestCase):
+    def test_import_neither_builds_nor_reads_argv(self):
+        import sys
+
+        path = Path(__file__).resolve().parent / "build_inventory_kit.py"
+        src = path.read_text(encoding="utf-8")
+        before = sorted(p.name for p in path.parent.iterdir())
+        argv_backup = list(sys.argv)
+        sys.argv = ["prog", "--train-jsonl", "rows.jsonl"]
+        try:
+            ns = {"__file__": str(path), "__name__": "build_inventory_kit_probe"}
+            exec(compile(src, str(path), "exec"), ns)
+        finally:
+            sys.argv = argv_backup
+        after = sorted(p.name for p in path.parent.iterdir())
+        self.assertEqual(before, after)
+        self.assertTrue(callable(ns.get("main")))
+
+
+class KeepDefaultAndStage1Tests(unittest.TestCase):
+    """Inbox T-053 item 5: keep is the default on both sides; budget / clamp reporting; anchors."""
+
+    def test_defaults_are_keep(self):
+        from training.cs_bsp_t053 import eval_dev100_27b as ev
+        from training.cs_bsp_t053 import sft_data_27b as sd
+
+        self.assertEqual(sd.DEFAULT_HISTORY_THINK, "keep")
+        self.assertEqual(ev.Fair27BArmSpec.__dataclass_fields__["history_think"].default, "keep")
+        self.assertEqual(ev.Fair27BArmSpec.__dataclass_fields__["vllm_max_model_len"].default, 32768)
+        import inspect
+
+        self.assertEqual(inspect.signature(sd.build_examples).parameters["history_think"].default, "keep")
+
+    def test_close_only_probe_transcript_has_no_open_tag(self):
+        from training.cs_bsp_t053.author_render import SENTINEL_THINK, synthetic_probe_transcript
+
+        tr = synthetic_probe_transcript(3, close_only=True)
+        asst = [m["content"] for m in tr if m["role"] == "assistant"]
+        self.assertEqual(len(asst), 3)
+        for i, c in enumerate(asst, start=1):
+            self.assertFalse(c.startswith("<think>"))
+            self.assertIn(SENTINEL_THINK.format(i=i) + "</think>", c)
+        with_open = synthetic_probe_transcript(3)
+        self.assertTrue(all(m["content"].startswith("<think>") for m in with_open if m["role"] == "assistant"))
+
+    def test_budget_stop_stats(self):
+        from training.cs_bsp_t053.eval_dev100_27b import budget_stop_stats
+
+        recs = (
+            [{"arm_id": "A", "finish_reason": "end_of_conversation", "clamped_turns": 0}] * 90
+            + [{"arm_id": "A", "finish_reason": "token_budget", "clamped_turns": 0}] * 10
+            + [{"arm_id": "B", "finish_reason": "end_of_conversation", "clamped_turns": 0}] * 96
+            + [{"arm_id": "B", "finish_reason": "token_budget", "clamped_turns": 0}] * 4
+        )
+        out = budget_stop_stats(recs, ["A", "B"])
+        self.assertEqual(out["arms"]["A"]["token_budget_stops"], 10)
+        self.assertAlmostEqual(out["token_budget_gap_pp"], 6.0)
+        self.assertTrue(out["gap_qualifier_needed"])
+        self.assertTrue(out["all_clamped_zero"])
+        recs2 = [dict(r) for r in recs]
+        recs2[0]["clamped_turns"] = 1
+        self.assertFalse(budget_stop_stats(recs2, ["A", "B"])["all_clamped_zero"])
+        small = budget_stop_stats(
+            [{"arm_id": "A", "finish_reason": "token_budget"}] * 3
+            + [{"arm_id": "A", "finish_reason": "x"}] * 97
+            + [{"arm_id": "B", "finish_reason": "x"}] * 100,
+            ["A", "B"],
+        )
+        self.assertFalse(small["gap_qualifier_needed"])
+
+    def test_anchor_helpers(self):
+        from training.cs_bsp_t053.sft_data_27b import has_anchor_tail, spine_line
+
+        good = "work\n[Spine] 1) a\n[State] s\n[Phase] PHASE_1_ALIGN\n[Plan] p\n</think>\n\nvis"
+        self.assertTrue(has_anchor_tail(good))
+        self.assertFalse(has_anchor_tail("work\n</think>\n\nvis [Spine] x"))
+        self.assertEqual(spine_line(good), "[Spine] 1) a")
+
+    def test_keep_history_anchors_not_stripped_template_strips(self):
+        from training.cs_bsp_t053.sft_data_27b import build_examples
+
+        tail = (
+            "[Spine] 1) a -> 2) b -> 3) c\n"
+            "[State] turn={n}/10 | step=1/3 | diag=NO_ATTEMPT | conf=VERIFIED\n"
+            "[Phase] PHASE_1_ALIGN\n[Plan] ask"
+        )
+        msgs = [{"role": "user", "content": "opening"}]
+        for n in (1, 2, 3):
+            msgs.append(
+                {"role": "assistant", "content": f"derivation {n}\n{tail.format(n=n)}\n</think>\n\nvisible {n}"}
+            )
+            msgs.append({"role": "user", "content": f"reply {n}"})
+        rec = seg(messages=msgs, tutor_turns=3)
+        tmpl = "sys {problem}"
+        _ex, st_keep = build_examples([rec], tokenizer=KeepThinkTok(), teacher_prompt_tmpl=tmpl, history_think="keep")
+        self.assertGreater(st_keep["history_anchor_turns"], 0)
+        self.assertEqual(st_keep["history_anchor_turns_stripped"], 0)
+        _ex, st_tpl = build_examples(
+            [rec], tokenizer=KeepThinkTok(), teacher_prompt_tmpl=tmpl, history_think="template"
+        )
+        self.assertGreater(st_tpl["history_anchor_turns_stripped"], 0)
+        self.assertGreater(st_keep["ctx_max_tokens"], 0)
+        self.assertEqual(st_keep["ctx_n_over_16384"], 0)
 
 
 if __name__ == "__main__":

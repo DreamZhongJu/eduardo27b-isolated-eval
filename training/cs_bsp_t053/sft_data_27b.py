@@ -13,7 +13,11 @@ Builds per-turn training examples from the T-052 landed 27B on-policy trajectori
 fixed until the template probe has answered how each model's template treats old ``<think>``):
   * ``template`` = history assistant messages keep their raw content and the model's own template
     decides whether old thinking survives (this is what the author eval loop feeds back);
-  * ``strip``   = history assistant messages carry visible text only (measurement only).
+  * ``strip``   = history assistant messages carry visible text only (measurement only);
+  * ``keep``    = history assistant messages carry the same text the turn was trained to emit
+    (normalized think + ``</think>`` + cleaned visible, no ``<think>`` opener because the eval loop
+    archives only the generation continuation) and the template is asked for
+    ``preserve_thinking=True`` (收件箱 T-053 第 4 条).
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ import argparse
 import json
 import os
 import random
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -38,7 +43,29 @@ from training.cs_bsp_t053.lossless_state_tail import (
 )
 from training.cs_bsp_t053.pairs_inventory import is_mid_hard, load_jsonl
 
-HISTORY_THINK_MODES = ("template", "strip")
+HISTORY_THINK_MODES = ("template", "strip", "keep")
+DEFAULT_HISTORY_THINK = "keep"  # 收件箱 T-053 第 5 条 B3
+ANCHOR_TAGS = ("[Spine]", "[State]", "[Phase]", "[Plan]")
+_SPINE_RE = re.compile(r"\[Spine\][^\n]*")
+MAX_SEQ_LEN_REPORT = 16384
+
+
+def has_anchor_tail(text: str) -> bool:
+    """True when the text before ``</think>`` carries all four status anchors."""
+    part = str(text or "").split("</think>", 1)[0]
+    return all(tag in part for tag in ANCHOR_TAGS)
+
+
+def spine_line(text: str) -> str:
+    m = _SPINE_RE.search(str(text or ""))
+    return m.group(0) if m else ""
+
+
+def _pct(sorted_vals: Sequence[int], q: float) -> int:
+    if not sorted_vals:
+        return 0
+    idx = int(round((len(sorted_vals) - 1) * (q / 100.0)))
+    return int(sorted_vals[max(0, min(idx, len(sorted_vals) - 1))])
 
 
 def _eligible_segment(rec: Mapping[str, Any]) -> bool:
@@ -58,7 +85,7 @@ def build_examples(
     tokenizer: Any,
     teacher_prompt_tmpl: str,
     missing_tail_policy: str = DEFAULT_MISSING_TAIL_POLICY,
-    history_think: str = "template",
+    history_think: str = DEFAULT_HISTORY_THINK,
     max_seq_len: int = 16384,
     eos_text: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -72,6 +99,7 @@ def build_examples(
     examples: list[dict[str, Any]] = []
     problems_covered: set[str] = set()
     bucket_of: dict[str, str] = {}
+    all_lens: list[int] = []
 
     for rec in rows:
         stats["segments_total"] += 1
@@ -88,6 +116,7 @@ def build_examples(
         teacher_sys = teacher_prompt_tmpl.format(problem=str(rec["problem"]))
         seg_ok = True
         seg_examples: list[dict[str, Any]] = []
+        targets_by_idx: dict[int, str] = {}
         for pos, mi in enumerate(asst_idx):
             stats["turns_seen"] += 1
             think, vis = split_turn(str(msgs[mi].get("content") or ""))
@@ -109,17 +138,25 @@ def build_examples(
                 seg_ok = False
                 break
             stats["turns_tail_" + str(out["tail_action"])] += 1
+            targets_by_idx[mi] = out["completion"]
 
             history: list[dict[str, str]] = []
-            for m in msgs[:mi]:
+            for hi, m in enumerate(msgs[:mi]):
                 role = str(m.get("role"))
                 content = str(m.get("content") or "")
-                if role == "assistant" and history_think == "strip":
-                    content = visible_only(content)
+                if role == "assistant":
+                    if history_think == "strip":
+                        content = visible_only(content)
+                    elif history_think == "keep":
+                        content = targets_by_idx.get(hi, content)
                 history.append({"role": role, "content": content})
 
             prompt_text = render_teacher_prompt(
-                tokenizer, teacher_sys, history, enable_thinking=True
+                tokenizer,
+                teacher_sys,
+                history,
+                enable_thinking=True,
+                preserve_thinking=(history_think == "keep"),
             )
             completion_text = out["completion"]
             if not prompt_expects_think_open(prompt_text):
@@ -131,6 +168,14 @@ def build_examples(
             if f_ids[: len(p_ids)] != p_ids:
                 stats["examples_rejected_prefix_violation"] += 1
                 continue
+            all_lens.append(len(f_ids))
+            for hi in range(mi):
+                tgt = targets_by_idx.get(hi)
+                if tgt is not None and has_anchor_tail(tgt):
+                    stats["history_anchor_turns"] += 1
+                    sl = spine_line(tgt)
+                    if sl and sl not in prompt_text:
+                        stats["history_anchor_turns_stripped"] += 1
             if len(f_ids) > int(max_seq_len):
                 stats["examples_rejected_too_long"] += 1
                 continue
@@ -162,6 +207,18 @@ def build_examples(
         "history_think": history_think,
         "max_seq_len": int(max_seq_len),
     }
+    srt = sorted(all_lens)
+    out_stats.update(
+        {
+            "history_anchor_turns": int(stats.get("history_anchor_turns", 0)),
+            "history_anchor_turns_stripped": int(stats.get("history_anchor_turns_stripped", 0)),
+            "ctx_n_examples_measured": len(srt),
+            "ctx_p50_tokens": _pct(srt, 50.0),
+            "ctx_p90_tokens": _pct(srt, 90.0),
+            "ctx_max_tokens": int(srt[-1]) if srt else 0,
+            "ctx_n_over_16384": int(sum(1 for x in srt if x > MAX_SEQ_LEN_REPORT)),
+        }
+    )
     return examples, out_stats
 
 
@@ -204,8 +261,8 @@ def main() -> int:
     ap.add_argument(
         "--history-think",
         choices=list(HISTORY_THINK_MODES),
-        required=True,
-        help="required: template = model template decides old <think>; strip = visible-only history",
+        default=DEFAULT_HISTORY_THINK,
+        help="keep (default, 收件箱 T-053 第 5 条) = preserve_thinking=True; template = model template decides; strip = visible-only",
     )
     ap.add_argument("--max-seq-len", type=int, default=16384)
     ap.add_argument("--val-share", type=float, default=0.05)
@@ -256,6 +313,9 @@ def main() -> int:
     print(f"examples_rejected_too_long: {int(stats.get('examples_rejected_too_long', 0))}")
     print(f"examples_rejected_prefix_violation: {int(stats.get('examples_rejected_prefix_violation', 0))}")
     print(f"examples_think_open_added: {int(stats.get('examples_think_open_added', 0))}")
+    print(f"ctx_tokens: p50={stats['ctx_p50_tokens']} p90={stats['ctx_p90_tokens']} max={stats['ctx_max_tokens']} over16384={stats['ctx_n_over_16384']}")
+    print(f"history_anchor_turns: {stats['history_anchor_turns']}")
+    print(f"history_anchor_turns_stripped: {stats['history_anchor_turns_stripped']}")
     return 0
 
 

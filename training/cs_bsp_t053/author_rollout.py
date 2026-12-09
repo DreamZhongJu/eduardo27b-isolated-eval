@@ -39,6 +39,7 @@ async def rollout_author_rerender_loop(
     min_teacher_turns_before_eoc: int,
     enable_thinking: bool = True,
     assume_thinking: Optional[bool] = None,
+    preserve_thinking: bool = False,
     tutor_semaphore: Optional[asyncio.Semaphore] = None,
     student_semaphore: Optional[asyncio.Semaphore] = None,
     strip_teacher_controls_fn: Callable[..., str],
@@ -69,6 +70,7 @@ async def rollout_author_rerender_loop(
     resolved_assume: Optional[bool] = None
     first_prompt_tokens: Optional[int] = None
     conv_tokens = 0
+    requested_max_tokens: list[int] = []
 
     async def _call_tutor_raw(p_str: str, max_tokens: int) -> tuple[Optional[str], bool]:
         kwargs: dict[str, Any] = {
@@ -109,13 +111,18 @@ async def rollout_author_rerender_loop(
 
     for _turn_idx in range(max_teacher_turns):
         prompt_str = render_teacher_prompt(
-            tokenizer, teacher_sys, transcript, enable_thinking=enable_thinking
+            tokenizer,
+            teacher_sys,
+            transcript,
+            enable_thinking=enable_thinking,
+            preserve_thinking=preserve_thinking,
         )
         if resolved_assume is None:
             resolved_assume = resolve_assume_thinking(prompt_str, assume_thinking)
             first_prompt_tokens = len(tokenizer.encode(prompt_str, add_special_tokens=False))
 
         try:
+            requested_max_tokens.append(int(max_tokens_per_turn))
             raw_text, hit_len = await call_openai_with_retries(
                 _call_tutor_raw,
                 prompt_str,
@@ -141,7 +148,9 @@ async def rollout_author_rerender_loop(
             hit_turn_cap_turns += 1
 
         raw_ids = tokenizer.encode(raw_text, add_special_tokens=False)
-        clean_text = tokenizer.decode(raw_ids, skip_special_tokens=True)
+        # Author run_middleturn_eval.py:515 strips the tutor text before it is archived; without it
+        # edge whitespace leaks into the next prompt and into the 16,384 content-token count.
+        clean_text = tokenizer.decode(raw_ids, skip_special_tokens=True).strip()
         transcript.append({"role": "assistant", "content": clean_text})
         teacher_turns += 1
         conv_tokens = count_conversation_tokens(tokenizer, transcript)
@@ -215,4 +224,6 @@ async def rollout_author_rerender_loop(
         "conversation_tokens_final": int(conv_tokens),
         "first_prompt_tokens": first_prompt_tokens,
         "finish_reason": finish_reason,
+        "clamped_turns": int(sum(1 for r in requested_max_tokens if r < int(max_tokens_per_turn))),
+        "requested_max_tokens_min": int(min(requested_max_tokens)) if requested_max_tokens else 0,
     }
