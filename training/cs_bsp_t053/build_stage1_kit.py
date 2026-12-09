@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "cs-bsp-t053-kit-v2.zip"
+DEFAULT_KIT = "cs-bsp-t053-kit-v3.zip"
 
 CODE_DIRS = (
     "training/cs_bsp_t053",
@@ -28,6 +28,7 @@ PROMPT_SUFFIXES = (".txt",)
 EXTRA_FILES = (
     "training/cs_bsp_t053/run_precheck.sh",
     "training/cs_bsp_t053/run_stage1.sh",
+    "training/cs_bsp_t053/run_stage2_3.sh",
 )
 
 

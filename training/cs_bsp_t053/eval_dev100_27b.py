@@ -534,6 +534,136 @@ def evaluate_stage1_lifeline(
     }
 
 
+def evaluate_stage3_pass_gate(
+    summary: Mapping[str, Any],
+    *,
+    main_arm: str = "CS-BSP-27B-SFT",
+    c7_arm: str = "C7_edu27b",
+    c3_arm: str = "C3_think",
+) -> dict[str, Any]:
+    """Card 总览 + Inbox item 7.4 Stage 3 pass gate for ``CS-BSP-27B-SFT`` on Dev-100 full."""
+    full = summary.get("full_dev100") or {}
+    arms = full.get("arms") or {}
+    paired = full.get("paired") or {}
+
+    def _pvals(pair_key: str, metric: str) -> tuple[Optional[float], Optional[float], int]:
+        n = (paired.get(pair_key) or {}).get(metric) or {}
+        d = n.get("diff")
+        lo = n.get("ci_lo")
+        return (
+            float(d) if d is not None else None,
+            float(lo) if lo is not None else None,
+            int(n.get("n_paired_problems") or 0),
+        )
+
+    c7_self = _pvals(f"{main_arm}_minus_{c7_arm}", "self_all_gw")
+    c7_auth = _pvals(f"{main_arm}_minus_{c7_arm}", "author_all_g")
+    c3_self = _pvals(f"{main_arm}_minus_{c3_arm}", "self_all_gw")
+    c3_auth = _pvals(f"{main_arm}_minus_{c3_arm}", "author_all_g")
+    n_paired = min(c7_self[2], c7_auth[2], c3_self[2], c3_auth[2])
+    main_node = arms.get(main_arm) or {}
+    if n_paired <= 0 or not main_node:
+        return {
+            "verdict": "NOT_EVALUABLE",
+            "main_arm": main_arm,
+            "n_paired_problems": n_paired,
+            "checks": {},
+            "values": {},
+        }
+
+    blanked = float(main_node.get("blanked_turn_rate", 1.0))
+    wb_mean = (main_node.get("worked_boxed_rate") or {}).get("mean")
+    worked_boxed = float(wb_mean) if wb_mean is not None else 0.0
+
+    checks = {
+        "main_minus_c7_self_ge_0p030": c7_self[0] is not None and c7_self[0] >= 0.030,
+        "main_minus_c7_author_ge_0p030": c7_auth[0] is not None and c7_auth[0] >= 0.030,
+        "main_minus_c7_any_ci_lo_gt_0": (c7_self[1] is not None and c7_self[1] > 0.0)
+        or (c7_auth[1] is not None and c7_auth[1] > 0.0),
+        "main_minus_c3_self_ge_0p020": c3_self[0] is not None and c3_self[0] >= 0.020,
+        "main_minus_c3_author_ge_0p020": c3_auth[0] is not None and c3_auth[0] >= 0.020,
+        "main_minus_c3_same_sign_positive": (c3_self[0] or 0.0) > 0.0 and (c3_auth[0] or 0.0) > 0.0,
+        "main_blanked_le_0p035": blanked <= 0.035,
+        "main_worked_boxed_ge_0p75": worked_boxed >= 0.75,
+    }
+    verdict = "PASS" if all(checks.values()) else "FAIL"
+    return {
+        "verdict": verdict,
+        "main_arm": main_arm,
+        "n_paired_problems": n_paired,
+        "checks": {k: bool(v) for k, v in checks.items()},
+        "values": {
+            "main_minus_c7_self_gw": c7_self[0],
+            "main_minus_c7_self_gw_ci_lo": c7_self[1],
+            "main_minus_c7_author_g": c7_auth[0],
+            "main_minus_c7_author_g_ci_lo": c7_auth[1],
+            "main_minus_c3_self_gw": c3_self[0],
+            "main_minus_c3_self_gw_ci_lo": c3_self[1],
+            "main_minus_c3_author_g": c3_auth[0],
+            "main_minus_c3_author_g_ci_lo": c3_auth[1],
+            "main_blanked_turn_rate": blanked,
+            "main_worked_boxed_rate": worked_boxed,
+        },
+    }
+
+
+def analyze_c3_think_budget_split(
+    jsonl_path: Path,
+    *,
+    arm_id: str = "C3_think",
+    out_json: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Pure-CPU descriptive breakdown of ``C3_think`` dialogues stopped by 16,384 token_budget vs not."""
+    rows: list[dict[str, Any]] = []
+    with Path(jsonl_path).open("r", encoding="utf-8") as f:
+        for ln in f:
+            raw = ln.strip()
+            if not raw:
+                continue
+            r = json.loads(raw)
+            if str(r.get("arm_id") or r.get("condition") or "") == str(arm_id):
+                rows.append(r)
+
+    def _sub(recs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        n = len(recs)
+        probs = len({str(r["source_id"]) for r in recs})
+        w_sum = sum(float(r.get("wnorm_w", 0.0) or 0.0) for r in recs if r.get("wnorm_valid"))
+        g_sum = sum(float(r.get("wnorm_g", 0.0) or 0.0) for r in recs if r.get("wnorm_valid"))
+        self_gw = (g_sum / w_sum) if w_sum > 0 else None
+        auth_vals = [float(r["author_transfer_g"]) for r in recs if r.get("author_transfer_g") is not None]
+        auth_g = (sum(auth_vals) / len(auth_vals)) if auth_vals else None
+        tot_t = sum(int(r.get("teacher_turns", r.get("tutor_turns", 0)) or 0) for r in recs)
+        blk_t = sum(int(r.get("blanked_teacher_turns", r.get("blanked_turns", 0)) or 0) for r in recs)
+        solv = sum(1 for r in recs if bool(r.get("ever_solved")))
+        turns = [int(r.get("teacher_turns", r.get("tutor_turns", 0)) or 0) for r in recs]
+        ctoks = [int(r.get("conversation_tokens_final", 0) or 0) for r in recs]
+        return {
+            "n_dialogues": n,
+            "n_problems": probs,
+            "self_all_gw": round(self_gw, 6) if self_gw is not None else None,
+            "author_all_g": round(auth_g, 6) if auth_g is not None else None,
+            "blanked_turn_rate": round(blk_t / float(tot_t), 6) if tot_t > 0 else 0.0,
+            "ever_solved_rate": round(solv / float(n), 6) if n > 0 else 0.0,
+            "teacher_turns_mean": round(sum(turns) / float(n), 3) if n > 0 else 0.0,
+            "conversation_tokens_mean": round(sum(ctoks) / float(n), 1) if n > 0 else 0.0,
+        }
+
+    trunc = [r for r in rows if str(r.get("finish_reason") or "") == "token_budget"]
+    non_trunc = [r for r in rows if str(r.get("finish_reason") or "") != "token_budget"]
+    res = {
+        "arm_id": arm_id,
+        "n_total": len(rows),
+        "token_budget_truncated": _sub(trunc),
+        "not_truncated": _sub(non_trunc),
+    }
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(out_json, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2, sort_keys=True)
+    return res
+
+
 def budget_stop_stats(
     records: Sequence[Mapping[str, Any]],
     arms: Sequence[str],
@@ -902,6 +1032,12 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
     ] + (["token_budget stop rate differs by >=5pp between live arms"] if budget["gap_qualifier_needed"] else [])
     summary["budget_stop_stats"] = budget
     summary["stage1_lifeline"] = lifeline
+    stage3_gate: Optional[dict[str, Any]] = None
+    for cand_main in ("CS-BSP-27B-DPO", "CS-BSP-27B-SFT"):
+        if cand_main in eval_arms:
+            stage3_gate = evaluate_stage3_pass_gate(summary, main_arm=cand_main)
+            summary["stage3_pass_gate"] = stage3_gate
+            break
     summary["eval_arms_live"] = eval_arms
     summary["reused_arms"] = reused_counts
     summary["calls"] = total_calls
@@ -914,7 +1050,12 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
     summary["pretest_ckpt_path"] = str(pretest_ckpt_path)
     summary["backend_mode"] = CARD_BACKEND_MODE
 
-    sum_path = out_dir / "stage1_dev100_27b_summary.json"
+    sum_name = (
+        "stage1_dev100_27b_summary.json"
+        if str(args.out_subdir) == "stage1_eval"
+        else f"{args.out_subdir}_dev100_27b_summary.json"
+    )
+    sum_path = out_dir / sum_name
     fd = os.open(sum_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
@@ -925,7 +1066,7 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
 
     full_arms = summary["full_dev100"]["arms"]
     hard_arms = summary["dev_hard46"]["arms"]
-    print("status: T053_STAGE1_EVAL_DONE")
+    print("status: T053_STAGE3_EVAL_DONE" if stage3_gate is not None else "status: T053_STAGE1_EVAL_DONE")
     print("rc: 0")
     print(f"calls: {total_calls}")
     print(f"failures: {total_failures}")
@@ -939,6 +1080,12 @@ async def run_dev100_eval_27b_async(args: argparse.Namespace) -> int:
         print(f"lifeline_{k}: {v}")
     print(f"lifeline_verdict: {lifeline['verdict']}")
     print(f"lifeline_action: {lifeline['action']}")
+    if stage3_gate is not None:
+        print(f"stage3_pass_verdict: {stage3_gate['verdict']}")
+        for k, v in stage3_gate.get("checks", {}).items():
+            print(f"stage3_check_{k}: {v}")
+        for k, v in stage3_gate.get("values", {}).items():
+            print(f"stage3_val_{k}: {v}")
     for a in eval_arms:
         node = budget["arms"][a]
         print(f"token_budget_stops_{a}: {node['token_budget_stops']}/{node['n_dialogues']}")
