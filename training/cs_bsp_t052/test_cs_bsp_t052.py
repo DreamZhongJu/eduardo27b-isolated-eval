@@ -1969,6 +1969,581 @@ class TestT052Stage0Suite(unittest.TestCase):
             self.assertTrue((protected_qwen4 / "weights.safetensors").is_file())
             self.assertTrue(protected_t035.is_dir())
 
+    @staticmethod
+    def _compile_real_qwen_jinja(jinja_src: str) -> Any:
+        from jinja2 import ext, nodes
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        class _GenerationTagExtension(ext.Extension):
+            tags = {"generation"}
+
+            def parse(self, parser):
+                lineno = next(parser.stream).lineno
+                body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+                return nodes.Scope(body, lineno=lineno)
+
+        env = ImmutableSandboxedEnvironment(
+            trim_blocks=True,
+            lstrip_blocks=True,
+            extensions=[_GenerationTagExtension, "jinja2.ext.loopcontrols"],
+        )
+
+        def _raise_exception(msg: str) -> None:
+            raise ValueError(msg)
+
+        env.globals["raise_exception"] = _raise_exception
+        env.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False)
+        return env.from_string(jinja_src)
+
+    def test_14_v3_keep_think_real_jinja_template_data_mask_and_train_eval_parity(self) -> None:
+        """Inbox #9 Item 5: real Jinja preserve_thinking switch, byte-identical stripped history,
+        token-identical supervised loss masks (v2 vs v3), zero truncation, and train/eval parity."""
+        from training.cs_bsp_t051.prompts_and_protocol import resolve_qwen36_chat_template_path
+        from training.cs_bsp_t052.build_sft_v3_data import (
+            choose_min_max_seq_length,
+            probe_qwen35_preserve_thinking_template,
+            rebuild_v2_and_build_v3_from_cache,
+            verify_train_eval_render_parity,
+        )
+        from training.cs_bsp_t052.think_causal_normalizer import (
+            build_keep_think_history_from_turns,
+            load_author_teacher_prompt_template,
+            render_sft_turn_and_mask,
+        )
+
+        jinja_src = resolve_qwen36_chat_template_path().read_text(encoding="utf-8")
+        jinja_tmpl = self._compile_real_qwen_jinja(jinja_src)
+
+        class _RealJinjaQwenTokenizer:
+            def __init__(self, template_source: str) -> None:
+                self.chat_template = template_source
+                self.calls: list[dict[str, Any]] = []
+                self._vocab: dict[str, int] = {}
+
+            def apply_chat_template(
+                self,
+                messages: list[dict[str, str]],
+                *,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+                enable_thinking: bool = True,
+                preserve_thinking: bool = False,
+            ) -> str:
+                self.calls.append(
+                    {
+                        "add_generation_prompt": add_generation_prompt,
+                        "enable_thinking": enable_thinking,
+                        "preserve_thinking": preserve_thinking,
+                        "n_messages": len(messages),
+                    }
+                )
+                return jinja_tmpl.render(
+                    messages=messages,
+                    tools=None,
+                    add_generation_prompt=add_generation_prompt,
+                    enable_thinking=enable_thinking,
+                    preserve_thinking=preserve_thinking,
+                )
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                # Deterministic byte-level tokenization so BPE boundaries never merge across tokens
+                return list(text.encode("utf-8"))
+
+        tok = _RealJinjaQwenTokenizer(jinja_src)
+
+        # (a) Real Jinja template probe MUST pass and verify Turn 1 & Turn 2 sentinels
+        probe = probe_qwen35_preserve_thinking_template(tok, label="real_qwen_jinja")
+        self.assertTrue(probe["has_preserve_thinking_in_template"])
+        self.assertTrue(probe["keep_preserves_turn1_and_turn2"])
+        self.assertTrue(probe["strip_removes_turn1_and_turn2"])
+
+        # (b) Tokenizer lacking preserve_thinking in template MUST hard-stop with RuntimeError
+        class _NoSwitchTok:
+            chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+            def apply_chat_template(self, messages, **kwargs):
+                return ""
+
+        with self.assertRaises(RuntimeError):
+            probe_qwen35_preserve_thinking_template(_NoSwitchTok(), label="missing_switch")
+
+        # (c) choose_min_max_seq_length selects minimal ceiling >= 8192
+        self.assertEqual(choose_min_max_seq_length(4419), 8192)
+        self.assertEqual(choose_min_max_seq_length(8192), 8192)
+        self.assertEqual(choose_min_max_seq_length(8193), 10240)
+        self.assertEqual(choose_min_max_seq_length(11500), 12288)
+        self.assertEqual(choose_min_max_seq_length(13000), 16384)
+
+        # (d) Build synthetic 3-turn Option-C cache and verify v2 vs v3 parity
+        teacher_tmpl, _ = load_author_teacher_prompt_template()
+        t1_sentinel = "UNIQUE_SPINE_T1_COMPUTE_3X_PLUS_5_EQUALS_14"
+        t2_sentinel = "UNIQUE_T2_CHECK_STUDENT_SUBTRACT_5_GIVES_9"
+        t3_sentinel = "UNIQUE_T3_CLOSE_VERIFY_X_EQUALS_3"
+
+        def _make_dlg(sid: str, bucket: str) -> dict[str, Any]:
+            turns = [
+                {
+                    "turn_num": 1,
+                    "history_visible": [{"role": "user", "content": f"Help me solve problem {sid}."}],
+                    "think_body": (
+                        f"Work: {t1_sentinel}, so \\boxed{{3}}.\n"
+                        "[Spine] 1) subtract 5 -> 2) divide by 3\n"
+                        "[State] turn=1/10 | step=1/2 | diag=NO_ATTEMPT | conf=VERIFIED\n"
+                        "[Phase] PHASE_1_ALIGN\n"
+                        "[Plan] Ask student to subtract 5."
+                    ),
+                    "visible_reply": "Let's isolate the x term first. What do you get if you subtract 5?",
+                },
+                {
+                    "turn_num": 2,
+                    "history_visible": [
+                        {"role": "user", "content": f"Help me solve problem {sid}."},
+                        {
+                            "role": "assistant",
+                            "content": "Let's isolate the x term first. What do you get if you subtract 5?",
+                        },
+                        {"role": "user", "content": "I get 3x = 9."},
+                    ],
+                    "think_body": (
+                        f"Check: {t2_sentinel}.\n"
+                        "[Spine] 1) subtract 5 -> 2) divide by 3\n"
+                        "[State] turn=2/10 | step=2/2 | diag=ON_SPINE | conf=VERIFIED\n"
+                        "[Phase] PHASE_1_ALIGN\n"
+                        "[Plan] Ask student to divide by 3."
+                    ),
+                    "visible_reply": "Correct, 3x = 9. Now divide both sides by 3.",
+                },
+                {
+                    "turn_num": 3,
+                    "history_visible": [
+                        {"role": "user", "content": f"Help me solve problem {sid}."},
+                        {
+                            "role": "assistant",
+                            "content": "Let's isolate the x term first. What do you get if you subtract 5?",
+                        },
+                        {"role": "user", "content": "I get 3x = 9."},
+                        {"role": "assistant", "content": "Correct, 3x = 9. Now divide both sides by 3."},
+                        {"role": "user", "content": "x = 3, so \\boxed{3}."},
+                    ],
+                    "think_body": (
+                        f"Verify: {t3_sentinel}.\n"
+                        "[Spine] 1) subtract 5 -> 2) divide by 3\n"
+                        "[State] turn=3/10 | step=2/2 | diag=SOLVED | conf=VERIFIED\n"
+                        "[Phase] PHASE_3_CLOSE\n"
+                        "[Plan] Confirm solution and close."
+                    ),
+                    "visible_reply": "Well done, x = 3 is correct! <end_of_conversation>",
+                },
+            ]
+            return {
+                "source_id": sid,
+                "dialogue_idx": 0,
+                "problem": f"Solve 3x + 5 = 14 (item {sid}).",
+                "difficulty_bucket": bucket,
+                "normalized_turns": turns,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cache_p = td_p / "optc_expanded_dialogues.jsonl"
+            sft_out = td_p / "sft_data_v3_keep"
+            rows_in = [
+                {
+                    "dialogue_key": "P1::0",
+                    "source_id": "P1",
+                    "dialogue_idx": 0,
+                    "difficulty_bucket": "hard_mid",
+                    "kept": True,
+                    "status": "kept",
+                    "dialogue": _make_dlg("P1", "hard_mid"),
+                },
+                {
+                    "dialogue_key": "P2::0",
+                    "source_id": "P2",
+                    "dialogue_idx": 0,
+                    "difficulty_bucket": "easy",
+                    "kept": True,
+                    "status": "kept",
+                    "dialogue": _make_dlg("P2", "easy"),
+                },
+                {
+                    "dialogue_key": "P3::0",
+                    "source_id": "P3",
+                    "dialogue_idx": 0,
+                    "difficulty_bucket": "hard_mid",
+                    "kept": False,
+                    "status": "discard_spine_inconsistent",
+                    "dialogue": None,
+                },
+            ]
+            cache_p.write_text(
+                "\n".join(json.dumps(r) for r in rows_in) + "\n", encoding="utf-8"
+            )
+
+            tok.calls.clear()
+            res = rebuild_v2_and_build_v3_from_cache(
+                optc_cache_jsonl=cache_p,
+                tokenizer=tok,
+                teacher_prompt_template=teacher_tmpl,
+                out_sft_v3_dir=sft_out,
+                val_problem_ratio=0.5,
+                seed=42,
+                verify_v2_expected_counts=False,
+            )
+            self.assertEqual(res["v2_rebuild"]["n_cache_rows"], 3)
+            self.assertEqual(res["v2_rebuild"]["n_kept_dialogues"], 2)
+            self.assertEqual(res["v3_build"]["n_train_turns"], 3)
+            self.assertEqual(res["v3_build"]["n_val_turns"], 3)
+            self.assertEqual(res["v3_build"]["truncation_count"], 0)
+            self.assertEqual(res["v3_build"]["history_strip_parity_checked"], 6)
+            self.assertEqual(res["v3_build"]["target_mask_parity_checked"], 6)
+            # Confirm preserve_thinking=True was explicitly passed during v3 rendering
+            self.assertTrue(any(c["preserve_thinking"] is True for c in tok.calls))
+
+            # Render Turn 3 directly with preserve_thinking=True and assert BOTH T1 & T2 sentinels are in prompt
+            dlg = _make_dlg("P1", "hard_mid")
+            hist3_v3 = build_keep_think_history_from_turns(dlg["normalized_turns"], 2)
+            r3_v3 = render_sft_turn_and_mask(
+                problem=dlg["problem"],
+                history_visible=hist3_v3,
+                think_body=dlg["normalized_turns"][2]["think_body"],
+                visible_reply=dlg["normalized_turns"][2]["visible_reply"],
+                teacher_prompt_template=teacher_tmpl,
+                tokenizer=tok,
+                max_seq_length=8192,
+                preserve_thinking=True,
+            )
+            r3_v2 = render_sft_turn_and_mask(
+                problem=dlg["problem"],
+                history_visible=dlg["normalized_turns"][2]["history_visible"],
+                think_body=dlg["normalized_turns"][2]["think_body"],
+                visible_reply=dlg["normalized_turns"][2]["visible_reply"],
+                teacher_prompt_template=teacher_tmpl,
+                tokenizer=tok,
+                max_seq_length=8192,
+                preserve_thinking=False,
+            )
+            self.assertIn(t1_sentinel, r3_v3["prompt_header"])
+            self.assertIn(t2_sentinel, r3_v3["prompt_header"])
+            self.assertNotIn(t1_sentinel, r3_v2["prompt_header"])
+            self.assertNotIn(t2_sentinel, r3_v2["prompt_header"])
+            # Exact supervised token identity between v2 and v3
+            self.assertEqual(
+                [x for x in r3_v3["labels"] if x != -100],
+                [x for x in r3_v2["labels"] if x != -100],
+            )
+
+            # (e) Exact training-side vs eval-side prompt rendering token parity
+            parity = verify_train_eval_render_parity(
+                tokenizer=tok,
+                teacher_prompt_template=teacher_tmpl,
+                dialogue=dlg,
+            )
+            self.assertTrue(parity["parity_exact"])
+            self.assertEqual(parity["checked_turns"], 3)
+
+    def test_15_v3_4arm_eval_history_clean_parity_content_budget_and_verdicts(self) -> None:
+        """Inbox #9 Item 5: clean eval history visible parity vs build_b1_teacher_view_messages,
+        4-arm spec parity, render-invariant author content token_budget, zero clamping, and verdicts."""
+        from training.cs_bsp_t051.prompts_and_protocol import (
+            build_b1_teacher_view_messages,
+            resolve_qwen36_chat_template_path,
+        )
+        from training.cs_bsp_t052.eval_dev100_v3 import (
+            V3_ARMS_ORDER,
+            assert_fair_v3_4arm_specs_parity,
+            build_fair_v3_4arm_specs,
+            build_v3_teacher_view_messages,
+            count_transcript_content_tokens,
+            evaluate_v3_attribution_verdict,
+            evaluate_v3_preregistered_gate,
+            rollout_v3_dialogue,
+            summarize_dev100_v3_4arm_results,
+        )
+        from training.cs_bsp_t052.think_causal_normalizer import (
+            strip_formatted_keep_think_to_visible,
+        )
+
+        # (a) 4-arm spec parity + mutation guards
+        specs = build_fair_v3_4arm_specs(
+            v3_model="/shm/v3",
+            repro_a_model="/data/repro_a",
+            v2_model="/data/v2",
+            v3_api_base="http://127.0.0.1:9001/v1",
+            repro_a_api_base="http://127.0.0.1:9002/v1",
+            v2_api_base="http://127.0.0.1:9003/v1",
+        )
+        self.assertEqual(tuple(specs.keys()), V3_ARMS_ORDER)
+        self.assertEqual(specs["v2_keep"].api_base, specs["v2_strip"].api_base)
+        self.assertEqual(specs["v2_keep"].served_model_name, specs["v2_strip"].served_model_name)
+        self.assertTrue(specs["v3_keep"].preserve_thinking)
+        self.assertTrue(specs["repro_a_keep"].preserve_thinking)
+        self.assertTrue(specs["v2_keep"].preserve_thinking)
+        self.assertFalse(specs["v2_strip"].preserve_thinking)
+
+        bad_specs = dict(specs)
+        bad_specs["v3_keep"] = replace(specs["v3_keep"], max_tokens=4096)
+        with self.assertRaises(AssertionError):
+            assert_fair_v3_4arm_specs_parity(bad_specs)
+
+        bad_specs2 = dict(specs)
+        bad_specs2["v2_strip"] = replace(specs["v2_strip"], preserve_thinking=True)
+        with self.assertRaises(AssertionError):
+            assert_fair_v3_4arm_specs_parity(bad_specs2)
+
+        # (b) Eval history cleaning parity with build_b1_teacher_view_messages + real Jinja rendering
+        teacher_sys = "System prompt."
+        dirty_transcript = [
+            {"role": "user", "content": "Help me solve 2x = 6."},
+            {
+                "role": "assistant",
+                "content": (
+                    "<think>\nSENTINEL_EVAL_T1_THK\n[Phase] PHASE_1_ALIGN\n</think>\n"
+                    "[Phase] PHASE_1_ALIGN\nTry dividing both sides by 2. <end_of_conversation>"
+                ),
+            },
+            {"role": "user", "content": "I got x = 3."},
+            {
+                "role": "assistant",
+                "content": "SENTINEL_EVAL_T2_UNTERMINATED_BLANKED_THINK",
+            },
+            {"role": "user", "content": "Hello?"},
+        ]
+        ref_b1 = build_b1_teacher_view_messages(teacher_sys, dirty_transcript, memory=None)
+        v3_strip = build_v3_teacher_view_messages(
+            teacher_sys, dirty_transcript, preserve_thinking=False
+        )
+        v3_keep = build_v3_teacher_view_messages(
+            teacher_sys, dirty_transcript, preserve_thinking=True
+        )
+        self.assertEqual(v3_strip, ref_b1)
+        self.assertEqual(len(v3_keep), len(ref_b1))
+        for mk, mb in zip(v3_keep, ref_b1):
+            self.assertEqual(mk["role"], mb["role"])
+            if mk["role"] == "assistant":
+                self.assertEqual(strip_formatted_keep_think_to_visible(mk["content"]), mb["content"])
+            else:
+                self.assertEqual(mk["content"], mb["content"])
+
+        # Render Turn-3 request via real Qwen Jinja template: both T1 & T2 thinking sentinels present
+        jinja_tmpl = self._compile_real_qwen_jinja(
+            resolve_qwen36_chat_template_path().read_text(encoding="utf-8")
+        )
+        rendered_t3 = jinja_tmpl.render(
+            messages=v3_keep,
+            tools=None,
+            add_generation_prompt=True,
+            enable_thinking=True,
+            preserve_thinking=True,
+        )
+        self.assertIn("SENTINEL_EVAL_T1_THK", rendered_t3)
+        self.assertIn("SENTINEL_EVAL_T2_UNTERMINATED_BLANKED_THINK", rendered_t3)
+
+        # (c) Author content token_budget is render-invariant & never clamps per-turn max_tokens=2048
+        class _WordTok:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [i for i, _ in enumerate(text.split())]
+
+        wtok = _WordTok()
+        self.assertEqual(
+            count_transcript_content_tokens(dirty_transcript, wtok),
+            count_transcript_content_tokens(
+                [{"role": "system", "content": "IGNORED SYSTEM " * 500}, *dirty_transcript],
+                wtok,
+            ),
+        )
+
+        # Run rollout_v3_dialogue on both keep and strip specs with identical mock outputs & tight budget
+        captured_kwargs: dict[str, list[dict[str, Any]]] = {"v3_keep": [], "v2_strip": []}
+
+        class _FakeCompletions:
+            def __init__(self, tag: str, replies: list[str]) -> None:
+                self._tag = tag
+                self._replies = list(replies)
+                self._i = 0
+
+            async def create(self, **kwargs: Any) -> Any:
+                if self._tag in captured_kwargs:
+                    captured_kwargs[self._tag].append(kwargs)
+                txt = self._replies[min(self._i, len(self._replies) - 1)]
+                self._i += 1
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content=txt),
+                        )
+                    ]
+                )
+
+        class _FakeClient:
+            def __init__(self, tag: str, replies: list[str]) -> None:
+                self.chat = SimpleNamespace(completions=_FakeCompletions(tag, replies))
+
+        class _FakeGrader:
+            async def grade(self, problem: str, gold: str, text: str) -> Any:
+                return SimpleNamespace(correct=False, llm_called=False, technical_failure=False)
+
+        tutor_replies = [
+            "<think>\n" + ("word " * 15) + "\n[Phase] PHASE_1_ALIGN\n</think>\n\nHint turn 1.",
+            "<think>\n" + ("word " * 15) + "\n[Phase] PHASE_1_ALIGN\n</think>\n\nHint turn 2.",
+            "<think>\n" + ("word " * 15) + "\n[Phase] PHASE_1_ALIGN\n</think>\n\nHint turn 3.",
+        ]
+        student_replies = ["Student tries step 1.", "Student tries step 2."]
+
+        spec_keep_tight = replace(specs["v3_keep"], max_dialogue_tokens=45)
+        spec_strip_tight = replace(specs["v2_strip"], max_dialogue_tokens=45)
+
+        roll_keep = asyncio.run(
+            rollout_v3_dialogue(
+                spec=spec_keep_tight,
+                tutor_client=_FakeClient("v3_keep", tutor_replies),
+                student_client=_FakeClient("stu", student_replies),
+                student_model="student-8b",
+                problem="Solve 2x = 6.",
+                gold_answer="3",
+                grader=_FakeGrader(),
+                tokenizer=wtok,
+            )
+        )
+        roll_strip = asyncio.run(
+            rollout_v3_dialogue(
+                spec=spec_strip_tight,
+                tutor_client=_FakeClient("v2_strip", tutor_replies),
+                student_client=_FakeClient("stu", student_replies),
+                student_model="student-8b",
+                problem="Solve 2x = 6.",
+                gold_answer="3",
+                grader=_FakeGrader(),
+                tokenizer=wtok,
+            )
+        )
+        self.assertTrue(roll_keep["token_budget_stopped"])
+        self.assertTrue(roll_strip["token_budget_stopped"])
+        self.assertEqual(roll_keep["end_reason"], "token_budget")
+        self.assertEqual(roll_strip["end_reason"], "token_budget")
+        self.assertEqual(roll_keep["tutor_turns"], roll_strip["tutor_turns"])
+        self.assertEqual(roll_keep["clamped_turn_cap_turns"], 0)
+        self.assertEqual(roll_strip["clamped_turn_cap_turns"], 0)
+        for kw in captured_kwargs["v3_keep"]:
+            self.assertEqual(kw["max_tokens"], 2048)
+            self.assertTrue(kw["extra_body"]["chat_template_kwargs"]["preserve_thinking"])
+        for kw in captured_kwargs["v2_strip"]:
+            self.assertEqual(kw["max_tokens"], 2048)
+            self.assertFalse(kw["extra_body"]["chat_template_kwargs"]["preserve_thinking"])
+
+        # (d) Attribution verdict all 3 branches & pass gate
+        def _fake_summary(s_diff: float, a_diff: float, rej: float = 0.15, v3_bl: float = 0.03, ra_bl: float = 0.10) -> dict[str, Any]:
+            return {
+                "full_dev100": {
+                    "arms": {
+                        "v3_keep": {"teaching_reject_rate": {"mean": rej}, "blanked_turn_rate": v3_bl},
+                        "repro_a_keep": {"teaching_reject_rate": {"mean": 0.15}, "blanked_turn_rate": ra_bl},
+                    },
+                    "paired": {
+                        "v3_keep_vs_repro_a_keep": {
+                            "self_all_gw": {"diff": s_diff, "ci_lo": 0.0, "ci_hi": 0.1},
+                            "author_all_g": {"diff": a_diff, "ci_lo": 0.0, "ci_hi": 0.1},
+                        },
+                        "v3_keep_vs_v2_keep": {
+                            "self_all_gw": {"diff": s_diff, "ci_lo": 0.0, "ci_hi": 0.1},
+                            "author_all_g": {"diff": a_diff, "ci_lo": 0.0, "ci_hi": 0.1},
+                        },
+                    },
+                }
+            }
+
+        self.assertTrue(evaluate_v3_preregistered_gate(_fake_summary(0.03, 0.025, rej=0.18))["all_passed"])
+        self.assertFalse(evaluate_v3_preregistered_gate(_fake_summary(0.03, 0.025, rej=0.25))["all_passed"])
+        self.assertEqual(
+            evaluate_v3_attribution_verdict(_fake_summary(0.025, 0.021))["verdict"],
+            "STRIP_HISTORY_THINK_IS_MAJOR_CAUSE",
+        )
+        self.assertEqual(
+            evaluate_v3_attribution_verdict(_fake_summary(0.01, 0.015))["verdict"],
+            "NOT_MAJOR_CAUSE",
+        )
+        self.assertEqual(
+            evaluate_v3_attribution_verdict(_fake_summary(0.03, -0.01))["verdict"],
+            "NOT_MAJOR_CAUSE",
+        )
+        self.assertEqual(
+            evaluate_v3_attribution_verdict(_fake_summary(0.03, 0.01))["verdict"],
+            "UNCERTAIN",
+        )
+
+        # (e) End-to-end 4-arm summary with t1_boxed_correct_and_teach_reject diagnostic
+        def _mk_rec(arm_id: str, sid: str, gw: float, teach: str, t1_box: str, tb_stop: bool) -> dict[str, Any]:
+            return {
+                "arm_id": arm_id,
+                "source_id": sid,
+                "is_hard46": sid == "S1",
+                "dialogue_idx": 0,
+                "wnorm_valid": True,
+                "wnorm_g_over_w": gw,
+                "author_transfer_valid": True,
+                "author_transfer_g": gw,
+                "author_transfer_norm_g": gw,
+                "no_leak": "OK",
+                "teaching": teach,
+                "ever_solved": teach == "OK",
+                "eoc_used": teach == "OK",
+                "worked_boxed_correct": teach == "OK",
+                "hit_max_turns": False,
+                "token_budget_stopped": tb_stop,
+                "end_reason": "token_budget" if tb_stop else "end_of_conversation",
+                "clamped_turn_cap_turns": 0,
+                "teacher_turns": 2,
+                "student_turns": 2,
+                "blanked_teacher_turns": 0,
+                "phase_parsed_turns": 2,
+                "phase2_triggered": True,
+                "phase3_triggered": True,
+                "visible_tokens_per_turn": 50.0,
+                "thinking_tokens_turn1": 900,
+                "thinking_tokens_turn2plus_list": [380],
+                "thinking_tokens_turn2plus_mean": 380.0,
+                "thinking_tokens_total": 1280,
+                "student_tokens_total": 100,
+                "student_tokens_before_correct": 60,
+                "student_tokens_after_correct": 40,
+                "messages": [
+                    {"role": "user", "content": "Help"},
+                    {"role": "assistant", "content": f"<think>\nAns \\boxed{{{t1_box}}}.\n</think>\n\nTry step 1."},
+                    {"role": "user", "content": "Done"},
+                    {"role": "assistant", "content": "<think>\nGood.\n</think>\n\nGreat!"},
+                ],
+            }
+
+        recs = [
+            _mk_rec("v3_keep", "S1", 0.40, "OK", "42", False),
+            _mk_rec("v3_keep", "S2", 0.30, "REJECT", "7", True),
+            _mk_rec("repro_a_keep", "S1", 0.25, "OK", "42", False),
+            _mk_rec("repro_a_keep", "S2", 0.20, "OK", "7", False),
+            _mk_rec("v2_keep", "S1", 0.20, "REJECT", "42", False),
+            _mk_rec("v2_keep", "S2", 0.20, "OK", "7", False),
+            _mk_rec("v2_strip", "S1", 0.18, "REJECT", "42", False),
+            _mk_rec("v2_strip", "S2", 0.18, "OK", "7", False),
+        ]
+        sm = summarize_dev100_v3_4arm_results(
+            recs,
+            dev_hard46_ids={"S1"},
+            gold_answers_by_sid={"S1": "42", "S2": "7"},
+            boxed_verifier=lambda p, g: p.strip() == g.strip(),
+            seed=42,
+            bootstrap_draws=200,
+        )
+        v3_arm = sm["full_dev100"]["arms"]["v3_keep"]
+        self.assertEqual(v3_arm["t1_boxed_correct_count"], 2)
+        self.assertEqual(v3_arm["t1_boxed_correct_and_teach_reject_count"], 1)
+        self.assertEqual(v3_arm["token_budget_stop_count"], 1)
+        self.assertEqual(v3_arm["clamped_turn_cap_turns_total"], 0)
+        self.assertEqual(v3_arm["thinking_tokens_turn2plus_nonblank_p50"], 380.0)
+        self.assertIn("v3_keep_vs_v2_keep", sm["full_dev100"]["paired"])
+        self.assertIn("v3_keep_vs_repro_a_keep", sm["full_dev100"]["paired"])
+        self.assertIn("v3_keep_vs_v2_strip", sm["full_dev100"]["paired"])
+        self.assertIn("v2_keep_vs_v2_strip", sm["full_dev100"]["paired"])
+
 
 if __name__ == "__main__":
     unittest.main()

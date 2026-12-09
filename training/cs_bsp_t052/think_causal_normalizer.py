@@ -30,6 +30,7 @@ from typing import Any, Mapping, Optional, Sequence
 from training.cs_bsp_t051.prompts_and_protocol import (
     END_OF_CONVERSATION,
     assert_messages_no_private_tags,
+    assert_no_private_tags,
     extract_cs_bsp_status_lines,
     parse_cs_bsp_thinking_tags,
     split_teacher_thinking_and_visible,
@@ -363,6 +364,66 @@ async def normalize_dialogue_thinks_async(
     }
 
 
+def format_keep_think_assistant_content(think_body: str, visible_clean: str) -> str:
+    """Canonical historical assistant turn content for ``preserve_thinking=True`` (shared by SFT v3 & Eval v3).
+
+    Stripping the leading ``<think>...</think>\\n\\n`` block recovers ``visible_clean`` byte-for-byte.
+    """
+    clean_think = str(think_body or "").replace("<think>", "").replace("</think>", "").strip()
+    return f"<think>\n{clean_think}\n</think>\n\n{visible_clean}"
+
+
+def strip_formatted_keep_think_to_visible(formatted_content: str) -> str:
+    """Inverse of ``format_keep_think_assistant_content``: returns the exact visible portion."""
+    raw = str(formatted_content or "")
+    if "</think>" not in raw:
+        return raw
+    after = raw.split("</think>", 1)[1]
+    if after.startswith("\n\n"):
+        return after[2:]
+    if after.startswith("\n"):
+        return after[1:]
+    return after
+
+
+def build_keep_think_history_from_turns(
+    turns: Sequence[Mapping[str, Any]],
+    turn_idx: int,
+) -> list[dict[str, str]]:
+    """Build v3 ``preserve_thinking=True`` history for ``turns[turn_idx]``.
+
+    Uses the EXACT byte-identical v2 historical visible text stored in
+    ``turns[turn_idx]['history_visible']`` and prepends ``<think>...</think>``
+    containing each prior turn's normalized ``think_body``.
+    """
+    hist_v2 = turns[turn_idx].get("history_visible") or []
+    out: list[dict[str, str]] = []
+    asst_k = 0
+    for msg in hist_v2:
+        role = str(msg.get("role") or "")
+        content = str(msg.get("content") or "")
+        if role == "assistant":
+            if asst_k >= turn_idx:
+                raise AssertionError(
+                    f"Historical assistant index {asst_k} >= turn_idx {turn_idx}"
+                )
+            prior_think = str(turns[asst_k].get("think_body") or "")
+            out.append(
+                {
+                    "role": "assistant",
+                    "content": format_keep_think_assistant_content(prior_think, content),
+                }
+            )
+            asst_k += 1
+        else:
+            out.append({"role": role, "content": content})
+    if asst_k != turn_idx:
+        raise AssertionError(
+            f"Expected {turn_idx} historical assistant turn(s) before turn {turn_idx + 1}, got {asst_k}"
+        )
+    return out
+
+
 def render_sft_turn_and_mask(
     *,
     problem: str,
@@ -372,13 +433,19 @@ def render_sft_turn_and_mask(
     teacher_prompt_template: str,
     tokenizer: Any,
     max_seq_length: int = 8192,
+    preserve_thinking: bool = False,
 ) -> dict[str, Any]:
     """Render one per-turn SFT example using native ``apply_chat_template(..., enable_thinking=True)``.
 
     Hard invariants:
       - ``system`` is byte-identical to ``teacher_prompt_template.format(problem=problem)``
         (author 21-line prompt, zero ``<cs_bsp_protocol>``, zero ``<cs_bsp_memory>``).
-      - Historical turns contain ZERO ``<think>`` or private tags.
+      - When ``preserve_thinking=False`` (v1/v2): historical turns contain ZERO ``<think>``
+        or private tags.
+      - When ``preserve_thinking=True`` (v3): historical ``user`` turns contain ZERO private tags,
+        historical ``assistant`` turns carry ``<think>...</think>\\n\\n<visible>`` whose visible
+        part contains ZERO private tags, and ``preserve_thinking=True`` is explicitly passed to
+        ``tokenizer.apply_chat_template``.
       - ``labels[:prompt_len] == -100`` and ``labels[prompt_len:] == input_ids[prompt_len:]``
         covering ONLY ``<think>...</think>...visible_reply<eos>``.
     """
@@ -387,26 +454,48 @@ def render_sft_turn_and_mask(
         if forbidden in system_content:
             raise AssertionError(f"Forbidden tag {forbidden} in SFT system prompt")
 
-    assert_messages_no_private_tags(history_visible, context="sft_history_visible")
+    if preserve_thinking:
+        for idx, h in enumerate(history_visible):
+            role = str(h.get("role") or "")
+            content = str(h.get("content") or "")
+            if role == "assistant":
+                if not content.startswith("<think>\n") or "</think>" not in content:
+                    raise AssertionError(
+                        f"v3 keep-think assistant history[{idx}] missing <think>...</think> wrapper"
+                    )
+                vis_part = strip_formatted_keep_think_to_visible(content)
+                assert_no_private_tags(
+                    vis_part, context=f"sft_v3_history_assistant[{idx}]_visible"
+                )
+            else:
+                assert_no_private_tags(content, context=f"sft_v3_history_{role}[{idx}]")
+    else:
+        assert_messages_no_private_tags(history_visible, context="sft_history_visible")
 
     prefix_messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
     for h in history_visible:
         prefix_messages.append({"role": str(h["role"]), "content": str(h["content"])})
 
-    target_assistant_content = f"<think>\n{think_body.strip()}\n</think>\n\n{visible_reply.strip()}"
+    target_assistant_content = format_keep_think_assistant_content(
+        think_body, visible_reply.strip()
+    )
     full_messages = prefix_messages + [{"role": "assistant", "content": target_assistant_content}]
+
+    tmpl_kwargs: dict[str, Any] = {"enable_thinking": True}
+    if preserve_thinking:
+        tmpl_kwargs["preserve_thinking"] = True
 
     prompt_gen = tokenizer.apply_chat_template(
         prefix_messages,
         tokenize=False,
         add_generation_prompt=True,
-        enable_thinking=True,
+        **tmpl_kwargs,
     )
     full_text = tokenizer.apply_chat_template(
         full_messages,
         tokenize=False,
         add_generation_prompt=False,
-        enable_thinking=True,
+        **tmpl_kwargs,
     )
 
     # Qwen3.5/3.6 template with add_generation_prompt=True, enable_thinking=True appends
@@ -455,7 +544,9 @@ def render_sft_turn_and_mask(
         "truncated": truncated,
         "system_content": system_content,
         "prompt_header": prompt_header,
+        "prompt_gen": prompt_gen,
         "target_text": target_text,
+        "preserve_thinking": bool(preserve_thinking),
     }
 
 
@@ -468,6 +559,7 @@ def build_sft_dataset_splits(
     val_problem_ratio: float = 0.05,
     seed: int = 42,
     out_dir: Optional[Path] = None,
+    preserve_thinking: bool = False,
 ) -> dict[str, Any]:
     """Build train/val per-turn SFT JSONL splits (grouped strictly by source_id)."""
     source_ids = sorted({str(d["source_id"]) for d in normalized_dialogues})
@@ -486,15 +578,22 @@ def build_sft_dataset_splits(
         d_idx = int(d.get("dialogue_idx", 0))
         prob = str(d["problem"])
         is_val = sid in val_sids
-        for t in d.get("normalized_turns") or []:
+        turns = list(d.get("normalized_turns") or [])
+        for t_idx, t in enumerate(turns):
+            hist_for_turn = (
+                build_keep_think_history_from_turns(turns, t_idx)
+                if preserve_thinking
+                else t["history_visible"]
+            )
             rendered = render_sft_turn_and_mask(
                 problem=prob,
-                history_visible=t["history_visible"],
+                history_visible=hist_for_turn,
                 think_body=t["think_body"],
                 visible_reply=t["visible_reply"],
                 teacher_prompt_template=teacher_prompt_template,
                 tokenizer=tokenizer,
                 max_seq_length=max_seq_length,
+                preserve_thinking=preserve_thinking,
             )
             seq_lens.append(int(rendered["seq_len"]))
             if rendered["truncated"]:
@@ -539,4 +638,6 @@ def build_sft_dataset_splits(
         "seq_len_p50": _pct(seq_lens, 0.50),
         "seq_len_p90": _pct(seq_lens, 0.90),
         "seq_len_max": max(seq_lens) if seq_lens else 0,
+        "preserve_thinking": bool(preserve_thinking),
+        "max_seq_length": int(max_seq_length),
     }
