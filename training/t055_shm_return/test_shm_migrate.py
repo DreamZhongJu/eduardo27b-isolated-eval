@@ -77,7 +77,7 @@ class TestShmMigrateStage1(unittest.TestCase):
         self.assertEqual(len(sm.EDUARDO_27B_REF_SHA256), 9)
         self.assertEqual(sum(sz for sz, _ in sm.EDUARDO_27B_REF_SHA256.values()), 54_733_724_915)
 
-    def test_cli_allows_copy_and_switch_rejects_cleanup(self) -> None:
+    def test_cli_allows_copy_switch_cleanup_only(self) -> None:
         parser = sm.build_parser()
         args_copy = parser.parse_args(["copy", "--workers", "4"])
         self.assertEqual(args_copy.command, "copy")
@@ -86,19 +86,23 @@ class TestShmMigrateStage1(unittest.TestCase):
         args_switch = parser.parse_args(["switch"])
         self.assertEqual(args_switch.command, "switch")
 
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["cleanup"])
+        args_cleanup = parser.parse_args(["cleanup"])
+        self.assertEqual(args_cleanup.command, "cleanup")
 
-    def test_ast_no_rmtree_or_dir_delete_and_strict_guards(self) -> None:
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["destroy"])
+
+    def test_ast_no_rmtree_and_strict_stage_isolation(self) -> None:
         src_code = (SCRIPT_DIR / "shm_migrate.py").read_text(encoding="utf-8")
         tree = ast.parse(src_code)
 
-        # Zero directory deletion or file removal calls anywhere in shm_migrate.py
-        forbidden_dir_delete = {"remove", "rmdir", "removedirs", "rmtree", "move"}
+        # NEVER allow shutil.rmtree, os.removedirs, os.remove, shutil.move anywhere
+        forbidden_calls = {"remove", "removedirs", "rmtree", "move"}
         rename_funcs: list[str] = []
         unlink_funcs: list[str] = []
+        rmdir_funcs: list[str] = []
         replace_funcs: list[str] = []
-        symlink_funcs: list[str] = []
+        delete_tree_callers: list[str] = []
 
         class Visitor(ast.NodeVisitor):
             def __init__(self) -> None:
@@ -119,32 +123,38 @@ class TestShmMigrateStage1(unittest.TestCase):
                         owner = node.func.value.id
                 elif isinstance(node.func, ast.Name):
                     name = node.func.id
-                if name in forbidden_dir_delete:
+                if name in forbidden_calls:
                     raise AssertionError(f"Forbidden delete call '{owner}.{name}' in {self.current_fn}")
                 if name == "unlink":
                     unlink_funcs.append(self.current_fn)
+                if name == "rmdir":
+                    rmdir_funcs.append(self.current_fn)
                 if name == "replace" and owner in {"os", "Path"}:
                     replace_funcs.append(self.current_fn)
                 if name == "rename":
                     rename_funcs.append(self.current_fn)
-                if name == "symlink":
-                    symlink_funcs.append(self.current_fn)
+                if name == "_safe_delete_tree_nofollow":
+                    delete_tree_callers.append(self.current_fn)
                 self.generic_visit(node)
 
         Visitor().visit(tree)
-        # Rename ONLY in Stage 1 finalize (.partial -> dst) and Stage 2 (.old_<X> rename)
         self.assertEqual(rename_funcs, ["_finalize_partial_dir", "_rename_shm_dir_to_old"])
-        # Unlink ONLY in single verified cache-symlink removal helper (never directories)
-        self.assertEqual(unlink_funcs, ["_unlink_verified_symlink"])
-        # Replace ONLY in atomic symlink repoint helper
+        self.assertEqual(set(unlink_funcs), {"_unlink_verified_symlink", "_delete_dir_recursive"})
+        self.assertEqual(rmdir_funcs, ["_delete_dir_recursive"])
         self.assertEqual(replace_funcs, ["_atomic_repoint_symlink"])
-        self.assertEqual(symlink_funcs, ["copy_one_item", "_atomic_repoint_symlink", "run_switch"])
-        # Verify Stage 2 hardcoded constants never include t053_work or t036_a2_merged
-        self.assertEqual(len(sm.CACHE_OFFLOAD_PAIRS), 6)
-        self.assertEqual(len(sm.MODELS_SYMLINKS), 2)
-        for p, _ in sm.CACHE_OFFLOAD_PAIRS:
+        # Stage 1 copy and Stage 2 switch NEVER call _safe_delete_tree_nofollow
+        self.assertEqual(delete_tree_callers, ["run_cleanup"])
+
+        # Hardcoded Stage 3 whitelist checks: exactly 10 literal .old_* paths, never t053_work
+        self.assertEqual(len(sm.CLEANUP_OLD_TARGETS), 10)
+        self.assertEqual(len(set(sm.CLEANUP_OLD_TARGETS)), 10)
+        for p in sm.CLEANUP_OLD_TARGETS:
+            self.assertTrue(p.startswith("/dev/shm/zhujie_a_group/.old_"))
+            self.assertNotIn("*", p)
             self.assertNotIn("t053_work", p)
             self.assertNotIn("t036_a2_merged", p)
+        self.assertEqual(len(sm.CACHE_OFFLOAD_PAIRS), 6)
+        self.assertEqual(len(sm.MODELS_SYMLINKS), 2)
 
     def test_parse_sha256_file_formats(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -924,6 +934,197 @@ class TestShmMigrateStage2Switch(unittest.TestCase):
             self.assertEqual(p3.returncode, 2)
             self.assertIn("status: RESTORE_LINKS_FAILED", p3.stdout)
             self.assertTrue((shm / "t052_work").is_dir() and not (shm / "t052_work").is_symlink())
+
+
+class TestShmMigrateStage3Cleanup(unittest.TestCase):
+    def _build_stage2_completed_fixture(self, root: Path):
+        s2_helper = TestShmMigrateStage2Switch()
+        fx = s2_helper._build_stage1_completed_fixture(root)
+        rc2, sum2 = sm.run_switch(
+            items=fx["items"],
+            models_symlinks=fx["models_links"],
+            cache_pairs=fx["cache_pairs"],
+            data_offload_src=fx["data_offload_src"],
+            data_offload_old=fx["data_offload_old"],
+            protected_paths=fx["protected"],
+            run_dir=str(fx["run_dir"]),
+            src_prefix=str(fx["shm"]),
+            data_mount=str(fx["data"]),
+            shm_mount=str(fx["shm"]),
+            proc_root=str(fx["proc_dir"]),
+            gpu_check_fn=lambda: {"ok": True, "gpu_count": 8, "gpus": [], "compute_apps": []},
+        )
+        self.assertEqual(rc2, 0, sum2)
+        fx["whitelist"] = (
+            str(fx["shm"] / ".old_Qwen3.6-27B"),
+            str(fx["shm"] / ".old_t026_archive"),
+            fx["data_offload_old"],
+        )
+        return fx
+
+    def test_cleanup_rejects_non_whitelisted_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_stage2_completed_fixture(Path(td))
+            t053 = str(fx["shm"] / "t053_work")
+            with self.assertRaises(ValueError):
+                sm._safe_delete_tree_nofollow(
+                    root_dir=t053,
+                    expected_uid=os.getuid(),
+                    allowed_prefix=str(fx["shm"]),
+                    allowed_whitelist=fx["whitelist"],
+                )
+            rc, summary = sm.run_cleanup(
+                items=fx["items"],
+                cleanup_whitelist=fx["whitelist"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                extra_targets=(t053,),
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(summary["status"], "STOPPED_NOT_IN_WHITELIST")
+            for p in fx["whitelist"]:
+                self.assertTrue(os.path.isdir(p))
+            self.assertTrue((Path(t053) / "cs_bsp_27b_sft_merged").is_file())
+
+    def test_cleanup_blocks_when_stage1_missing_or_symlink_wrong_or_open_proc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_stage2_completed_fixture(Path(td))
+
+            # Case 1: missing stage1 summary -> zero deletion
+            rc1, sum1 = sm.run_cleanup(
+                items=fx["items"],
+                cleanup_whitelist=fx["whitelist"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(Path(td) / "empty_run"),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+            )
+            self.assertEqual(rc1, 2)
+            self.assertEqual(sum1["status"], "STOPPED_STAGE1_NOT_VERIFIED")
+            for p in fx["whitelist"]:
+                self.assertTrue(os.path.isdir(p))
+
+            # Case 2: open process holding .old_Qwen3.6-27B -> zero deletion
+            fake_pid = fx["proc_dir"] / "777777"
+            (fake_pid / "fd").mkdir(parents=True)
+            os.symlink(
+                str(Path(fx["shm"]) / ".old_Qwen3.6-27B" / "config.json"),
+                str(fake_pid / "fd" / "5"),
+            )
+            rc2, sum2 = sm.run_cleanup(
+                items=fx["items"],
+                cleanup_whitelist=fx["whitelist"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+            )
+            self.assertEqual(rc2, 2)
+            self.assertEqual(sum2["status"], "STOPPED_OPEN_PROCESSES")
+            self.assertEqual(sum2["open_procs_count"], 1)
+            for p in fx["whitelist"]:
+                self.assertTrue(os.path.isdir(p))
+            os.unlink(str(fake_pid / "fd" / "5"))
+
+            # Case 3: active symlink points to wrong target -> zero deletion
+            wrong_dir = Path(td) / "wrong_target"
+            wrong_dir.mkdir()
+            os.unlink(fx["items"][0].src)
+            os.symlink(str(wrong_dir), fx["items"][0].src)
+            rc3, sum3 = sm.run_cleanup(
+                items=fx["items"],
+                cleanup_whitelist=fx["whitelist"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+            )
+            self.assertEqual(rc3, 2)
+            self.assertEqual(sum3["status"], "STOPPED_SYMLINK_MISMATCH")
+            for p in fx["whitelist"]:
+                self.assertTrue(os.path.isdir(p))
+
+    def test_cleanup_never_follows_symlinks_protects_t053_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fx = self._build_stage2_completed_fixture(root)
+
+            # Place an internal symlink inside .old_data_offload pointing to an outside secret dir
+            outside = root / "outside_precious"
+            outside.mkdir()
+            (outside / "do_not_delete.txt").write_text("alive", encoding="utf-8")
+            os.symlink(str(outside), str(Path(fx["data_offload_old"]) / "escape_link"))
+
+            rc, summary = sm.run_cleanup(
+                items=fx["items"],
+                cleanup_whitelist=fx["whitelist"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+            )
+            self.assertEqual(rc, 0, summary)
+            self.assertEqual(summary["status"], "STAGE3_CLEANUP_OK")
+            self.assertEqual(summary["failures"], 0)
+            self.assertEqual(summary["targets_deleted"], 3)
+            self.assertEqual(summary["symlinks_deleted"], 1)
+            self.assertGreater(summary["bytes_freed"], 0)
+            self.assertTrue(summary["protected_untouched_ok"])
+
+            # All .old_* targets deleted
+            for p in fx["whitelist"]:
+                self.assertFalse(os.path.lexists(p))
+
+            # Outside symlink target MUST be 100% untouched (never followed symlink!)
+            self.assertTrue((outside / "do_not_delete.txt").is_file())
+            self.assertEqual((outside / "do_not_delete.txt").read_text(encoding="utf-8"), "alive")
+
+            # Active symlinks, /data copies, and protected t053_work MUST be intact
+            for it in fx["items"]:
+                self.assertTrue(os.path.islink(it.src))
+                self.assertTrue(os.path.isdir(it.dst))
+                self.assertEqual(os.path.realpath(it.src), os.path.realpath(it.dst))
+            self.assertTrue((Path(fx["shm"]) / "t053_work" / "cs_bsp_27b_sft_merged").is_file())
+            self.assertTrue((Path(fx["shm"]) / "t036_a2_merged").is_dir())
+
+            # Idempotent rerun -> skips all 3 cleanly
+            rc2, summary2 = sm.run_cleanup(
+                items=fx["items"],
+                cleanup_whitelist=fx["whitelist"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+            )
+            self.assertEqual(rc2, 0, summary2)
+            self.assertEqual(summary2["targets_deleted"], 0)
+            self.assertEqual(summary2["targets_skipped_gone"], 3)
 
 
 if __name__ == "__main__":

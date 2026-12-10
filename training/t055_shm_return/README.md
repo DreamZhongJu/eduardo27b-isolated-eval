@@ -1,21 +1,19 @@
-# T-055 Stages 1 & 2 Kit: `/dev/shm` → `/data` Copy, Verify, Atomic Switch & CPU Smoke
+# T-055 Stages 1–3 Kit: `/dev/shm` → `/data` Copy, Switch & Whitelist Cleanup
 
-按 T-055 卡第 1 版、收件箱第 1–3 条实现，包含 `copy`（阶段 1）与 `switch`（阶段 2），**不包含 `cleanup`，严禁删除任何 `.old_*` 目录**。
+按 T-055 卡第 1 版、收件箱第 1–4 条实现，包含 `copy`（阶段 1）、`switch`（阶段 2）与 `cleanup`（阶段 3）。
 
-## 阶段 1（`shm_migrate.py copy`，已完成）
+## 阶段 1（`copy`，已完成）
 
-硬编码 9 项（`Qwen3.6-27B` 置顶）：`Qwen3.6-27B`、`t026_archive`、`t035_ckpt`、`t036_a2_lora`、`t036_ra_lora`、`t052_work`、`Qwen4-35B-A3B`、`Eduardo-27b-3bbf17e`、`Meta-Llama-3.1-8B-Instruct`。
+硬编码 9 项（`Qwen3.6-27B` 置顶），边复制边双端 SHA-256 + `fsync` + `posix_fadvise(DONTNEED)` 核对。
 
-## 阶段 2（`shm_migrate.py switch` + `run_stage2_switch.sh`）
+## 阶段 2（`switch`，已完成）
 
-- **硬前置检查（任一项不满足直接停机，零改动）**：
-  1. 8 卡全空（显存 `< 500 MiB` 且 0 计算进程；忽略 GPU 6 利用率传感器）；
-  2. 读取 `$BASE/runs/t055_shm_return_v1/stage1_summary.json` 及 9 份 `manifests/*.json` 确认阶段 1 全部 `VERIFIED`；
-  3. 扫描当前用户 `/proc/*/maps` 与 `/proc/*/fd`，确认 0 进程打开名单 9 项、`data_offload` 或 6 个缓存路径；
-  4. 全部源目录、`$BASE/models/` 软链、6 个缓存软链及 `data_offload` 状态预校验通过。
-- **原子切换（不删目录、不碰 `t053_work` 与 `t036_a2_merged`）**：
-  - 名单 9 项：同盘 `mv /dev/shm/zhujie_a_group/<X> .old_<X>` → 建软链 `<X> -> /data/...`（幂等）；
-  - `$BASE/models/Qwen3.6-27B`、`Meta-Llama-3.1-8B-Instruct` 软链原子改指 `$BASE/weights/...`；
-  - T-043 6 个缓存软链换回 `/data` 原路径空目录（`0700`），`data_offload` 改名为 `.old_data_offload`。
-- **纯 CPU 冒烟（0 GPU、不起 vLLM）**：经切换后的 `/dev/shm/...` 软链读 4 套权重 `config.json`、`tokenizer_config.json`、分词器文件及全部 `.safetensors` 文件头；5 项检查点/产物验文件数/字节数及索引与元数据可读。
-- **重启恢复脚本**：自动安装 `restore_shm_links.sh`（`0700`）至 `$BASE/runs/t055_shm_return_v1/restore_shm_links.sh`（幂等重建 9 条软链，不删文件）。
+8 卡全空、阶段 1 清单、`/proc` 零占用硬检 → 9 项原子切 `.old_*` + 软链、`$BASE/models/` 软链改指 `/data`、6 缓存换 `/data` 空目录、`data_offload` 改名 `.old_data_offload` → 纯 CPU 冒烟 + 安装 `restore_shm_links.sh`。
+
+## 阶段 3（`cleanup` + `run_stage3_cleanup.sh`）
+
+- **硬编码 10 个 `.old_*` 白名单**（9 项迁回旧份 + `.old_data_offload`），拒绝任何白名单外路径与通配符，绝不碰 `t053_work` 与 `t036_a2_merged`。
+- **删前全项硬核对（任一项不对立即 `rc=2` 停机、零删除）**：
+  - 9 项：`.old_<X>` 为属主真目录、阶段 1 清单 `VERIFIED` 且 `/data` 目标存在、`/dev/shm/zhujie_a_group/<X>` 为指向对应 `/data` 目标的软链、`/proc/*/maps` 与 `/proc/*/fd` 零占用；
+  - `.old_data_offload`：为属主真目录、6 个 T-043 原缓存路径均为 `/data` 真目录、零占用。
+- **安全删除**：自底向上 `scandir` + `lstat` 逐项清理，**绝不使用 `shutil.rmtree`、绝不跟随软链**；支持幂等重跑；删前删后打印 `df -h /dev/shm /data` 与 `free -g`。

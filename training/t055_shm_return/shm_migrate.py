@@ -93,10 +93,24 @@ CACHE_OFFLOAD_PAIRS: Tuple[Tuple[str, str], ...] = (
 DATA_OFFLOAD_SRC = "/dev/shm/zhujie_a_group/data_offload"
 DATA_OFFLOAD_OLD = "/dev/shm/zhujie_a_group/.old_data_offload"
 
-# Explicitly protected paths that Stage 2 MUST NEVER touch.
+# Explicitly protected paths that Stage 2 & Stage 3 MUST NEVER touch.
 PROTECTED_UNTOUCHED_PATHS: Tuple[str, ...] = (
     "/dev/shm/zhujie_a_group/t053_work",
     "/dev/shm/zhujie_a_group/t036_a2_merged",
+)
+
+# Hardcoded Stage 3 cleanup whitelist (EXACTLY 10 literal absolute paths; NO wildcards).
+CLEANUP_OLD_TARGETS: Tuple[str, ...] = (
+    "/dev/shm/zhujie_a_group/.old_Qwen3.6-27B",
+    "/dev/shm/zhujie_a_group/.old_t026_archive",
+    "/dev/shm/zhujie_a_group/.old_t035_ckpt",
+    "/dev/shm/zhujie_a_group/.old_t036_a2_lora",
+    "/dev/shm/zhujie_a_group/.old_t036_ra_lora",
+    "/dev/shm/zhujie_a_group/.old_t052_work",
+    "/dev/shm/zhujie_a_group/.old_Qwen4-35B-A3B",
+    "/dev/shm/zhujie_a_group/.old_Eduardo-27b-3bbf17e",
+    "/dev/shm/zhujie_a_group/.old_Meta-Llama-3.1-8B-Instruct",
+    "/dev/shm/zhujie_a_group/.old_data_offload",
 )
 
 WEIGHT_ITEM_NAMES = frozenset(
@@ -2152,10 +2166,418 @@ def run_switch(
     )
 
 
+# =============================================================================
+# Stage 3: Safe whitelist-only cleanup of the 10 hardcoded .old_* directories
+# (NO shutil.rmtree, NO following symlinks, NEVER touches t053_work/t036_a2_merged)
+# =============================================================================
+
+
+def run_free_snapshot() -> str:
+    try:
+        proc = subprocess.run(["free", "-g"], capture_output=True, text=True, check=False)
+        return (proc.stdout or proc.stderr or "").strip()
+    except OSError as exc:
+        return f"free_error: {exc}"
+
+
+def _safe_delete_tree_nofollow(
+    root_dir: str,
+    expected_uid: int,
+    allowed_prefix: str,
+    allowed_whitelist: Sequence[str],
+) -> dict:
+    """Safely delete a whitelisted .old_* directory tree bottom-up WITHOUT following any symlink."""
+    norm_root = os.path.normpath(root_dir)
+    whitelist_set = {os.path.normpath(p) for p in allowed_whitelist}
+    if norm_root not in whitelist_set:
+        raise ValueError(f"REFUSE_DELETE_NOT_IN_WHITELIST:{norm_root}")
+    if not _is_under_prefix(norm_root, allowed_prefix):
+        raise ValueError(f"REFUSE_DELETE_OUTSIDE_PREFIX:{norm_root}")
+    if not os.path.basename(norm_root).startswith(".old_"):
+        raise ValueError(f"REFUSE_DELETE_NON_OLD_NAME:{norm_root}")
+    root_lst = os.lstat(norm_root)
+    if stat.S_ISLNK(root_lst.st_mode) or not stat.S_ISDIR(root_lst.st_mode):
+        raise ValueError(f"REFUSE_DELETE_NOT_REAL_DIR:{norm_root}")
+    if root_lst.st_uid != expected_uid:
+        raise PermissionError(f"REFUSE_DELETE_UID_MISMATCH:{norm_root}:got={root_lst.st_uid}")
+
+    files_deleted = 0
+    symlinks_deleted = 0
+    dirs_deleted = 0
+    bytes_freed = 0
+
+    def _delete_dir_recursive(cur_dir: str) -> None:
+        nonlocal files_deleted, symlinks_deleted, dirs_deleted, bytes_freed
+        # Ensure directory is readable/writable/searchable by owner so children can be removed
+        cur_lst = os.lstat(cur_dir)
+        if stat.S_ISLNK(cur_lst.st_mode) or not stat.S_ISDIR(cur_lst.st_mode):
+            raise ValueError(f"UNEXPECTED_NON_DIR:{cur_dir}")
+        if cur_lst.st_uid != expected_uid:
+            raise PermissionError(f"CHILD_UID_MISMATCH:{cur_dir}")
+        if (stat.S_IMODE(cur_lst.st_mode) & 0o700) != 0o700:
+            os.chmod(cur_dir, stat.S_IMODE(cur_lst.st_mode) | 0o700)
+
+        entries = list(os.scandir(cur_dir))
+        for entry in entries:
+            elst = os.lstat(entry.path)
+            if elst.st_uid != expected_uid:
+                raise PermissionError(f"ENTRY_UID_MISMATCH:{entry.path}:got={elst.st_uid}")
+            if stat.S_ISLNK(elst.st_mode):
+                # Unlink ONLY the symlink itself; NEVER follow or touch target
+                os.unlink(entry.path)
+                symlinks_deleted += 1
+            elif stat.S_ISDIR(elst.st_mode):
+                _delete_dir_recursive(entry.path)
+            else:
+                bytes_freed += int(elst.st_size)
+                os.unlink(entry.path)
+                files_deleted += 1
+        os.rmdir(cur_dir)
+        dirs_deleted += 1
+
+    _delete_dir_recursive(norm_root)
+    return {
+        "files_deleted": files_deleted,
+        "symlinks_deleted": symlinks_deleted,
+        "dirs_deleted": dirs_deleted,
+        "bytes_freed": bytes_freed,
+    }
+
+
+def _check_all_entries_owned_nofollow(root_dir: str, expected_uid: int) -> Tuple[bool, str]:
+    """Pre-verify every entry inside a .old_* dir is owned by expected_uid without following symlinks."""
+    try:
+        stack = [root_dir]
+        while stack:
+            cur = stack.pop()
+            clst = os.lstat(cur)
+            if clst.st_uid != expected_uid:
+                return False, f"CHILD_UID_MISMATCH:{cur}:got={clst.st_uid}"
+            if stat.S_ISLNK(clst.st_mode) or not stat.S_ISDIR(clst.st_mode):
+                continue
+            for entry in os.scandir(cur):
+                elst = os.lstat(entry.path)
+                if elst.st_uid != expected_uid:
+                    return False, f"ENTRY_UID_MISMATCH:{entry.path}:got={elst.st_uid}"
+                if stat.S_ISDIR(elst.st_mode) and not stat.S_ISLNK(elst.st_mode):
+                    stack.append(entry.path)
+        return True, "OK"
+    except OSError as exc:
+        return False, f"SCAN_ERROR:{root_dir}:{exc}"
+
+
+def run_cleanup(
+    items: Sequence[MigrationItem] = MIGRATION_ITEMS,
+    cleanup_whitelist: Sequence[str] = CLEANUP_OLD_TARGETS,
+    cache_pairs: Sequence[Tuple[str, str]] = CACHE_OFFLOAD_PAIRS,
+    data_offload_old: str = DATA_OFFLOAD_OLD,
+    protected_paths: Sequence[str] = PROTECTED_UNTOUCHED_PATHS,
+    run_dir: str = DEFAULT_RUN_DIR,
+    src_prefix: str = DEFAULT_SRC_PREFIX,
+    data_mount: str = DEFAULT_DATA_MOUNT,
+    shm_mount: str = DEFAULT_SHM_MOUNT,
+    expected_uid: Optional[int] = None,
+    proc_root: str = "/proc",
+    extra_targets: Sequence[str] = (),
+) -> Tuple[int, dict]:
+    """Execute T-055 Stage 3: strict all-or-nothing pre-check, then delete ONLY the 10 .old_* dirs."""
+    os.umask(0o077)
+    _ensure_dir(run_dir, 0o700)
+    uid = os.getuid() if expected_uid is None else expected_uid
+    t_start = time.monotonic()
+
+    df_before = run_df_snapshot([shm_mount, data_mount])
+    free_before = run_free_snapshot()
+    print("=== Stage 3 df BEFORE ===", flush=True)
+    if df_before:
+        print(df_before, flush=True)
+    print("=== Stage 3 free -g BEFORE ===", flush=True)
+    if free_before:
+        print(free_before, flush=True)
+
+    protected_before = _snapshot_protected_paths(protected_paths)
+    summary_path = os.path.join(run_dir, "stage3_cleanup_summary.json")
+
+    def _finish(status: str, rc: int, failures: int, extra: dict) -> Tuple[int, dict]:
+        df_after = run_df_snapshot([shm_mount, data_mount])
+        free_after = run_free_snapshot()
+        print("=== Stage 3 df AFTER ===", flush=True)
+        if df_after:
+            print(df_after, flush=True)
+        print("=== Stage 3 free -g AFTER ===", flush=True)
+        if free_after:
+            print(free_after, flush=True)
+
+        protected_after = _snapshot_protected_paths(protected_paths)
+        protected_ok = protected_before == protected_after
+        if not protected_ok and rc == 0:
+            status = "FAILED_PROTECTED_PATH_CHANGED"
+            rc = 2
+            failures += 1
+
+        payload = {
+            "status": status,
+            "rc": rc,
+            "calls": 0,
+            "failures": failures,
+            "elapsed_seconds": round(time.monotonic() - t_start, 2),
+            "df_before": df_before,
+            "df_after": df_after,
+            "free_before": free_before,
+            "free_after": free_after,
+            "protected_untouched_ok": protected_ok,
+            "protected_before": protected_before,
+            "protected_after": protected_after,
+            "summary_json": summary_path,
+        }
+        payload.update(extra)
+        _write_json_0600(summary_path, payload)
+
+        print("---- stage3_receipt ----", flush=True)
+        print(f"status: {payload['status']}", flush=True)
+        print(f"rc: {payload['rc']}", flush=True)
+        print(f"calls: {payload['calls']}", flush=True)
+        print(f"failures: {payload['failures']}", flush=True)
+        print(f"open_procs_count: {payload.get('open_procs_count', -1)}", flush=True)
+        print(f"targets_total: {payload.get('targets_total', 0)}", flush=True)
+        print(f"targets_deleted: {payload.get('targets_deleted', 0)}", flush=True)
+        print(f"targets_skipped_gone: {payload.get('targets_skipped_gone', 0)}", flush=True)
+        print(f"files_deleted: {payload.get('files_deleted', 0)}", flush=True)
+        print(f"symlinks_deleted: {payload.get('symlinks_deleted', 0)}", flush=True)
+        print(f"dirs_deleted: {payload.get('dirs_deleted', 0)}", flush=True)
+        print(f"bytes_freed: {payload.get('bytes_freed', 0)}", flush=True)
+        print(f"gib_freed: {_gib(int(payload.get('bytes_freed', 0)))}", flush=True)
+        print(f"protected_untouched_ok: {payload['protected_untouched_ok']}", flush=True)
+        print(f"elapsed_seconds: {payload['elapsed_seconds']}", flush=True)
+        print(f"summary_json: {summary_path}", flush=True)
+        return rc, payload
+
+    whitelist_set = {os.path.normpath(p) for p in cleanup_whitelist}
+
+    # Pre-check 0: Refuse any extra/non-whitelisted targets immediately
+    for cand in extra_targets:
+        if os.path.normpath(cand) not in whitelist_set:
+            print(f"[precheck] FAIL non-whitelisted target rejected: {cand}", flush=True)
+            return _finish(
+                "STOPPED_NOT_IN_WHITELIST",
+                2,
+                1,
+                {"reason": f"NOT_IN_WHITELIST:{cand}", "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+
+    # Pre-check 1: Stage 1 verified manifests & /data persistent destinations exist
+    s1_ok, s1_reason, _ = _verify_stage1_completed(items, run_dir, uid)
+    if not s1_ok:
+        print(f"[precheck] FAIL Stage 1 check: {s1_reason}", flush=True)
+        return _finish(
+            "STOPPED_STAGE1_NOT_VERIFIED",
+            2,
+            1,
+            {"reason": s1_reason, "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+        )
+
+    # Pre-check 2: Validate all 9 migrated items (symlink -> /data + .old_<X> state & whitelist)
+    plan: List[Tuple[str, str, str]] = []  # (label, old_path, action: delete|skip_gone)
+    for item in items:
+        old_path = os.path.normpath(_old_path_for_shm_item(item.src))
+        if old_path not in whitelist_set:
+            return _finish(
+                "STOPPED_NOT_IN_WHITELIST",
+                2,
+                1,
+                {"reason": f"ITEM_OLD_NOT_IN_WHITELIST:{old_path}", "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+        if not os.path.islink(item.src):
+            return _finish(
+                "STOPPED_SYMLINK_MISMATCH",
+                2,
+                1,
+                {"reason": f"ACTIVE_PATH_NOT_SYMLINK:{item.src}", "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+        link_lst = os.lstat(item.src)
+        if link_lst.st_uid != uid:
+            return _finish(
+                "STOPPED_SYMLINK_MISMATCH",
+                2,
+                1,
+                {"reason": f"ACTIVE_SYMLINK_UID:{item.src}", "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+        actual_link = os.readlink(item.src).rstrip("/")
+        if actual_link != item.dst.rstrip("/") or os.path.realpath(item.src) != os.path.realpath(item.dst):
+            return _finish(
+                "STOPPED_SYMLINK_MISMATCH",
+                2,
+                1,
+                {
+                    "reason": f"ACTIVE_SYMLINK_TARGET_MISMATCH:{item.src}->{actual_link},expected={item.dst}",
+                    "open_procs_count": -1,
+                    "targets_total": len(cleanup_whitelist),
+                },
+            )
+        if not os.path.lexists(old_path):
+            plan.append((f".old_{item.name}", old_path, "skip_gone"))
+            continue
+        ok_old, old_reason = validate_source_root(old_path, src_prefix, uid)
+        if not ok_old:
+            return _finish(
+                "STOPPED_OLD_TARGET_INVALID",
+                2,
+                1,
+                {"reason": old_reason, "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+        own_ok, own_reason = _check_all_entries_owned_nofollow(old_path, uid)
+        if not own_ok:
+            return _finish(
+                "STOPPED_OLD_TARGET_INVALID",
+                2,
+                1,
+                {"reason": own_reason, "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+        plan.append((f".old_{item.name}", old_path, "delete"))
+
+    # Pre-check 3: Validate 6 T-043 cache paths are real /data dirs & .old_data_offload state
+    for orig_path, _ in cache_pairs:
+        if os.path.islink(orig_path) or not os.path.isdir(orig_path):
+            return _finish(
+                "STOPPED_CACHE_NOT_RESTORED",
+                2,
+                1,
+                {"reason": f"CACHE_NOT_REAL_DIR:{orig_path}", "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+        if os.lstat(orig_path).st_uid != uid:
+            return _finish(
+                "STOPPED_CACHE_NOT_RESTORED",
+                2,
+                1,
+                {"reason": f"CACHE_UID_MISMATCH:{orig_path}", "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+
+    if data_offload_old:
+        norm_off_old = os.path.normpath(data_offload_old)
+        if norm_off_old not in whitelist_set:
+            return _finish(
+                "STOPPED_NOT_IN_WHITELIST",
+                2,
+                1,
+                {"reason": f"OFFLOAD_OLD_NOT_IN_WHITELIST:{norm_off_old}", "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+            )
+        if not os.path.lexists(norm_off_old):
+            plan.append((".old_data_offload", norm_off_old, "skip_gone"))
+        else:
+            ok_do, do_reason = validate_source_root(norm_off_old, src_prefix, uid)
+            if not ok_do:
+                return _finish(
+                    "STOPPED_OLD_TARGET_INVALID",
+                    2,
+                    1,
+                    {"reason": do_reason, "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+                )
+            own_ok, own_reason = _check_all_entries_owned_nofollow(norm_off_old, uid)
+            if not own_ok:
+                return _finish(
+                    "STOPPED_OLD_TARGET_INVALID",
+                    2,
+                    1,
+                    {"reason": own_reason, "open_procs_count": -1, "targets_total": len(cleanup_whitelist)},
+                )
+            plan.append((".old_data_offload", norm_off_old, "delete"))
+
+    # Pre-check 4: /proc/*/maps & /proc/*/fd open-file check on ALL planned .old_* targets
+    watched_old = [p for _, p, _ in plan]
+    open_hits = scan_proc_open_paths(watched_old, expected_uid=uid, proc_root=proc_root)
+    if open_hits:
+        print(f"[precheck] FAIL open processes holding .old_* detected: count={len(open_hits)}", flush=True)
+        return _finish(
+            "STOPPED_OPEN_PROCESSES",
+            2,
+            1,
+            {
+                "open_procs_count": len(open_hits),
+                "open_procs": open_hits,
+                "targets_total": len(plan),
+            },
+        )
+    print(f"[precheck] ALL Stage 3 checks OK (plan={len(plan)} targets, open_procs=0)", flush=True)
+
+    # Execute safe bottom-up no-follow deletion on each planned target
+    records: List[dict] = []
+    targets_deleted = 0
+    targets_skipped_gone = 0
+    total_files_del = 0
+    total_syms_del = 0
+    total_dirs_del = 0
+    total_bytes_freed = 0
+
+    for label, old_path, action in plan:
+        t0 = time.monotonic()
+        if action == "skip_gone":
+            targets_skipped_gone += 1
+            rec = {
+                "label": label,
+                "path": old_path,
+                "status": "SKIPPED_ALREADY_DELETED",
+                "files_deleted": 0,
+                "symlinks_deleted": 0,
+                "dirs_deleted": 0,
+                "bytes_freed": 0,
+                "elapsed_seconds": 0.0,
+            }
+            print(f"[cleanup] {label}: SKIPPED_ALREADY_DELETED ({old_path})", flush=True)
+            records.append(rec)
+            continue
+
+        stats = _safe_delete_tree_nofollow(
+            root_dir=old_path,
+            expected_uid=uid,
+            allowed_prefix=src_prefix,
+            allowed_whitelist=cleanup_whitelist,
+        )
+        targets_deleted += 1
+        total_files_del += stats["files_deleted"]
+        total_syms_del += stats["symlinks_deleted"]
+        total_dirs_del += stats["dirs_deleted"]
+        total_bytes_freed += stats["bytes_freed"]
+        el = round(time.monotonic() - t0, 2)
+        rec = {
+            "label": label,
+            "path": old_path,
+            "status": "DELETED",
+            "files_deleted": stats["files_deleted"],
+            "symlinks_deleted": stats["symlinks_deleted"],
+            "dirs_deleted": stats["dirs_deleted"],
+            "bytes_freed": stats["bytes_freed"],
+            "elapsed_seconds": el,
+        }
+        print(
+            f"[cleanup] {label}: DELETED files={stats['files_deleted']} "
+            f"symlinks={stats['symlinks_deleted']} dirs={stats['dirs_deleted']} "
+            f"bytes={stats['bytes_freed']} ({_gib(stats['bytes_freed'])}GiB) elapsed={el}s",
+            flush=True,
+        )
+        records.append(rec)
+
+    return _finish(
+        "STAGE3_CLEANUP_OK",
+        0,
+        0,
+        {
+            "open_procs_count": 0,
+            "targets_total": len(plan),
+            "targets_deleted": targets_deleted,
+            "targets_skipped_gone": targets_skipped_gone,
+            "files_deleted": total_files_del,
+            "symlinks_deleted": total_syms_del,
+            "dirs_deleted": total_dirs_del,
+            "bytes_freed": total_bytes_freed,
+            "targets": records,
+        },
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shm_migrate.py",
-        description="T-055 Stages 1 & 2: copy/verify (`copy`) and atomic symlink switch + CPU smoke (`switch`).",
+        description="T-055 Stages 1-3: copy/verify (`copy`), atomic switch + smoke (`switch`), whitelist cleanup (`cleanup`).",
         allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2186,6 +2608,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_RUN_DIR,
         help=f"Stage 1/2 run directory containing stage1_summary.json and manifests/ (default: {DEFAULT_RUN_DIR}).",
     )
+
+    p_cleanup = sub.add_parser(
+        "cleanup",
+        help="Stage 3: strictly verify and safely delete ONLY the 10 hardcoded .old_* directories.",
+        allow_abbrev=False,
+    )
+    p_cleanup.add_argument(
+        "--run-dir",
+        default=DEFAULT_RUN_DIR,
+        help=f"Run directory containing stage1_summary.json and manifests/ (default: {DEFAULT_RUN_DIR}).",
+    )
     return parser
 
 
@@ -2197,6 +2630,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return rc
     if args.command == "switch":
         rc, _ = run_switch(run_dir=args.run_dir)
+        return rc
+    if args.command == "cleanup":
+        rc, _ = run_cleanup(run_dir=args.run_dir)
         return rc
     raise SystemExit(f"Unsupported command: {args.command}")
 
