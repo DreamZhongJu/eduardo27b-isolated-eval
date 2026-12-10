@@ -26,7 +26,7 @@ WEIGHTS_LOCK_JSON="${RUN_DIR}/locks/weights_lock.json"
 PRETEST_LOCK_JSON="${RUN_DIR}/locks/pretest_lock.json"
 PRETEST_CKPT="${RUN_DIR}/pretest/pretest_ckpt.jsonl"
 ANTI_LEAKAGE_JSON="${RUN_DIR}/locks/anti_leakage_report.json"
-T049_SW_JSONL="${BASE}/runs/t049_test_sw_v1/full/dialogues_ckpt.jsonl"
+T049_SW_JSONL="${T056_T049_SW_JSONL:-${BASE}/runs/t049_test_sw_v1/checkpoint.jsonl}"
 CONCURRENCY="${T056_CONCURRENCY:-48}"
 SKIP_BATCH_A="${T056_SKIP_BATCH_A:-0}"
 SKIP_BATCH_B="${T056_SKIP_BATCH_B:-0}"
@@ -159,6 +159,7 @@ STUDENT_DIR="$("${PY_EXE}" -B -c "import json; print(json.load(open('${PATHS_JSO
 MERGED_DIR="$("${PY_EXE}" -B -c "import json; print(json.load(open('${PATHS_JSON}'))['cs_bsp_27b_sft_merged'])")"
 
 FREE_LINE="$("${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}")"
+echo "restate: T-056 card v2 + user decision 12-10 (union 499 = 493+6+0, 494 sensitivity option A), Stage 1 approved by user 12-10: bf16, Agnes 0, Qwen4 judge, history_think=keep, max_model_len=32768"
 echo "${FREE_LINE}"
 IFS=',' read -r -a G <<< "${FREE_LINE#free_gpus: }"
 if [[ "${#G[@]}" -lt 8 ]]; then echo "ERROR: expected 8 free GPUs, got ${#G[@]}"; FINAL_RC=3; exit 3; fi
@@ -237,7 +238,7 @@ PY
     --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" --student-api-bases "${STUDENT_BASES}" \
     --dialogues-per-problem 4 --concurrency "${CONCURRENCY}" --seed 42 --max-segment-retries 2 \
     --weights-lock-json "${WEIGHTS_LOCK_JSON}" --lock-paths-json "${PATHS_JSON}" \
-    --lock-required-keys "sft_best_adapter_backup,cs_bsp_27b_sft_merged,eduardo_27b,qwen4_35b,student_8b" \
+    --lock-required-keys "sft_best_adapter_backup,cs_bsp_27b_sft_merged,eduardo_27b,qwen36_27b,qwen4_35b,student_8b" \
     --pretest-lock-json "${PRETEST_LOCK_JSON}" --ckpt-name test500_eval.jsonl
 
   kill_pid_group "${PID_M}"
@@ -293,7 +294,7 @@ PY
     --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" --student-api-bases "${STUDENT_BASES}" \
     --dialogues-per-problem 4 --concurrency "${CONCURRENCY}" --seed 42 --max-segment-retries 2 \
     --weights-lock-json "${WEIGHTS_LOCK_JSON}" --lock-paths-json "${PATHS_JSON}" \
-    --lock-required-keys "qwen36_27b,qwen4_35b,student_8b" \
+    --lock-required-keys "sft_best_adapter_backup,cs_bsp_27b_sft_merged,eduardo_27b,qwen36_27b,qwen4_35b,student_8b" \
     --pretest-lock-json "${PRETEST_LOCK_JSON}" --ckpt-name test500_eval.jsonl
 fi
 
@@ -303,6 +304,7 @@ wait_gpus_released "${ALLOC_GPUS}"
 echo "== stage2 CPU summary (10,000 problem-clustered bootstrap, seed=42) =="
 EXTRA_SW=()
 if [[ -f "${T049_SW_JSONL}" ]]; then EXTRA_SW+=(--t049-sw-jsonl "${T049_SW_JSONL}"); fi
+echo "t049_sw_jsonl_present: $([[ -f "${T049_SW_JSONL}" ]] && echo True || echo False)"
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B "${SCRIPT_DIR}/summarize_test500.py" \
   --eval-jsonl "${RUN_DIR}/full/transcripts/test500_eval.jsonl" \
   --arms CS-BSP-27B-SFT,C7_edu27b,C3_think \

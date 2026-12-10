@@ -496,7 +496,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if not raw:
                     continue
                 r = json.loads(raw)
-                if str(r.get("arm_id") or r.get("condition_id") or "") in ("SW", "sw"):
+                if str(r.get("arm_id") or r.get("condition_id") or r.get("condition") or "") in ("SW", "sw"):
                     t049_sw_recs.append(r)
 
     arms = [a.strip() for a in str(args.arms).split(",") if a.strip()]
@@ -520,6 +520,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"calls: {summary['calls']}")
     print(f"failures: {summary['failures']}")
     print(f"fail_rate: {summary['fail_rate']:.6f}")
+    print(f"t049_sw_records: {len(t049_sw_recs) if t049_sw_recs is not None else 0}")
     if summary.get("primary_verdict"):
         pv = summary["primary_verdict"]
         print(f"primary_verdict: {pv['verdict_code']}")
