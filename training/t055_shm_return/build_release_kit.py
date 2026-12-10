@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build whitelist-only release kit for T-055 Stage 1 (code & README only; zero data/logs/keys)."""
+"""Build whitelist-only release kit for T-055 Stage 2 (code & README only; zero data/logs/keys)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,14 @@ import sys
 import zipfile
 from pathlib import Path
 
-KIT_NAME = sys.argv[1] if len(sys.argv) > 1 else "t055-shm-return-stage1-kit-v1.zip"
+KIT_NAME = sys.argv[1] if len(sys.argv) > 1 else "t055-shm-return-stage2-kit-v2.zip"
 
 WHITELIST_REL = (
     "training/t055_shm_return/__init__.py",
     "training/t055_shm_return/shm_migrate.py",
     "training/t055_shm_return/run_stage1_copy.sh",
+    "training/t055_shm_return/run_stage2_switch.sh",
+    "training/t055_shm_return/restore_shm_links.sh",
     "training/t055_shm_return/test_shm_migrate.py",
     "training/t055_shm_return/README.md",
 )
@@ -38,7 +40,6 @@ def main() -> int:
             sums_lines.append(f"{sha256_bytes(raw)}  {rel}")
             info = zipfile.ZipInfo(rel)
             info.compress_type = zipfile.ZIP_DEFLATED
-            # Preserve executable bit for shell scripts inside zip
             if rel.endswith(".sh"):
                 info.external_attr = 0o100755 << 16
             else:

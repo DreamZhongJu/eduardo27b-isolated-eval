@@ -1,31 +1,22 @@
 #!/usr/bin/env python3
-"""T-055 Stage 1: Safely copy and SHA-256 verify hardcoded /dev/shm items back to /data.
+"""T-055 Stages 1 & 2: Copy/verify (`copy`) and atomic symlink switch + CPU smoke (`switch`).
 
-Stage 1 ONLY (`copy` subcommand; NO `switch`, NO `cleanup`):
-- Hardcoded absolute paths for the 9 approved items (Qwen3.6-27B first per Inbox #2,
-  followed by original items 1-6, 8-9). Excludes data_offload, t053_work, t036_a2_merged.
-- Pre-checks per item:
-  1. Source is strictly under /dev/shm/zhujie_a_group/, owned by current user, real dir (not symlink).
-  2. `<dst>.partial` does not exist (if present, stop immediately; never auto-delete).
-  3. `<dst>` does not exist (unless rerun with a matching VERIFIED manifest in run_dir -> skip).
-  4. `/data` available bytes - item bytes >= 120 GiB floor (stop at this item if insufficient).
-- Copy & verify per regular file (up to 4 worker processes):
-  - Stream read source (O_NOFOLLOW) while hashing SHA-256 and writing to `<dst>.partial`.
-  - `os.fsync(dst_fd)` -> `os.posix_fadvise(dst_fd, 0, 0, POSIX_FADV_DONTNEED)` -> close.
-  - Re-open destination (O_NOFOLLOW), re-read from disk, compute destination SHA-256, drop cache.
-  - Verify exact byte size and SHA-256 match.
-- Symlinks inside a source tree are NEVER followed (recreated verbatim inside `<dst>.partial`
-  and verified by count + exact readlink target).
-- Tree-level verification checks file count, total bytes, directory count, symlink count,
-  symlink targets, and per-file SHA-256 equality before atomically renaming `<dst>.partial` -> `<dst>`.
-- Reference hash verification:
-  - Qwen3.6-27B vs /data/users/zhujie/bzhang/a_group_pro5000/models/sha256_27B.txt
-  - Meta-Llama-3.1-8B-Instruct vs /data/users/zhujie/bzhang/a_group_pro5000/models/sha256_8B.txt
-  - Qwen4-35B-A3B vs T-046 locked 55-file SHA-256 table (35 LFS + 20 non-LFS)
-  - Eduardo-27b-3bbf17e vs T-022 locked 9-file SHA-256 table (commit 3bbf17e)
-  - Other 5 items: two-sided verification only ("未核实，只比两边").
-- Zero delete operations, zero source renames, zero modifications to existing symlinks.
-- Never prints or exposes any file contents; manifests are written with mode 0600.
+NO `cleanup` subcommand and NO directory deletion (`rmtree`/`rmdir`):
+- Stage 1 (`copy`): copy hardcoded 9 items from /dev/shm to /data with double SHA-256 + DONTNEED.
+- Stage 2 (`switch`):
+  1. Hard pre-checks: 8 GPUs idle (<500 MiB, 0 compute apps), Stage 1 VERIFIED manifests for all
+     9 items, zero current-user open files/mappings under /proc/*/maps & /proc/*/fd for the 9
+     items + data_offload + 6 cache paths, and clean pre-state validation.
+  2. Atomic same-fs rename `/dev/shm/zhujie_a_group/<X>` -> `.old_<X>` + symlink `<X> -> /data/...`
+     for the 9 items (idempotent rerun supported).
+  3. Atomic repoint of `$BASE/models/Qwen3.6-27B` & `Meta-Llama-3.1-8B-Instruct` symlinks -> `/data`.
+  4. Replace the 6 T-043 cache symlinks with real empty `0700` dirs on `/data` and rename
+     `/dev/shm/zhujie_a_group/data_offload` -> `.old_data_offload` (never deletes contents).
+  5. Protected untouched paths: `t053_work`, `t036_a2_merged` are never modified.
+  6. Pure-CPU smoke test via switched `/dev/shm/...` symlinks (config, tokenizer, safetensors
+     headers only, checkpoint metadata/index readability; 0 GPU, no vLLM).
+  7. Install idempotent `restore_shm_links.sh` into `$BASE/runs/t055_shm_return_v1/`.
+- Never prints or exposes any file contents; manifests/summaries are written with mode 0600.
 """
 
 from __future__ import annotations
@@ -38,6 +29,7 @@ import json
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -46,12 +38,75 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB
 MAX_WORKERS = 4
 MIN_FREE_DATA_BYTES = 120 * 1024 * 1024 * 1024  # 120 GiB
+GPU_MEM_THRESHOLD_MIB = 500
+MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024  # 256 MiB safety cap
 DEFAULT_RUN_DIR = "/data/users/zhujie/bzhang/a_group_pro5000/runs/t055_shm_return_v1"
 DEFAULT_SRC_PREFIX = "/dev/shm/zhujie_a_group"
 DEFAULT_DATA_MOUNT = "/data"
 DEFAULT_SHM_MOUNT = "/dev/shm"
 
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+# Hardcoded $BASE/models/ symlinks to repoint from /dev/shm -> /data/weights (Stage 2).
+# Tuple: (link_path, expected_old_target, new_data_target)
+MODELS_SYMLINKS: Tuple[Tuple[str, str, str], ...] = (
+    (
+        "/data/users/zhujie/bzhang/a_group_pro5000/models/Qwen3.6-27B",
+        "/dev/shm/zhujie_a_group/Qwen3.6-27B",
+        "/data/users/zhujie/bzhang/a_group_pro5000/weights/Qwen3.6-27B",
+    ),
+    (
+        "/data/users/zhujie/bzhang/a_group_pro5000/models/Meta-Llama-3.1-8B-Instruct",
+        "/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct",
+        "/data/users/zhujie/bzhang/a_group_pro5000/weights/Meta-Llama-3.1-8B-Instruct",
+    ),
+)
+
+# Exact 6 cache paths offloaded by T-043: replace symlink -> real empty 0700 dir on /data.
+CACHE_OFFLOAD_PAIRS: Tuple[Tuple[str, str], ...] = (
+    (
+        "/data/users/zhujie/bzhang/a_group_pro5000/cache/vllm",
+        "/dev/shm/zhujie_a_group/data_offload/data/users/zhujie/bzhang/a_group_pro5000/cache/vllm",
+    ),
+    (
+        "/data/users/zhujie/bzhang/a_group_pro5000/cache/triton",
+        "/dev/shm/zhujie_a_group/data_offload/data/users/zhujie/bzhang/a_group_pro5000/cache/triton",
+    ),
+    (
+        "/data/users/zhujie/bzhang/a_group_pro5000/cache/inductor",
+        "/dev/shm/zhujie_a_group/data_offload/data/users/zhujie/bzhang/a_group_pro5000/cache/inductor",
+    ),
+    (
+        "/data/users/zhujie/.cache/vllm",
+        "/dev/shm/zhujie_a_group/data_offload/data/users/zhujie/.cache/vllm",
+    ),
+    (
+        "/data/users/zhujie/.triton/cache",
+        "/dev/shm/zhujie_a_group/data_offload/data/users/zhujie/.triton/cache",
+    ),
+    (
+        "/data/users/zhujie/bzhang/a_group_pro5000/cache/pip",
+        "/dev/shm/zhujie_a_group/data_offload/data/users/zhujie/bzhang/a_group_pro5000/cache/pip",
+    ),
+)
+
+DATA_OFFLOAD_SRC = "/dev/shm/zhujie_a_group/data_offload"
+DATA_OFFLOAD_OLD = "/dev/shm/zhujie_a_group/.old_data_offload"
+
+# Explicitly protected paths that Stage 2 MUST NEVER touch.
+PROTECTED_UNTOUCHED_PATHS: Tuple[str, ...] = (
+    "/dev/shm/zhujie_a_group/t053_work",
+    "/dev/shm/zhujie_a_group/t036_a2_merged",
+)
+
+WEIGHT_ITEM_NAMES = frozenset(
+    {
+        "Qwen3.6-27B",
+        "Qwen4-35B-A3B",
+        "Eduardo-27b-3bbf17e",
+        "Meta-Llama-3.1-8B-Instruct",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -1142,16 +1197,971 @@ def run_copy(
     return rc, summary
 
 
+# =============================================================================
+# Stage 2: Atomic symlink switch + pure-CPU smoke + restore script installation
+# (NO directory deletion, NO cleanup subcommand, NEVER touches t053_work)
+# =============================================================================
+
+
+def _old_path_for_shm_item(src: str) -> str:
+    parent = os.path.dirname(src)
+    base = os.path.basename(src)
+    return os.path.join(parent, f".old_{base}")
+
+
+def _rename_shm_dir_to_old(src: str, old_dst: str, src_prefix: str) -> None:
+    """Same-fs atomic rename `<prefix>/<X>` -> `<prefix>/.old_<X>` (never deletes)."""
+    if not _is_under_prefix(src, src_prefix) or not _is_under_prefix(old_dst, src_prefix):
+        raise ValueError(f"REFUSE_OUTSIDE_PREFIX_RENAME:{src}->{old_dst}")
+    if os.path.dirname(src) != os.path.dirname(old_dst):
+        raise ValueError(f"REFUSE_CROSS_DIR_RENAME:{src}->{old_dst}")
+    if os.path.basename(old_dst) != f".old_{os.path.basename(src)}":
+        raise ValueError(f"REFUSE_NON_OLD_RENAME:{src}->{old_dst}")
+    if os.path.islink(src) or not os.path.isdir(src):
+        raise ValueError(f"REFUSE_NON_REAL_DIR_RENAME:{src}")
+    if os.path.lexists(old_dst):
+        raise FileExistsError(f"OLD_TARGET_ALREADY_EXISTS:{old_dst}")
+    os.rename(src, old_dst)
+    _fsync_dir(os.path.dirname(src))
+
+
+def _atomic_repoint_symlink(link_path: str, new_target: str) -> None:
+    """Atomically repoint an existing verified symlink without touching real directories."""
+    if not os.path.islink(link_path):
+        raise ValueError(f"REFUSE_REPOINT_NON_SYMLINK:{link_path}")
+    tmp_link = f"{link_path}.t055_tmp_{os.getpid()}"
+    if os.path.lexists(tmp_link):
+        raise FileExistsError(f"TEMP_LINK_EXISTS:{tmp_link}")
+    os.symlink(new_target, tmp_link)
+    os.replace(tmp_link, link_path)
+    _fsync_dir(os.path.dirname(link_path))
+
+
+def _unlink_verified_symlink(link_path: str, expected_target: str) -> None:
+    """Unlink ONLY a single verified symlink (NEVER a regular file or real directory)."""
+    lst = os.lstat(link_path)
+    if not stat.S_ISLNK(lst.st_mode):
+        raise ValueError(f"REFUSE_UNLINK_NON_SYMLINK:{link_path}")
+    actual = os.readlink(link_path).rstrip("/")
+    if actual != expected_target.rstrip("/"):
+        raise ValueError(
+            f"REFUSE_UNLINK_TARGET_MISMATCH:{link_path}:got={actual},expected={expected_target}"
+        )
+    os.unlink(link_path)
+
+
+def check_gpus_idle(mem_threshold_mib: int = GPU_MEM_THRESHOLD_MIB) -> dict:
+    """Verify all GPUs are idle (<500 MiB memory used, 0 compute apps). Ignores GPU util sensor."""
+    try:
+        gpu_proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        apps_proc = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return {"ok": False, "reason": f"NVIDIA_SMI_ERROR:{exc}", "gpus": [], "compute_apps": []}
+
+    if gpu_proc.returncode != 0 or apps_proc.returncode != 0:
+        return {
+            "ok": False,
+            "reason": f"NVIDIA_SMI_RC:{gpu_proc.returncode}/{apps_proc.returncode}",
+            "gpus": [],
+            "compute_apps": [],
+        }
+
+    gpus: List[dict] = []
+    busy_gpus: List[dict] = []
+    for raw in (gpu_proc.stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            return {"ok": False, "reason": f"NVIDIA_SMI_PARSE_ERROR:{line}", "gpus": [], "compute_apps": []}
+        idx = int(parts[0])
+        mem_mib = int(float(parts[1]))
+        entry = {"index": idx, "memory_used_mib": mem_mib}
+        gpus.append(entry)
+        if mem_mib >= mem_threshold_mib:
+            busy_gpus.append(entry)
+
+    compute_apps: List[dict] = []
+    for raw in (apps_proc.stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        compute_apps.append({"pid": parts[0], "used_memory": parts[1] if len(parts) > 1 else ""})
+
+    if not gpus:
+        return {"ok": False, "reason": "NO_GPUS_DETECTED", "gpus": [], "compute_apps": compute_apps}
+    if busy_gpus or compute_apps:
+        return {
+            "ok": False,
+            "reason": f"GPUS_BUSY:busy_gpus={len(busy_gpus)},compute_apps={len(compute_apps)}",
+            "gpus": gpus,
+            "compute_apps": compute_apps,
+        }
+    return {"ok": True, "reason": "OK", "gpu_count": len(gpus), "gpus": gpus, "compute_apps": []}
+
+
+def scan_proc_open_paths(
+    watched_paths: Sequence[str],
+    expected_uid: int,
+    proc_root: str = "/proc",
+    ignore_pid: Optional[int] = None,
+) -> List[dict]:
+    """Scan /proc/<pid>/fd and /proc/<pid>/maps for current-user processes holding watched paths."""
+    norm_watched = [os.path.normpath(p).rstrip("/") for p in watched_paths]
+    self_pid = os.getpid() if ignore_pid is None else ignore_pid
+    hits: List[dict] = []
+
+    def _match_watched(raw_path: str) -> Optional[str]:
+        cleaned = raw_path.strip()
+        if cleaned.endswith(" (deleted)"):
+            cleaned = cleaned[: -len(" (deleted)")]
+        if not cleaned.startswith("/"):
+            return None
+        cleaned = os.path.normpath(cleaned)
+        for wp in norm_watched:
+            if cleaned == wp or cleaned.startswith(wp + "/"):
+                return wp
+        return None
+
+    try:
+        proc_entries = sorted(os.listdir(proc_root))
+    except OSError:
+        return hits
+
+    for name in proc_entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid:
+            continue
+        pdir = os.path.join(proc_root, name)
+        try:
+            pst = os.lstat(pdir)
+        except OSError:
+            continue
+        if pst.st_uid != expected_uid:
+            continue
+
+        matched_targets: set = set()
+        # Check /proc/<pid>/fd/*
+        fd_dir = os.path.join(pdir, "fd")
+        try:
+            for fd_name in os.listdir(fd_dir):
+                try:
+                    target = os.readlink(os.path.join(fd_dir, fd_name))
+                except OSError:
+                    continue
+                wp = _match_watched(target)
+                if wp is not None:
+                    matched_targets.add(("fd", wp))
+        except OSError:
+            pass
+
+        # Check /proc/<pid>/maps
+        maps_path = os.path.join(pdir, "maps")
+        try:
+            with open(maps_path, "r", encoding="utf-8", errors="ignore") as mf:
+                for line in mf:
+                    parts = line.strip().split(None, 5)
+                    if len(parts) < 6:
+                        continue
+                    wp = _match_watched(parts[5])
+                    if wp is not None:
+                        matched_targets.add(("maps", wp))
+        except OSError:
+            pass
+
+        if matched_targets:
+            comm = ""
+            try:
+                with open(os.path.join(pdir, "comm"), "r", encoding="utf-8", errors="ignore") as cf:
+                    comm = cf.read().strip()
+            except OSError:
+                pass
+            hits.append(
+                {
+                    "pid": pid,
+                    "comm": comm,
+                    "matches": sorted([f"{kind}:{wp}" for kind, wp in matched_targets]),
+                }
+            )
+    return hits
+
+
+def _snapshot_protected_paths(paths: Sequence[str]) -> Dict[str, dict]:
+    snap: Dict[str, dict] = {}
+    for p in paths:
+        if not os.path.lexists(p):
+            snap[p] = {"exists": False}
+            continue
+        lst = os.lstat(p)
+        snap[p] = {
+            "exists": True,
+            "islink": stat.S_ISLNK(lst.st_mode),
+            "isdir": stat.S_ISDIR(lst.st_mode),
+            "ino": int(lst.st_ino),
+            "mtime_ns": int(lst.st_mtime_ns),
+        }
+    return snap
+
+
+def _verify_stage1_completed(
+    items: Sequence[MigrationItem],
+    run_dir: str,
+    expected_uid: int,
+) -> Tuple[bool, str, Dict[str, dict]]:
+    summary_path = os.path.join(run_dir, "stage1_summary.json")
+    if not os.path.isfile(summary_path):
+        return False, f"STAGE1_SUMMARY_MISSING:{summary_path}", {}
+    try:
+        with open(summary_path, "r", encoding="utf-8") as fh:
+            s1 = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"STAGE1_SUMMARY_UNREADABLE:{exc}", {}
+
+    if s1.get("status") != "STAGE1_COPY_VERIFIED" or int(s1.get("rc", -1)) != 0 or int(s1.get("failures", -1)) != 0:
+        return (
+            False,
+            f"STAGE1_NOT_VERIFIED:status={s1.get('status')},rc={s1.get('rc')},failures={s1.get('failures')}",
+            {},
+        )
+
+    manifests: Dict[str, dict] = {}
+    for item in items:
+        mpath = os.path.join(run_dir, "manifests", f"{item.name}.json")
+        mdata = _check_verified_manifest_for_skip(mpath, item)
+        if mdata is None:
+            return False, f"STAGE1_ITEM_MANIFEST_INVALID:{item.name}", {}
+        if os.path.lexists(f"{item.dst}.partial"):
+            return False, f"STAGE1_PARTIAL_PRESENT:{item.dst}.partial", {}
+        dst_st = os.lstat(item.dst)
+        if dst_st.st_uid != expected_uid:
+            return False, f"DST_UID_MISMATCH:{item.dst}", {}
+        manifests[item.name] = mdata
+    return True, "OK", manifests
+
+
+def _verify_safetensors_header(path: str) -> Tuple[bool, int, str]:
+    """Read ONLY the 8-byte header length + JSON header of a .safetensors file (no tensor load)."""
+    try:
+        st = os.stat(path)
+        file_size = int(st.st_size)
+        if file_size < 10:
+            return False, 0, f"SAFETENSORS_TOO_SMALL:{file_size}"
+        with open(path, "rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) != 8:
+                return False, 0, "SAFETENSORS_SHORT_LEN"
+            header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len <= 0 or header_len > MAX_SAFETENSORS_HEADER_BYTES or (8 + header_len) > file_size:
+                return False, 0, f"SAFETENSORS_BAD_HEADER_LEN:{header_len}/{file_size}"
+            header_bytes = fh.read(header_len)
+            if len(header_bytes) != header_len:
+                return False, 0, "SAFETENSORS_SHORT_HEADER"
+        hdr = json.loads(header_bytes.decode("utf-8"))
+        if not isinstance(hdr, dict):
+            return False, 0, "SAFETENSORS_HEADER_NOT_DICT"
+        tensor_count = 0
+        data_region_len = file_size - (8 + header_len)
+        for k, v in hdr.items():
+            if k == "__metadata__":
+                continue
+            if not isinstance(v, dict) or "dtype" not in v or "shape" not in v or "data_offsets" not in v:
+                return False, tensor_count, f"SAFETENSORS_BAD_TENSOR_ENTRY:{k}"
+            offsets = v["data_offsets"]
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not isinstance(offsets[0], int)
+                or not isinstance(offsets[1], int)
+                or offsets[0] < 0
+                or offsets[1] < offsets[0]
+                or offsets[1] > data_region_len
+            ):
+                return False, tensor_count, f"SAFETENSORS_BAD_OFFSETS:{k}"
+            tensor_count += 1
+        return True, tensor_count, "OK"
+    except Exception as exc:
+        return False, 0, f"SAFETENSORS_ERROR:{exc}"
+
+
+def smoke_test_weight_item_cpu(item: MigrationItem) -> dict:
+    """Pure-CPU smoke test for one weight dir accessed via its switched /dev/shm symlink."""
+    result = {
+        "name": item.name,
+        "via_path": item.src,
+        "resolved_path": "",
+        "ok": False,
+        "reason": "",
+        "model_type": "",
+        "config_ok": False,
+        "tokenizer_config_ok": False,
+        "tokenizer_files_ok": 0,
+        "index_json_present": False,
+        "index_shards_ok": 0,
+        "safetensors_files": 0,
+        "safetensors_headers_ok": 0,
+        "tensors_total": 0,
+    }
+    if not os.path.islink(item.src):
+        result["reason"] = f"NOT_SYMLINK:{item.src}"
+        return result
+    resolved = os.path.realpath(item.src)
+    result["resolved_path"] = resolved
+    if resolved != os.path.realpath(item.dst):
+        result["reason"] = f"SYMLINK_TARGET_MISMATCH:{resolved}!={os.path.realpath(item.dst)}"
+        return result
+
+    # 1. config.json
+    cfg_path = os.path.join(item.src, "config.json")
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            result["reason"] = "CONFIG_NOT_DICT"
+            return result
+        result["config_ok"] = True
+        result["model_type"] = str(cfg.get("model_type") or (cfg.get("architectures") or [""])[0])
+    except Exception as exc:
+        result["reason"] = f"CONFIG_ERROR:{exc}"
+        return result
+
+    # 2. tokenizer_config.json
+    tok_cfg_path = os.path.join(item.src, "tokenizer_config.json")
+    try:
+        with open(tok_cfg_path, "r", encoding="utf-8") as fh:
+            tcfg = json.load(fh)
+        if not isinstance(tcfg, dict):
+            result["reason"] = "TOKENIZER_CONFIG_NOT_DICT"
+            return result
+        result["tokenizer_config_ok"] = True
+    except Exception as exc:
+        result["reason"] = f"TOKENIZER_CONFIG_ERROR:{exc}"
+        return result
+
+    # 3. Tokenizer payload files (verify readable without printing contents)
+    tok_candidates = (
+        "tokenizer.json",
+        "tokenizer-compat/tokenizer.json",
+        "tiktoken.model",
+        "tokenizer.model",
+        "tokenizer-compat/vocab.json",
+        "tokenizer-compat/merges.txt",
+        "vocab.json",
+        "merges.txt",
+    )
+    tok_ok = 0
+    for rel in tok_candidates:
+        tpath = os.path.join(item.src, rel)
+        if not os.path.isfile(tpath):
+            continue
+        try:
+            if os.stat(tpath).st_size <= 0:
+                result["reason"] = f"EMPTY_TOKENIZER_FILE:{rel}"
+                return result
+            if rel.endswith(".json"):
+                with open(tpath, "r", encoding="utf-8") as fh:
+                    obj = json.load(fh)
+                if not isinstance(obj, dict):
+                    result["reason"] = f"BAD_TOKENIZER_JSON:{rel}"
+                    return result
+            else:
+                with open(tpath, "rb") as fh:
+                    chunk = fh.read(64)
+                if not chunk:
+                    result["reason"] = f"UNREADABLE_TOKENIZER_FILE:{rel}"
+                    return result
+            tok_ok += 1
+        except Exception as exc:
+            result["reason"] = f"TOKENIZER_FILE_ERROR:{rel}:{exc}"
+            return result
+    result["tokenizer_files_ok"] = tok_ok
+    if tok_ok == 0:
+        result["reason"] = "NO_TOKENIZER_FILES_FOUND"
+        return result
+
+    # 4. Safetensors index (if present) and ALL *.safetensors headers
+    st_files = sorted(
+        fn for fn in os.listdir(item.src)
+        if fn.endswith(".safetensors") and os.path.isfile(os.path.join(item.src, fn))
+    )
+    result["safetensors_files"] = len(st_files)
+    if not st_files:
+        result["reason"] = "NO_SAFETENSORS_FILES"
+        return result
+
+    idx_path = os.path.join(item.src, "model.safetensors.index.json")
+    if os.path.isfile(idx_path):
+        result["index_json_present"] = True
+        try:
+            with open(idx_path, "r", encoding="utf-8") as fh:
+                idx_obj = json.load(fh)
+            wmap = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+            if not isinstance(wmap, dict) or not wmap:
+                result["reason"] = "INVALID_SAFETENSORS_INDEX"
+                return result
+            expected_shards = sorted(set(str(v) for v in wmap.values()))
+            for shard_name in expected_shards:
+                if shard_name not in st_files:
+                    result["reason"] = f"INDEX_SHARD_MISSING:{shard_name}"
+                    return result
+            result["index_shards_ok"] = len(expected_shards)
+        except Exception as exc:
+            result["reason"] = f"INDEX_JSON_ERROR:{exc}"
+            return result
+
+    headers_ok = 0
+    tensors_total = 0
+    for fn in st_files:
+        ok_h, n_tensors, h_reason = _verify_safetensors_header(os.path.join(item.src, fn))
+        if not ok_h:
+            result["reason"] = f"{fn}:{h_reason}"
+            return result
+        headers_ok += 1
+        tensors_total += n_tensors
+
+    result["safetensors_headers_ok"] = headers_ok
+    result["tensors_total"] = tensors_total
+    result["ok"] = True
+    result["reason"] = "OK"
+    return result
+
+
+def smoke_test_checkpoint_item_cpu(item: MigrationItem, stage1_manifest: dict) -> dict:
+    """Pure-CPU smoke test for one checkpoint/archive dir accessed via switched /dev/shm symlink."""
+    result = {
+        "name": item.name,
+        "via_path": item.src,
+        "resolved_path": "",
+        "ok": False,
+        "reason": "",
+        "file_count": 0,
+        "total_bytes": 0,
+        "json_ok": 0,
+        "safetensors_headers_ok": 0,
+        "tensors_total": 0,
+        "other_readable_ok": 0,
+    }
+    if not os.path.islink(item.src):
+        result["reason"] = f"NOT_SYMLINK:{item.src}"
+        return result
+    resolved = os.path.realpath(item.src)
+    result["resolved_path"] = resolved
+    if resolved != os.path.realpath(item.dst):
+        result["reason"] = f"SYMLINK_TARGET_MISMATCH:{resolved}!={os.path.realpath(item.dst)}"
+        return result
+
+    scan = scan_tree_nofollow(item.src, expected_uid=None)
+    result["file_count"] = len(scan.files)
+    result["total_bytes"] = scan.total_bytes
+
+    exp_files = int(stage1_manifest.get("file_count", -1))
+    exp_bytes = int(stage1_manifest.get("total_bytes", -1))
+    if len(scan.files) != exp_files or scan.total_bytes != exp_bytes:
+        result["reason"] = (
+            f"COUNT_MISMATCH:files={len(scan.files)}/{exp_files},bytes={scan.total_bytes}/{exp_bytes}"
+        )
+        return result
+
+    json_ok = 0
+    st_ok = 0
+    tensors_total = 0
+    other_ok = 0
+    for finfo in scan.files:
+        fpath = os.path.join(item.src, finfo.relpath)
+        lower = finfo.relpath.lower()
+        try:
+            if lower.endswith(".json"):
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    json.load(fh)
+                json_ok += 1
+            elif lower.endswith(".safetensors"):
+                ok_h, n_t, h_reason = _verify_safetensors_header(fpath)
+                if not ok_h:
+                    result["reason"] = f"{finfo.relpath}:{h_reason}"
+                    return result
+                st_ok += 1
+                tensors_total += n_t
+            else:
+                with open(fpath, "rb") as fh:
+                    _ = fh.read(64)
+                other_ok += 1
+        except Exception as exc:
+            result["reason"] = f"READ_ERROR:{finfo.relpath}:{exc}"
+            return result
+
+    result["json_ok"] = json_ok
+    result["safetensors_headers_ok"] = st_ok
+    result["tensors_total"] = tensors_total
+    result["other_readable_ok"] = other_ok
+    result["ok"] = True
+    result["reason"] = "OK"
+    return result
+
+
+def _install_restore_script(run_dir: str, restore_script_src: Optional[str] = None) -> Tuple[str, str]:
+    src = restore_script_src or os.path.join(os.path.dirname(os.path.abspath(__file__)), "restore_shm_links.sh")
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"RESTORE_SCRIPT_MISSING:{src}")
+    with open(src, "rb") as fh:
+        raw = fh.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    dst = os.path.join(run_dir, "restore_shm_links.sh")
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    try:
+        view = memoryview(raw)
+        sent = 0
+        while sent < len(raw):
+            n = os.write(fd, view[sent:])
+            sent += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(dst, 0o700)
+    return dst, digest
+
+
+def run_switch(
+    items: Sequence[MigrationItem] = MIGRATION_ITEMS,
+    models_symlinks: Sequence[Tuple[str, str, str]] = MODELS_SYMLINKS,
+    cache_pairs: Sequence[Tuple[str, str]] = CACHE_OFFLOAD_PAIRS,
+    data_offload_src: str = DATA_OFFLOAD_SRC,
+    data_offload_old: str = DATA_OFFLOAD_OLD,
+    protected_paths: Sequence[str] = PROTECTED_UNTOUCHED_PATHS,
+    run_dir: str = DEFAULT_RUN_DIR,
+    src_prefix: str = DEFAULT_SRC_PREFIX,
+    data_mount: str = DEFAULT_DATA_MOUNT,
+    shm_mount: str = DEFAULT_SHM_MOUNT,
+    expected_uid: Optional[int] = None,
+    proc_root: str = "/proc",
+    gpu_check_fn: Optional[Callable[[], dict]] = None,
+    weight_item_names: Sequence[str] = tuple(sorted(WEIGHT_ITEM_NAMES)),
+    restore_script_src: Optional[str] = None,
+) -> Tuple[int, dict]:
+    """Execute T-055 Stage 2: hard pre-checks, atomic symlink switch, CPU smoke, install restore script."""
+    os.umask(0o077)
+    _ensure_dir(run_dir, 0o700)
+    uid = os.getuid() if expected_uid is None else expected_uid
+    t_start = time.monotonic()
+    weight_set = set(weight_item_names)
+
+    df_before = run_df_snapshot([data_mount, shm_mount])
+    print("=== Stage 2 df BEFORE ===", flush=True)
+    if df_before:
+        print(df_before, flush=True)
+
+    protected_before = _snapshot_protected_paths(protected_paths)
+    summary_path = os.path.join(run_dir, "stage2_summary.json")
+
+    def _finish(status: str, rc: int, failures: int, extra: dict) -> Tuple[int, dict]:
+        df_after = run_df_snapshot([data_mount, shm_mount])
+        print("=== Stage 2 df AFTER ===", flush=True)
+        if df_after:
+            print(df_after, flush=True)
+        protected_after = _snapshot_protected_paths(protected_paths)
+        protected_ok = protected_before == protected_after
+        if not protected_ok and rc == 0:
+            status = "FAILED_PROTECTED_PATH_CHANGED"
+            rc = 2
+            failures += 1
+
+        payload = {
+            "status": status,
+            "rc": rc,
+            "calls": 0,
+            "failures": failures,
+            "elapsed_seconds": round(time.monotonic() - t_start, 2),
+            "df_before": df_before,
+            "df_after": df_after,
+            "protected_untouched_ok": protected_ok,
+            "protected_before": protected_before,
+            "protected_after": protected_after,
+            "summary_json": summary_path,
+        }
+        payload.update(extra)
+        _write_json_0600(summary_path, payload)
+
+        print("---- stage2_receipt ----", flush=True)
+        print(f"status: {payload['status']}", flush=True)
+        print(f"rc: {payload['rc']}", flush=True)
+        print(f"calls: {payload['calls']}", flush=True)
+        print(f"failures: {payload['failures']}", flush=True)
+        print(f"gpus_idle_ok: {payload.get('gpus_idle_ok', False)}", flush=True)
+        print(f"open_procs_count: {payload.get('open_procs_count', -1)}", flush=True)
+        print(f"items_switched: {payload.get('items_switched', 0)}", flush=True)
+        print(f"items_skipped: {payload.get('items_skipped', 0)}", flush=True)
+        print(f"models_links_updated: {payload.get('models_links_updated', 0)}", flush=True)
+        print(f"models_links_skipped: {payload.get('models_links_skipped', 0)}", flush=True)
+        print(f"cache_dirs_restored: {payload.get('cache_dirs_restored', 0)}", flush=True)
+        print(f"cache_dirs_skipped: {payload.get('cache_dirs_skipped', 0)}", flush=True)
+        print(f"data_offload_status: {payload.get('data_offload_status', 'NOT_RUN')}", flush=True)
+        print(f"protected_untouched_ok: {payload['protected_untouched_ok']}", flush=True)
+        print(f"smoke_weights_ok: {payload.get('smoke_weights_ok', '0/0')}", flush=True)
+        print(f"smoke_ckpts_ok: {payload.get('smoke_ckpts_ok', '0/0')}", flush=True)
+        print(f"restore_script_installed: {payload.get('restore_script_installed', '')}", flush=True)
+        print(f"restore_script_sha256: {payload.get('restore_script_sha256', '')}", flush=True)
+        print(f"elapsed_seconds: {payload['elapsed_seconds']}", flush=True)
+        print(f"summary_json: {summary_path}", flush=True)
+        return rc, payload
+
+    # Pre-check 1: GPUs idle (<500 MiB, 0 compute apps)
+    gpu_info = gpu_check_fn() if gpu_check_fn is not None else check_gpus_idle()
+    if not gpu_info.get("ok"):
+        print(f"[precheck] FAIL GPUs not idle: {gpu_info.get('reason')}", flush=True)
+        return _finish(
+            "STOPPED_GPUS_NOT_IDLE",
+            2,
+            1,
+            {"gpus_idle_ok": False, "gpu_check": gpu_info, "open_procs_count": -1},
+        )
+    print(f"[precheck] GPUs idle OK (count={gpu_info.get('gpu_count', len(gpu_info.get('gpus', [])))})", flush=True)
+
+    # Pre-check 2: Stage 1 verified manifests & destinations exist
+    s1_ok, s1_reason, s1_manifests = _verify_stage1_completed(items, run_dir, uid)
+    if not s1_ok:
+        print(f"[precheck] FAIL Stage 1 check: {s1_reason}", flush=True)
+        return _finish(
+            "STOPPED_STAGE1_NOT_VERIFIED",
+            2,
+            1,
+            {"gpus_idle_ok": True, "gpu_check": gpu_info, "stage1_check_reason": s1_reason, "open_procs_count": -1},
+        )
+    print(f"[precheck] Stage 1 manifests verified OK ({len(s1_manifests)}/{len(items)})", flush=True)
+
+    # Pre-check 3: /proc/*/maps & /proc/*/fd open-file scan
+    watched: List[str] = [it.src for it in items]
+    if data_offload_src:
+        watched.append(data_offload_src)
+    watched.extend([orig for orig, _ in cache_pairs])
+    open_hits = scan_proc_open_paths(watched, expected_uid=uid, proc_root=proc_root)
+    if open_hits:
+        print(f"[precheck] FAIL open processes detected: count={len(open_hits)}", flush=True)
+        return _finish(
+            "STOPPED_OPEN_PROCESSES",
+            2,
+            1,
+            {
+                "gpus_idle_ok": True,
+                "gpu_check": gpu_info,
+                "open_procs_count": len(open_hits),
+                "open_procs": open_hits,
+            },
+        )
+    print("[precheck] /proc/*/maps & /proc/*/fd open check OK (0 hits)", flush=True)
+
+    # Pre-check 4: All-or-nothing pre-validation of every path before mutating anything
+    item_plan: List[Tuple[MigrationItem, str, str]] = []  # (item, action: switch|skip, old_path)
+    for item in items:
+        if not _is_under_prefix(item.src, src_prefix):
+            return _finish(
+                "STOPPED_PRECHECK_ITEM_STATE",
+                2,
+                1,
+                {"gpus_idle_ok": True, "open_procs_count": 0, "reason": f"SRC_OUTSIDE_PREFIX:{item.src}"},
+            )
+        old_path = _old_path_for_shm_item(item.src)
+        if os.path.islink(item.src):
+            actual_target = os.readlink(item.src).rstrip("/")
+            if (
+                actual_target == item.dst.rstrip("/")
+                and os.path.isdir(old_path)
+                and not os.path.islink(old_path)
+                and os.lstat(old_path).st_uid == uid
+            ):
+                item_plan.append((item, "skip", old_path))
+                continue
+            return _finish(
+                "STOPPED_PRECHECK_ITEM_STATE",
+                2,
+                1,
+                {
+                    "gpus_idle_ok": True,
+                    "open_procs_count": 0,
+                    "reason": f"UNEXPECTED_SYMLINK_STATE:{item.src}->{actual_target},old_exists={os.path.lexists(old_path)}",
+                },
+            )
+        ok_src, src_reason = validate_source_root(item.src, src_prefix, uid)
+        if not ok_src:
+            return _finish(
+                "STOPPED_PRECHECK_ITEM_STATE",
+                2,
+                1,
+                {"gpus_idle_ok": True, "open_procs_count": 0, "reason": src_reason},
+            )
+        if os.path.lexists(old_path):
+            return _finish(
+                "STOPPED_PRECHECK_ITEM_STATE",
+                2,
+                1,
+                {"gpus_idle_ok": True, "open_procs_count": 0, "reason": f"OLD_PATH_EXISTS:{old_path}"},
+            )
+        item_plan.append((item, "switch", old_path))
+
+    models_plan: List[Tuple[str, str, str, str]] = []  # (link_path, old_tgt, new_tgt, action)
+    for link_path, old_tgt, new_tgt in models_symlinks:
+        if not os.path.islink(link_path):
+            return _finish(
+                "STOPPED_PRECHECK_MODELS_LINK",
+                2,
+                1,
+                {
+                    "gpus_idle_ok": True,
+                    "open_procs_count": 0,
+                    "reason": f"MODELS_PATH_NOT_SYMLINK:{link_path}",
+                },
+            )
+        lst = os.lstat(link_path)
+        if lst.st_uid != uid:
+            return _finish(
+                "STOPPED_PRECHECK_MODELS_LINK",
+                2,
+                1,
+                {"gpus_idle_ok": True, "open_procs_count": 0, "reason": f"MODELS_LINK_UID:{link_path}"},
+            )
+        cur = os.readlink(link_path).rstrip("/")
+        if cur == new_tgt.rstrip("/"):
+            models_plan.append((link_path, old_tgt, new_tgt, "skip"))
+        elif cur == old_tgt.rstrip("/"):
+            models_plan.append((link_path, old_tgt, new_tgt, "update"))
+        else:
+            return _finish(
+                "STOPPED_PRECHECK_MODELS_LINK",
+                2,
+                1,
+                {
+                    "gpus_idle_ok": True,
+                    "open_procs_count": 0,
+                    "reason": f"MODELS_LINK_UNEXPECTED_TARGET:{link_path}->{cur}",
+                },
+            )
+
+    cache_plan: List[Tuple[str, str, str]] = []  # (orig_path, offload_target, action)
+    for orig_path, offload_target in cache_pairs:
+        if os.path.islink(orig_path):
+            if os.lstat(orig_path).st_uid != uid:
+                return _finish(
+                    "STOPPED_PRECHECK_CACHE_STATE",
+                    2,
+                    1,
+                    {"gpus_idle_ok": True, "open_procs_count": 0, "reason": f"CACHE_LINK_UID:{orig_path}"},
+                )
+            cur = os.readlink(orig_path).rstrip("/")
+            if cur != offload_target.rstrip("/"):
+                return _finish(
+                    "STOPPED_PRECHECK_CACHE_STATE",
+                    2,
+                    1,
+                    {
+                        "gpus_idle_ok": True,
+                        "open_procs_count": 0,
+                        "reason": f"CACHE_LINK_UNEXPECTED_TARGET:{orig_path}->{cur}",
+                    },
+                )
+            cache_plan.append((orig_path, offload_target, "restore"))
+        elif os.path.isdir(orig_path) and os.lstat(orig_path).st_uid == uid:
+            cache_plan.append((orig_path, offload_target, "skip"))
+        else:
+            return _finish(
+                "STOPPED_PRECHECK_CACHE_STATE",
+                2,
+                1,
+                {"gpus_idle_ok": True, "open_procs_count": 0, "reason": f"CACHE_PATH_INVALID:{orig_path}"},
+            )
+
+    data_offload_action = "none"
+    if data_offload_src:
+        if os.path.lexists(data_offload_src):
+            ok_do, do_reason = validate_source_root(data_offload_src, src_prefix, uid)
+            if not ok_do:
+                return _finish(
+                    "STOPPED_PRECHECK_DATA_OFFLOAD",
+                    2,
+                    1,
+                    {"gpus_idle_ok": True, "open_procs_count": 0, "reason": do_reason},
+                )
+            if os.path.lexists(data_offload_old):
+                return _finish(
+                    "STOPPED_PRECHECK_DATA_OFFLOAD",
+                    2,
+                    1,
+                    {"gpus_idle_ok": True, "open_procs_count": 0, "reason": f"OLD_OFFLOAD_EXISTS:{data_offload_old}"},
+                )
+            data_offload_action = "rename"
+        elif os.path.isdir(data_offload_old) and not os.path.islink(data_offload_old) and os.lstat(data_offload_old).st_uid == uid:
+            data_offload_action = "skip"
+        else:
+            return _finish(
+                "STOPPED_PRECHECK_DATA_OFFLOAD",
+                2,
+                1,
+                {"gpus_idle_ok": True, "open_procs_count": 0, "reason": f"DATA_OFFLOAD_MISSING:{data_offload_src}"},
+            )
+
+    # All pre-checks passed -> execute atomic switches
+    item_records: List[dict] = []
+    items_switched = 0
+    items_skipped = 0
+    for item, action, old_path in item_plan:
+        if action == "switch":
+            _rename_shm_dir_to_old(item.src, old_path, src_prefix)
+            os.symlink(item.dst, item.src)
+            _fsync_dir(os.path.dirname(item.src))
+            items_switched += 1
+            st_label = "SWITCHED"
+        else:
+            items_skipped += 1
+            st_label = "SKIPPED_ALREADY_SWITCHED"
+        print(f"[switch] {item.name}: {st_label} {item.src} -> {item.dst} (old={old_path})", flush=True)
+        item_records.append(
+            {
+                "name": item.name,
+                "src": item.src,
+                "dst": item.dst,
+                "old_path": old_path,
+                "status": st_label,
+            }
+        )
+
+    models_updated = 0
+    models_skipped = 0
+    models_records: List[dict] = []
+    for link_path, old_tgt, new_tgt, action in models_plan:
+        if action == "update":
+            _atomic_repoint_symlink(link_path, new_tgt)
+            models_updated += 1
+            st_label = "UPDATED"
+        else:
+            models_skipped += 1
+            st_label = "SKIPPED_ALREADY_UPDATED"
+        print(f"[models_link] {link_path}: {st_label} -> {new_tgt}", flush=True)
+        models_records.append({"link": link_path, "target": new_tgt, "status": st_label})
+
+    cache_restored = 0
+    cache_skipped = 0
+    cache_records: List[dict] = []
+    for orig_path, offload_target, action in cache_plan:
+        if action == "restore":
+            _unlink_verified_symlink(orig_path, offload_target)
+            os.mkdir(orig_path, 0o700)
+            os.chmod(orig_path, 0o700)
+            cache_restored += 1
+            st_label = "RESTORED_EMPTY_DIR"
+        else:
+            cache_skipped += 1
+            st_label = "SKIPPED_ALREADY_DIR"
+        print(f"[cache] {orig_path}: {st_label}", flush=True)
+        cache_records.append({"path": orig_path, "status": st_label})
+
+    data_offload_status = "NOT_APPLICABLE"
+    if data_offload_action == "rename":
+        _rename_shm_dir_to_old(data_offload_src, data_offload_old, src_prefix)
+        data_offload_status = "RENAMED_TO_OLD"
+        print(f"[data_offload] RENAMED {data_offload_src} -> {data_offload_old}", flush=True)
+    elif data_offload_action == "skip":
+        data_offload_status = "SKIPPED_ALREADY_OLD"
+        print(f"[data_offload] SKIPPED (already {data_offload_old})", flush=True)
+
+    # Pure-CPU post-switch smoke tests via switched /dev/shm/... symlinks
+    weight_smoke_results: List[dict] = []
+    ckpt_smoke_results: List[dict] = []
+    smoke_failures = 0
+
+    for item in items:
+        if item.name in weight_set:
+            sres = smoke_test_weight_item_cpu(item)
+            weight_smoke_results.append(sres)
+            print(
+                f"[smoke:weight] {item.name}: ok={sres['ok']} model_type={sres['model_type']} "
+                f"st_headers={sres['safetensors_headers_ok']}/{sres['safetensors_files']} "
+                f"tensors={sres['tensors_total']} tok_files={sres['tokenizer_files_ok']}"
+                + (f" reason={sres['reason']}" if not sres["ok"] else ""),
+                flush=True,
+            )
+            if not sres["ok"]:
+                smoke_failures += 1
+        else:
+            sres = smoke_test_checkpoint_item_cpu(item, s1_manifests[item.name])
+            ckpt_smoke_results.append(sres)
+            print(
+                f"[smoke:ckpt] {item.name}: ok={sres['ok']} files={sres['file_count']} "
+                f"json={sres['json_ok']} st_headers={sres['safetensors_headers_ok']} "
+                f"other={sres['other_readable_ok']}"
+                + (f" reason={sres['reason']}" if not sres["ok"] else ""),
+                flush=True,
+            )
+            if not sres["ok"]:
+                smoke_failures += 1
+
+    # Verify $BASE/models/ symlinks also resolve cleanly to /data/weights
+    models_link_smoke_ok = True
+    for link_path, _, new_tgt in models_symlinks:
+        if not os.path.islink(link_path) or os.path.realpath(link_path) != os.path.realpath(new_tgt):
+            models_link_smoke_ok = False
+            smoke_failures += 1
+        elif not os.path.isfile(os.path.join(link_path, "config.json")):
+            models_link_smoke_ok = False
+            smoke_failures += 1
+
+    # Install restore_shm_links.sh into run_dir
+    restore_installed, restore_sha = _install_restore_script(run_dir, restore_script_src=restore_script_src)
+    print(f"[restore_script] installed={restore_installed} sha256={restore_sha}", flush=True)
+
+    w_ok = sum(1 for r in weight_smoke_results if r["ok"])
+    c_ok = sum(1 for r in ckpt_smoke_results if r["ok"])
+    status = "STAGE2_SWITCH_AND_SMOKE_OK" if smoke_failures == 0 else "FAILED_POST_SWITCH_SMOKE"
+    rc = 0 if smoke_failures == 0 else 2
+
+    return _finish(
+        status,
+        rc,
+        smoke_failures,
+        {
+            "gpus_idle_ok": True,
+            "gpu_check": gpu_info,
+            "open_procs_count": 0,
+            "items_switched": items_switched,
+            "items_skipped": items_skipped,
+            "items": item_records,
+            "models_links_updated": models_updated,
+            "models_links_skipped": models_skipped,
+            "models_links": models_records,
+            "models_link_smoke_ok": models_link_smoke_ok,
+            "cache_dirs_restored": cache_restored,
+            "cache_dirs_skipped": cache_skipped,
+            "cache_dirs": cache_records,
+            "data_offload_status": data_offload_status,
+            "smoke_weights_ok": f"{w_ok}/{len(weight_smoke_results)}",
+            "smoke_ckpts_ok": f"{c_ok}/{len(ckpt_smoke_results)}",
+            "smoke_weights": weight_smoke_results,
+            "smoke_ckpts": ckpt_smoke_results,
+            "restore_script_installed": restore_installed,
+            "restore_script_sha256": restore_sha,
+        },
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shm_migrate.py",
-        description="T-055 Stage 1: Copy and SHA-256 verify hardcoded /dev/shm items back to /data.",
+        description="T-055 Stages 1 & 2: copy/verify (`copy`) and atomic symlink switch + CPU smoke (`switch`).",
         allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="command", required=True)
     p_copy = sub.add_parser(
         "copy",
-        help="Stage 1 only: copy hardcoded items to /data with SHA-256 verification (no delete/switch).",
+        help="Stage 1: copy hardcoded items to /data with SHA-256 verification (no delete/switch).",
         allow_abbrev=False,
     )
     p_copy.add_argument(
@@ -1165,6 +2175,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=MAX_WORKERS,
         help=f"Max parallel hash/copy worker processes (1..{MAX_WORKERS}, default: {MAX_WORKERS}).",
     )
+
+    p_switch = sub.add_parser(
+        "switch",
+        help="Stage 2: atomic symlink switch + CPU smoke + install restore_shm_links.sh (never deletes .old_*).",
+        allow_abbrev=False,
+    )
+    p_switch.add_argument(
+        "--run-dir",
+        default=DEFAULT_RUN_DIR,
+        help=f"Stage 1/2 run directory containing stage1_summary.json and manifests/ (default: {DEFAULT_RUN_DIR}).",
+    )
     return parser
 
 
@@ -1173,6 +2194,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "copy":
         rc, _ = run_copy(run_dir=args.run_dir, workers=args.workers)
+        return rc
+    if args.command == "switch":
+        rc, _ = run_switch(run_dir=args.run_dir)
         return rc
     raise SystemExit(f"Unsupported command: {args.command}")
 

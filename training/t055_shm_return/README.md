@@ -1,24 +1,21 @@
-# T-055 Stage 1 Kit: Copy and SHA-256 Verify `/dev/shm` Data Back to `/data`
+# T-055 Stages 1 & 2 Kit: `/dev/shm` → `/data` Copy, Verify, Atomic Switch & CPU Smoke
 
-按 T-055 卡第 1 版、收件箱读到第 2 条实现，仅包含阶段 1（`shm_migrate.py copy`），**不包含 `switch` 或 `cleanup`**。
+按 T-055 卡第 1 版、收件箱第 1–3 条实现，包含 `copy`（阶段 1）与 `switch`（阶段 2），**不包含 `cleanup`，严禁删除任何 `.old_*` 目录**。
 
-## 硬编码迁移顺序（9 项，`Qwen3.6-27B` 置顶）
+## 阶段 1（`shm_migrate.py copy`，已完成）
 
-1. `/dev/shm/zhujie_a_group/Qwen3.6-27B` → `$BASE/weights/Qwen3.6-27B`（比对 `$BASE/models/sha256_27B.txt`）
-2. `/dev/shm/zhujie_a_group/t026_archive` → `$BASE/shm_archive/t026_archive`
-3. `/dev/shm/zhujie_a_group/t035_ckpt` → `$BASE/shm_archive/t035_ckpt`
-4. `/dev/shm/zhujie_a_group/t036_a2_lora` → `$BASE/shm_archive/t036_a2_lora`
-5. `/dev/shm/zhujie_a_group/t036_ra_lora` → `$BASE/shm_archive/t036_ra_lora`
-6. `/dev/shm/zhujie_a_group/t052_work` → `$BASE/shm_archive/t052_work`
-7. `/dev/shm/zhujie_a_group/Qwen4-35B-A3B` → `$BASE/weights/Qwen4-35B-A3B`（比对 T-046 55 文件清单，含 35 个 LFS）
-8. `/dev/shm/zhujie_a_group/Eduardo-27b-3bbf17e` → `$BASE/weights/Eduardo-27b-3bbf17e`（比对 T-022 9 文件清单）
-9. `/dev/shm/zhujie_a_group/Meta-Llama-3.1-8B-Instruct` → `$BASE/weights/Meta-Llama-3.1-8B-Instruct`（比对 `$BASE/models/sha256_8B.txt`）
+硬编码 9 项（`Qwen3.6-27B` 置顶）：`Qwen3.6-27B`、`t026_archive`、`t035_ckpt`、`t036_a2_lora`、`t036_ra_lora`、`t052_work`、`Qwen4-35B-A3B`、`Eduardo-27b-3bbf17e`、`Meta-Llama-3.1-8B-Instruct`。
 
-不在名单内的目录（`data_offload`、`t053_work`、`t036_a2_merged` 等）不触碰。
+## 阶段 2（`shm_migrate.py switch` + `run_stage2_switch.sh`）
 
-## 安全与核对规则
-
-- 纯 Python 标准库，0 GPU，`CUDA_VISIBLE_DEVICES=""`，`nice -n 19`，`ionice -c3`，哈希最多 4 进程。
-- 每项先查 `.partial`（存在即停，不自动删）、目标存在性（仅在运行目录已有对应 `VERIFIED` 清单时跳过，否则停）、源路径前缀/属主/非软链、`/data` 120 GiB 底线。
-- 边读源边算 SHA-256 写入 `<目标>.partial` → `fsync` → `posix_fadvise(DONTNEED)` → 重读目标算 SHA-256；校验文件数、字节数、目录数、软链数与目标、以及原始哈希清单后，才将 `<目标>.partial` 原子改名为 `<目标>`。
-- 运行目录 `$BASE/runs/t055_shm_return_v1`（`0700`），清单与日志 `0600`；不打印任何文件内容。
+- **硬前置检查（任一项不满足直接停机，零改动）**：
+  1. 8 卡全空（显存 `< 500 MiB` 且 0 计算进程；忽略 GPU 6 利用率传感器）；
+  2. 读取 `$BASE/runs/t055_shm_return_v1/stage1_summary.json` 及 9 份 `manifests/*.json` 确认阶段 1 全部 `VERIFIED`；
+  3. 扫描当前用户 `/proc/*/maps` 与 `/proc/*/fd`，确认 0 进程打开名单 9 项、`data_offload` 或 6 个缓存路径；
+  4. 全部源目录、`$BASE/models/` 软链、6 个缓存软链及 `data_offload` 状态预校验通过。
+- **原子切换（不删目录、不碰 `t053_work` 与 `t036_a2_merged`）**：
+  - 名单 9 项：同盘 `mv /dev/shm/zhujie_a_group/<X> .old_<X>` → 建软链 `<X> -> /data/...`（幂等）；
+  - `$BASE/models/Qwen3.6-27B`、`Meta-Llama-3.1-8B-Instruct` 软链原子改指 `$BASE/weights/...`；
+  - T-043 6 个缓存软链换回 `/data` 原路径空目录（`0700`），`data_offload` 改名为 `.old_data_offload`。
+- **纯 CPU 冒烟（0 GPU、不起 vLLM）**：经切换后的 `/dev/shm/...` 软链读 4 套权重 `config.json`、`tokenizer_config.json`、分词器文件及全部 `.safetensors` 文件头；5 项检查点/产物验文件数/字节数及索引与元数据可读。
+- **重启恢复脚本**：自动安装 `restore_shm_links.sh`（`0700`）至 `$BASE/runs/t055_shm_return_v1/restore_shm_links.sh`（幂等重建 9 条软链，不删文件）。

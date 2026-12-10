@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +25,15 @@ import shm_migrate as sm
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _make_safetensors_bytes(tensor_name: str = "w", payload: bytes = b"\x00\x01\x02\x03") -> bytes:
+    header = {
+        "__metadata__": {"format": "pt"},
+        tensor_name: {"dtype": "BF16", "shape": [len(payload) // 2], "data_offsets": [0, len(payload)]},
+    }
+    hdr_bytes = json.dumps(header).encode("utf-8")
+    return struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + payload
 
 
 class TestShmMigrateStage1(unittest.TestCase):
@@ -65,22 +77,27 @@ class TestShmMigrateStage1(unittest.TestCase):
         self.assertEqual(len(sm.EDUARDO_27B_REF_SHA256), 9)
         self.assertEqual(sum(sz for sz, _ in sm.EDUARDO_27B_REF_SHA256.values()), 54_733_724_915)
 
-    def test_cli_only_allows_copy_subcommand(self) -> None:
+    def test_cli_allows_copy_and_switch_rejects_cleanup(self) -> None:
         parser = sm.build_parser()
-        args = parser.parse_args(["copy", "--workers", "4"])
-        self.assertEqual(args.command, "copy")
-        self.assertEqual(args.workers, 4)
+        args_copy = parser.parse_args(["copy", "--workers", "4"])
+        self.assertEqual(args_copy.command, "copy")
+        self.assertEqual(args_copy.workers, 4)
 
-        for forbidden in ("switch", "cleanup"):
-            with self.assertRaises(SystemExit):
-                parser.parse_args([forbidden])
+        args_switch = parser.parse_args(["switch"])
+        self.assertEqual(args_switch.command, "switch")
 
-    def test_ast_no_delete_and_only_partial_rename(self) -> None:
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["cleanup"])
+
+    def test_ast_no_rmtree_or_dir_delete_and_strict_guards(self) -> None:
         src_code = (SCRIPT_DIR / "shm_migrate.py").read_text(encoding="utf-8")
         tree = ast.parse(src_code)
 
-        forbidden_calls = {"remove", "unlink", "rmdir", "removedirs", "rmtree", "move"}
+        # Zero directory deletion or file removal calls anywhere in shm_migrate.py
+        forbidden_dir_delete = {"remove", "rmdir", "removedirs", "rmtree", "move"}
         rename_funcs: list[str] = []
+        unlink_funcs: list[str] = []
+        replace_funcs: list[str] = []
         symlink_funcs: list[str] = []
 
         class Visitor(ast.NodeVisitor):
@@ -102,8 +119,12 @@ class TestShmMigrateStage1(unittest.TestCase):
                         owner = node.func.value.id
                 elif isinstance(node.func, ast.Name):
                     name = node.func.id
-                if name in forbidden_calls or (name == "replace" and owner in {"os", "Path"}):
-                    raise AssertionError(f"Forbidden destructive call '{owner}.{name}' in {self.current_fn}")
+                if name in forbidden_dir_delete:
+                    raise AssertionError(f"Forbidden delete call '{owner}.{name}' in {self.current_fn}")
+                if name == "unlink":
+                    unlink_funcs.append(self.current_fn)
+                if name == "replace" and owner in {"os", "Path"}:
+                    replace_funcs.append(self.current_fn)
                 if name == "rename":
                     rename_funcs.append(self.current_fn)
                 if name == "symlink":
@@ -111,8 +132,19 @@ class TestShmMigrateStage1(unittest.TestCase):
                 self.generic_visit(node)
 
         Visitor().visit(tree)
-        self.assertEqual(rename_funcs, ["_finalize_partial_dir"])
-        self.assertEqual(symlink_funcs, ["copy_one_item"])
+        # Rename ONLY in Stage 1 finalize (.partial -> dst) and Stage 2 (.old_<X> rename)
+        self.assertEqual(rename_funcs, ["_finalize_partial_dir", "_rename_shm_dir_to_old"])
+        # Unlink ONLY in single verified cache-symlink removal helper (never directories)
+        self.assertEqual(unlink_funcs, ["_unlink_verified_symlink"])
+        # Replace ONLY in atomic symlink repoint helper
+        self.assertEqual(replace_funcs, ["_atomic_repoint_symlink"])
+        self.assertEqual(symlink_funcs, ["copy_one_item", "_atomic_repoint_symlink", "run_switch"])
+        # Verify Stage 2 hardcoded constants never include t053_work or t036_a2_merged
+        self.assertEqual(len(sm.CACHE_OFFLOAD_PAIRS), 6)
+        self.assertEqual(len(sm.MODELS_SYMLINKS), 2)
+        for p, _ in sm.CACHE_OFFLOAD_PAIRS:
+            self.assertNotIn("t053_work", p)
+            self.assertNotIn("t036_a2_merged", p)
 
     def test_parse_sha256_file_formats(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -521,6 +553,377 @@ class TestShmMigrateStage1(unittest.TestCase):
                 sm.run_copy(items=(), run_dir=str(root / "r"), workers=5)
             with self.assertRaises(ValueError):
                 sm.run_copy(items=(), run_dir=str(root / "r"), workers=0)
+
+
+class TestShmMigrateStage2Switch(unittest.TestCase):
+    def _build_stage1_completed_fixture(self, root: Path):
+        shm = root / "shm_group"
+        data = root / "data_base"
+        run_dir = data / "runs" / "t055_s2"
+        proc_dir = root / "fake_proc"
+        shm.mkdir()
+        data.mkdir()
+        proc_dir.mkdir()
+
+        # Synthetic weight dir: Qwen3.6-27B
+        q27_src = shm / "Qwen3.6-27B"
+        q27_src.mkdir()
+        cfg_bytes = b'{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}\n'
+        tcfg_bytes = b'{"tokenizer_class":"Qwen2TokenizerFast"}\n'
+        tok_bytes = b'{"version":"1.0","model":{}}\n'
+        st_bytes = _make_safetensors_bytes("layer.0.weight", b"\x11\x22\x33\x44\x55\x66\x77\x88")
+        idx_bytes = b'{"metadata":{},"weight_map":{"layer.0.weight":"model-00001-of-00001.safetensors"}}\n'
+        (q27_src / "config.json").write_bytes(cfg_bytes)
+        (q27_src / "tokenizer_config.json").write_bytes(tcfg_bytes)
+        (q27_src / "tokenizer.json").write_bytes(tok_bytes)
+        (q27_src / "model-00001-of-00001.safetensors").write_bytes(st_bytes)
+        (q27_src / "model.safetensors.index.json").write_bytes(idx_bytes)
+
+        models_dir = data / "models"
+        models_dir.mkdir()
+        sha_file = models_dir / "sha256_27B.txt"
+        sha_file.write_text(
+            f"{_sha256(cfg_bytes)}  config.json\n"
+            f"{_sha256(st_bytes)}  model-00001-of-00001.safetensors\n",
+            encoding="utf-8",
+        )
+        # Existing $BASE/models/Qwen3.6-27B symlink pointing to /dev/shm
+        os.symlink(str(q27_src), str(models_dir / "Qwen3.6-27B"))
+
+        # Synthetic checkpoint dir: t026_archive
+        t026_src = shm / "t026_archive"
+        (t026_src / "global_step_100").mkdir(parents=True)
+        (t026_src / "global_step_100" / "meta.json").write_bytes(b'{"step":100}\n')
+        (t026_src / "global_step_100" / "adapter.safetensors").write_bytes(_make_safetensors_bytes("lora_a"))
+        (t026_src / "global_step_100" / "latest.txt").write_bytes(b"100\n")
+
+        # Synthetic data_offload & 2 cache symlinks
+        data_offload = shm / "data_offload"
+        off_c1 = data_offload / "cache" / "vllm"
+        off_c2 = data_offload / "cache" / "triton"
+        off_c1.mkdir(parents=True)
+        off_c2.mkdir(parents=True)
+        (off_c1 / "compiled.bin").write_bytes(b"cache1")
+        (off_c2 / "kernel.bin").write_bytes(b"cache2")
+
+        cache_root = data / "cache"
+        cache_root.mkdir()
+        orig_c1 = cache_root / "vllm"
+        orig_c2 = cache_root / "triton"
+        os.symlink(str(off_c1), str(orig_c1))
+        os.symlink(str(off_c2), str(orig_c2))
+
+        # Protected untouched dirs: t053_work and t036_a2_merged
+        t053 = shm / "t053_work"
+        t053.mkdir()
+        (t053 / "cs_bsp_27b_sft_merged").write_bytes(b"precious-merged")
+        t036m = shm / "t036_a2_merged"
+        t036m.mkdir()
+
+        items = (
+            sm.MigrationItem(
+                order=1,
+                orig_index=7,
+                name="Qwen3.6-27B",
+                src=str(q27_src),
+                dst=str(data / "weights" / "Qwen3.6-27B"),
+                ref_kind="file",
+                ref_path=str(sha_file),
+                ref_label="sha256_27B.txt",
+            ),
+            sm.MigrationItem(
+                order=2,
+                orig_index=1,
+                name="t026_archive",
+                src=str(t026_src),
+                dst=str(data / "shm_archive" / "t026_archive"),
+                ref_kind="none",
+                ref_path=None,
+                ref_label="none",
+            ),
+        )
+        models_links = ((str(models_dir / "Qwen3.6-27B"), str(q27_src), str(data / "weights" / "Qwen3.6-27B")),)
+        cache_pairs = ((str(orig_c1), str(off_c1)), (str(orig_c2), str(off_c2)))
+        protected = (str(t053), str(t036m))
+
+        rc1, _ = sm.run_copy(
+            items=items,
+            run_dir=str(run_dir),
+            src_prefix=str(shm),
+            data_mount=str(data),
+            shm_mount=str(shm),
+            min_free_bytes=0,
+            workers=1,
+        )
+        self.assertEqual(rc1, 0)
+        return {
+            "shm": shm,
+            "data": data,
+            "run_dir": run_dir,
+            "proc_dir": proc_dir,
+            "items": items,
+            "models_links": models_links,
+            "cache_pairs": cache_pairs,
+            "data_offload_src": str(data_offload),
+            "data_offload_old": str(shm / ".old_data_offload"),
+            "protected": protected,
+        }
+
+    def test_switch_blocks_when_gpus_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_stage1_completed_fixture(Path(td))
+            rc, summary = sm.run_switch(
+                items=fx["items"],
+                models_symlinks=fx["models_links"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_src=fx["data_offload_src"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                gpu_check_fn=lambda: {"ok": False, "reason": "GPUS_BUSY:busy_gpus=1", "gpus": [], "compute_apps": []},
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(summary["status"], "STOPPED_GPUS_NOT_IDLE")
+            self.assertFalse(os.path.islink(fx["items"][0].src))
+
+    def test_switch_blocks_when_stage1_not_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_stage1_completed_fixture(Path(td))
+            empty_run = Path(td) / "no_stage1"
+            rc, summary = sm.run_switch(
+                items=fx["items"],
+                models_symlinks=fx["models_links"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_src=fx["data_offload_src"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(empty_run),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                gpu_check_fn=lambda: {"ok": True, "gpu_count": 8, "gpus": [], "compute_apps": []},
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(summary["status"], "STOPPED_STAGE1_NOT_VERIFIED")
+            self.assertFalse(os.path.islink(fx["items"][0].src))
+
+    def test_switch_blocks_when_open_process_in_fd_or_maps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_stage1_completed_fixture(Path(td))
+            fake_pid = fx["proc_dir"] / "999991"
+            (fake_pid / "fd").mkdir(parents=True)
+            (fake_pid / "comm").write_text("python3\n", encoding="utf-8")
+            os.symlink(
+                str(Path(fx["items"][0].src) / "model-00001-of-00001.safetensors"),
+                str(fake_pid / "fd" / "3"),
+            )
+            rc, summary = sm.run_switch(
+                items=fx["items"],
+                models_symlinks=fx["models_links"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_src=fx["data_offload_src"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                gpu_check_fn=lambda: {"ok": True, "gpu_count": 8, "gpus": [], "compute_apps": []},
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(summary["status"], "STOPPED_OPEN_PROCESSES")
+            self.assertEqual(summary["open_procs_count"], 1)
+            self.assertFalse(os.path.islink(fx["items"][0].src))
+
+            # Also verify /proc/<pid>/maps hit on data_offload blocks switch
+            os.unlink(str(fake_pid / "fd" / "3"))
+            (fake_pid / "maps").write_text(
+                f"7f0000-7f1000 r--p 00000000 00:01 1234 {fx['data_offload_src']}/cache/vllm/compiled.bin\n",
+                encoding="utf-8",
+            )
+            rc2, summary2 = sm.run_switch(
+                items=fx["items"],
+                models_symlinks=fx["models_links"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_src=fx["data_offload_src"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                gpu_check_fn=lambda: {"ok": True, "gpu_count": 8, "gpus": [], "compute_apps": []},
+            )
+            self.assertEqual(rc2, 2)
+            self.assertEqual(summary2["status"], "STOPPED_OPEN_PROCESSES")
+            self.assertEqual(summary2["open_procs_count"], 1)
+
+    def test_switch_end_to_end_cpu_smoke_idempotent_and_protected_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_stage1_completed_fixture(Path(td))
+            idle_fn = lambda: {"ok": True, "gpu_count": 8, "gpus": [], "compute_apps": []}
+
+            rc, summary = sm.run_switch(
+                items=fx["items"],
+                models_symlinks=fx["models_links"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_src=fx["data_offload_src"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                gpu_check_fn=idle_fn,
+            )
+            self.assertEqual(rc, 0, summary)
+            self.assertEqual(summary["status"], "STAGE2_SWITCH_AND_SMOKE_OK")
+            self.assertEqual(summary["failures"], 0)
+            self.assertEqual(summary["items_switched"], 2)
+            self.assertEqual(summary["items_skipped"], 0)
+            self.assertEqual(summary["models_links_updated"], 1)
+            self.assertEqual(summary["cache_dirs_restored"], 2)
+            self.assertEqual(summary["data_offload_status"], "RENAMED_TO_OLD")
+            self.assertTrue(summary["protected_untouched_ok"])
+            self.assertEqual(summary["smoke_weights_ok"], "1/1")
+            self.assertEqual(summary["smoke_ckpts_ok"], "1/1")
+
+            # Verify symlinks and .old_* preservation (NEVER deleted)
+            for it in fx["items"]:
+                self.assertTrue(os.path.islink(it.src))
+                self.assertEqual(os.readlink(it.src), it.dst)
+                old_p = Path(fx["shm"]) / f".old_{it.name}"
+                self.assertTrue(old_p.is_dir() and not old_p.is_symlink())
+
+            # Verify $BASE/models/ symlink repointed to /data/weights
+            m_link, _, m_new = fx["models_links"][0]
+            self.assertTrue(os.path.islink(m_link))
+            self.assertEqual(os.readlink(m_link), m_new)
+
+            # Verify cache paths are now real empty 0700 dirs and .old_data_offload preserved
+            for orig_c, _ in fx["cache_pairs"]:
+                self.assertTrue(os.path.isdir(orig_c) and not os.path.islink(orig_c))
+                self.assertEqual(stat.S_IMODE(os.lstat(orig_c).st_mode), 0o700)
+                self.assertEqual(os.listdir(orig_c), [])
+            self.assertTrue(Path(fx["data_offload_old"]).is_dir())
+            self.assertTrue((Path(fx["data_offload_old"]) / "cache" / "vllm" / "compiled.bin").is_file())
+            self.assertFalse(Path(fx["data_offload_src"]).exists())
+
+            # Verify protected t053_work and t036_a2_merged untouched
+            self.assertTrue((Path(fx["shm"]) / "t053_work" / "cs_bsp_27b_sft_merged").is_file())
+            self.assertFalse(os.path.islink(Path(fx["shm"]) / "t053_work"))
+            self.assertTrue((Path(fx["shm"]) / "t036_a2_merged").is_dir())
+
+            # Verify restore_shm_links.sh installed with mode 0700
+            rpath = Path(summary["restore_script_installed"])
+            self.assertTrue(rpath.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(rpath).st_mode), 0o700)
+
+            # Idempotent rerun of switch -> skips cleanly, smoke still passes
+            rc2, summary2 = sm.run_switch(
+                items=fx["items"],
+                models_symlinks=fx["models_links"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_src=fx["data_offload_src"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                gpu_check_fn=idle_fn,
+            )
+            self.assertEqual(rc2, 0, summary2)
+            self.assertEqual(summary2["items_switched"], 0)
+            self.assertEqual(summary2["items_skipped"], 2)
+            self.assertEqual(summary2["models_links_skipped"], 1)
+            self.assertEqual(summary2["cache_dirs_skipped"], 2)
+            self.assertEqual(summary2["data_offload_status"], "SKIPPED_ALREADY_OLD")
+            self.assertEqual(summary2["smoke_weights_ok"], "1/1")
+            self.assertEqual(summary2["smoke_ckpts_ok"], "1/1")
+
+    def test_switch_refuses_real_dir_in_models_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_stage1_completed_fixture(Path(td))
+            m_link = Path(fx["models_links"][0][0])
+            os.unlink(str(m_link))
+            m_link.mkdir()  # real dir, NOT a symlink -> must refuse
+            rc, summary = sm.run_switch(
+                items=fx["items"],
+                models_symlinks=fx["models_links"],
+                cache_pairs=fx["cache_pairs"],
+                data_offload_src=fx["data_offload_src"],
+                data_offload_old=fx["data_offload_old"],
+                protected_paths=fx["protected"],
+                run_dir=str(fx["run_dir"]),
+                src_prefix=str(fx["shm"]),
+                data_mount=str(fx["data"]),
+                shm_mount=str(fx["shm"]),
+                proc_root=str(fx["proc_dir"]),
+                gpu_check_fn=lambda: {"ok": True, "gpu_count": 8, "gpus": [], "compute_apps": []},
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(summary["status"], "STOPPED_PRECHECK_MODELS_LINK")
+            self.assertTrue(m_link.is_dir() and not m_link.is_symlink())
+            self.assertFalse(os.path.islink(fx["items"][0].src))
+
+    def test_safetensors_header_rejects_corrupt_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.safetensors"
+            bad.write_bytes(struct.pack("<Q", 999999) + b"{}")
+            ok, _, reason = sm._verify_safetensors_header(str(bad))
+            self.assertFalse(ok)
+            self.assertIn("SAFETENSORS_BAD_HEADER_LEN", reason)
+
+    def test_restore_shm_links_script_synthetic_replay(self) -> None:
+        restore_sh = SCRIPT_DIR / "restore_shm_links.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shm = root / "post_reboot_shm"
+            data_base = root / "data_base"
+            for name, sub in (
+                ("Qwen3.6-27B", "weights"),
+                ("t026_archive", "shm_archive"),
+                ("t035_ckpt", "shm_archive"),
+                ("t036_a2_lora", "shm_archive"),
+                ("t036_ra_lora", "shm_archive"),
+                ("t052_work", "shm_archive"),
+                ("Qwen4-35B-A3B", "weights"),
+                ("Eduardo-27b-3bbf17e", "weights"),
+                ("Meta-Llama-3.1-8B-Instruct", "weights"),
+            ):
+                (data_base / sub / name).mkdir(parents=True)
+
+            env = dict(os.environ, T055_SHM_GROUP=str(shm), T055_DATA_BASE=str(data_base))
+            # First run: creates all 9 symlinks
+            p1 = subprocess.run(["bash", str(restore_sh)], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            self.assertIn("status: RESTORE_LINKS_OK", p1.stdout)
+            self.assertIn("created: 9", p1.stdout)
+            self.assertEqual(os.readlink(shm / "Qwen3.6-27B"), str(data_base / "weights" / "Qwen3.6-27B"))
+
+            # Second run: idempotent skip 9/9
+            p2 = subprocess.run(["bash", str(restore_sh)], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertIn("created: 0", p2.stdout)
+            self.assertIn("skipped: 9", p2.stdout)
+
+            # Conflict test: replace one link with a real dir -> refuses to overwrite
+            os.unlink(str(shm / "t052_work"))
+            (shm / "t052_work").mkdir()
+            p3 = subprocess.run(["bash", str(restore_sh)], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(p3.returncode, 2)
+            self.assertIn("status: RESTORE_LINKS_FAILED", p3.stdout)
+            self.assertTrue((shm / "t052_work").is_dir() and not (shm / "t052_work").is_symlink())
 
 
 if __name__ == "__main__":
