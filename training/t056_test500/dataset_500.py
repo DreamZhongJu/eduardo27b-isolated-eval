@@ -6,8 +6,11 @@ Combines:
   * Author test set (``data/author494_eval/test.parquet``): 494 rows -> 493 deduplicated original
     problems (1 duplicate original-problem hash occupying 2 rows).
 
-Union deduplicated by T-023/T-038 normalized original-problem SHA-256:
-  * 500 unique original problems = 492 intersection + 7 selfbuilt-only + 1 author-only.
+Union deduplicated by T-023/T-038 normalized original-problem SHA-256 (user decision 12-10, after Stage 1 kit-v1 stop):
+  * 499 unique original problems = 493 intersection + 6 selfbuilt-only + 0 author-only.
+    The duplicated author problem (2 rows) is also in the self-built set; T-049 excluded duplicated
+    hashes from 1-to-1 matching, hence its 492 (= ``in_t049_492``), which card v2 misread as
+    492 + 7 + 1 = 500.
   * 1,982 posttest items = 1,489 selfbuilt variants + 493 deduplicated author transfer problems
     (for the 494-row original-table sensitivity, the duplicate author problem carries weight 2).
 
@@ -32,12 +35,15 @@ from training.t049_test_sw.dataset import (
     load_author494_parquet,
 )
 
-EXPECTED_UNION_COUNT = 500
+EXPECTED_UNION_COUNT = 499
+EXPECTED_INTERSECTION_COUNT = 493
+EXPECTED_SELFBUILT_ONLY_COUNT = 6
+EXPECTED_AUTHOR_ONLY_COUNT = 0
+EXPECTED_T049_ALIGNED_COUNT = 492
 EXPECTED_SELFBUILT_COUNT = 499
 EXPECTED_SELFBUILT_VARIANTS = 1489
 EXPECTED_AUTHOR_ROWS = 494
 EXPECTED_AUTHOR_DEDUP_COUNT = 493
-EXPECTED_INTERSECTION_MIN = 490
 EXPECTED_POSTTEST_ITEMS = 1982
 # t021_bundle tiers (简单 / 同档 / 加难) -> T-051 3-band keys used by compute_per_tier_gw_groups
 SELFBUILT_TIER_TO_3BAND: dict[str, str] = {"easy": "easy", "medium": "moderate", "hard": "hard"}
@@ -254,10 +260,14 @@ def build_test500_union(
     }
 
     if require_exact_totals:
-        if stats["intersection_count"] < EXPECTED_INTERSECTION_MIN:
-            raise ValueError(
-                f"Stage 1 stop gate: intersection_count={stats['intersection_count']} < {EXPECTED_INTERSECTION_MIN}"
-            )
+        for key, want in (
+            ("intersection_count", EXPECTED_INTERSECTION_COUNT),
+            ("selfbuilt_only_count", EXPECTED_SELFBUILT_ONLY_COUNT),
+            ("author_only_count", EXPECTED_AUTHOR_ONLY_COUNT),
+            ("t049_492_count", EXPECTED_T049_ALIGNED_COUNT),
+        ):
+            if stats[key] != want:
+                raise ValueError(f"Stage 1 stop gate: {key}={stats[key]} != {want}")
         if stats["union_count"] != EXPECTED_UNION_COUNT:
             raise ValueError(
                 f"Stage 1 stop gate: union_count={stats['union_count']} != {EXPECTED_UNION_COUNT} "
@@ -464,7 +474,8 @@ def select_smoke_problems_500(
     k: int = 5,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Deterministically select k smoke problems covering both, selfbuilt_only, and author_only."""
+    """Deterministically select k smoke problems covering the duplicated author problem (weight 2),
+    both, selfbuilt_only, and author_only (when present)."""
     if len(problems) <= k:
         return [dict(p) for p in problems]
     rng = random.Random(seed)
@@ -485,6 +496,14 @@ def select_smoke_problems_500(
 
     picked: list[dict[str, Any]] = []
     picked_ids: set[str] = set()
+    dup_au = sorted(
+        [dict(p) for p in problems if int(p.get("author_row_weight") or 0) > 1],
+        key=lambda x: str(x["source_id"]),
+    )
+    if dup_au:
+        picked.append(dup_au[0])
+        picked_ids.add(str(dup_au[0]["source_id"]))
+    by_mem = {m: [p for p in ps if str(p["source_id"]) not in picked_ids] for m, ps in by_mem.items()}
     # Guarantee at least 1 author_only, 1 selfbuilt_only, and 1 both when available
     for mem in ("author_only", "selfbuilt_only", "both"):
         if by_mem[mem] and len(picked) < k:

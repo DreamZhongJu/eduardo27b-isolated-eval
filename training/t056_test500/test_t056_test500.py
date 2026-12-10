@@ -81,9 +81,10 @@ from training.t056_test500.weights_lock import (
 
 def _make_synthetic_bundle_and_author(
     *,
-    n_both: int = 492,
-    n_sb_only: int = 7,
-    n_au_only: int = 1,
+    n_both: int = 493,
+    n_sb_only: int = 6,
+    n_au_only: int = 0,
+    dup_both_idx: int = 0,
     dup_author_only: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build synthetic loaded t021_bundle (499 / 1,489) and author494 (494 rows / 493 unique)."""
@@ -136,20 +137,22 @@ def _make_synthetic_bundle_and_author(
     r_idx = 0
     for i in range(n_both):
         sid, prob, ans = sb_origs[i]
-        author_rows.append(
-            {
-                "author_row_index": r_idx,
-                "author_source_id": sid,
-                "orig_hash": problem_text_hash(prob),
-                "problem": prob,
-                "answer": ans,
-                "transfer_problem": f"Author transfer problem for matched index {i} with shift 99.",
-                "transfer_answer": str(i + 99),
-                "pre_solve_rate": 0.25,
-                "pre_solve_rate_transfer_problem": 0.25,
-            }
-        )
-        r_idx += 1
+        # Real data: the one duplicated author problem (2 rows) is also in the self-built set.
+        for _ in range(2 if i == dup_both_idx else 1):
+            author_rows.append(
+                {
+                    "author_row_index": r_idx,
+                    "author_source_id": sid,
+                    "orig_hash": problem_text_hash(prob),
+                    "problem": prob,
+                    "answer": ans,
+                    "transfer_problem": f"Author transfer problem for matched index {i} with shift 99.",
+                    "transfer_answer": str(i + 99),
+                    "pre_solve_rate": 0.25,
+                    "pre_solve_rate_transfer_problem": 0.25,
+                }
+            )
+            r_idx += 1
 
     for j in range(n_au_only):
         prob = f"Author-only exclusive original problem number {j} with distinct constant 98765."
@@ -194,22 +197,23 @@ class TestDataset500UnionAndSlicing(unittest.TestCase):
             ds = build_test500_union(Path("/fake/bundle"), Path("/fake/test.parquet"), require_exact_totals=True)
 
         st = ds["stats"]
-        self.assertEqual(st["union_count"], 500)
-        self.assertEqual(st["intersection_count"], 492)
+        self.assertEqual(st["union_count"], 499)
+        self.assertEqual(st["intersection_count"], 493)
         self.assertEqual(st["t049_492_count"], 492)
         self.assertEqual(st["selfbuilt_count"], 499)
-        self.assertEqual(st["selfbuilt_only_count"], 7)
+        self.assertEqual(st["selfbuilt_only_count"], 6)
         self.assertEqual(st["author_total_rows"], 494)
         self.assertEqual(st["author_dedup_count"], 493)
-        self.assertEqual(st["author_only_count"], 1)
+        self.assertEqual(st["author_only_count"], 0)
         self.assertEqual(st["author_dup_hashes"], 1)
+        self.assertEqual(st["author_dup_in_selfbuilt"], 1)
         self.assertTrue(st["author_dup_transfer_identical"])
         self.assertEqual(st["selfbuilt_total_variants"], 1489)
         self.assertEqual(st["author_dedup_variants"], 493)
         self.assertEqual(st["total_posttest_items"], 1982)
 
         scopes = slice_test500_scopes(ds["problems"])
-        self.assertEqual(len(scopes["union_500_ids"]), 500)
+        self.assertEqual(len(scopes["union_500_ids"]), 499)
         self.assertEqual(len(scopes["selfbuilt_499_ids"]), 499)
         self.assertEqual(len(scopes["author_493_dedup_ids"]), 493)
         self.assertEqual(len(scopes["intersection_492_ids"]), 492)
@@ -228,7 +232,7 @@ class TestDataset500UnionAndSlicing(unittest.TestCase):
             for it in items
         }
         enriched = apply_pretest_weights_500(ds["problems"], pt_map, strict_no_extra=True)
-        self.assertEqual(len(enriched), 500)
+        self.assertEqual(len(enriched), 499)
 
         # Missing pretest key must raise
         bad_map = dict(pt_map)
@@ -239,10 +243,23 @@ class TestDataset500UnionAndSlicing(unittest.TestCase):
         # Smoke picker must include all 3 memberships
         smoke = select_smoke_problems_500(enriched, k=5, seed=42)
         self.assertEqual(len(smoke), 5)
-        self.assertEqual(
-            {p["membership"] for p in smoke},
-            {"both", "selfbuilt_only", "author_only"},
+        self.assertEqual({p["membership"] for p in smoke}, {"both", "selfbuilt_only"})
+        self.assertEqual(sum(1 for p in smoke if p["author_row_weight"] == 2), 1)
+        self.assertEqual(len({p["source_id"] for p in smoke}), 5)
+
+        # Card v2's 500 = 492 + 7 + 1 reading (author duplicate NOT in self-built) must stop
+        bundle_v2, author_v2 = _make_synthetic_bundle_and_author(
+            n_both=492, n_sb_only=7, n_au_only=1, dup_both_idx=-1
         )
+        with patch(
+            "training.t056_test500.dataset_500.load_and_verify_t021_bundle",
+            return_value=bundle_v2,
+        ), patch(
+            "training.t056_test500.dataset_500.load_author494_parquet",
+            return_value=author_v2,
+        ):
+            with self.assertRaises(ValueError):
+                build_test500_union(Path("/fake/bundle"), Path("/fake/test.parquet"), require_exact_totals=True)
 
     def test_stage1_stop_gate_on_wrong_union_count(self) -> None:
         bundle_doc, author_doc = _make_synthetic_bundle_and_author(n_both=491, n_sb_only=8, n_au_only=0)

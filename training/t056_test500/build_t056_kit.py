@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t056-test500-kit-v1.zip"
+DEFAULT_KIT = "t056-test500-kit-v2.zip"
 
 CODE_DIRS = (
     "training/t056_test500",

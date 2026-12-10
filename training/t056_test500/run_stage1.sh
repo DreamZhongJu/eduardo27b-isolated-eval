@@ -156,7 +156,7 @@ PY
 }
 
 echo "[t056_stage1] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo "restate: T-056 card v2, inbox read to item 2: bf16, Agnes 0, Qwen4 judge, math-verify==0.8.0, latex2sympy2_extended==1.10.2, history_think=keep, max_model_len=32768"
+echo "restate: T-056 card v2 + user decision 12-10 (union 499 = 493+6+0), inbox read to item 2: bf16, Agnes 0, Qwen4 judge, math-verify==0.8.0, latex2sympy2_extended==1.10.2, history_think=keep, max_model_len=32768"
 df -BG /data /dev/shm | awk 'NR==2{printf "data_disk_avail_gb: %s\n", $4} NR==3{printf "shm_disk_avail_gb: %s\n", $4}'
 
 # ---------------------------------------------------------------- Step 0: Preflight, env versions, unit tests, 8 free GPUs

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# T-056 Stage 2 full 500-problem final exam runner (DO NOT LAUNCH until Stage 1 passes dual review!):
+# T-056 Stage 2 full 499-problem final exam runner (DO NOT LAUNCH until Stage 1 passes dual review!):
 #   * Batch A (unique primary head-to-head, ~6.0-7.0 h): CS-BSP-27B-SFT (GPU 0-1) vs C7_edu27b
-#     (GPU 2-3) problem-interleaved 500 x 4 = 2,000 segs/arm (4,000 segs), with Qwen4 (GPU 4-5)
+#     (GPU 2-3) problem-interleaved 499 x 4 = 1,996 segs/arm (3,992 segs), with Qwen4 (GPU 4-5)
 #     and 2x Student 8B (GPU 6-7).
 #   * Batch B (same-base control, ~2.5-3.0 h): release GPU 0-3 and start 2x C3_think (TP=2 each),
-#     KEEPING THE EXACT SAME Qwen4 (GPU 4-5) and 2x Student 8B (GPU 6-7), run 500 x 4 = 2,000 segs.
+#     KEEPING THE EXACT SAME Qwen4 (GPU 4-5) and 2x Student 8B (GPU 6-7), run 499 x 4 = 1,996 segs.
 #   * Pre-batch SHA-256 verification of all active weights + pretest_ckpt.jsonl before BOTH Batch A
 #     and Batch B.
 #   * Pure-CPU summary (10,000 problem-clustered bootstrap, seed=42), release all 8 GPUs to 0 MiB.
