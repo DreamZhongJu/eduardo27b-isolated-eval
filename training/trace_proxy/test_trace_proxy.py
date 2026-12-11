@@ -37,6 +37,9 @@ from training.trace_proxy.proxy_metrics import (  # noqa: E402
     structure_flags,
 )
 from training.trace_proxy.t054_runner import (  # noqa: E402
+    EXPECTED_REF_SHA256,
+    EXPECTED_SCHEMA_SHA256,
+    assert_artefact_hashes,
     assert_grader_versions,
     run_stage1,
     verify_grader_versions,
@@ -517,6 +520,16 @@ class TestTraceProxy(unittest.TestCase):
         real = verify_grader_versions()
         if real.get("math-verify") is not None or real.get("latex2sympy2-extended") is not None:
             assert_grader_versions(real)
+
+
+    def test_06_pinned_artefact_hash_gate(self) -> None:
+        assert_artefact_hashes(EXPECTED_SCHEMA_SHA256, EXPECTED_REF_SHA256)
+        with self.assertRaises(RuntimeError):
+            assert_artefact_hashes("0" * 64, EXPECTED_REF_SHA256)
+        with self.assertRaises(RuntimeError):
+            assert_artefact_hashes(EXPECTED_SCHEMA_SHA256, "0" * 64)
+        with self.assertRaises(RuntimeError):
+            assert_artefact_hashes(None, None)
 
 
 if __name__ == "__main__":

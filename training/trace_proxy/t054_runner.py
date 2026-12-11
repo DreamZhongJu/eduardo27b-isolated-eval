@@ -149,6 +149,20 @@ def assert_grader_versions(pkgs: Mapping[str, Optional[str]]) -> None:
         raise RuntimeError(f"Frozen grader version mismatch: {dict(pkgs)}")
 
 
+def assert_artefact_hashes(schema_sha: Optional[str], ref_sha: Optional[str]) -> None:
+    """Stop line: the pinned T-042 artefacts must be the ones the card names."""
+    if schema_sha != EXPECTED_SCHEMA_SHA256:
+        raise RuntimeError(
+            f"qualified_schemas.jsonl sha256 mismatch: got={schema_sha} "
+            f"expected={EXPECTED_SCHEMA_SHA256}"
+        )
+    if ref_sha != EXPECTED_REF_SHA256:
+        raise RuntimeError(
+            f"ref_solutions.jsonl sha256 mismatch: got={ref_sha} "
+            f"expected={EXPECTED_REF_SHA256}"
+        )
+
+
 def load_jsonl_by_key(path: Path, key: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     with path.open("r", encoding="utf-8") as f:
@@ -1009,6 +1023,17 @@ def main() -> int:
     print(f"schema_sha256_matches_t042: {schema_sha == EXPECTED_SCHEMA_SHA256}", flush=True)
     print(f"ref_solutions_path: {ref_path}", flush=True)
     print(f"ref_solutions_sha256_matches_t042: {ref_sha == EXPECTED_REF_SHA256}", flush=True)
+
+    try:
+        assert_artefact_hashes(schema_sha, ref_sha)
+    except RuntimeError as exc:  # noqa: BLE001 - stop line: pinned artefact mismatch
+        print("status: T054_W1_INPUT_MISMATCH", flush=True)
+        print("rc: 3", flush=True)
+        print("calls: 0", flush=True)
+        print("failures: 1", flush=True)
+        print(f"error_type: {type(exc).__name__}", flush=True)
+        print(f"mismatch_detail: {exc}", flush=True)
+        return 3
 
     grader = CachedMathGrader()
 
