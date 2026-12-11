@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t060-student-graph-kit-v2.zip"
+DEFAULT_KIT = "t060-student-graph-kit-v3.zip"
 
 FILES = (
     "training/t060_student_graph/__init__.py",
@@ -18,6 +18,8 @@ FILES = (
     "training/t060_student_graph/stage1.py",
     "training/t060_student_graph/test_t060_student_graph.py",
     "training/t060_student_graph/run_stage1.sh",
+    "training/t060_student_graph/split_analysis.py",
+    "training/t060_student_graph/run_split.sh",
     "training/t059_graph_probe/__init__.py",
     "training/t059_graph_probe/vendor_loader.py",
     "training/t059_graph_probe/graph_probe.py",

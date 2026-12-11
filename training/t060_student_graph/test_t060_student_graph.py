@@ -17,7 +17,7 @@ import numpy as np
 from training.t059_graph_probe import graph_probe as gp
 from training.t059_graph_probe.vendor_loader import VENDOR_SHA256, load_vendor, vendor_sha256
 from training.t060_student_graph import qwen4_calls as qc
-from training.t060_student_graph import stage1
+from training.t060_student_graph import split_analysis, stage1
 from training.t060_student_graph import student_graph as sg
 
 SECRET = "SECRET_TEXT_MUST_NOT_LEAK_60c1"
@@ -491,6 +491,61 @@ class Stage1Tests(unittest.TestCase):
             self.assertIn("LABEL_GATE_TRAIN", log)
             self.assertIn("LABEL_GATE_DEV", log)
             self.assertIn("train_label_gate: rule_correct_turns=", log)
+
+    # ---- 8. kit-v3: post-hoc split (reproduces Stage 1 exactly, no model call)
+    def _split(self, p, run):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = split_analysis.main(["--train-synth", str(p["train.jsonl"]), "--dev100", str(p["dev.jsonl"]),
+                                      "--run-dir", str(run)])
+        return rc, buf.getvalue()
+
+    def test_split_reproduces_stage1_and_classes(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            p = self._small(d, n_train=30)
+
+            def both_reach(r):   # k % 3 == 0: the failed dialogue becomes a slower complete write-up
+                k = int(r["source_id"].rsplit(":", 1)[1])
+                if r["dialogue_idx"] != 1 or k % 3:
+                    return r
+                m = [{"role": "user", "content": sg.STUDENT_OPENING_TEMPLATE.format(problem=_problem(r["source_id"]))}]
+                for s in (f"{SECRET} s1", f"{SECRET} s2", f"{SECRET} \\boxed{{G{k}}} FULL"):
+                    m += [{"role": "assistant", "content": "tutor"}, {"role": "user", "content": s}]
+                return dict(r, messages=m, ever_solved=True, worked_boxed_correct=True)
+
+            rewrite_jsonl(p["train.jsonl"], both_reach)
+            run = d / "run"
+            rc, log = self._run(self._args(p, run), self._gold())
+            self.assertEqual(rc, 0, log[-2000:])
+            rc, log = self._split(p, run)
+            self.assertEqual(rc, 0, log[-2000:])
+            self.assertIn("repro_matches_stage1_summary: True", log)
+            self.assertIn("status: T060_SPLIT_DONE", log)
+            self.assertIn("model_calls: 0", log)
+            self.assertNotIn(SECRET, log)
+            out = run / "t060_split_summary.json"
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+            res = json.loads(out.read_text(encoding="utf-8"))
+            tc = res["train"]["cons"]
+            # k = 0 has no spine; k = 3..27 step 3 -> both reach (9); the other 20 problems differ
+            self.assertEqual(tc["same_both"]["all"]["n_eff"], 9)
+            self.assertEqual(tc["same_none"]["all"]["n_eff"], 0)
+            self.assertEqual(tc["same"]["all"]["n_eff"], 9)
+            self.assertEqual(tc["diff"]["all"]["n_eff"], 20)
+            self.assertEqual(tc["diff_graph_picks_reached"], {"n": 20, "share": 1.0})
+            dc = res["dev"]["cons"]["wnorm_g_over_w"]
+            self.assertEqual(dc["same"]["n_pairs"], 0)      # identical paths inside each class tie
+            self.assertEqual(dc["diff"]["C"], 1.0)
+            self.assertIn(res["reading"], ("PATH_SIGNAL_BEYOND_BINARY", "NO_SIGNAL_BEYOND_BINARY"))
+            # a summary that does not match the rebuilt segments stops the split
+            sp = run / "t060_stage1_summary.json"
+            s = json.loads(sp.read_text(encoding="utf-8"))
+            s["train"]["primary"]["all"]["C"] = 0.123
+            sp.write_text(json.dumps(s), encoding="utf-8")
+            rc, log = self._split(p, run)
+            self.assertEqual(rc, 2)
+            self.assertIn("status: T060_SPLIT_STOP_REPRO_MISMATCH", log)
 
 
 if __name__ == "__main__":

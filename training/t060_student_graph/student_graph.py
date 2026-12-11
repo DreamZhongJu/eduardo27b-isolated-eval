@@ -300,14 +300,18 @@ def _by_problem(segs: Sequence[Mapping[str, Any]]) -> dict[str, list[int]]:
     return by
 
 
-def problem_pair_concordance(segs, score_fn: Callable[[int], Optional[float]], metric: str) -> dict[str, Any]:
+def problem_pair_concordance(segs, score_fn: Callable[[int], Optional[float]], metric: str,
+                             pair_filter: Optional[Callable[[int, int], bool]] = None) -> dict[str, Any]:
     """Dev-100 (4 segments / problem): per problem, share of non-tied pairs where score and metric
-    move together; bootstrap over problems with at least one non-tied pair."""
+    move together; bootstrap over problems with at least one non-tied pair. ``pair_filter`` keeps
+    only the pairs it accepts (post-hoc splits)."""
     vals: list[float] = []
     n_pairs = 0
     for _, ix in sorted(_by_problem(segs).items()):
         agree = []
         for a, b in combinations(ix, 2):
+            if pair_filter is not None and not pair_filter(a, b):
+                continue
             sa, sb, ma, mb = score_fn(a), score_fn(b), segs[a].get(metric), segs[b].get(metric)
             if sa is None or sb is None or ma is None or mb is None:
                 continue
