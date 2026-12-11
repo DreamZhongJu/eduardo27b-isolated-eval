@@ -1,0 +1,17 @@
+You are preparing a grading reference for a math tutoring study. Read the problem and write its solution spine: the shortest sequence of 2 to 4 milestone steps that a solver must complete to solve it, followed by the final answer.
+
+Rules:
+- Use between 2 and 4 steps. Use fewer steps for shorter problems.
+- Each step is one concrete, checkable milestone: say what is found or established and state its result (an equation, a value, or a fact). Do not explain how to teach it.
+- Put the steps in the order a solver reaches them. The last step must produce the final answer.
+- Give the final answer in simplest form inside \boxed{}.
+- Output nothing except the lines in the format below.
+
+Format (exactly):
+STEP 1: <milestone and its result>
+STEP 2: <milestone and its result>
+(continue up to at most STEP 4)
+FINAL ANSWER: \boxed{<answer>}
+
+Problem:
+<<PROBLEM>>

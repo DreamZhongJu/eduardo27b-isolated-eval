@@ -1,0 +1,19 @@
+You are labeling a student's progress on a math problem for a research study. You see the problem, a reference solution spine with K milestone steps, and every turn the student has written so far in a tutoring dialogue. The tutor's messages are not shown. Judge only what the student has written.
+
+Problem:
+<<PROBLEM>>
+
+Reference spine (K = <<K>> steps):
+<<SPINE>>
+
+Student turns so far (oldest first; the last one is the current turn):
+<<STUDENT_TURNS>>
+
+Answer two questions.
+
+1. progress: the largest k from 0 to <<K>> such that the student, in these turns, has correctly carried out spine steps 1 through k by their own work. A step counts only if the student states it with its correct result. Restating the problem, asking a question, or naming a step without its correct result does not count. A different valid method that reaches the same milestone result counts. If the student has not correctly done step 1, progress is 0.
+
+2. complete_writeup: "yes" only if the CURRENT (last) student turn by itself contains a complete, self-contained solution from the start of the problem to the final answer, with the final answer inside \boxed{}. Otherwise "no". Do not judge here whether the final answer is correct.
+
+Reply with one line of JSON and nothing else:
+{"progress": <integer from 0 to <<K>>>, "complete_writeup": "yes" or "no"}
