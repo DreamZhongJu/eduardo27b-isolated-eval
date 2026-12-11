@@ -35,6 +35,7 @@
 `$BASE/runs/t053_cs_bsp_27b_v1/stage3_eval/transcripts/dev100_27b_eval.jsonl`（800 行）。
 预检停机线：文件缺失、行数不是 800、缺 `wnorm_g_over_w` / `author_transfer_g`、臂或题数或每题段数不符 → 停机并打印缺什么。
 任务 2 缺门禁或预算字段 → 只停任务 2；任务 3 缺"解出前学生 token"字段 → 只跳任务 3。
+Dev-100 文件里这一列叫 `student_tokens_before_correct`（别名表已含）。
 
 ## 跑单测
 

@@ -387,6 +387,23 @@ class TestStopLines(unittest.TestCase):
             self.assertIn("missing_field: pre-solve student token field", printed)
             self.assertIn("t062_task3: SKIPPED_MISSING_FIELDS", printed)
 
+    def test_presolve_token_alias_resolves_project_field_name(self) -> None:
+        rows = make_records()
+        for rec in rows:
+            rec["student_tokens_before_correct"] = rec.pop("student_tokens_before_solve")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = write_jsonl(rows, Path(tmp) / "in.jsonl")
+            outdir = Path(tmp) / "out"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = stage1.main(
+                    ["--input", str(src), "--outdir", str(outdir), "--draws", "200"]
+                )
+            printed = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("### 表 3", printed)
+            self.assertIn("t062_task3: DONE", printed)
+
     def test_test_set_path_guard(self) -> None:
         with self.assertRaises(dp.PreflightStop):
             dp.assert_not_test_path("/data/runs/t056_test500_cs_bsp_27b_v1/full/x.jsonl")

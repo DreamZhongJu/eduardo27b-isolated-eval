@@ -51,6 +51,8 @@ PRESOLVE_TOKEN_ALIASES = (
     "presolve_student_tokens",
     "tokens_before_solve",
     "student_tokens_presolve",
+    "student_tokens_before_correct",
+    "tokens_before_correct",
 )
 
 # Only fields whose name suggests free text are scanned by the leak guard; id/idx
