@@ -20,6 +20,13 @@ Fixed definitions (card T-060 overview, written before any data is read):
   * A^G             = vendored GraphGPO functions via ``t059_graph_probe.graph_probe.step_advantages``
                       (gamma / step_advantage_w from the official yaml, episode_advantage_w = 0,
                       groups = same problem + same anchor node); segment score = mean A^G
+
+Self-checks (kit-v2, review round 1, fixed before any Stage 1 data is read):
+  * SOLVED gate     = CPU only, before Qwen4 starts: rule-graded "any student turn correct" vs the
+                      record's ``ever_solved`` (hybrid grader) on segments with >= 1 student turn, >= 85%
+  * label gate      = on rule-correct student turns, share labeled progress >= K-1, >= 85%;
+                      the reverse (progress = K on a rule-wrong turn) and CONSOLIDATED vs
+                      ``worked_boxed_correct`` are reported only
 """
 from __future__ import annotations
 
@@ -244,13 +251,20 @@ def build_segment(
         path = node_path(len(spine["steps"]), labels, solved)  # type: ignore[arg-type]
     steps = [(t, path[t], path[t + 1]) for t in range(len(path) - 1)]
     first = next((i for i, s in enumerate(solved) if s), None)
+    big_k = None if spine is None else len(spine["steps"])
+    prog = [lab[0] for lab in labels] if reason is None else []  # type: ignore[index, union-attr]
     seg = {
         "source_id": str(rec["source_id"]),
         "dialogue_idx": int(rec.get("dialogue_idx", -1)),
         "excluded": reason is not None,
         "exclude_reason": reason,
-        "K": None if spine is None else len(spine["steps"]),
+        "K": big_k,
         "n_student_turns": n,
+        # label gate counts (turn level; 0 for excluded segments)
+        "n_rule_correct_turns": sum(1 for p, s in zip(prog, solved) if s),
+        "n_rule_correct_label_hi": sum(1 for p, s in zip(prog, solved) if s and p >= big_k - 1),
+        "n_label_full_turns": sum(1 for p in prog if p == big_k),
+        "n_label_full_rule_wrong": sum(1 for p, s in zip(prog, solved) if p == big_k and not s),
         "steps": steps,
         "reached_solved": reason is None and any(solved),
         "reached_consolidated": reason is None and CONSOLIDATED in path,
@@ -328,15 +342,47 @@ def saturation(segs, adv, scores) -> dict[str, Any]:
 
 
 def self_check(segs) -> dict[str, Any]:
+    """Label gate (``label_hi_given_rule_correct``) + descriptive agreement with the record fields."""
     inc = [s for s in segs if not s["excluded"]]
-    if not inc:
-        return {"n": 0, "solved_vs_ever_solved": None, "consolidated_vs_worked_boxed": None}
+    tot = lambda k: sum(s[k] for s in inc)  # noqa: E731
+    rc, full = tot("n_rule_correct_turns"), tot("n_label_full_turns")
     return {
         "n": len(inc),
-        "solved_vs_ever_solved": float(np.mean([s["reached_solved"] == s["ever_solved"] for s in inc])),
+        "rule_correct_turns": rc,
+        "label_hi_given_rule_correct": tot("n_rule_correct_label_hi") / rc if rc else None,
+        "label_full_turns": full,
+        "rule_wrong_given_label_full": tot("n_label_full_rule_wrong") / full if full else None,
+        "solved_vs_ever_solved": float(np.mean([s["reached_solved"] == s["ever_solved"] for s in inc]))
+        if inc else None,
         "consolidated_vs_worked_boxed": float(np.mean(
-            [s["reached_consolidated"] == s["worked_boxed_correct"] for s in inc])),
+            [s["reached_consolidated"] == s["worked_boxed_correct"] for s in inc])) if inc else None,
     }
+
+
+def solved_precheck(entries: Sequence[tuple[Mapping[str, Any], Sequence[str], Sequence[bool]]]) -> dict[str, Any]:
+    """SOLVED gate, before any model call: (record, student turn texts, rule grades per turn).
+
+    Mismatches split into (a) record says solved, rule says no, no student turn has ``\\boxed{``;
+    (b) record says solved, a student turn has ``\\boxed{`` but the rule grades every turn wrong;
+    (c) the rule finds a correct turn but the record says not solved.
+    """
+    with_turns = [(r, txt, sv) for r, txt, sv in entries if len(sv)]
+    out = {"n": len(with_turns), "no_student_turn": len(entries) - len(with_turns),
+           "rule_vs_ever_solved": None, "mismatch_a_no_boxed": 0, "mismatch_b_boxed_rule_wrong": 0,
+           "mismatch_c_rule_correct_record_not": 0}
+    agree = 0
+    for r, txt, sv in with_turns:
+        rule, rec = any(sv), bool(r.get("ever_solved"))
+        if rule == rec:
+            agree += 1
+        elif rec:
+            boxed = any("\\boxed{" in (t or "") for t in txt)
+            out["mismatch_b_boxed_rule_wrong" if boxed else "mismatch_a_no_boxed"] += 1
+        else:
+            out["mismatch_c_rule_correct_record_not"] += 1
+    if with_turns:
+        out["rule_vs_ever_solved"] = agree / len(with_turns)
+    return out
 
 
 def sft_saturated(sat: Mapping[str, Any]) -> Optional[bool]:

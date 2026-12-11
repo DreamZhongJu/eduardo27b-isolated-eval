@@ -280,6 +280,11 @@ def write_inputs(d: Path, *, overlap=False, n_train=900):
     return p
 
 
+def rewrite_jsonl(path: Path, fn):
+    rows = [fn(json.loads(ln)) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
 def make_fake_qwen4(gold_by_sid):
     async def chat(prompt, sampling, seed):
         if "[Student turn " not in prompt:
@@ -360,21 +365,29 @@ class Stage1Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
             p = write_inputs(d)
+            # kit-v2: CONSOLIDATED vs worked_boxed_correct is report-only, so a full mismatch must not stop
+            rewrite_jsonl(p["train.jsonl"], lambda r: dict(r, worked_boxed_correct=False))
             run = d / "run"
             rc, log = self._run(self._args(p, run), self._gold())
             self.assertEqual(rc, 0, log[-3000:])
             self.assertIn("status: T060_STAGE1_DONE", log)
             self.assertIn("verdict: GO", log)
             self.assertIn("dropped_train=18/900", log)
+            self.assertIn("train_rule_vs_ever_solved: 1.0000", log)
             summ = json.loads((run / "t060_stage1_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summ["solved_gate"]["train"]["n"], 1800)
             self.assertEqual(summ["train"]["excluded"]["no_spine"], 36)
-            self.assertEqual(summ["train"]["self_check"]["solved_vs_ever_solved"], 1.0)
-            self.assertEqual(summ["train"]["self_check"]["consolidated_vs_worked_boxed"], 1.0)
+            sc = summ["train"]["self_check"]
+            self.assertEqual(sc["label_hi_given_rule_correct"], 1.0)
+            self.assertEqual(sc["rule_correct_turns"], 882)
+            self.assertEqual(sc["solved_vs_ever_solved"], 1.0)
+            self.assertEqual(sc["consolidated_vs_worked_boxed"], 0.5)
+            self.assertEqual(summ["stop"], [])
             self.assertGreater(summ["label"]["first_call_invalid"], 0)
             self.assertEqual(summ["label"]["tech_fail"], 0)
             self.assertEqual(summ["dev"]["n_segments"], 400)
             self.assertEqual(summ["dev"]["descriptive"]["wnorm_g_over_w"]["graph"]["C"], 1.0)
-            for f in ("t060_stage1_summary.json", "spines.jsonl", "labels.jsonl"):
+            for f in ("t060_stage1_summary.json", "spines.jsonl", "labels.jsonl", "student_turn_grades.json"):
                 self.assertEqual((run / f).stat().st_mode & 0o777, 0o600, f)
                 if f.endswith("summary.json"):
                     self.assertNotIn(SECRET, (run / f).read_text(encoding="utf-8"))
@@ -387,8 +400,97 @@ class Stage1Tests(unittest.TestCase):
             rc2, log2 = self._run(self._args(p, run), self._gold())
             self.assertEqual(rc2, 0)
             self.assertEqual(n_lab, len((run / "labels.jsonl").read_text(encoding="utf-8").splitlines()))
+            self.assertIn("graded_now=0 ", log2)
             grab = lambda s: [ln for ln in s.splitlines() if ln.startswith(("C_all", "n_eff"))]  # noqa: E731
             self.assertEqual(grab(log), grab(log2))
+
+    # ---- 7. kit-v2 (review round 1): CPU SOLVED gate before any model call; label gate vs the rule grader
+    def _small(self, d: Path, n_train=20):
+        p = write_inputs(d, n_train=n_train)
+        patches = [mock.patch.object(sg, "EXPECTED_TRAIN_ROWS", 2 * n_train),
+                   mock.patch.object(sg, "EXPECTED_TRAIN_PROBLEMS", n_train)]
+        for m in patches:
+            m.start()
+            self.addCleanup(m.stop)
+        return p
+
+    def test_precheck_only_makes_no_model_call(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            p = self._small(d)
+            run = d / "run"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = stage1.run(self._args(p, run) + ["--precheck-only"], chat=None, grade=fake_grade,
+                                check_versions=False)
+            log = buf.getvalue()
+            self.assertEqual(rc, 0, log[-2000:])
+            self.assertIn("status: T060_PRECHECK_OK", log)
+            self.assertIn("calls: 0", log)
+            self.assertIn("train_solved_gate: n=40 no_student_turn=0 rule_vs_ever_solved=1.0000", log)
+            self.assertFalse((run / "spines.jsonl").exists())
+            self.assertEqual((run / "student_turn_grades.json").stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(SECRET, log)
+
+    def test_solved_gate_stops_before_any_call(self):
+        def boom(*_a, **_k):
+            raise AssertionError("model called before the SOLVED gate")
+
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            p = self._small(d)
+            # every failed train dialogue claims ever_solved: 20/40 agree -> 0.5 < 0.85
+            rewrite_jsonl(p["train.jsonl"], lambda r: dict(r, ever_solved=True))
+            for extra in ([], ["--precheck-only"]):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = stage1.run(self._args(p, d / "run") + extra, chat=boom, grade=fake_grade,
+                                    check_versions=False)
+                log = buf.getvalue()
+                self.assertEqual(rc, 2, log[-2000:])
+                self.assertIn("status: T060_STAGE1_STOP_SOLVED_GATE", log)
+                self.assertIn("stop_reasons: SOLVED_GATE_TRAIN", log)
+                self.assertIn("mismatch_b_boxed_rule_wrong=20 ", log)
+                self.assertFalse((d / "run" / "spines.jsonl").exists())
+
+    def test_solved_precheck_mismatch_kinds(self):
+        rows = [({"ever_solved": True}, ["no box"], [False]),
+                ({"ever_solved": True}, ["\\boxed{x}"], [False]),
+                ({"ever_solved": False}, ["\\boxed{G}"], [True]),
+                ({"ever_solved": True}, ["\\boxed{G}"], [True]),
+                ({"ever_solved": True}, [], [])]
+        v = sg.solved_precheck(rows)
+        self.assertEqual((v["n"], v["no_student_turn"]), (4, 1))
+        self.assertEqual(v["rule_vs_ever_solved"], 0.25)
+        self.assertEqual((v["mismatch_a_no_boxed"], v["mismatch_b_boxed_rule_wrong"],
+                          v["mismatch_c_rule_correct_record_not"]), (1, 1, 1))
+
+    def test_label_gate_counts_and_stop(self):
+        segs = [seg("p", 0, 3, [(0, False), (3, True)], [False, True]),   # rule-correct, progress 3 >= K-1
+                seg("p", 1, 3, [(1, False)], [True]),                     # rule-correct, progress 1 < K-1
+                seg("q", 0, 3, [(3, False)], [False]),                    # progress K, rule wrong
+                seg("q", 1, 3, [(3, False), None], [True, True])]         # label failure: not counted
+        v = sg.self_check(segs)
+        self.assertEqual((v["n"], v["rule_correct_turns"], v["label_full_turns"]), (3, 2, 2))
+        self.assertEqual(v["label_hi_given_rule_correct"], 0.5)
+        self.assertEqual(v["rule_wrong_given_label_full"], 0.5)
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            p = self._small(d)
+            base = make_fake_qwen4(self._gold())
+
+            async def low(prompt, sampling, seed):
+                out = await base(prompt, sampling, seed)
+                return out if "[Student turn " not in prompt else out.replace('"progress": 2', '"progress": 0')
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = stage1.run(self._args(p, d / "run"), chat=low, grade=fake_grade, check_versions=False)
+            log = buf.getvalue()
+            self.assertEqual(rc, 2, log[-2000:])
+            self.assertIn("LABEL_GATE_TRAIN", log)
+            self.assertIn("LABEL_GATE_DEV", log)
+            self.assertIn("train_label_gate: rule_correct_turns=", log)
 
 
 if __name__ == "__main__":

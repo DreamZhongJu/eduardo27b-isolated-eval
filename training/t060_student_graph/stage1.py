@@ -1,7 +1,11 @@
 """T-060 Stage 1 driver (Pro 5000, Qwen4 on 2 GPUs): spines -> per-turn labels -> nodes -> A^G -> verdict.
 
-Screen and summary JSON carry counts and statistics only. Spines, labels and the summary are 0600
-files inside the run directory; nothing else is written.
+``--precheck-only`` (CPU, run before Qwen4 starts): input prechecks, rule grading of every student
+turn (cached) and the SOLVED gate; no model call. The full run repeats the same checks (reusing the
+cached grades) before its first call.
+
+Screen and summary JSON carry counts and statistics only. Turn grades, spines, labels and the summary
+are 0600 files inside the run directory; nothing else is written.
 """
 from __future__ import annotations
 
@@ -74,6 +78,17 @@ def _write_summary(path: Path, res: Mapping[str, Any]) -> str:
     path.write_text(json.dumps(res, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
     os.chmod(path, 0o600)
     return gp.sha256_file(path)
+
+
+def _load_grades(path: Path, key: Mapping[str, Any]) -> dict[str, list[bool]]:
+    """Cached per-turn rule grades, only if written for the same inputs."""
+    if not path.exists():
+        return {}
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return d.get("grades", {}) if d.get("key") == key else {}
 
 
 async def _amain(a: argparse.Namespace, chat, grade, check_versions: bool) -> int:
@@ -158,6 +173,45 @@ async def _amain(a: argparse.Namespace, chat, grade, check_versions: bool) -> in
         print(f"stop_reasons: {','.join(stop)}")
         return _receipt("T060_STAGE1_STOP_PRECHECK", 2, 0, 0)
 
+    # ---------------------------------------------------------------- 0. rule-grade student turns + SOLVED gate (CPU)
+    gkey = {"input_sha256": in_sha, "parquet_sha256": [a.train_parquet_sha256, a.val_parquet_sha256]}
+    gpath = run_dir / "student_turn_grades.json"
+    cached = _load_grades(gpath, gkey)
+    grades: dict[str, list[bool]] = {}
+    items = []
+    n_graded = 0
+    for split, rows, gold in (("train", train_rows, gold_train), ("dev", dev_rows, gold_dev)):
+        for r in rows:
+            sid = str(r["source_id"])
+            turns = sg.student_turns(r.get("messages") or [])
+            gk = f"{split}|{sid}|{int(r.get('dialogue_idx', -1))}"
+            solved = cached.get(gk)
+            if solved is None or len(solved) != len(turns):
+                solved = [bool(grade(t, gold[sid]["answer"])) for _, t in turns]
+                n_graded += len(turns)
+            grades[gk] = solved
+            items.append((split, r, turns, solved))
+    if n_graded:
+        gpath.write_text(json.dumps({"key": gkey, "grades": grades}), encoding="utf-8")
+        os.chmod(gpath, 0o600)
+    print(f"turn_grades: turns={sum(len(v) for v in grades.values())} graded_now={n_graded} "
+          f"from_cache={sum(len(v) for v in grades.values()) - n_graded}")
+    pre = {split: sg.solved_precheck([(r, [t for _, t in turns], sv) for s, r, turns, sv in items if s == split])
+           for split in ("train", "dev")}
+    for split, v in pre.items():
+        print(f"{split}_solved_gate: n={v['n']} no_student_turn={v['no_student_turn']} "
+              f"rule_vs_ever_solved={gp._f(v['rule_vs_ever_solved'])} "
+              f"mismatch_a_no_boxed={v['mismatch_a_no_boxed']} "
+              f"mismatch_b_boxed_rule_wrong={v['mismatch_b_boxed_rule_wrong']} "
+              f"mismatch_c_rule_correct_record_not={v['mismatch_c_rule_correct_record_not']}")
+    stop = [f"SOLVED_GATE_{s.upper()}" for s, v in pre.items()
+            if v["rule_vs_ever_solved"] is None or v["rule_vs_ever_solved"] < sg.SELF_CHECK_MIN]
+    pre_extra = [(f"{s}_rule_vs_ever_solved", gp._f(v["rule_vs_ever_solved"])) for s, v in pre.items()]
+    if stop:
+        return _receipt("T060_STAGE1_STOP_SOLVED_GATE", 2, 0, 0, pre_extra + [("stop_reasons", ",".join(stop))])
+    if a.precheck_only:
+        return _receipt("T060_PRECHECK_OK", 0, 0, 0, pre_extra)
+
     # ---------------------------------------------------------------- 1. spines
     problems = [{"source_id": s, **gold_train[s]} for s in sorted(t_ids)]
     problems += [{"source_id": s, **gold_dev[s]} for s in sorted(d_ids)]
@@ -184,7 +238,7 @@ async def _amain(a: argparse.Namespace, chat, grade, check_versions: bool) -> in
           f"k_hist={spine_stats['k_hist']} accepted_at_try={spine_stats['accepted_at_try']}")
     summary: dict[str, Any] = {
         "input_sha256": in_sha, "prompt_sha256": prompt_sha, "vendor_sha256": vendor_sha256(),
-        "official_yaml": params, "stubbed_imports": stubbed, "spine": spine_stats,
+        "official_yaml": params, "stubbed_imports": stubbed, "solved_gate": pre, "spine": spine_stats,
         "parquet_sha256": {"train": a.train_parquet_sha256, "val": a.val_parquet_sha256},
         "fixed_definitions": {
             "k_range": [sg.K_MIN, sg.K_MAX], "spine_max_tries": sg.SPINE_MAX_TRIES,
@@ -203,17 +257,7 @@ async def _amain(a: argparse.Namespace, chat, grade, check_versions: bool) -> in
         print(f"summary_json: {out} / sha256: {h}")
         return _receipt("T060_STAGE1_STOP_SPINE_DROP", 2, spine_stats["calls"], sp_fail)
 
-    # ---------------------------------------------------------------- 2. grade student turns, label jobs
-    def prep(split, rows, gold):
-        items = []
-        for r in rows:
-            sid = str(r["source_id"])
-            turns = sg.student_turns(r.get("messages") or [])
-            solved = [bool(grade(t, gold[sid]["answer"])) for _, t in turns]
-            items.append((split, r, turns, solved))
-        return items
-
-    items = prep("train", train_rows, gold_train) + prep("dev", dev_rows, gold_dev)
+    # ---------------------------------------------------------------- 2. label jobs
     jobs = []
     for split, r, turns, _ in items:
         sid = str(r["source_id"])
@@ -269,17 +313,21 @@ async def _amain(a: argparse.Namespace, chat, grade, check_versions: bool) -> in
     if label_stats["invalid_rate"] is not None and label_stats["invalid_rate"] > sg.LABEL_INVALID_STOP:
         stop.append("LABEL_INVALID_OVER_5PCT")
     for name, res in (("train", tr), ("dev", dv)):
-        for k in ("solved_vs_ever_solved", "consolidated_vs_worked_boxed"):
-            v = res["self_check"][k]
-            if v is None or v < sg.SELF_CHECK_MIN:
-                stop.append(f"SELF_CHECK_{name.upper()}_{k.upper()}")
+        v = res["self_check"]["label_hi_given_rule_correct"]
+        if v is None or v < sg.SELF_CHECK_MIN:
+            stop.append(f"LABEL_GATE_{name.upper()}")
     summary["stop"] = stop
     h = _write_summary(out, summary)
 
     for name, res in (("train", tr), ("dev", dv)):
         sc, h2 = res["self_check"], res["h2"]
         print(f"{name}_excluded: {res['excluded']} / included: {h2['n_included']}/{res['n_segments']}")
-        print(f"{name}_self_check: n={sc['n']} solved_vs_ever_solved={gp._f(sc['solved_vs_ever_solved'])} "
+        print(f"{name}_label_gate: rule_correct_turns={sc['rule_correct_turns']} "
+              f"label_hi_given_rule_correct={gp._f(sc['label_hi_given_rule_correct'])} / report only: "
+              f"label_full_turns={sc['label_full_turns']} "
+              f"rule_wrong_given_label_full={gp._f(sc['rule_wrong_given_label_full'])}")
+        print(f"{name}_record_agreement (report only): n={sc['n']} "
+              f"solved_vs_ever_solved={gp._f(sc['solved_vs_ever_solved'])} "
               f"consolidated_vs_worked_boxed={gp._f(sc['consolidated_vs_worked_boxed'])}")
         print(f"{name}_h2: reach_solved={gp._f(h2['reach_solved_rate'])} reach_consolidated={gp._f(h2['reach_consolidated_rate'])} "
               f"steps={h2['n_steps']} nonzero_step_share={gp._f(h2['nonzero_step_share'])} "
@@ -311,7 +359,9 @@ async def _amain(a: argparse.Namespace, chat, grade, check_versions: bool) -> in
     calls = spine_stats["calls"] + label_stats["calls"]
     failures = sp_fail + tech_fail
     pa, pg = tr["primary"]["all"], tr["primary"]["gate_ok"]
-    extra = [
+    extra = pre_extra + [
+        ("train_label_gate", gp._f(tr["self_check"]["label_hi_given_rule_correct"])),
+        ("dev_label_gate", gp._f(dv["self_check"]["label_hi_given_rule_correct"])),
         ("n_eff", pa["n_eff"]), ("C_all", gp._f(pa["C"])),
         ("C_all_ci", f"[{gp._f(pa['ci_lo'])}, {gp._f(pa['ci_hi'])}]"),
         ("C_gate_ok", gp._f(pg["C"])), ("C_gate_ok_ci", f"[{gp._f(pg['ci_lo'])}, {gp._f(pg['ci_hi'])}]"),
@@ -335,12 +385,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--qwen4-base-url", default=None)
     ap.add_argument("--concurrency", type=int, default=64)
+    ap.add_argument("--precheck-only", action="store_true",
+                    help="CPU only: prechecks + turn grading + SOLVED gate, then stop (no model call)")
     return ap
 
 
 def run(argv: Optional[Sequence[str]] = None, *, chat=None, grade=None, check_versions: bool = True) -> int:
     a = build_parser().parse_args(argv)
-    if chat is None:
+    if chat is None and not a.precheck_only:
         if not a.qwen4_base_url:
             raise SystemExit("--qwen4-base-url is required without an injected chat backend")
         chat = qc.make_openai_chat(a.qwen4_base_url)

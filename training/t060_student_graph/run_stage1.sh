@@ -2,6 +2,8 @@
 # T-060 Stage 1 runner (Pro 5000, GPU 0-1, one Qwen4-35B-A3B TP=2, est. 1-2 h, STOP afterwards):
 #   0. Preflight: GPU 0-1 idle, both prompt sha256 locked, vendored GraphGPO sha256, grader versions
 #      (math-verify 0.8.0 / latex2sympy2_extended 1.10.2), all T-060 synthetic unit tests.
+#   0b. CPU precheck before any GPU is taken (kit-v2): input counts / overlaps / gold / opener, rule
+#      grading of every student turn (cached 0600), SOLVED gate >= 85%; stop here if it fails.
 #   1. Start Qwen4 on GPU 0-1 with the T-056 flags (bf16, TP=2, 0.90, max_model_len 32768).
 #   2. Spines for 900 train + 100 Dev-100 problems, per-turn labels for train_synth_b1 (1,800 segs)
 #      and Dev-100 CS-BSP-27B-SFT (400 segs), nodes / A^G / verdict; spines, labels, summary 0600.
@@ -73,7 +75,7 @@ on_exit() {
 }
 trap on_exit EXIT
 
-echo "restate: T-060 card v1 (draft, user go-ahead), Stage 1: GPU 0-1 one Qwen4-35B-A3B TP=2, bf16, Agnes 0, math-verify==0.8.0, no training, speedup off"
+echo "restate: T-060 card v1 + review round 1 (kit-v2: CPU SOLVED gate before Qwen4, label gate = labels vs math-verify), Stage 1: GPU 0-1 one Qwen4-35B-A3B TP=2, bf16, Agnes 0, math-verify==0.8.0, no training, speedup off"
 echo "code_root: ${CODE_ROOT}"
 echo "started: $(date -Is)"
 echo "gpus_before: $(gpu_mem)"
@@ -99,6 +101,17 @@ set -e
 if [[ "${UT_RC}" -ne 0 ]]; then
   FINAL_STATUS="T060_STAGE1_UNITTEST_FAIL"; FINAL_RC="${UT_RC}"; exit "${UT_RC}"
 fi
+
+STAGE1_ARGS=(--train-synth "${TRAIN_SYNTH}" --dev100 "${DEV100}" --dev500-ids "${DEV500_IDS}"
+  --train-parquet "${TRAIN_PARQUET}" --val-parquet "${VAL_PARQUET}" --run-dir "${RUN_DIR}")
+set +e
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t060_student_graph.stage1 "${STAGE1_ARGS[@]}" --precheck-only
+PRE_RC=$?
+set -e
+if [[ "${PRE_RC}" -ne 0 ]]; then
+  FINAL_STATUS="T060_STAGE1_STOP_CPU_PRECHECK_rc${PRE_RC}"; FINAL_RC="${PRE_RC}"; exit "${PRE_RC}"
+fi
+echo "cpu_precheck: ok, starting Qwen4"
 
 PORT="$("${PY_EXE}" -B -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1])")"
 EXTRA_Q4=()
@@ -130,10 +143,8 @@ fi
 echo "qwen4_ready: port=${PORT} gpus=${GPUS}"
 
 set +e
-"${PY_EXE}" -B -m training.t060_student_graph.stage1 \
-  --train-synth "${TRAIN_SYNTH}" --dev100 "${DEV100}" --dev500-ids "${DEV500_IDS}" \
-  --train-parquet "${TRAIN_PARQUET}" --val-parquet "${VAL_PARQUET}" \
-  --run-dir "${RUN_DIR}" --qwen4-base-url "http://127.0.0.1:${PORT}/v1" --concurrency "${CONCURRENCY}"
+"${PY_EXE}" -B -m training.t060_student_graph.stage1 "${STAGE1_ARGS[@]}" \
+  --qwen4-base-url "http://127.0.0.1:${PORT}/v1" --concurrency "${CONCURRENCY}"
 RC=$?
 set -e
 FINAL_RC="${RC}"
