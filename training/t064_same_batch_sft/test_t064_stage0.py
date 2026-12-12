@@ -419,6 +419,12 @@ class TestInputPins(unittest.TestCase):
         with self.assertRaises(core.InputHashMismatch):
             core.verify_input_hashes(self.paths, expected=self.pins)
 
+    def test_every_input_pin_is_filled(self) -> None:
+        for key in core.INPUT_KEYS:
+            pin = core.EXPECTED_INPUT_SHA256.get(key)
+            self.assertIsNotNone(pin, key)
+            self.assertEqual(len(str(pin)), 64, key)
+
     def test_known_pins_are_written_down(self) -> None:
         self.assertEqual(
             core.EXPECTED_INPUT_SHA256["val_parquet"],

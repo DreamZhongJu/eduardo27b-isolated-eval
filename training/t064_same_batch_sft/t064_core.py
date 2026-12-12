@@ -57,18 +57,17 @@ INPUT_KEYS = (
     "t053_c3",
 )
 
-# Two pins are already known from the T-063 stage-0 receipt.  The other five
-# are filled from the user's CPU-only count command before the kit is released;
-# the entry script refuses to start while any pin is None (card stop line
-# "input hash mismatch").
+# Two pins come from the T-063 stage-0 receipt; the other five were pinned from
+# the user's CPU-only count command (12-13).  The entry script refuses to start
+# while any pin is None (card stop line "input hash mismatch").
 EXPECTED_INPUT_SHA256 = {
     "val_parquet": "9a6808eacdf3facfdeb39566dce26f13f6b46c8b9c332e1fd2853709f398355f",
     "ref_solutions": "2816082b0eb4136b5716c2d217e46e7aeedf84a90900ea25e07636ad08a35279",
-    "author_lookup": None,
-    "t063_rejudge": None,
-    "t063_posttest": None,
-    "t053_sft": None,
-    "t053_c3": None,
+    "author_lookup": "4747764f1ed578b712d67093ebbbb6b1a55f8d7497fb05580c334293a95bdbe9",
+    "t063_rejudge": "2c1b630ef6fd9daa7b6247eb1ad1ddabb446212cb47ec19159a66bba7e408a11",
+    "t063_posttest": "77b16f27485ab887427c0a1b7bd50bcc0f585c8e29e6097ca4dd8b82b8008490",
+    "t053_sft": "e0e45baec2fae6c03b9be29286cd560803e4ed44cb2511756e15c3d85170de1e",
+    "t053_c3": "50994cb4509cefaab2e651515d7deac59cb34082c72a2445730dda0007b86577",
 }
 
 FORBIDDEN_PATH_TOKENS = (
