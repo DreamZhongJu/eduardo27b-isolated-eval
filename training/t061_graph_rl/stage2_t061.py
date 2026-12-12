@@ -307,6 +307,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "PRO5000_STUDENT_WAKE_TIMEOUT_S": "300",
         "PRO5000_STUDENT_SLEEP_TIMEOUT_S": "300",
         "PRO5000_JUDGE_REPLICAS": "2",
+        "PRO5000_JUDGE_BATCH_N": "1",
+        "PRO5000_STUDENT_BATCH_N": "1",
         "PRO5000_REWARD_PATH": "pkg://training.t061_graph_rl.reward_t061",
         "PRO5000_REWARD_NAME": "t061_reward_func",
         "PRO5000_TUTOR_ROLLOUT_GPU_MEM_UTIL": str(V2["tutor_rollout_gpu_mem_util"]),
