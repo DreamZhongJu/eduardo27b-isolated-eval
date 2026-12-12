@@ -19,7 +19,9 @@
 #      failure or hash mismatch stops the run.
 #   2. explanations: 4 x Qwen3.6-27B TP=2 on GPU 0-7, 94 problems x 8 slots.
 #   3. post-test: Qwen4 judge (GPU 0-1) + 6 students (GPU 2-7), both lines, 16 answers.
-#   4. RLT forward pass: one student without prefix caching (GPU 0).
+#   4. RLT forward pass: one student without prefix caching (GPU 0).  D7 is
+#      descriptive only, so a failure here is recorded (d7_status: failed) and the
+#      run continues; the final status becomes T063_STAGE1_DONE_D7_MISSING.
 #   5. statistics: CPU only, main judge + D1-D10, machine receipt.
 set -euo pipefail
 
@@ -336,21 +338,25 @@ stop_servers
 wait_release posttest || { FINAL_STATUS="T063_STAGE1_STOP_GPU_RELEASE"; FINAL_RC=2; exit 2; }
 
 # ── phase 4: RLT forward pass (one student, no prefix caching) ───────────────
+# D7 is descriptive only: any failure here is recorded and the run continues.
+D7_STATUS="failed"
 read -r -a RLT_PORTS <<< "$(alloc_ports 1)"
 start_student "0" "${RLT_PORTS[0]}" rlt no-prefix-cache
-wait_ready "${RLT_PORTS[0]}" "${PIDS[0]}" rlt_student || { FINAL_STATUS="T063_STAGE1_STOP_SERVER"; FINAL_RC=2; exit 2; }
-echo "rlt_server_ready: True"
-if ! run_phase rlt --rlt-url "http://127.0.0.1:${RLT_PORTS[0]}/v1"; then
-  FINAL_STATUS="T063_STAGE1_STOP_RLT"; FINAL_RC=2; exit 2
+if wait_ready "${RLT_PORTS[0]}" "${PIDS[0]}" rlt_student; then
+  echo "rlt_server_ready: True"
+  if run_phase rlt --rlt-url "http://127.0.0.1:${RLT_PORTS[0]}/v1"; then
+    D7_STATUS="computed"
+  fi
 fi
 stop_servers
 wait_release rlt || { FINAL_STATUS="T063_STAGE1_STOP_GPU_RELEASE"; FINAL_RC=2; exit 2; }
 
 # ── phase 5: statistics (CPU only) ───────────────────────────────────────────
-if ! run_phase stats; then
+if ! run_phase stats --d7-status "${D7_STATUS}"; then
   FINAL_STATUS="T063_STAGE1_STOP_STATS"; FINAL_RC=2; exit 2
 fi
-FINAL_STATUS="T063_STAGE1_DONE"
+DRIVER_STATUS="$(grep -E '^status: T063_STAGE1_' "${LOG}" 2>/dev/null | tail -n 1 | awk '{print $2}')" || DRIVER_STATUS=""
+FINAL_STATUS="${DRIVER_STATUS:-T063_STAGE1_DONE}"
 FINAL_RC=0
 echo "stage1_stop: Stage 1 finished, STOP for dual review"
 exit 0

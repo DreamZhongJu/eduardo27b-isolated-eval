@@ -416,5 +416,96 @@ class TestReceiptAndExplanationPlumbing(unittest.TestCase):
         self.assertEqual(rec["problem_summary"]["resamples_used"], core.MAX_RESAMPLES_PER_SLOT)
 
 
+def _fake_wnorm(variants, p_posts):
+    vals = [p for p in p_posts if p is not None]
+    if not vals:
+        return {"valid": False, "g_over_w": None}
+    return {"valid": True, "g_over_w": sum(vals) / len(vals)}
+
+
+def _posttest_record(sid: str, arm: str, n_correct: int, tokens: int) -> dict:
+    return {
+        "sid": sid,
+        "arm": arm,
+        "source_answer": "0",
+        "visible_tokens": tokens,
+        "self_variants": [
+            {
+                "variant_id": "v1",
+                "problem": "P",
+                "answer": "1",
+                "p_pre": 0.1,
+                "n_correct_hybrid": 2,
+                "b": 0.0,
+            }
+        ],
+        "self_outcomes": [[1 if i < n_correct else 0 for i in range(16)]],
+        "author": {
+            "answer": "2",
+            "p_pre": 0.2,
+            "outcomes": [1 if i < n_correct else 0 for i in range(16)],
+        },
+        "tech": {"student_calls": 32, "student_failed": 0, "grader_tech_failed": 0},
+    }
+
+
+class TestStatsSummaryWithBrokenD7(unittest.TestCase):
+    def _records(self):
+        expl, post, rlt = [], [], []
+        for k, sid in enumerate(("s1", "s2", "s3")):
+            expl.append(_explanation_record(sid, 8))
+            post.append(_posttest_record(sid, "PA-0", 2 + k, 300 + 10 * k))
+            post.append(_posttest_record(sid, "PA-3", 13 + k, 320 + 10 * k))
+            for j, arm in enumerate(("EX-1", "EX-2", "EX-3")):
+                post.append(_posttest_record(sid, arm, 6 + j + k, 340 + 20 * j + 10 * k))
+                rlt.append(
+                    {
+                        "sid": sid,
+                        "arm": arm,
+                        "reward": -1.0 - j - 0.5 * k,
+                        "n_tokens": 4,
+                        "status": "ok",
+                    }
+                )
+        return expl, post, rlt
+
+    def _summary(self, *, d7_status: str = "computed", with_rlt: bool = True) -> dict:
+        expl, post, rlt = self._records()
+        return st.build_stats_summary(
+            n_problems_in_card=3,
+            val_parquet_sha256="a" * 64,
+            ref_solutions_sha256="b" * 64,
+            expl_records=expl,
+            post_records=post,
+            rlt_records=rlt if with_rlt else [],
+            equiv_fn=lambda a, b: False,
+            d7_status=d7_status,
+            wnorm_fn=_fake_wnorm,
+            seed=7,
+            draws=40,
+        )
+
+    def test_failed_d7_still_writes_the_main_judge(self) -> None:
+        summary = self._summary(d7_status="failed", with_rlt=False)
+        self.assertEqual(summary["stop_reasons"], [])
+        self.assertIsNotNone(summary["main_judge"]["delta_cross"]["mean"])
+        self.assertIn(summary["verdict"], ("Go", "有条件", "No-Go"))
+        self.assertEqual(summary["d7_status"], "failed")
+        self.assertEqual(summary["descriptives"]["D7"]["status"], "not_computed")
+        self.assertEqual(st.final_status(summary), ("T063_STAGE1_DONE_D7_MISSING", 0))
+
+    def test_missing_rlt_records_do_not_stop_the_run(self) -> None:
+        summary = self._summary(d7_status="computed", with_rlt=False)
+        self.assertEqual(summary["d7_status"], "no_records")
+        self.assertIn("main_judge", summary)
+        self.assertEqual(st.final_status(summary), ("T063_STAGE1_DONE_D7_MISSING", 0))
+
+    def test_computed_d7_keeps_the_plain_done_status(self) -> None:
+        summary = self._summary()
+        self.assertEqual(summary["d7_status"], "computed")
+        self.assertIn("self_built", summary["descriptives"]["D7"])
+        self.assertEqual(st.final_status(summary), ("T063_STAGE1_DONE", 0))
+
+
 if __name__ == "__main__":
     unittest.main()

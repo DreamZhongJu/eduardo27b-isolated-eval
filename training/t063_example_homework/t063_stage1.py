@@ -14,7 +14,7 @@ import json
 import os
 from collections import Counter
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from training.t063_example_homework.t063_core import (
     ARMS,
@@ -384,6 +384,7 @@ def receipt_lines_from_summary(summary: Mapping[str, Any]) -> dict:
         "posttest_student_calls": post.get("student_calls"),
         "posttest_failures": post.get("failures"),
         "posttest_tech_fail_rate": post.get("tech_fail_rate"),
+        "d7_status": summary.get("d7_status"),
         "calls": summary.get("calls"),
         "failures": summary.get("failures"),
     }
@@ -655,13 +656,13 @@ async def _rlt_async(
                 resp = await client.completions.create(
                     model=args.student_model_name,
                     prompt=prompt_ids + sol_ids,
-                    max_tokens=0,
+                    max_tokens=1,
                     echo=True,
                     logprobs=0,
                     temperature=0.0,
                 )
             lp = list(getattr(resp.choices[0].logprobs, "token_logprobs", None) or [])
-            scored = lp[len(prompt_ids):]
+            scored = lp[len(prompt_ids): len(prompt_ids) + len(sol_ids)]
             return {
                 "sid": sid,
                 "arm": arm,
@@ -832,42 +833,60 @@ def _phase_posttest(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Map
 
 
 def _phase_rlt(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[str, Path]) -> int:
+    """D7 forward pass; it never stops the run, the statistics phase decides."""
+
+    def _report(status: str, rc: int) -> int:
+        records = read_jsonl(paths["rlt"])
+        failed = sum(1 for r in records if str(r.get("status")) == "technical_failure")
+        ok = sum(1 for r in records if str(r.get("status")) == "ok")
+        lines = {
+            "rlt_records": len(records),
+            "rlt_ok": ok,
+            "rlt_technical_failures": failed,
+            "d7_status": "computed" if rc == 0 else "failed",
+        }
+        assert_no_text_leak(lines)
+        receipt(status, rc, calls=len(records), failures=failed, **lines)
+        return rc
+
     if not args.rlt_url:
-        raise StageStop("T063_STAGE1_STOP_NO_RLT_SERVER")
+        return _report("T063_STAGE1_RLT_FAILED", 3)
     notes = build_notes(ctx, read_jsonl(paths["explanations"]))
-    asyncio.run(
-        _rlt_async(args=args, ctx=ctx, url=args.rlt_url, out_path=paths["rlt"], notes=notes)
-    )
-    records = read_jsonl(paths["rlt"])
-    failed = sum(1 for r in records if str(r.get("status")) == "technical_failure")
-    ok = sum(1 for r in records if str(r.get("status")) == "ok")
-    lines = {"rlt_records": len(records), "rlt_ok": ok, "rlt_technical_failures": failed}
-    assert_no_text_leak(lines)
-    receipt("T063_STAGE1_RLT_DONE", 0, calls=len(records), failures=failed, **lines)
-    return 0
+    try:
+        asyncio.run(
+            _rlt_async(args=args, ctx=ctx, url=args.rlt_url, out_path=paths["rlt"], notes=notes)
+        )
+    except Exception:  # noqa: BLE001 - a broken D7 must not block the main judge
+        return _report("T063_STAGE1_RLT_FAILED", 3)
+    return _report("T063_STAGE1_RLT_DONE", 0)
 
 
-def _phase_stats(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[str, Path]) -> int:
-    from training.schema_grounded.schema_validator import validate_g2_math_equivalence
-
-    expl_records = read_jsonl(paths["explanations"])
-    post_records = read_jsonl(paths["posttest"])
-    rlt_records = read_jsonl(paths["rlt"])
-    if not expl_records or not post_records:
-        raise StageStop("T063_STAGE1_STOP_NO_RECORDS")
-
+def build_stats_summary(
+    *,
+    n_problems_in_card: int,
+    val_parquet_sha256: str,
+    ref_solutions_sha256: str,
+    expl_records: Sequence[Mapping[str, Any]],
+    post_records: Sequence[Mapping[str, Any]],
+    rlt_records: Sequence[Mapping[str, Any]],
+    equiv_fn: Callable[[str, str], bool],
+    d7_status: str = "computed",
+    labels: Optional[Mapping[str, Any]] = None,
+    wnorm_fn: Optional[Callable[..., Mapping[str, Any]]] = None,
+    seed: int = DEFAULT_SEED,
+    draws: int = DEFAULT_DRAWS,
+) -> dict:
+    """Everything the statistics phase reports; no file I/O and no kit imports."""
     tokens_by_arm_sid = {
         (str(r["arm"]), str(r["sid"])): r.get("visible_tokens") for r in post_records
     }
     rows: list = []
     for rec in post_records:
-        for row in score_rows_from_record(rec):
+        for row in score_rows_from_record(rec, wnorm_fn=wnorm_fn):
             row["visible_tokens"] = tokens_by_arm_sid.get((str(row["arm"]), str(row["sid"])))
             rows.append(row)
     table = build_score_table(rows)
 
-    seed = int(args.seed)
-    draws = int(args.bootstrap_draws)
     expl = explanation_run_summary(expl_records)
     clamp = clamp_summary(expl_records)
     post = posttest_tech_failure_summary([r.get("tech") or {} for r in post_records])
@@ -885,9 +904,9 @@ def _phase_stats(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mappin
     ]
 
     summary: dict = {
-        "n_problems_in_card": len(ctx["sids"]),
-        "val_parquet_sha256": ctx["val_parquet_sha256"],
-        "ref_solutions_sha256": ctx["ref_solutions_sha256"],
+        "n_problems_in_card": int(n_problems_in_card),
+        "val_parquet_sha256": str(val_parquet_sha256),
+        "ref_solutions_sha256": str(ref_solutions_sha256),
         "explanations": {
             **expl,
             "valid_explanations_histogram": valid_explanation_histogram(expl_records),
@@ -899,24 +918,12 @@ def _phase_stats(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mappin
         "positive_control": control,
         "stop_reasons": reasons,
         "arm_absolute_values": arm_absolute_values(table),
+        "calls": int(post["student_calls"]),
+        "failures": int(post["failures"]),
     }
-
     if reasons:
         summary["verdict"] = "not_read"
-        summary["calls"] = int(post["student_calls"])
-        summary["failures"] = int(post["failures"])
-        paths["summary"].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        paths["summary"].write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(paths["summary"], 0o600)
-        lines = receipt_lines_from_summary(summary)
-        receipt(
-            "T063_STAGE1_STOP_" + "_".join(str(r).upper() for r in reasons),
-            2,
-            calls=int(post["student_calls"]),
-            failures=int(post["failures"]),
-            **lines,
-        )
-        return 2
+        return summary
 
     main = delta_cross(table, seed=seed, draws=draws)
     summary["main_judge"] = main
@@ -937,32 +944,77 @@ def _phase_stats(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mappin
         for r in rlt_records
         if r.get("reward") is not None
     }
-    summary["descriptives"]["D7"] = {
-        line: d7_rlt_spearman(table, rlt_scores, line, seed=seed, draws=draws) for line in LINES
-    }
-    labels_path = args.method_split_labels_jsonl
-    if labels_path is not None and Path(labels_path).is_file():
-        labels = problem_labels_from_method_split(read_jsonl(Path(labels_path)))
+    if str(d7_status) == "computed" and rlt_scores:
+        summary["d7_status"] = "computed"
+        summary["descriptives"]["D7"] = {
+            line: d7_rlt_spearman(table, rlt_scores, line, seed=seed, draws=draws)
+            for line in LINES
+        }
+    else:
+        summary["d7_status"] = "failed" if str(d7_status) != "computed" else "no_records"
+        summary["descriptives"]["D7"] = {
+            "status": "not_computed",
+            "reason": summary["d7_status"],
+        }
+    if labels:
         summary["descriptives"]["D8"] = d8_label_split(table, labels, seed=seed, draws=draws)
     else:
         summary["descriptives"]["D8"] = {"status": "not_computed", "reason": "labels_missing"}
     summary["descriptives"]["D9"] = d9_answer_overlap_sensitivity(
         post_records,
-        equiv_fn=lambda a, b: bool(validate_g2_math_equivalence(str(a), str(b))[0]),
+        equiv_fn=equiv_fn,
+        wnorm_fn=wnorm_fn,
         seed=seed,
         draws=draws,
     )
-    summary["calls"] = int(post["student_calls"])
-    summary["failures"] = int(post["failures"])
+    return summary
 
+
+def final_status(summary: Mapping[str, Any]) -> tuple[str, int]:
+    reasons = [str(r) for r in (summary.get("stop_reasons") or [])]
+    if reasons:
+        return "T063_STAGE1_STOP_" + "_".join(r.upper() for r in reasons), 2
+    if str(summary.get("d7_status") or "") != "computed":
+        return "T063_STAGE1_DONE_D7_MISSING", 0
+    return "T063_STAGE1_DONE", 0
+
+
+def _phase_stats(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[str, Path]) -> int:
+    from training.schema_grounded.schema_validator import validate_g2_math_equivalence
+
+    expl_records = read_jsonl(paths["explanations"])
+    post_records = read_jsonl(paths["posttest"])
+    rlt_records = read_jsonl(paths["rlt"])
+    if not expl_records or not post_records:
+        raise StageStop("T063_STAGE1_STOP_NO_RECORDS")
+
+    labels_path = args.method_split_labels_jsonl
+    labels = None
+    if labels_path is not None and Path(labels_path).is_file():
+        labels = problem_labels_from_method_split(read_jsonl(Path(labels_path)))
+
+    summary = build_stats_summary(
+        n_problems_in_card=len(ctx["sids"]),
+        val_parquet_sha256=str(ctx["val_parquet_sha256"]),
+        ref_solutions_sha256=str(ctx["ref_solutions_sha256"]),
+        expl_records=expl_records,
+        post_records=post_records,
+        rlt_records=rlt_records,
+        equiv_fn=lambda a, b: bool(validate_g2_math_equivalence(str(a), str(b))[0]),
+        d7_status=str(args.d7_status),
+        labels=labels,
+        seed=int(args.seed),
+        draws=int(args.bootstrap_draws),
+    )
+    status, rc = final_status(summary)
     paths["summary"].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     paths["summary"].write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     os.chmod(paths["summary"], 0o600)
 
     lines = receipt_lines_from_summary(summary)
-    receipt("T063_STAGE1_DONE", 0, calls=int(post["student_calls"]), failures=int(post["failures"]), **lines)
+    receipt(status, rc, calls=int(summary["calls"]), failures=int(summary["failures"]), **lines)
     print(f"verdict: {summary['verdict']}", flush=True)
-    return 0
+    return rc
 
 
 def _phase_preflight(args: argparse.Namespace, ctx: Mapping[str, Any]) -> int:
@@ -1031,6 +1083,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--student-urls", default="")
     ap.add_argument("--judge-url", default="")
     ap.add_argument("--rlt-url", default="")
+    ap.add_argument("--d7-status", default="computed", choices=["computed", "failed"])
     ap.add_argument("--api-key", default="EMPTY")
     ap.add_argument("--explain-concurrency", type=int, default=16)
     ap.add_argument("--posttest-concurrency", type=int, default=24)
