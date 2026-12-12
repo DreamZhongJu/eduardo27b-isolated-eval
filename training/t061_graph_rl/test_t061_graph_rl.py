@@ -644,8 +644,7 @@ class TestStage2Entry(unittest.TestCase):
         self.assertEqual(s2.parse_step_seconds(log), [1234.5, 987.25])
 
     def test_env_extras(self):
-        e = s2.env_extras(work=Path("/r/smoke_arm_b"), plan={"grader_max_concurrency": 32,
-                                                            "student_replicas": 2, "student_gpus": [0, 1]},
+        e = s2.env_extras(work=Path("/r/smoke_arm_b"), plan=s2.full_layout(),
                           ctrl_urls=["http://a", "http://b"])
         self.assertEqual(e["PRO5000_STUDENT_CTRL_URLS"], "http://a,http://b")
         self.assertEqual(e["PRO5000_WNORM_W_BAR"], "4.192")

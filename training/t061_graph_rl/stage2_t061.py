@@ -61,6 +61,7 @@ def full_layout() -> dict[str, Any]:
         "student_gpus": V2["student_gpus"],
         "judge_gpus": V2["judge_gpus"],
         "judge_replicas": V2["judge_replicas"],
+        "student_replicas": V2["student_replicas"],
         "student_concurrency": V2["student_concurrency"],
         "judge_concurrency": V2["judge_concurrency"],
         "grader_max_concurrency": V2["grader_max_concurrency"],
@@ -278,14 +279,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                      "EDUARDO_CONV_DIR": str(conv_dir)})
     trainer_entry = PRO5000_DIR / "pro5000_trainer_entry.py"
 
-    plan = {
-        "tutor_rollout_gpu_mem_util": V2["tutor_rollout_gpu_mem_util"],
-        "judge_replicas": V2["judge_replicas"],
-        "student_gpus": V2["student_gpus"],
-        "judge_batch_n": V2["judge_batch_n"],
-        "student_batch_n": V2["student_batch_n"],
-        "grader_max_concurrency": V2["grader_max_concurrency"],
-    }
+    plan = full_layout()
     overrides = lc.t061_overrides(
         mode=a.mode, base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp,
         student_name=student_name, interaction=interaction, conv_dir=conv_dir, plan=plan,
