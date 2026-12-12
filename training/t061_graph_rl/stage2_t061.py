@@ -382,7 +382,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             spawn(f"judge_{idx}", qwen4_judge_cmd(qwen4_py, port, access_cfg=access_cfg,
                                                   lm_only=lm_only, help_text=q4_help),
                   {"CUDA_VISIBLE_DEVICES": ",".join(map(str, pair)),
-                   "VLLM_USE_FLASHINFER_SAMPLER": "0", "PYTHONPATH": ""},
+                   "VLLM_USE_FLASHINFER_SAMPLER": "0", "PYTHONPATH": "",
+                   "LD_LIBRARY_PATH": str(qwen4_py.parent.parent / "lib"),
+                   "PATH": f"{qwen4_py.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
                   f"judge_{idx}.log")
             judge_backends.append(f"http://127.0.0.1:{port}")
             time.sleep(2)
