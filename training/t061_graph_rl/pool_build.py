@@ -186,18 +186,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(f"w2_recorded_counts: {json.dumps(w2_recorded_counts(a.w2_summary), sort_keys=True)}",
           flush=True)
-    train_ids = pg.load_parquet_source_ids(a.train_parquet)
-    dev100_ids = pg.load_parquet_source_ids(a.val_parquet)
-    dev500_ids = pg.load_jsonl_ids(a.dev500_ids)
     try:
+        train_ids = pg.load_parquet_source_ids(a.train_parquet)
+        dev100_ids = pg.load_parquet_source_ids(a.val_parquet)
+        dev500_ids = pg.load_jsonl_ids(a.dev500_ids)
         t041_ids = load_t041_excluded(a.t041_matched_json)
         pool, rep = build_pool(train_ids, t041_ids, dev500_ids, dev100_ids)
-    except PoolProvenanceError as exc:
+    except (PoolProvenanceError, OSError, ValueError, KeyError) as exc:
         print("status: FAIL", flush=True)
         print("rc: 4", flush=True)
-        print(f"failures: 1", flush=True)
-        print(f"stop: {exc}", flush=True)
+        print("failures: 1", flush=True)
+        print(f"stop: {type(exc).__name__}: {exc}", flush=True)
         return 4
+    print(f"pool_arithmetic: {json.dumps(rep, sort_keys=True)}", flush=True)
 
     out_ids = Path(a.run_dir) / "pool" / "pool_ids.jsonl"
     out_parquet = Path(a.run_dir) / "data" / "train.parquet"
