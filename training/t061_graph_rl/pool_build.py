@@ -1,19 +1,23 @@
 """Stage 1 item 0: the 1,389-problem pool, built from records only (0 card).
 
-Provenance (no near-duplicate re-judging here):
-  * T-026 / A-2 ``train.parquet`` 1,895 problems (ids checked identical in Stage 0).
-  * ``T-041 matched_ids_private.json`` -> the 6 ``D_our_train`` ids (T-041's own record; the
-    documented W2 arithmetic is 1,895 - 6 = 1,889, i.e. the Dev-100 5-gram drop was 0).
-  * ``dev500_ids.jsonl`` 500 problems, drawn from that same clean pool by T-054 W2.
-  * pool = train - T-041 - Dev-500 = 1,389, asserted disjoint from Dev-500 and Dev-100 by id.
-If the records do not add up, this stops (`PoolProvenanceError`) and prints what the files
-contain instead of guessing.
+Provenance, with T-054 W2's own recorded split ``raw 1895 / t041 5 / val_id 0 / val_ngram 1 /
+clean 1889``:
+  * A-2 ``train.parquet`` 1,895 problems (ids identical to T-026, checked in Stage 0).
+  * ``matched_ids_private.json`` -> the 5 ``D_our_train`` ids T-041 recorded for the train pool.
+  * ``val.parquet`` (Dev-100) + W2's 5-gram rule (word 5-grams, Jaccard >= 0.8) -> exactly 1
+    problem. W2 recorded only the count, not the id, so the id is either supplied
+    (``--ngram-ids``) or recomputed with W2's verbatim rule (``--allow-ngram-recompute``) and
+    asserted to be exactly 1; only ids and counts are printed, never problem text.
+  * ``dev500_ids.jsonl`` 500 problems.
+  * pool = train - t041 - ngram - dev500 = 1,389, disjoint from Dev-500 and Dev-100 by id.
+Any mismatch stops with ``PoolProvenanceError`` and prints what the records contain.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
@@ -21,10 +25,13 @@ from training.t061_graph_rl import hyperparams as hp
 from training.t061_graph_rl import pool_guard as pg
 
 RAW_EXPECTED = 1895
-T041_EXPECTED = 6
+T041_EXPECTED = 5
+NGRAM_EXPECTED = 1
+VAL_ID_EXPECTED = 0
 DEV500_EXPECTED = 500
 CLEAN_EXPECTED = 1889
 POOL_EXPECTED = 1389
+JACCARD_THRESHOLD = 0.8
 
 T041_JSON = Path("/data/users/zhujie/bzhang/a_group_pro5000/runs/"
                  "t041_overlap_20261205_v1/matched_ids_private.json")
@@ -32,11 +39,64 @@ W2_SUMMARY = Path("/data/users/zhujie/bzhang/a_group_pro5000/runs/"
                   "t054_w2_inventory_v1/w2_summary.json")
 W2_KEYS = ("raw_train_count", "t041_excluded_count", "val_id_excluded_count",
            "val_ngram_excluded_count", "clean_train_count")
+W2_EXPECTED = {
+    "raw_train_count": RAW_EXPECTED,
+    "t041_excluded_count": T041_EXPECTED,
+    "val_id_excluded_count": VAL_ID_EXPECTED,
+    "val_ngram_excluded_count": NGRAM_EXPECTED,
+    "clean_train_count": CLEAN_EXPECTED,
+}
 
 
 class PoolProvenanceError(RuntimeError):
     pass
 
+
+# ---------------------------------------------------------------- 5-gram rule, verbatim from
+# cs_bsp_t052/dataset_train_pool.py (the code T-054 W2 ran)
+
+def _normalize_for_5gram(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def extract_5grams(text: str) -> set[str]:
+    norm = _normalize_for_5gram(text)
+    if not norm:
+        return set()
+    words = norm.split(" ")
+    if len(words) >= 5:
+        return {" ".join(words[i: i + 5]) for i in range(len(words) - 4)}
+    if len(norm) >= 5:
+        return {norm[i: i + 5] for i in range(len(norm) - 4)}
+    return {norm}
+
+
+def jaccard_5gram(text_a: str, text_b: str) -> float:
+    sa, sb = extract_5grams(text_a), extract_5grams(text_b)
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+def find_ngram_drop(problems: Sequence[tuple[str, str]],
+                    val_problems: Sequence[tuple[str, str]],
+                    *, threshold: float = JACCARD_THRESHOLD) -> list[str]:
+    """Ids W2's ``filter_val_overlaps`` would drop, in input order."""
+    val_grams = [(sid, extract_5grams(txt)) for sid, txt in val_problems]
+    dropped: list[str] = []
+    for sid, text in problems:
+        grams = extract_5grams(text)
+        if not grams:
+            continue
+        for _vsid, vg in val_grams:
+            inter = len(grams & vg)
+            if vg and inter > 0 and (inter / len(grams | vg)) >= threshold:
+                dropped.append(sid)
+                break
+    return dropped
+
+
+# ---------------------------------------------------------------- records
 
 def load_t041_excluded(path: Path, *, expected_count: int = T041_EXPECTED) -> set[str]:
     """Mirror of ``cs_bsp_t052.dataset_train_pool.load_t041_excluded_train_ids``."""
@@ -71,24 +131,19 @@ def load_t041_excluded(path: Path, *, expected_count: int = T041_EXPECTED) -> se
             block = data.get(left)
             if not isinstance(block, Mapping):
                 continue
-            d_train = block.get("D_our_train")
-            if isinstance(d_train, Mapping):
-                for bucket in ("orig", "variant_all"):
-                    collect(d_train.get(bucket), False)
-            d_all = block.get("D_our_all")
-            if isinstance(d_all, Mapping):
-                for bucket in ("orig", "variant_all"):
-                    collect(d_all.get(bucket), True)
+            for name, require_dtr in (("D_our_train", False), ("D_our_all", True)):
+                sub = block.get(name)
+                if isinstance(sub, Mapping):
+                    for bucket in ("orig", "variant_all"):
+                        collect(sub.get(bucket), require_dtr)
     if len(excluded) != int(expected_count):
         raise PoolProvenanceError(
             f"T-041 record yields {len(excluded)} train ids, expected {expected_count}"
-            f" (top-level keys: {sorted(data) if isinstance(data, Mapping) else type(data).__name__})"
         )
     return excluded
 
 
 def w2_recorded_counts(path: Path) -> dict[str, int]:
-    """Numbers W2 itself wrote, if present (used to pin the split, never recomputed)."""
     if not Path(path).is_file():
         return {}
     found: dict[str, int] = {}
@@ -108,35 +163,57 @@ def w2_recorded_counts(path: Path) -> dict[str, int]:
     return found
 
 
-def build_pool(train_ids: set[str], t041_ids: set[str], dev500_ids: set[str],
-               dev100_ids: set[str]) -> tuple[list[str], dict[str, Any]]:
+def assert_w2_counts(recorded: Mapping[str, int]) -> dict[str, int]:
+    if not recorded:
+        return {}
+    bad = {k: (recorded.get(k), v) for k, v in W2_EXPECTED.items() if recorded.get(k) != v}
+    if bad:
+        raise PoolProvenanceError(f"W2 recorded counts differ from the card: {bad}")
+    return dict(recorded)
+
+
+def load_problems(path: Path) -> list[tuple[str, str]]:
+    import pyarrow.parquet as pq
+
+    pg.guard_paths([path])
+    col = pq.ParquetFile(str(path)).read(columns=["extra_info"]).column("extra_info").to_pylist()
+    return [(str((e or {}).get("source_id") or ""), str((e or {}).get("problem") or ""))
+            for e in col]
+
+
+# ---------------------------------------------------------------- pool
+
+def build_pool(train_ids: set[str], t041_ids: set[str], ngram_ids: set[str],
+               dev500_ids: set[str], dev100_ids: set[str]) -> tuple[list[str], dict[str, Any]]:
     rep = {
         "raw_train": len(train_ids),
         "t041_excluded": len(t041_ids),
+        "val_ngram_excluded": len(ngram_ids),
         "dev500": len(dev500_ids),
         "dev100": len(dev100_ids),
         "t041_not_in_train": len(t041_ids - train_ids),
+        "ngram_not_in_train": len(ngram_ids - train_ids),
         "dev500_not_in_train": len(dev500_ids - train_ids),
+        "ngram_in_dev500": len(ngram_ids & dev500_ids),
     }
-    pool = train_ids - t041_ids - dev500_ids
+    pool = train_ids - t041_ids - ngram_ids - dev500_ids
+    rep["clean"] = len(train_ids - t041_ids - ngram_ids)
     rep["pool"] = len(pool)
     rep["pool_and_dev500"] = len(pool & dev500_ids)
     rep["pool_and_dev100"] = len(pool & dev100_ids)
-    if rep["raw_train"] != RAW_EXPECTED:
-        raise PoolProvenanceError(f"train ids {rep['raw_train']} != {RAW_EXPECTED}")
-    if rep["t041_excluded"] != T041_EXPECTED:
-        raise PoolProvenanceError(f"T-041 ids {rep['t041_excluded']} != {T041_EXPECTED}")
-    if rep["dev500"] != DEV500_EXPECTED:
-        raise PoolProvenanceError(f"dev500 ids {rep['dev500']} != {DEV500_EXPECTED}")
-    if rep["t041_not_in_train"] or rep["dev500_not_in_train"]:
-        raise PoolProvenanceError(f"ids outside train: {rep}")
-    if rep["pool_and_dev500"] or rep["pool_and_dev100"]:
-        raise PoolProvenanceError(f"pool not disjoint: {rep}")
-    if rep["pool"] != POOL_EXPECTED:
-        raise PoolProvenanceError(
-            f"pool {rep['pool']} != {POOL_EXPECTED} (clean pool should be"
-            f" {rep['raw_train'] - rep['t041_excluded']} = {CLEAN_EXPECTED})"
-        )
+    for got, want, name in (
+        (rep["raw_train"], RAW_EXPECTED, "train ids"),
+        (rep["t041_excluded"], T041_EXPECTED, "T-041 ids"),
+        (rep["val_ngram_excluded"], NGRAM_EXPECTED, "ngram ids"),
+        (rep["dev500"], DEV500_EXPECTED, "dev500 ids"),
+        (rep["clean"], CLEAN_EXPECTED, "clean pool"),
+        (rep["pool"], POOL_EXPECTED, "pool"),
+    ):
+        if got != want:
+            raise PoolProvenanceError(f"{name} {got} != {want} ({json.dumps(rep, sort_keys=True)})")
+    if any(rep[k] for k in ("t041_not_in_train", "ngram_not_in_train", "dev500_not_in_train",
+                            "ngram_in_dev500", "pool_and_dev500", "pool_and_dev100")):
+        raise PoolProvenanceError(f"pool membership violated: {json.dumps(rep, sort_keys=True)}")
     return sorted(pool), rep
 
 
@@ -145,7 +222,7 @@ def filter_parquet_rows(src: Path, pool_ids: Iterable[str], dst: Path) -> int:
     import pyarrow.parquet as pq
 
     pg.guard_paths([src, dst])
-    keep = set(str(x) for x in pool_ids)
+    keep = {str(x) for x in pool_ids}
     table = pq.read_table(str(src))
     flags = [str((e or {}).get("source_id") or "") in keep
              for e in table.column("extra_info").to_pylist()]
@@ -154,6 +231,14 @@ def filter_parquet_rows(src: Path, pool_ids: Iterable[str], dst: Path) -> int:
     pq.write_table(out, str(dst))
     os.chmod(dst, 0o600)
     return int(out.num_rows)
+
+
+def _write_json_0600(path: Path, obj: Any) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(Path(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
+    os.chmod(path, 0o600)
 
 
 def write_ids_0600(path: Path, ids: Sequence[str]) -> None:
@@ -171,6 +256,12 @@ def _free_gib(path: str) -> float:
     return shutil.disk_usage(path).free / (1 << 30)
 
 
+def _load_ngram_ids(path: Path) -> set[str]:
+    obj = json.loads(Path(path).read_text(encoding="utf-8"))
+    ids = obj.get("ngram_excluded_ids") if isinstance(obj, Mapping) else obj
+    return pg.normalize_ids(ids or [])
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="T-061 Stage 1 item 0 pool build (0 card)")
     ap.add_argument("--base", type=Path, default=hp.BASE)
@@ -181,28 +272,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--t041-matched-json", type=Path, default=T041_JSON)
     ap.add_argument("--dev500-ids", type=Path, default=hp.DEV500_IDS)
     ap.add_argument("--w2-summary", type=Path, default=W2_SUMMARY)
+    ap.add_argument("--ngram-ids", type=Path, default=None,
+                    help="json with the single ngram-dropped id, if a record is supplied")
+    ap.add_argument("--allow-ngram-recompute", action="store_true",
+                    help="recompute the single ngram drop with W2's verbatim rule")
     ap.add_argument("--run-dir", type=Path, default=hp.RUN_DIR)
     a = ap.parse_args(argv)
 
-    print(f"w2_recorded_counts: {json.dumps(w2_recorded_counts(a.w2_summary), sort_keys=True)}",
-          flush=True)
+    recorded = w2_recorded_counts(a.w2_summary)
+    print(f"w2_recorded_counts: {json.dumps(recorded, sort_keys=True)}", flush=True)
     try:
+        assert_w2_counts(recorded)
         train_ids = pg.load_parquet_source_ids(a.train_parquet)
         dev100_ids = pg.load_parquet_source_ids(a.val_parquet)
         dev500_ids = pg.load_jsonl_ids(a.dev500_ids)
         t041_ids = load_t041_excluded(a.t041_matched_json)
-        pool, rep = build_pool(train_ids, t041_ids, dev500_ids, dev100_ids)
+        if a.ngram_ids is not None:
+            ngram_ids = _load_ngram_ids(a.ngram_ids)
+        elif a.allow_ngram_recompute:
+            train_problems = [p for p in load_problems(a.train_parquet) if p[0] not in t041_ids]
+            ngram = find_ngram_drop(train_problems, load_problems(a.val_parquet))
+            if len(ngram) != NGRAM_EXPECTED:
+                raise PoolProvenanceError(f"ngram recompute dropped {len(ngram)}, expected 1")
+            ngram_ids = set(ngram)
+            print(f"ngram_drop_ids: {sorted(ngram_ids)}", flush=True)
+        else:
+            raise PoolProvenanceError(
+                "the single ngram-dropped id is not in W2's records (counts only);"
+                " supply --ngram-ids or approve --allow-ngram-recompute"
+            )
+        pool, rep = build_pool(train_ids, t041_ids, ngram_ids, dev500_ids, dev100_ids)
     except (PoolProvenanceError, OSError, ValueError, KeyError) as exc:
         print("status: FAIL", flush=True)
         print("rc: 4", flush=True)
         print("failures: 1", flush=True)
         print(f"stop: {type(exc).__name__}: {exc}", flush=True)
         return 4
-    print(f"pool_arithmetic: {json.dumps(rep, sort_keys=True)}", flush=True)
 
+    print(f"pool_arithmetic: {json.dumps(rep, sort_keys=True)}", flush=True)
     out_ids = Path(a.run_dir) / "pool" / "pool_ids.jsonl"
     out_parquet = Path(a.run_dir) / "data" / "train.parquet"
     write_ids_0600(out_ids, pool)
+    _write_json_0600(Path(a.run_dir) / "pool" / "ngram_drop.json",
+                     {"ngram_excluded_ids": sorted(ngram_ids)})
     rows = filter_parquet_rows(a.train_parquet, pool, out_parquet)
     print(f"pool_ids: {out_ids}", flush=True)
     print(f"train_parquet_rows: {rows}", flush=True)

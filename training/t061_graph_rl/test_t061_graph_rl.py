@@ -503,25 +503,31 @@ class TestPoolBuild(unittest.TestCase):
     def _ids(self):
         train = {f"s{i:04d}" for i in range(pb.RAW_EXPECTED)}
         ordered = sorted(train)
-        t041 = set(ordered[:pb.T041_EXPECTED])
-        dev500 = set(ordered[pb.T041_EXPECTED:pb.T041_EXPECTED + pb.DEV500_EXPECTED])
-        return train, t041, dev500
+        i = 0
+        t041 = set(ordered[i:i + pb.T041_EXPECTED]); i += pb.T041_EXPECTED
+        ngram = {ordered[i]}; i += 1
+        dev500 = set(ordered[i:i + pb.DEV500_EXPECTED])
+        return train, t041, ngram, dev500
 
     def test_build_pool_1389(self):
-        train, t041, dev500 = self._ids()
-        pool, rep = pb.build_pool(train, t041, dev500, {"dev1"})
+        train, t041, ngram, dev500 = self._ids()
+        pool, rep = pb.build_pool(train, t041, ngram, dev500, {"dev1"})
         self.assertEqual(len(pool), pb.POOL_EXPECTED)
-        self.assertEqual(rep["pool"], 1389)
-        self.assertFalse(set(pool) & dev500)
+        self.assertEqual((rep["clean"], rep["pool"]), (1889, 1389))
+        self.assertFalse(set(pool) & (dev500 | ngram | t041))
 
     def test_build_pool_rejects_wrong_arithmetic(self):
-        train, t041, dev500 = self._ids()
+        train, t041, ngram, dev500 = self._ids()
         with self.assertRaises(pb.PoolProvenanceError):
-            pb.build_pool(train, set(list(t041)[:5]), dev500, {"dev1"})
+            pb.build_pool(train, set(list(t041)[:4]), ngram, dev500, {"dev1"})
         with self.assertRaises(pb.PoolProvenanceError):
-            pb.build_pool(train, t041, dev500, {"dev1", sorted(train)[-1]})
+            pb.build_pool(train, t041, set(), dev500, {"dev1"})
         with self.assertRaises(pb.PoolProvenanceError):
-            pb.build_pool(train | {"extra"}, t041, dev500, {"dev1"})
+            pb.build_pool(train, t041, ngram, dev500 | {sorted(ngram)[0]}, {"dev1"})
+        with self.assertRaises(pb.PoolProvenanceError):
+            pb.build_pool(train, t041, ngram, dev500, {"dev1", sorted(train)[-1]})
+        with self.assertRaises(pb.PoolProvenanceError):
+            pb.build_pool(train | {"extra"}, t041, ngram, dev500, {"dev1"})
 
     def test_t041_reader_both_shapes(self):
         rec = {
@@ -535,16 +541,29 @@ class TestPoolBuild(unittest.TestCase):
             p.write_text(json.dumps(rec), encoding="utf-8")
             self.assertEqual(pb.load_t041_excluded(p, expected_count=3), {"s1", "s2", "s3"})
             with self.assertRaises(pb.PoolProvenanceError):
-                pb.load_t041_excluded(p, expected_count=6)
+                pb.load_t041_excluded(p, expected_count=5)
+
+    def test_find_ngram_drop(self):
+        text = "the quick brown fox jumps over the lazy dog"
+        val = [("v1", text)]
+        self.assertEqual(pb.find_ngram_drop([("a", text), ("b", "totally different words here")], val), ["a"])
+        self.assertEqual(pb.find_ngram_drop([("b", "totally different words here")], val), [])
+        self.assertGreaterEqual(pb.jaccard_5gram(text, text), 0.999)
+
+    def test_w2_counts(self):
+        self.assertEqual(pb.assert_w2_counts(dict(pb.W2_EXPECTED)), pb.W2_EXPECTED)
+        self.assertEqual(pb.assert_w2_counts({}), {})
+        with self.assertRaises(pb.PoolProvenanceError):
+            pb.assert_w2_counts({"clean_train_count": 1888})
 
     def test_w2_recorded_counts(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "w2.json"
             p.write_text(json.dumps({"a": {"clean_train_count": 1889,
-                                           "nested": [{"t041_excluded_count": 6}]}}),
+                                           "nested": [{"t041_excluded_count": 5}]}}),
                          encoding="utf-8")
-            got = pb.w2_recorded_counts(p)
-            self.assertEqual(got, {"clean_train_count": 1889, "t041_excluded_count": 6})
+            self.assertEqual(pb.w2_recorded_counts(p),
+                             {"clean_train_count": 1889, "t041_excluded_count": 5})
 
 
 if __name__ == "__main__":
