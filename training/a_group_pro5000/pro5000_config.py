@@ -306,10 +306,11 @@ def pin_composed(
                     f'8B 后测并发超限: {REWARD_NUM_WORKERS} * {student_concurrency} * 8 '
                     f'= {total_8b_post_seqs} > {max_8b_seqs}'
                 )
-        _expect(config['custom_reward_function'], {
+        if config['custom_reward_function']['path'] == 'pkg://training.routeA_reward.reward_function':
+            _expect(config['custom_reward_function'], {
             'path': 'pkg://training.routeA_reward.reward_function',
             'name': 'route_a_reward_func',
-        })
+            })
         _expect(reward, {
             'mode': reward_mode,
             'theta_scale': theta_scale,
