@@ -373,6 +373,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     try:
         qwen4_py = (base / "envs" / "vllm-qwen4" / "bin" / "python").resolve()
+        print(f"[spawn] qwen4_py={qwen4_py} real={Path(qwen4_py).resolve()} "
+              f"exists={Path(qwen4_py).is_file()} sys_executable={sys.executable}", flush=True)
         q4_help = subprocess.run(
             [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
             capture_output=True, text=True).stdout
