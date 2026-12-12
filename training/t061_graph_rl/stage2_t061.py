@@ -110,7 +110,8 @@ def env_extras(*, work: Path, plan: Mapping[str, Any], ctrl_urls: Sequence[str])
 
 
 def qwen4_judge_cmd(qwen4_py: Path, port: int, *, served: str = QWEN4_SERVED,
-                    access_cfg: Optional[Path] = None, lm_only: bool = False) -> list[str]:
+                    access_cfg: Optional[Path] = None, lm_only: bool = False,
+                    help_text: str = "") -> list[str]:
     cmd = [
         str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server",
         "--model", str(QWEN4_DIR), "--served-model-name", served,
@@ -118,10 +119,15 @@ def qwen4_judge_cmd(qwen4_py: Path, port: int, *, served: str = QWEN4_SERVED,
         "--dtype", "bfloat16", "--gpu-memory-utilization", "0.90",
         "--max-model-len", "32768", "--max-num-seqs", "256",
         "--tensor-parallel-size", "2", "--trust-remote-code",
-        "--enable-prefix-caching", "--reasoning-parser", "qwen4",
-        "--moe-backend", "triton", "--disable-flashinfer-autotune",
+        "--enable-prefix-caching",
     ]
-    if access_cfg is not None:
+    if "--moe-backend" in help_text:
+        cmd += ["--moe-backend", "triton"]
+    if "--reasoning-parser" in help_text and "qwen4" in help_text:
+        cmd += ["--reasoning-parser", "qwen4"]
+    if "--disable-flashinfer-autotune" in help_text:
+        cmd.append("--disable-flashinfer-autotune")
+    if access_cfg is not None and "--log-config-file" in help_text:
         cmd += ["--log-config-file", str(access_cfg)]
     if lm_only:
         cmd.append("--language-model-only")
@@ -367,13 +373,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     try:
         qwen4_py = (base / "envs" / "vllm-qwen4" / "bin" / "python").resolve()
-        lm_only = "--language-model-only" in subprocess.run(
+        q4_help = subprocess.run(
             [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
             capture_output=True, text=True).stdout
+        lm_only = "--language-model-only" in q4_help
         judge_backends = []
         for idx, (pair, port) in enumerate(zip(V2["judge_gpus"], (j0_port, j1_port))):
             spawn(f"judge_{idx}", qwen4_judge_cmd(qwen4_py, port, access_cfg=access_cfg,
-                                                  lm_only=lm_only),
+                                                  lm_only=lm_only, help_text=q4_help),
                   {"CUDA_VISIBLE_DEVICES": ",".join(map(str, pair)),
                    "VLLM_USE_FLASHINFER_SAMPLER": "0", "PYTHONPATH": ""},
                   f"judge_{idx}.log")
