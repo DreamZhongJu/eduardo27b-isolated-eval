@@ -459,6 +459,29 @@ class TestVerlHook(unittest.TestCase):
         self.assertEqual(vh.step_health({}), {"samples": 0, "present": 0})
         self.assertEqual(vh.check_step_health({})["stop"], 0)
 
+    def test_hook_edits_the_returned_dataproto(self):
+        class Proto:
+            def __init__(self, batch, non):
+                self.batch = batch
+                self.non_tensor_batch = non
+
+        payload = self._payload()
+        mask = np.array([[1, 1, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0]])
+
+        class Fake:
+            @staticmethod
+            def compute_advantage(data, **kw):
+                return Proto({"advantages": np.zeros((2, 6)), "response_mask": mask}, payload)
+
+        before = Fake.compute_advantage
+        self.assertTrue(vh.install_advantage_hook(Fake, enabled=True, w_g=1.0))
+        inp = Proto({"advantages": np.zeros((2, 6))}, payload)
+        out = Fake.compute_advantage(inp)
+        self.assertIsNot(out, inp)
+        self.assertTrue(any(abs(v) > 1e-12 for v in out.batch["advantages"][0]))
+        np.testing.assert_array_equal(inp.batch["advantages"], np.zeros((2, 6)))
+        vh.uninstall_advantage_hook(Fake, before)
+
     def test_switch_off_leaves_trainer_untouched(self):
         class Fake:
             @staticmethod

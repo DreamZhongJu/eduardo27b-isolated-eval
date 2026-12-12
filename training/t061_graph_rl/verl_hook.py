@@ -1,20 +1,21 @@
 """Adapter: add ``w_G * A^G_t`` to the tutor-turn tokens of verl's advantage tensor.
 
-Contract (未核实 on cu04 — the verl source is not checked out there; ``preflight_server_facts.py``
-prints the installed verl's signatures and the call site that must be confirmed before Stage 2):
+Verified on Pro 5000 against the installed verl ``0.7.1`` (Stage 0 preflight):
 
-  * ``reward_t061`` returns the numeric ``t061_*`` fields. verl carries a reward dict's non-score
-    keys back into ``data.non_tensor_batch``; the A-2 reward already relies on that plumbing for
-    its own string fields.
-  * ``ray_trainer.compute_advantage`` runs in the driver after the reward step and sets
-    ``data.batch['advantages']``. The hook wraps it, checks the card's per-step stop lines
-    (label failure share > 1 %, advantages not finite) and applies the step term before the
-    actor update. It is installed for both arms; only ``arm_g`` adds the step term.
+  * ``ray_trainer.fit`` has ``batch = compute_advantage(...)`` at module line 1486 — a
+    module-level call, so wrapping ``ray_trainer.compute_advantage`` intercepts it. The function
+    returns a DataProto, so the hook edits the returned object, not the argument.
+  * ``fit`` does ``batch.non_tensor_batch.update({k: np.array(v) for k, v in
+    reward_extra_infos_dict.items()})`` at line 1455 — the reward dict's non-score keys do reach
+    ``non_tensor_batch`` through ``np.array``, which is why the step payload is fixed-width.
   * A tutor turn is one contiguous run of ``response_mask == 1`` in the response.
     ``strict_spans=False`` counts spans that do not line up with the step payload and leaves
     those samples unchanged, so a wrong layout guess shows up as ``span_mismatch`` instead of
     killing the run.
-"""
+
+The hook wraps ``compute_advantage``, checks the card's per-step stop lines (label failure
+share > 1 %, advantages not finite) and applies the step term before the actor update. It is
+installed for both arms; only ``arm_g`` adds the step term."""
 from __future__ import annotations
 
 import json
@@ -198,11 +199,13 @@ def install_advantage_hook(ray_trainer: Any, *, enabled: bool, w_g: float,
 
     def wrapped(data, *args, **kwargs):
         out = original(data, *args, **kwargs)
-        health = check_step_health(data.non_tensor_batch, data.batch, strict=strict_stop)
+        target = out if out is not None and hasattr(out, "batch") else data
+        health = check_step_health(target.non_tensor_batch, target.batch, strict=strict_stop)
         report = apply_graph_term(
-            data.batch, data.non_tensor_batch, w_g=w_g, veto_mode=veto_mode, strict=strict_spans
+            target.batch, target.non_tensor_batch, w_g=w_g, veto_mode=veto_mode,
+            strict=strict_spans,
         )
-        if report.get("present") and not _finite(data.batch["advantages"]):
+        if report.get("present") and not _finite(target.batch["advantages"]):
             raise StopLine("advantages_not_finite_after_graph_term")
         row = {"health": health, "advantage": report}
         if health.get("present") or report.get("present"):
