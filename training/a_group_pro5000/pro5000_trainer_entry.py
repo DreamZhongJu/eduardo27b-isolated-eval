@@ -1000,8 +1000,8 @@ def run(check_only: bool):
 
         pcfg.pin_composed(
             OmegaConf.to_container(cfg, resolve=True),
-            reward_path=os.environ.get('PRO5000_REWARD_PATH', 'pkg://training.routeA_reward.reward_function'),
-            reward_name=os.environ.get('PRO5000_REWARD_NAME', 'route_a_reward_func'),
+            reward_path=os.environ.get('PRO5000_REWARD_PATH') or cfg.reward.custom_reward_function.path,
+            reward_name=os.environ.get('PRO5000_REWARD_NAME') or cfg.reward.custom_reward_function.name,
             base=base,
             work=work,
             ckpt_dir=ckpt_dir,
