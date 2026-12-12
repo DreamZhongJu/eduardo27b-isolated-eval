@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t064-same-batch-sft-stage1-kit-v1.zip"
+DEFAULT_KIT = "t064-same-batch-sft-stage1-kit-v2.zip"
 
 MODULE_DIR = "training/t064_same_batch_sft"
 CODE_SUFFIXES = (".py", ".sh")
@@ -22,6 +22,8 @@ T063_FILES = (
     "training/t063_example_homework/t063_posttest.py",
     "training/t063_example_homework/t063_stats.py",
     "training/t063_example_homework/t063_sft_compare.py",
+    "training/t063_example_homework/t063_explain.py",
+    "training/t063_example_homework/t063_stage1.py",
 )
 
 

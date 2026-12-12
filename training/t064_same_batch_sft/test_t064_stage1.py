@@ -332,6 +332,22 @@ class TestWaitLoop(unittest.TestCase):
         self.assertEqual(polls["n"], 15)
 
 
+class TestKitManifest(unittest.TestCase):
+    def test_manifest_covers_t063_runtime_imports(self) -> None:
+        from training.t064_same_batch_sft import build_kit
+
+        joined = " ".join(build_kit.T063_FILES)
+        for mod in (
+            "t063_core",
+            "t063_posttest",
+            "t063_stats",
+            "t063_sft_compare",
+            "t063_explain",
+            "t063_stage1",
+        ):
+            self.assertIn(f"training/t063_example_homework/{mod}.py", joined)
+
+
 class TestChecksPhase(unittest.TestCase):
     _SCAN_OK = {
         "calls": 100,
