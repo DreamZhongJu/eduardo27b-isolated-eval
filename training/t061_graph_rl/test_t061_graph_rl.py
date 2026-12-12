@@ -339,6 +339,14 @@ class TestPoolGuard(unittest.TestCase):
         with self.assertRaises(pg.PoolOverlapError):
             pg.guard_all(train_ids={"a"}, dev500_ids={"a"}, dev100_ids={"z"})
 
+    def test_guard_all_reports_every_pair_before_raising(self):
+        with self.assertRaises(pg.PoolOverlapError) as ctx:
+            pg.guard_all(train_ids={"a", "b"}, dev500_ids={"b"}, dev100_ids={"c"})
+        self.assertIn("train_dev500=1", str(ctx.exception))
+        self.assertEqual(pg.overlap_counts({"a", "b"}, {"b"})["n_common"], 1)
+        rep = pg.guard_all(train_ids={"a", "b", "c"}, dev500_ids={"d"}, dev100_ids={"e"})
+        self.assertEqual((rep["pool_minus_dev500"], rep["pool_minus_dev500_dev100"]), (3, 3))
+
     def test_jsonl_ids(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "ids.jsonl"

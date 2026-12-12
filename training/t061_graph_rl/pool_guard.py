@@ -59,18 +59,18 @@ def load_jsonl_ids(path: Path, aliases: Sequence[str] = ID_ALIASES) -> set[str]:
     return {v for v in out if v}
 
 
-def check_disjoint(a: set[str], b: set[str], *, label_a: str, label_b: str) -> dict[str, Any]:
+def overlap_counts(a: set[str], b: set[str]) -> dict[str, Any]:
     common = sorted(a & b)
-    out = {
-        "n_a": len(a),
-        "n_b": len(b),
-        "n_common": len(common),
-        "examples": common[:5],
-        "label_a": label_a,
-        "label_b": label_b,
-    }
-    if common:
-        raise PoolOverlapError(f"{label_a} ∩ {label_b} = {len(common)} ids, e.g. {common[:5]}")
+    return {"n_a": len(a), "n_b": len(b), "n_common": len(common), "examples": common[:5]}
+
+
+def check_disjoint(a: set[str], b: set[str], *, label_a: str, label_b: str) -> dict[str, Any]:
+    out = overlap_counts(a, b)
+    out.update({"label_a": label_a, "label_b": label_b})
+    if out["n_common"]:
+        raise PoolOverlapError(
+            f"{label_a} ∩ {label_b} = {out['n_common']} ids, e.g. {out['examples']}"
+        )
     return out
 
 
@@ -86,10 +86,17 @@ def guard_all(
     for p in (train_path, dev500_path, dev100_path):
         if p is not None:
             guard_paths([p])
-    return {
-        "train_dev500": check_disjoint(train_ids, dev500_ids, label_a="train", label_b="dev500"),
-        "train_dev100": check_disjoint(train_ids, dev100_ids, label_a="train", label_b="dev100"),
-        "dev500_dev100": check_disjoint(dev500_ids, dev100_ids, label_a="dev500", label_b="dev100"),
+    rep: dict[str, Any] = {
+        "n_train": len(train_ids),
         "n_dev500": len(dev500_ids),
         "n_dev100": len(dev100_ids),
+        "train_dev500": overlap_counts(train_ids, dev500_ids),
+        "train_dev100": overlap_counts(train_ids, dev100_ids),
+        "dev500_dev100": overlap_counts(dev500_ids, dev100_ids),
+        "pool_minus_dev500": len(train_ids - dev500_ids),
+        "pool_minus_dev500_dev100": len(train_ids - dev500_ids - dev100_ids),
     }
+    bad = [k for k in ("train_dev500", "train_dev100", "dev500_dev100") if rep[k]["n_common"]]
+    if bad:
+        raise PoolOverlapError("; ".join(f"{k}={rep[k]['n_common']}" for k in bad))
+    return rep

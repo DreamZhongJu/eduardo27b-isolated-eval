@@ -66,13 +66,14 @@ def t035_run(base: Path) -> None:
     layout = meta.get("layout") or {}
     for key in ("reward_mode", "w_bar", "wnorm_w_bar", "lambda_leak", "lambda_len",
                 "norm_adv_by_std_in_grpo", "simple_total_attempts", "gated_rebound_max",
-                "speedup", "mode", "judge_replicas", "num_student_replicas",
-                "judge_batch_n", "student_batch_n", "gpus"):
+                "speedup", "mode", "gpus", "concurrency", "judge_replicas",
+                "student_replicas"):
         if key in layout:
             got = layout[key]
+            shown = json.dumps(got, sort_keys=True) if isinstance(got, (dict, list)) else got
             want = hp.T035_STAGE4.get(key)
             tag = "" if want is None or want == got else f" (T061 hardcoded {want})"
-            ok(f"layout_{key}", f"{got}{tag}")
+            ok(f"layout_{key}", f"{shown}{tag}")
     for key in ("total_steps", "save_freq", "test_freq", "keep_ckpts", "ckpt_dir", "started_at"):
         if key in meta:
             ok(f"meta_{key}", meta[key])
@@ -94,10 +95,9 @@ def parquet(base: Path) -> tuple[Optional[set], Optional[set]]:
     return ids.get("train.parquet"), ids.get("val.parquet")
 
 
-def locate_t026(base: Path) -> None:
+def locate_t026(base: Path) -> tuple[Optional[Path], Optional[Path]]:
     section("t026_originals")
-    style = Path(base) / "data" / "routeA2_t035"
-    ok("t026_data_dir_hint", str(style))
+    ok("t026_data_dir_hint", str(Path(base) / "data" / "routeA2_t035"))
     hits = []
     root = Path(base) / "data"
     if root.is_dir():
@@ -105,12 +105,15 @@ def locate_t026(base: Path) -> None:
         for p in candidates[:40]:
             try:
                 if sha256_file(p) in hp.EXPECTED_T026_PARQUET_SHA256.values():
-                    hits.append(str(p))
+                    hits.append(p)
             except OSError:
                 continue
     ok("t026_matches", len(hits))
     for h in hits[:4]:
-        ok("t026_path", h)
+        ok("t026_path", str(h))
+    train_p = next((p for p in hits if p.name == "train.parquet"), None)
+    val_p = next((p for p in hits if p.name == "val.parquet"), None)
+    return train_p, val_p
 
 
 def dev_sets(base: Path, train_ids: Optional[set], dev100: Optional[set]) -> tuple[Optional[set], Optional[set]]:
@@ -129,10 +132,16 @@ def dev_sets(base: Path, train_ids: Optional[set], dev100: Optional[set]) -> tup
     if dev100 is not None:
         ok("dev100_ids", len(dev100))
     if train_ids is not None and dev500 is not None and dev100 is not None:
+        for key, a, b in (("train_dev500", train_ids, dev500),
+                          ("train_dev100", train_ids, dev100),
+                          ("dev500_dev100", dev500, dev100)):
+            c = pg.overlap_counts(a, b)
+            (ok if c["n_common"] == 0 else bad)(f"overlap_{key}", c["n_common"])
+        ok("pool_minus_dev500", len(train_ids - dev500))
+        ok("pool_minus_dev500_dev100", len(train_ids - dev500 - dev100))
         try:
-            rep = pg.guard_all(train_ids=train_ids, dev500_ids=dev500, dev100_ids=dev100)
-            for key in ("train_dev500", "train_dev100", "dev500_dev100"):
-                ok(f"overlap_{key}", rep[key]["n_common"])
+            pg.guard_all(train_ids=train_ids, dev500_ids=dev500, dev100_ids=dev100)
+            ok("pool_disjoint", "all 0")
         except pg.PoolOverlapError as exc:
             bad("pool_disjoint", str(exc))
             raise SystemExit(2)
@@ -141,11 +150,14 @@ def dev_sets(base: Path, train_ids: Optional[set], dev100: Optional[set]) -> tup
 
 def extra_info_keys(base: Path) -> None:
     section("extra_info_keys")
-    import pyarrow.parquet as pq
-
     p = Path(base) / "data" / "routeA2_t035" / "train.parquet"
     if not p.is_file():
         bad("extra_info_keys", "train.parquet missing")
+        return
+    try:
+        import pyarrow.parquet as pq
+    except Exception as exc:  # noqa: BLE001
+        bad("extra_info_keys", f"pyarrow missing ({type(exc).__name__})")
         return
     row = pq.ParquetFile(str(p)).read_row_group(0, columns=["extra_info"]).column(0)[0].as_py()
     ok("extra_info_key_count", len(row))
@@ -216,7 +228,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     versions()
     t035_run(base)
     train_ids, dev100 = parquet(base)
-    locate_t026(base)
+    t026_train, t026_val = locate_t026(base)
+    if t026_train is not None and train_ids is not None:
+        t26 = pg.load_parquet_source_ids(t026_train)
+        ok("t026_train_ids", len(t26))
+        (ok if t26 == train_ids else bad)("a2_train_same_ids_as_t026", int(t26 == train_ids))
+    if t026_val is not None and dev100 is not None:
+        v26 = pg.load_parquet_source_ids(t026_val)
+        ok("t026_val_ids", len(v26))
+        (ok if v26 == dev100 else bad)("a2_val_same_ids_as_t026", int(v26 == dev100))
     try:
         dev_sets(base, train_ids, dev100)
     except SystemExit:
@@ -230,11 +250,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not a.skip_verl:
         verl_facts()
     spine_file()
-    print(f"\nstatus: {'OK' if CHECKS['fail'] == 0 else 'FAIL'}", flush=True)
-    print("rc: 0", flush=True)
+    rc = 0 if CHECKS["fail"] == 0 else 3
+    print(f"\nstatus: {'OK' if rc == 0 else 'FAIL'}", flush=True)
+    print(f"rc: {rc}", flush=True)
     print(f"calls: {CHECKS['n']}", flush=True)
     print(f"failures: {CHECKS['fail']}", flush=True)
-    return 0
+    return rc
 
 
 if __name__ == "__main__":
