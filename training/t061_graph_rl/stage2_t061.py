@@ -307,6 +307,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "PRO5000_STUDENT_WAKE_TIMEOUT_S": "300",
         "PRO5000_STUDENT_SLEEP_TIMEOUT_S": "300",
         "PRO5000_JUDGE_REPLICAS": "2",
+        "PRO5000_TUTOR_ROLLOUT_GPU_MEM_UTIL": str(V2["tutor_rollout_gpu_mem_util"]),
         "PRO5000_JUDGE_CONC": str(V2["judge_concurrency"]),
         "PRO5000_TUTOR_GPUS": "4",
         "PRO5000_ALL_GPUS": "0,1,2,3,4,5,6,7",
