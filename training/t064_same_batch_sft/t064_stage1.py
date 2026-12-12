@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
+from training.t064_same_batch_sft import t064_checks as checks
 from training.t064_same_batch_sft import t064_core as core
 from training.t064_same_batch_sft import t064_dialogue as dialogue_mod
 from training.t064_same_batch_sft import t064_posttest as posttest
@@ -119,6 +120,7 @@ def load_inputs(args: argparse.Namespace) -> dict:
     ctx["rejudge"] = core.read_jsonl(paths["t063_rejudge"])
     ctx["t063_posttest_records"] = core.read_jsonl(paths["t063_posttest"])
     t053_rows = core.read_jsonl(paths["t053_sft"]) + core.read_jsonl(paths["t053_c3"])
+    ctx["t053_rows"] = t053_rows
     ctx["dialogues"] = core.load_t053_dialogues(t053_rows)
     ctx["input_sha256"] = core.verify_input_hashes(paths)
     ctx["paths"] = paths
@@ -221,6 +223,59 @@ def _phase_inputs(args: argparse.Namespace) -> int:
     lines = _input_receipt(ctx)
     core.assert_no_text_leak(lines)
     receipt("T064_INPUTS_OK", 0, calls=0, failures=0, **lines)
+    return 0
+
+
+def _phase_checks(args: argparse.Namespace) -> int:
+    """Pre-release CPU checks: dialogue fallback template and old-batch receipt."""
+    ctx = load_inputs(args)
+    scan = checks.scan_dialogue_fallback(
+        problems=ctx["problems"],
+        sids=ctx["sids"],
+        dialogues=ctx["dialogues"],
+        author_lookup=ctx.get("author_lookup") or {},
+    )
+    old = checks.recompute_old_batch_from_inputs(
+        t063_records=ctx["t063_posttest_records"],
+        t053_rows=ctx["t053_rows"],
+        seed=int(args.seed),
+        draws=int(args.bootstrap_draws),
+    )
+    lines = {
+        "dialogue_fallback_calls": scan["calls"],
+        "dialogue_fallback_count": scan["dialogue_fallback_count"],
+        "dialogue_fallback_rate": scan["dialogue_fallback_rate"],
+        "dialogue_fallback_limit": scan["limit"],
+        "old_batch_cross_minus_sft": old["old_batch_cross_minus_sft"],
+        "old_batch_sft_self_mean": old["old_batch_sft_self_mean"],
+        "old_batch_n": old["old_batch_n"],
+    }
+    core.assert_no_text_leak(lines)
+    if scan["stop"]:
+        receipt(
+            "T064_STOP_DIALOGUE_FALLBACK",
+            2,
+            calls=scan["calls"],
+            failures=scan["dialogue_fallback_count"],
+            **lines,
+        )
+        return 2
+    if not old["old_batch_ok"]:
+        receipt(
+            "T064_STOP_OLD_BATCH_MISMATCH",
+            2,
+            calls=scan["calls"],
+            failures=scan["dialogue_fallback_count"],
+            **lines,
+        )
+        return 2
+    receipt(
+        "T064_CHECKS_OK",
+        0,
+        calls=scan["calls"],
+        failures=scan["dialogue_fallback_count"],
+        **lines,
+    )
     return 0
 
 
@@ -501,6 +556,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     paths = phase_paths(Path(args.run_dir), smoke_tag=args.smoke_tag or "")
     if args.phase == "inputs":
         return _phase_inputs(args)
+    if args.phase == "checks":
+        return _phase_checks(args)
     if args.phase == "preflight":
         return _phase_preflight(args)
     if args.phase == "smoke":
@@ -514,7 +571,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="T-064 stage-1 driver")
-    ap.add_argument("--phase", required=True, choices=("inputs", "preflight", "smoke", "posttest", "stats"))
+    ap.add_argument("--phase", required=True, choices=("inputs", "checks", "preflight", "smoke", "posttest", "stats"))
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--t063-run-dir", required=True)
     ap.add_argument("--val-parquet", required=True)

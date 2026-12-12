@@ -852,5 +852,156 @@ class TestGuards(unittest.TestCase):
             core.assert_no_text_leak({"note": "Solve 2+2 and explain why."})
 
 
+# ── pre-release CPU checks ──────────────────────────────────────────────────
+
+
+class TestDialogueFallbackScan(unittest.TestCase):
+    def _inputs(self) -> dict:
+        problems = {
+            "P1": {"problem": "src P1", "variants": [{"problem": "hw1"}, {"problem": "hw2"}]}
+        }
+        return {
+            "problems": problems,
+            "sids": ["P1"],
+            "dialogues": _ctx()["dialogues"],
+            "author_lookup": {"P1": {"transfer_problem": "auth P1"}},
+        }
+
+    def test_denominator_counts_variants_and_author(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        def same_t053(msgs, transfer, source_problem):
+            return ["m", transfer, source_problem]
+
+        def same_author(msgs, source_problem, transfer):
+            return ["m", transfer, source_problem]
+
+        res = checks.scan_dialogue_fallback(
+            **self._inputs(), build_t053=same_t053, build_author=same_author
+        )
+        self.assertEqual(res["calls"], 2 * 4 * 3)
+        self.assertEqual(res["dialogue_fallback_count"], 0)
+        self.assertFalse(res["stop"])
+
+    def test_divergent_builder_counts_every_context(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        def author(msgs, source_problem, transfer):
+            return ["A", source_problem, transfer]
+
+        def t053(msgs, transfer, source_problem):
+            return ["fallback", transfer]
+
+        res = checks.scan_dialogue_fallback(
+            **self._inputs(), build_t053=t053, build_author=author
+        )
+        self.assertEqual(res["dialogue_fallback_count"], 24)
+        self.assertEqual(res["dialogue_fallback_rate"], 1.0)
+        self.assertTrue(res["stop"])
+
+    def test_raising_builder_counts_as_fallback(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        def boom(*a, **k):
+            raise RuntimeError("author template unavailable")
+
+        res = checks.scan_dialogue_fallback(
+            **self._inputs(), build_t053=boom, build_author=boom
+        )
+        self.assertEqual(res["dialogue_fallback_count"], 24)
+
+    def test_below_limit_does_not_stop(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        problems = {
+            f"P{i}": {
+                "problem": f"src P{i}",
+                "variants": [{"problem": "h1"}, {"problem": "h2"}],
+            }
+            for i in range(1, 6)
+        }
+        dialogues = core.load_t053_dialogues(_t053_rows(n_problems=5))
+        lookup = {sid: {"transfer_problem": f"a{sid}"} for sid in problems}
+        calls = {"n": 0}
+
+        def flaky(msgs, transfer, source_problem):
+            calls["n"] += 1
+            return ["fallback"] if calls["n"] == 1 else ["m"]
+
+        res = checks.scan_dialogue_fallback(
+            problems=problems,
+            sids=sorted(problems),
+            dialogues=dialogues,
+            author_lookup=lookup,
+            build_t053=flaky,
+            build_author=lambda *a: ["m"],
+        )
+        self.assertEqual(res["calls"], 120)
+        self.assertEqual(res["dialogue_fallback_count"], 1)
+        self.assertLess(res["dialogue_fallback_rate"], 0.01)
+        self.assertFalse(res["stop"])
+
+    def test_real_builders_agree_when_the_author_template_works(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        _install_t053()
+        res = checks.scan_dialogue_fallback(**self._inputs())
+        self.assertGreater(res["calls"], 0)
+        self.assertEqual(res["dialogue_fallback_count"], 0)
+        self.assertFalse(res["stop"])
+
+    def test_no_dialogues_means_no_rate(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        res = checks.scan_dialogue_fallback(
+            problems={}, sids=[], dialogues={}, author_lookup={}
+        )
+        self.assertEqual(res["calls"], 0)
+        self.assertIsNone(res["dialogue_fallback_rate"])
+        self.assertFalse(res["stop"])
+
+
+class TestOldBatchRecompute(unittest.TestCase):
+    def _scores(self) -> tuple:
+        t063 = {"P1": {"EX-1": {"self": 0.4257, "author": 0.9}}}
+        t053 = {
+            core.SFT_ARM: {"P1": {"self": 0.2794, "author": 0.5, "p_pre": 0.25, "n": 4}},
+            core.C3_ARM: {"P1": {"self": 0.1, "author": 0.2, "p_pre": 0.25, "n": 4}},
+        }
+        return t063, t053
+
+    def test_receipt_values_match(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        t063, t053 = self._scores()
+        res = checks.recompute_old_batch(t063, t053, ex_arms=("EX-1",))
+        self.assertAlmostEqual(res["old_batch_cross_minus_sft"], 0.1463)
+        self.assertAlmostEqual(res["old_batch_sft_self_mean"], 0.2794)
+        self.assertTrue(res["old_batch_ok"])
+
+    def test_four_decimal_mismatch_stops(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        t063, t053 = self._scores()
+        t063["P1"]["EX-1"]["self"] = 0.4258  # +0.1464
+        res = checks.recompute_old_batch(t063, t053, ex_arms=("EX-1",))
+        self.assertFalse(res["old_batch_ok"])
+
+    def test_sft_level_mismatch_stops(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        t063, t053 = self._scores()
+        t053[core.SFT_ARM]["P1"]["self"] = 0.28
+        t063["P1"]["EX-1"]["self"] = 0.4263  # keeps the diff at 0.1463
+        res = checks.recompute_old_batch(t063, t053, ex_arms=("EX-1",))
+        self.assertFalse(res["old_batch_ok"])
+
+    def test_constants_are_the_t063_receipt(self) -> None:
+        from training.t064_same_batch_sft import t064_checks as checks
+
+        self.assertEqual(checks.OLD_BATCH_CROSS_MINUS_SFT, 0.1463)
+        self.assertEqual(checks.OLD_BATCH_SFT_SELF_MEAN, 0.2794)
+
+
 if __name__ == "__main__":
     unittest.main()

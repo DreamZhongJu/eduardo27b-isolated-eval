@@ -16,9 +16,10 @@
 #     && bash code/t064_same_batch_sft_v1/training/t064_same_batch_sft/run_t064_stage1.sh --wait-for-gpus
 #
 # Phases (each one is resumable; records land 0600 under the run directory):
-#   0. inputs + preflight (CPU): input sha256 pins, T-053 builder hash, grader
+#   0. inputs + checks + preflight (CPU): input sha256 pins, dialogue fallback
+#      count, old-batch receipt (0.1463 / 0.2794), T-053 builder hash, grader
 #      packages, both unit-test modules, problem/dialogue/pick counts.
-#   1. wait (only with --wait-for-gpus): every 60 s poll nvidia-smi; all 8 cards
+#   1. wait (only with --wait-for-gpus; the checks above print in the foreground): every 60 s poll nvidia-smi; all 8 cards
 #      < 500 MiB and no compute process for 10 consecutive minutes -> start;
 #      48 h deadline -> T064_WAIT_TIMEOUT; one running waiter per run dir.
 #   2. smoke: 3 problems x every arm x 1 context (SFT / C3 use dialogue 0);
@@ -261,6 +262,7 @@ cpu_checks() {
     FINAL_STATUS="T064_STAGE1_STOP_UNITTEST"; FINAL_RC=2; return 2
   fi
   run_phase inputs || { FINAL_STATUS="T064_STAGE1_STOP_INPUTS"; FINAL_RC=2; return 2; }
+  run_phase checks || { FINAL_STATUS="T064_STAGE1_STOP_CHECKS"; FINAL_RC=2; return 2; }
   run_phase preflight || { FINAL_STATUS="T064_STAGE1_STOP_PREFLIGHT"; FINAL_RC=2; return 2; }
   return 0
 }

@@ -332,5 +332,77 @@ class TestWaitLoop(unittest.TestCase):
         self.assertEqual(polls["n"], 15)
 
 
+class TestChecksPhase(unittest.TestCase):
+    _SCAN_OK = {
+        "calls": 100,
+        "dialogue_fallback_count": 0,
+        "dialogue_fallback_rate": 0.0,
+        "limit": 0.01,
+        "stop": False,
+    }
+    _OLD_OK = {
+        "old_batch_cross_minus_sft": 0.1463,
+        "old_batch_sft_self_mean": 0.2794,
+        "old_batch_n": 94,
+        "old_batch_ok": True,
+    }
+
+    def _run(self, scan: dict, old: dict) -> tuple:
+        from unittest import mock
+
+        ns = stage1.build_arg_parser().parse_args(
+            [
+                "--phase", "checks",
+                "--run-dir", "/nonexistent/run",
+                "--t063-run-dir", "/nonexistent/t063",
+                "--val-parquet", "/nonexistent/val.parquet",
+                "--ref-solutions-jsonl", "/nonexistent/ref.jsonl",
+                "--author-lookup-json", "/nonexistent/author.json",
+                "--t053-sft-transcript", "/nonexistent/sft.jsonl",
+                "--t053-c3-transcript", "/nonexistent/c3.jsonl",
+            ]
+        )
+        ctx = {
+            "problems": {},
+            "sids": [],
+            "dialogues": {},
+            "author_lookup": {},
+            "t063_posttest_records": [],
+            "t053_rows": [],
+        }
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            with mock.patch.object(stage1, "load_inputs", return_value=ctx), \
+                 mock.patch.object(stage1.checks, "scan_dialogue_fallback", return_value=scan), \
+                 mock.patch.object(stage1.checks, "recompute_old_batch_from_inputs", return_value=old):
+                rc = stage1._phase_checks(ns)
+        finally:
+            sys.stdout = old_stdout
+        return rc, buf.getvalue()
+
+    def test_pass_prints_both_numbers(self) -> None:
+        rc, out = self._run(self._SCAN_OK, self._OLD_OK)
+        self.assertEqual(rc, 0)
+        self.assertIn("status: T064_CHECKS_OK", out)
+        self.assertIn("dialogue_fallback_count: 0", out)
+        self.assertIn("old_batch_cross_minus_sft: 0.1463", out)
+
+    def test_fallback_over_limit_stops(self) -> None:
+        scan = dict(self._SCAN_OK)
+        scan.update({"dialogue_fallback_count": 2, "dialogue_fallback_rate": 0.02, "stop": True})
+        rc, out = self._run(scan, self._OLD_OK)
+        self.assertEqual(rc, 2)
+        self.assertIn("status: T064_STOP_DIALOGUE_FALLBACK", out)
+
+    def test_old_batch_mismatch_stops(self) -> None:
+        old = dict(self._OLD_OK)
+        old.update({"old_batch_cross_minus_sft": 0.14, "old_batch_ok": False})
+        rc, out = self._run(self._SCAN_OK, old)
+        self.assertEqual(rc, 2)
+        self.assertIn("status: T064_STOP_OLD_BATCH_MISMATCH", out)
+
+
 if __name__ == "__main__":
     unittest.main()
