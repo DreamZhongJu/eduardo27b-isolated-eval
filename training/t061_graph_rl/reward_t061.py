@@ -189,5 +189,6 @@ async def t061_reward_func(
         row = {k: v for k, v in res.items() if k.startswith("t061_")}
         row.update({"source_id": sanitize_source_id((extra_info or {}).get("source_id")),
                     "split": str((extra_info or {}).get("split") or "unknown")})
+        Path(sidecar).parent.mkdir(parents=True, exist_ok=True)
         qc.append_jsonl(Path(sidecar), row)
     return res

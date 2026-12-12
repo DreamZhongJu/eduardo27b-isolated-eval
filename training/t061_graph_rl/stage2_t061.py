@@ -265,7 +265,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     ckpt_dir = Path(a.ckpt_root) / work.name
     ckpt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for sub in ("queue-metrics", "routeA-metrics", "val-statistics"):
+    for sub in ("queue-metrics", "routeA-metrics", "val-statistics", "labels"):
         (work / sub).mkdir(mode=0o700, exist_ok=True)
 
     ports = pick_free_ports([18961, 18962, 18971, 18972, 18981, 18982])
