@@ -45,6 +45,7 @@ STEP1_JUDGE_MAX_SERVICE_P95_MS = 300_000.0
 ALLOWED_REWARD_FUNCS = frozenset({
     ('pkg://eduardo.reward_function', 'eduardo_reward_func'),
     ('pkg://training.routeA_reward.reward_function', 'route_a_reward_func'),
+    ('pkg://training.t061_graph_rl.reward_t061', 't061_reward_func'),
 })
 ROUTEA_TECH_FAIL_MAX_PERCENT = 1
 ROUTEA_GATED_REBOUND_MAX = 0.15
@@ -563,10 +564,32 @@ def bound_trainer(native):
                     super().log(data, step)
                     observed.report_step(data, step)
 
+            # T-061: absent t061_* keys leave compute_advantage untouched (arm B / switch off).
+            t061_mode = 'off'
+            t061_w_g = 0.0
+            try:
+                t061_kw = self.config.reward.custom_reward_function.reward_kwargs
+                t061_mode = str(t061_kw.get('t061_mode', 'off'))
+                t061_w_g = float(t061_kw.get('t061_w_g', 0.0))
+            except Exception:
+                pass
+            t061_hook_orig = None
+            if t061_mode == 'arm_g' and t061_w_g != 0.0:
+                from training.t061_graph_rl import verl_hook as t061_vh
+                t061_hook_orig = ray_trainer.compute_advantage
+                t061_vh.install_advantage_hook(
+                    ray_trainer, enabled=True, w_g=t061_w_g,
+                    veto_mode=str(t061_kw.get('t061_veto_mode', 'exclude')),
+                    report_jsonl=self.formal_work / 't061-advantage-report.jsonl',
+                )
+                print(f'[T-061] arm_g hook installed w_g={t061_w_g}', flush=True)
+
             tracking.Tracking = Tracking
             try:
                 return super().fit()
             finally:
+                if t061_hook_orig is not None:
+                    ray_trainer.compute_advantage = t061_hook_orig
                 if callable(orig_generate) and rollout_mgr is not None:
                     rollout_mgr.generate_sequences = orig_generate
                 tracking.Tracking = original_tracking

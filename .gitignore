@@ -36,6 +36,35 @@
 !/training/routeA2_train/*.md
 !/training/routeA2_train/*.zip
 !/training/routeA2_train/*.sha256
+# T-061: packages reused verbatim from the T-059/T-060/T-062 kits + the new T-061 package.
+!/training/t059_graph_probe/
+/training/t059_graph_probe/*
+!/training/t059_graph_probe/*.py
+!/training/t059_graph_probe/vendor_graphgpo/
+/training/t059_graph_probe/vendor_graphgpo/*
+!/training/t059_graph_probe/vendor_graphgpo/*.py
+!/training/t059_graph_probe/vendor_graphgpo/*.yaml
+!/training/t060_student_graph/
+/training/t060_student_graph/*
+!/training/t060_student_graph/*.py
+!/training/t060_student_graph/*.txt
+!/training/t062_dev_power/
+/training/t062_dev_power/*
+!/training/t062_dev_power/*.py
+!/training/cs_bsp_t051/
+/training/cs_bsp_t051/*
+!/training/cs_bsp_t051/*.py
+!/training/headroom_test/
+/training/headroom_test/*
+!/training/headroom_test/*.py
+!/training/schema_grounded/
+/training/schema_grounded/*
+!/training/schema_grounded/*.py
+!/training/t061_graph_rl/
+/training/t061_graph_rl/*
+!/training/t061_graph_rl/*.py
+
+
 # Canonical evaluation tree; root names are tracked compatibility symlinks.
 !/evaluation/
 /evaluation/*

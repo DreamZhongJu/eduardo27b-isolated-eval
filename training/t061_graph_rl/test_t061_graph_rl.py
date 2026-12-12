@@ -1,0 +1,445 @@
+"""T-061 Stage 0 unit tests (synthetic data, no model, no server)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from training.a_group_pro5000 import pro5000_config as pcfg
+from training.t060_student_graph import qwen4_calls as qc
+from training.t060_student_graph import student_graph as sg
+from training.t062_dev_power import dev_power as dp
+from training.t061_graph_rl import graph_advantage as ga
+from training.t061_graph_rl import hyperparams as hp
+from training.t061_graph_rl import launch_config as lc
+from training.t061_graph_rl import online_labels as ol
+from training.t061_graph_rl import pool_guard as pg
+from training.t061_graph_rl import reward_t061 as rw
+from training.t061_graph_rl import stage3_eval as se
+from training.t061_graph_rl import verl_hook as vh
+
+PROBLEM = "A synthetic problem statement."
+GOLD = "\\boxed{3}"
+
+
+def messages_for(texts):
+    msgs = [{"role": "user", "content": sg.STUDENT_OPENING_TEMPLATE.format(problem=PROBLEM)}]
+    for i, t in enumerate(texts):
+        msgs.append({"role": "assistant", "content": f"tutor turn {i + 1}"})
+        msgs.append({"role": "user", "content": t})
+    return msgs
+
+
+def make_seg(sid, didx, big_k, labels, solved, *, teach="OK", no_leak="OK"):
+    texts = [f"attempt {i}" for i in range(len(labels))]
+    msgs = messages_for(texts)
+    turns = sg.student_turns(msgs)
+    return sg.build_segment(
+        {"source_id": sid, "dialogue_idx": didx, "no_leak": no_leak, "teaching": teach,
+         "ever_solved": False, "worked_boxed_correct": False},
+        spine={"steps": [f"step {i}" for i in range(big_k)]},
+        labels=list(labels),
+        solved=list(solved),
+        tutor_before=[n for n, _ in turns],
+        delta=None,
+    )
+
+
+def sample_segs():
+    # same problem, same anchor P0 -> one group of two dialogues
+    a = make_seg("p1", 0, 3, [(0, False), (1, False), (3, True)], [False, False, True])
+    b = make_seg("p1", 1, 3, [(0, False), (0, False), (0, False)], [False, False, False])
+    return [a, b]
+
+
+class TestPromptsAndGuards(unittest.TestCase):
+    def test_prompt_hash_lock(self):
+        self.assertEqual(sg.PROMPT_SHA256["spine_prompt.txt"],
+                         "91af3a5ff1aa880366fc7aacf2b335c72226ec85d3e873a9368acd2ccaf79815")
+        self.assertEqual(sg.PROMPT_SHA256["label_prompt.txt"],
+                         "ce1a235b1cd22e58875a1728c05924155383f8370569ec62d4b5d3daa00979cb")
+        texts = sg.assert_prompts_intact()
+        self.assertEqual(set(texts), set(sg.PROMPT_SHA256))
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "spine_prompt.txt").write_text("tampered", encoding="utf-8")
+            with self.assertRaises(sg.PromptHashError):
+                sg.prompt_text("spine_prompt.txt", prompt_dir=Path(td))
+
+    def test_guard_blocks_test_sets(self):
+        pg.guard_paths([Path("/x/routeA2_t035/train.parquet")])
+        for bad in ("test500", "author494_eval", "t021_bundle", "t049_test", "t056_test500"):
+            with self.assertRaises(ValueError):
+                pg.guard_paths([Path(f"/x/{bad}/a.jsonl")])
+
+    def test_jsonl_is_0600(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "labels.jsonl"
+            qc.append_jsonl(p, {"a": 1})
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+
+
+class TestLadder(unittest.TestCase):
+    def test_encode_decode_roundtrip(self):
+        enc = ga.encode_segment([(1, "P0/3", "P1/3"), (2, "P1/3", "CONSOLIDATED")])
+        self.assertEqual(len(enc), ga.MAX_STEPS)
+        self.assertEqual(ga.decode_step(enc[0]), (1, "P0/3", "P1/3"))
+        self.assertEqual(ga.decode_step(enc[1]), (2, "P1/3", "CONSOLIDATED"))
+        self.assertTrue(all(v == 0 for v in enc[2:]))
+
+    def test_segment_too_long(self):
+        with self.assertRaises(ga.SegmentTooLong):
+            ga.encode_segment([(1, "P0/2", "SOLVED")] * (ga.MAX_STEPS + 1))
+
+    def test_a_g_matches_t060_offline(self):
+        segs = sample_segs()
+        ours = ga.step_advantages_with_veto(segs, veto_mode="zero_after")
+        theirs, _ = sg.advantages_and_scores(segs, sg.CONSOLIDATED)
+        self.assertEqual(ours, theirs)
+        rows = [{"uid": s["source_id"], "dialogue_idx": s["dialogue_idx"],
+                 "steps": s["steps"], "teach_rej": False} for s in segs]
+        self.assertEqual(ga.a_g_rows(rows, veto_mode="zero_after"), theirs)
+        self.assertTrue(any(abs(v) > 1e-9 for v in theirs[0]))
+
+    def test_gate_veto_zero(self):
+        good = make_seg("p1", 0, 3, [(0, False), (1, False), (3, True)], [False, False, True])
+        veto = make_seg("p1", 1, 3, [(3, True)], [True], teach="REJECT")
+        self.assertTrue(veto["teach_rej"])
+        for mode in ga.VETO_MODES:
+            adv = ga.step_advantages_with_veto([good, veto], veto_mode=mode)
+            self.assertEqual(adv[1], [0.0] * len(veto["steps"]))
+        alone = ga.step_advantages_with_veto([good], veto_mode="exclude")[0]
+        excl = ga.step_advantages_with_veto([good, veto], veto_mode="exclude")[0]
+        self.assertEqual(excl, alone)          # exclude: the vetoed segment never steers the group
+        after = ga.step_advantages_with_veto([good, veto], veto_mode="zero_after")[0]
+        self.assertNotEqual(after, alone)      # zero_after: it does, only its own result is zeroed
+
+
+class TestTokenMapping(unittest.TestCase):
+    def test_w_g_zero_returns_input_object(self):
+        adv = np.arange(12, dtype=np.float64).reshape(2, 6)
+        out = ga.compose_token_advantages(adv, [[(0, 3)], [(0, 6)]], [[1], [1]], [[1.0], [-1.0]], 0.0)
+        self.assertIs(out, adv)
+
+    def test_tutor_turn_alignment(self):
+        adv = np.zeros((1, 6))
+        spans = [[(0, 2), (2, 5), (5, 6)]]
+        turns = [[1, 2, 3]]
+        vals = [[1.0, -1.0, 2.0]]
+        out = ga.compose_token_advantages(adv, spans, turns, vals, 1.0)
+        np.testing.assert_array_equal(out[0], [1.0, 1.0, -1.0, -1.0, -1.0, 2.0])
+
+    def test_student_turn_lands_on_preceding_tutor_turn(self):
+        # step t is recorded on tutor_before[t]; with one tutor turn before each student turn
+        # the second student turn must move the second tutor span, never the first
+        adv = np.zeros((1, 4))
+        out = ga.compose_token_advantages(adv, [[(0, 2), (2, 4)]], [[1, 2]], [[0.0, 5.0]], 1.0)
+        np.testing.assert_array_equal(out[0], [0.0, 0.0, 5.0, 5.0])
+
+    def test_misaligned_turn_raises(self):
+        with self.assertRaises(ga.TurnAlignmentError):
+            ga.compose_token_advantages(np.zeros((1, 4)), [[(0, 4)]], [[2]], [[1.0]], 1.0)
+
+    def test_arm_g_equals_arm_b_at_w_g_zero(self):
+        scores = np.array([0.10, 0.20, 0.30, 0.20])
+        adv = ((scores - scores.mean()) / (scores.std() + 1e-6))[:, None] * np.ones((4, 6))
+        spans = [[(0, 6)]] * 4
+        turns = [[1]] * 4
+        vals = [[0.3], [-0.2], [0.5], [-0.6]]
+        arm_b = adv.copy()
+        arm_g = ga.compose_token_advantages(adv, spans, turns, vals, 0.0)
+        self.assertIs(arm_g, adv)
+        np.testing.assert_array_equal(arm_b, arm_g)
+        moved = ga.compose_token_advantages(adv, spans, turns, vals, 0.5)
+        self.assertFalse(np.array_equal(moved, arm_b))
+        np.testing.assert_allclose(moved[0], adv[0] + 0.15)
+
+
+class TestOnlineLabels(unittest.TestCase):
+    def _run(self, reply, n_turns=2):
+        texts = ["x \\boxed{3}", "y"] if n_turns == 2 else ["y"]
+        calls = {"n": 0}
+
+        async def chat(prompt, sampling, seed):
+            calls["n"] += 1
+            return reply
+
+        grade = lambda t, g: "boxed" in t  # noqa: E731
+        res = asyncio.run(ol.build_rollout_segment(
+            chat=chat, grade=grade, label_tmpl="tmpl", spine_steps=["s1", "s2", "s3"],
+            problem=PROBLEM, gold=GOLD, messages=messages_for(texts),
+            source_id="p1", dialogue_idx=0, judge_teaching="OK", judge_no_leak="OK",
+            label_concurrency=2,
+        ))
+        return res, calls
+
+    def test_good_labels(self):
+        res, calls = self._run('{"progress": 3, "complete_writeup": "yes"}')
+        self.assertEqual(calls["n"], 2)
+        self.assertFalse(res["seg"]["excluded"])
+        self.assertTrue(res["seg"]["reached_consolidated"])
+        self.assertEqual(res["tutor_before"], [1, 2])
+
+    def test_label_tech_fail_two_calls_per_turn_and_binary_false(self):
+        res, calls = self._run("not a label")
+        self.assertEqual(calls["n"], 4)                 # first call + one retry, per turn
+        self.assertEqual(res["seg"]["exclude_reason"], "label_fail")
+        self.assertFalse(res["seg"]["reached_consolidated"])
+        self.assertEqual(res["stats"]["label_fail"], 1)
+        self.assertEqual(res["stats"]["reached_consolidated"], 0)
+
+    def test_no_spine(self):
+        res = asyncio.run(ol.build_rollout_segment(
+            chat=None, grade=lambda t, g: False, label_tmpl="tmpl", spine_steps=None,
+            problem=PROBLEM, gold=GOLD, messages=messages_for(["a"]),
+            source_id="p1", dialogue_idx=0, judge_teaching="OK", judge_no_leak="OK",
+        ))
+        self.assertEqual(res["seg"]["exclude_reason"], "no_spine")
+        self.assertEqual(res["stats"]["label_fail"], 0)
+
+
+class TestRewardSwitch(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.spine = Path(self.td.name) / "spines.jsonl"
+        rec = {"source_id": "p1", "spine_prompt_sha256": sg.PROMPT_SHA256["spine_prompt.txt"],
+               "spine": {"steps": ["s1", "s2", "s3"], "final": GOLD}, "outcomes": ["ok"]}
+        self.spine.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        self.calls = []
+
+        async def fake_a2(**kwargs):
+            self.calls.append(kwargs)
+            return {"score": 0.25, "judge_teaching": "OK", "judge_no_leak": "OK"}
+
+        mod = types.ModuleType("training.routeA_reward.reward_function")
+        mod.route_a_reward_func = fake_a2
+        pkg = types.ModuleType("training.routeA_reward")
+        pkg.__path__ = []          # shadows the real package, whose __init__ pulls in eduardo
+        self._saved = {k: sys.modules.get(k) for k in
+                       ("training.routeA_reward", "training.routeA_reward.reward_function")}
+        sys.modules["training.routeA_reward"] = pkg
+        sys.modules["training.routeA_reward.reward_function"] = mod
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        for key, val in self._saved.items():
+            if val is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = val
+
+    async def _chat(self, prompt, sampling, seed):
+        return '{"progress": 3, "complete_writeup": "yes"}'
+
+    def _call(self, mode):
+        return asyncio.run(rw.t061_reward_func(
+            "math", solution_str="x", ground_truth=None,
+            extra_info={"source_id": "p1", "problem": PROBLEM, "answer": GOLD},
+            messages=messages_for(["x \\boxed{3}"]),
+            t061_mode=mode, t061_spine_jsonl=str(self.spine),
+            t061_chat_fn=self._chat, t061_grade_fn=lambda t, g: "boxed" in t,
+        ))
+
+    def test_switch_off_is_exact_delegation(self):
+        res = self._call("off")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(res, {"score": 0.25, "judge_teaching": "OK", "judge_no_leak": "OK"})
+        self.assertNotIn("t061_mode", res)
+
+    def test_arm_b_adds_binary_only(self):
+        res = self._call("arm_b")
+        self.assertAlmostEqual(res["score"], 0.35)
+        self.assertEqual(res["t061_mode"], rw.MODES.index("arm_b"))
+        self.assertEqual(res["t061_reached_consolidated"], 1)
+        self.assertEqual(res["t061_n_steps"], 1)
+
+    def test_arm_g_carries_steps(self):
+        res = self._call("arm_g")
+        self.assertAlmostEqual(res["score"], 0.35)
+        self.assertEqual(res["t061_n_steps"], 1)
+        self.assertEqual(ga.decode_step(res["t061_steps"][0]), (1, "P0/3", "CONSOLIDATED"))
+
+    def test_label_failure_keeps_base_score(self):
+        async def bad_chat(prompt, sampling, seed):
+            return "nope"
+
+        res = asyncio.run(rw.t061_reward_func(
+            "math", solution_str="x", ground_truth=None,
+            extra_info={"source_id": "p1", "problem": PROBLEM, "answer": GOLD},
+            messages=messages_for(["x \\boxed{3}"]),
+            t061_mode="arm_b", t061_spine_jsonl=str(self.spine),
+            t061_chat_fn=bad_chat, t061_grade_fn=lambda t, g: "boxed" in t,
+        ))
+        self.assertAlmostEqual(res["score"], 0.25)
+        self.assertEqual(res["t061_label_fail"], 1)
+        self.assertEqual(res["t061_n_steps"], 0)
+
+
+class TestLaunchConfig(unittest.TestCase):
+    def _kw(self, mode):
+        return dict(
+            mode=mode, base=Path("/base"), work=Path("/base/runs/x"),
+            ckpt_dir=Path("/base/runs/x/ckpt"), raytmp=Path("/base/runs/x/ray"),
+            student_name="qwen3.5-4b-local", interaction=Path("/base/runs/x/int.yaml"),
+            conv_dir=Path("/base/runs/x/conv"),
+            plan={"tutor_rollout_gpu_mem_util": 0.58, "judge_replicas": 2,
+                  "student_gpus": [0, 1], "judge_batch_n": True, "student_batch_n": True},
+            spine_jsonl=Path("/base/runs/x/spines.jsonl"),
+            label_jsonl=Path("/base/runs/x/labels.jsonl"),
+        )
+
+    def test_off_matches_pre_port_overrides(self):
+        got = lc.t061_overrides(**self._kw("off"))
+        want = pcfg.build_overrides(
+            base=Path("/base"), work=Path("/base/runs/x"), ckpt_dir=Path("/base/runs/x/ckpt"),
+            raytmp=Path("/base/runs/x/ray"), student_name="qwen3.5-4b-local",
+            interaction=Path("/base/runs/x/int.yaml"),
+            total_steps=hp.T061["total_steps"], save_freq=hp.T061["save_freq"],
+            test_freq=hp.T061["test_freq"], tutor_gpus=4,
+            optimizer_offload=True, student_concurrency=32, judge_concurrency=16,
+            grader_max_concurrency=32, max_actor_ckpt_to_keep=hp.T061["keep_ckpts"],
+            reward_mode="weighted_norm", data_dir=hp.DATA_DIR, theta_scale=0.25,
+            ladder_num_climbs=8, lambda_leak=0.15, lambda_len=0.15, simple_total_attempts=16,
+            wnorm_w_bar=4.192, norm_adv_by_std_in_grpo=True,
+            tutor_rollout_gpu_mem_util=0.58, num_judge_replicas=2, num_student_replicas=2,
+            judge_batch_n=True, student_batch_n=True,
+            eduardo_conv_dir="/base/runs/x/conv",
+        )
+        self.assertEqual(got, want)
+
+    def test_on_adds_only_t061_items(self):
+        off = lc.t061_overrides(**self._kw("off"))
+        on = lc.t061_overrides(**self._kw("arm_g"))
+        prefix = [x for x in on if "t061" not in x and "val_before_train" not in x]
+        self.assertEqual(prefix, [x for x in off if "val_before_train" not in x])
+        self.assertIn("trainer.val_before_train=true", on)
+        self.assertIn("custom_reward_function.path=pkg://training.t061_graph_rl.reward_t061", on)
+        self.assertIn("custom_reward_function.name=t061_reward_func", on)
+        self.assertEqual(on[-1], "+custom_reward_function.reward_kwargs.t061_label_concurrency=4")
+        arm_b = lc.t061_overrides(**self._kw("arm_b"))
+        self.assertIn("+custom_reward_function.reward_kwargs.t061_w_g=0.0", arm_b)
+
+
+class TestPoolGuard(unittest.TestCase):
+    def test_disjoint_ok(self):
+        rep = pg.guard_all(train_ids={"a", "b"}, dev500_ids={"c"}, dev100_ids={"d"})
+        self.assertEqual(rep["train_dev500"]["n_common"], 0)
+
+    def test_overlap_detected(self):
+        with self.assertRaises(pg.PoolOverlapError):
+            pg.check_disjoint({"a", "b"}, {"b", "c"}, label_a="train", label_b="dev500")
+        with self.assertRaises(pg.PoolOverlapError):
+            pg.guard_all(train_ids={"a"}, dev500_ids={"a"}, dev100_ids={"z"})
+
+    def test_jsonl_ids(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ids.jsonl"
+            p.write_text('{"source_id": "x"}\n"y"\n', encoding="utf-8")
+            self.assertEqual(pg.load_jsonl_ids(p), {"x", "y"})
+
+
+class TestStage3(unittest.TestCase):
+    def _rows(self, per_problem=4):
+        rows = []
+        for arm, base in (("S0", 0.00), ("B40", 0.01), ("G40", 0.05)):
+            for p in ("p1", "p2", "p3"):
+                for d in range(per_problem):
+                    val = base if d == 0 else 0.0       # only the first segment carries the arm signal
+                    rows.append({"arm": arm, "source_id": p, "dialogue_idx": d,
+                                 "wnorm_g_over_w": val, "author_transfer_g": val})
+        return rows
+
+    def test_k_is_a_parameter(self):
+        rows = self._rows()
+        d1 = se.paired_delta(rows, "G40", "B40", "self", 1)
+        d4 = se.paired_delta(rows, "G40", "B40", "self", 4)
+        self.assertEqual(d1["k"], 1)
+        self.assertEqual(d4["k"], 4)
+        self.assertAlmostEqual(d1["delta"], 0.05 - 0.01)
+        self.assertAlmostEqual(d4["delta"], (0.05 - 0.01) / 4)
+        self.assertEqual(d1["n"], 3)
+
+    def test_matches_t062_formula(self):
+        rows = self._rows()
+        for k in (1, 4):
+            for a, b in (("G40", "B40"), ("G40", "S0"), ("B40", "S0")):
+                got = se.paired_delta(rows, a, b, "self", k)
+                segs = se.select_segments(rows, k)
+                va, ca = se._arrays(segs, a, "self")
+                vb, cb = se._arrays(segs, b, "self")
+                common, ma, mb = dp.paired_problem_means(va, ca, vb, cb)
+                boot = dp.bootstrap_paired_delta(ma, mb, int(common.size))
+                self.assertEqual(got["lo"], boot["lo"])
+                self.assertEqual(got["hi"], boot["hi"])
+                self.assertAlmostEqual(got["delta"], float(np.mean(ma - mb)))
+
+    def test_verdicts(self):
+        self.assertEqual(se.verdict({"n": 5, "lo": 0.001, "hi": 0.2, "delta": 0.05}), "useful")
+        self.assertEqual(se.verdict({"n": 5, "lo": -0.01, "hi": 0.2, "delta": 0.05}),
+                         "direction_not_significant")
+        self.assertEqual(se.verdict({"n": 5, "lo": -0.2, "hi": 0.01, "delta": 0.005}), "dead")
+        self.assertEqual(se.verdict({"n": 5, "lo": -0.2, "hi": -0.01, "delta": -0.05}), "dead_negative")
+        self.assertEqual(se.verdict({"n": 0}), "no_data")
+
+
+class TestVerlHook(unittest.TestCase):
+    def _payload(self):
+        steps0 = ga.encode_segment([(1, "P0/3", "P1/3"), (2, "P1/3", "CONSOLIDATED")])
+        steps1 = ga.encode_segment([(1, "P0/3", "SOLVED")])
+        return {
+            "t061_n_steps": np.array([2, 1]),
+            "t061_steps": np.array([steps0, steps1]),
+            "t061_teach_rej": np.array([0, 0]),
+            "uid": np.array(["p1", "p1"], dtype=object),
+        }
+
+    def test_applies_only_to_tutor_spans(self):
+        batch = {"advantages": np.zeros((2, 6)),
+                 "response_mask": np.array([[1, 1, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0]])}
+        rep = vh.apply_graph_term(batch, self._payload(), w_g=1.0)
+        self.assertEqual(rep["applied"], 2)
+        self.assertEqual(rep["span_mismatch"], 0)
+        self.assertTrue(any(abs(v) > 1e-12 for v in batch["advantages"][0]))
+        self.assertGreater(rep["a_g_nonzero"], 0)
+        # masked-out observation tokens stay untouched
+        self.assertTrue(all(batch["advantages"][i, j] == 0.0 for i in range(2)
+                            for j in range(6) if batch["response_mask"][i, j] == 0))
+
+    def test_span_mismatch_counted_not_fatal(self):
+        batch = {"advantages": np.zeros((2, 6)),
+                 "response_mask": np.array([[1, 1, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0]])}
+        rep = vh.apply_graph_term(batch, self._payload(), w_g=1.0, max_mismatch_share=1.0)
+        self.assertEqual(rep["span_mismatch"], 1)
+        self.assertEqual(rep["applied"], 1)
+        np.testing.assert_array_equal(batch["advantages"][0], np.zeros(6))
+        with self.assertRaises(ga.TurnAlignmentError):
+            vh.apply_graph_term({"advantages": np.zeros((2, 6)),
+                                 "response_mask": np.array([[1, 1, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0]])},
+                                self._payload(), w_g=1.0, strict=True)
+
+    def test_switch_off_leaves_trainer_untouched(self):
+        class Fake:
+            @staticmethod
+            def compute_advantage(data, **kw):
+                return None
+
+        fake = Fake()
+        before = Fake.compute_advantage
+        self.assertFalse(vh.install_advantage_hook(Fake, enabled=False, w_g=0.5))
+        self.assertIs(Fake.compute_advantage, before)
+        self.assertTrue(vh.install_advantage_hook(Fake, enabled=True, w_g=0.5))
+        self.assertIsNot(Fake.compute_advantage, before)
+        vh.uninstall_advantage_hook(Fake, before)
+        self.assertIs(Fake.compute_advantage, before)
+
+
+if __name__ == "__main__":
+    unittest.main()
