@@ -21,6 +21,7 @@ from training.t061_graph_rl import graph_advantage as ga
 from training.t061_graph_rl import hyperparams as hp
 from training.t061_graph_rl import launch_config as lc
 from training.t061_graph_rl import online_labels as ol
+from training.t061_graph_rl import pool_build as pb
 from training.t061_graph_rl import pool_guard as pg
 from training.t061_graph_rl import reward_t061 as rw
 from training.t061_graph_rl import stage3_eval as se
@@ -496,6 +497,54 @@ class TestVerlHook(unittest.TestCase):
         self.assertIsNot(Fake.compute_advantage, before)
         vh.uninstall_advantage_hook(Fake, before)
         self.assertIs(Fake.compute_advantage, before)
+
+
+class TestPoolBuild(unittest.TestCase):
+    def _ids(self):
+        train = {f"s{i:04d}" for i in range(pb.RAW_EXPECTED)}
+        ordered = sorted(train)
+        t041 = set(ordered[:pb.T041_EXPECTED])
+        dev500 = set(ordered[pb.T041_EXPECTED:pb.T041_EXPECTED + pb.DEV500_EXPECTED])
+        return train, t041, dev500
+
+    def test_build_pool_1389(self):
+        train, t041, dev500 = self._ids()
+        pool, rep = pb.build_pool(train, t041, dev500, {"dev1"})
+        self.assertEqual(len(pool), pb.POOL_EXPECTED)
+        self.assertEqual(rep["pool"], 1389)
+        self.assertFalse(set(pool) & dev500)
+
+    def test_build_pool_rejects_wrong_arithmetic(self):
+        train, t041, dev500 = self._ids()
+        with self.assertRaises(pb.PoolProvenanceError):
+            pb.build_pool(train, set(list(t041)[:5]), dev500, {"dev1"})
+        with self.assertRaises(pb.PoolProvenanceError):
+            pb.build_pool(train, t041, dev500, {"dev1", sorted(train)[-1]})
+        with self.assertRaises(pb.PoolProvenanceError):
+            pb.build_pool(train | {"extra"}, t041, dev500, {"dev1"})
+
+    def test_t041_reader_both_shapes(self):
+        rec = {
+            "selfbuilt": {"D_our_train": {"orig": [
+                {"matched_refs": [{"row_refs": [["s1", "x"], ["s2", "y"]]}]}]}},
+            "author494": {"D_our_all": {"orig": [
+                {"matched_refs": [{"row_refs": [["Dtr:s3", "z"]]}]}]}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "m.json"
+            p.write_text(json.dumps(rec), encoding="utf-8")
+            self.assertEqual(pb.load_t041_excluded(p, expected_count=3), {"s1", "s2", "s3"})
+            with self.assertRaises(pb.PoolProvenanceError):
+                pb.load_t041_excluded(p, expected_count=6)
+
+    def test_w2_recorded_counts(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "w2.json"
+            p.write_text(json.dumps({"a": {"clean_train_count": 1889,
+                                           "nested": [{"t041_excluded_count": 6}]}}),
+                         encoding="utf-8")
+            got = pb.w2_recorded_counts(p)
+            self.assertEqual(got, {"clean_train_count": 1889, "t041_excluded_count": 6})
 
 
 if __name__ == "__main__":

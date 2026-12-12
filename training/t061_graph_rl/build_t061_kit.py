@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t061-stage0-kit-v5.zip"
+DEFAULT_KIT = "t061-stage1-kit-v1.zip"
 
 FILES = (
     "training/t061_graph_rl/__init__.py",
@@ -15,6 +15,7 @@ FILES = (
     "training/t061_graph_rl/hyperparams.py",
     "training/t061_graph_rl/launch_config.py",
     "training/t061_graph_rl/online_labels.py",
+    "training/t061_graph_rl/pool_build.py",
     "training/t061_graph_rl/pool_guard.py",
     "training/t061_graph_rl/preflight_server_facts.py",
     "training/t061_graph_rl/reward_t061.py",
