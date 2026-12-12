@@ -329,7 +329,7 @@ class TestLaunchConfig(unittest.TestCase):
 
         self.assertEqual(base(on), base(off))
         last = [x for x in on if x.startswith("vars.judge_model_name=")][-1]
-        self.assertEqual(last, "vars.judge_model_name=qwen4-35b-a3b")
+        self.assertEqual(last, "vars.judge_model_name=judge-local")
         self.assertIn("trainer.val_before_train=false", on)
         self.assertIn("custom_reward_function.path=pkg://training.t061_graph_rl.reward_t061", on)
         self.assertIn("custom_reward_function.name=t061_reward_func", on)

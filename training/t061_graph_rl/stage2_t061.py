@@ -42,7 +42,7 @@ V2 = {
     "sleep_mode": True,
 }
 ALL_GPUS = list(range(8))
-QWEN4_SERVED = "qwen4-35b-a3b"
+QWEN4_SERVED = "judge-local"
 QWEN4_DIR = hp.BASE / "weights" / "Qwen4-35B-A3B"
 STUDENT_MODEL = hp.BASE / "weights" / "Meta-Llama-3.1-8B-Instruct"
 STEPS_EXPECTED_ROWS = 1298
@@ -307,6 +307,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "PRO5000_STUDENT_WAKE_TIMEOUT_S": "300",
         "PRO5000_STUDENT_SLEEP_TIMEOUT_S": "300",
         "PRO5000_JUDGE_REPLICAS": "2",
+        "PRO5000_REWARD_PATH": "pkg://training.t061_graph_rl.reward_t061",
+        "PRO5000_REWARD_NAME": "t061_reward_func",
         "PRO5000_TUTOR_ROLLOUT_GPU_MEM_UTIL": str(V2["tutor_rollout_gpu_mem_util"]),
         "PRO5000_JUDGE_CONC": str(V2["judge_concurrency"]),
         "PRO5000_TUTOR_GPUS": "4",

@@ -29,7 +29,7 @@ def t061_overrides(
     spine_jsonl: Path = hp.SPINE_JSONL,
     label_jsonl: Path = hp.LABEL_JSONL,
     data_dir: Optional[Path] = None,
-    judge_served_name: str = "qwen4-35b-a3b",
+    judge_served_name: str = "judge-local",
     code_root: Optional[Path] = None,
     total_steps: Optional[int] = None,
     save_freq: Optional[int] = None,

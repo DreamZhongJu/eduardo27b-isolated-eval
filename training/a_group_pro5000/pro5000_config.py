@@ -30,6 +30,8 @@ def build_overrides(
     optimizer_offload: bool = True,
     student_concurrency: int = 32,
     judge_concurrency: int = 16,
+    reward_path: str = "pkg://training.routeA_reward.reward_function",
+    reward_name: str = "route_a_reward_func",
     max_actor_ckpt_to_keep: int | None = None,
     resume_step: int | None = None,
     reward_mode: str = 'author',
