@@ -711,8 +711,18 @@ class TestSftCompare(unittest.TestCase):
         }
         res = cmp.compare(t063, t053, ex_arms=("EX-1", "EX-2"), draws=100, seed=42)
         self.assertEqual(res["n_intersection"], 1)
+        self.assertEqual(res["sft_n_problems"], 1)
+        self.assertEqual(res["c3_n_problems"], 1)
         self.assertEqual(res["p_pre_mismatch"], 1)
         self.assertIsNotNone(res["lines"]["self_built"]["cross_minus_sft"]["mean"])
+
+    def test_missing_c3_arm_leaves_no_intersection(self) -> None:
+        t063 = {"s1": {"EX-1": {"self": 0.5, "author": 0.4, "p_pre": 0.25}}}
+        t053 = {cmp.SFT_ARM: {"s1": {"self": 0.3, "author": 0.3, "p_pre": 0.25, "n": 4}}}
+        res = cmp.compare(t063, t053, ex_arms=("EX-1",), draws=50, seed=42)
+        self.assertEqual(res["n_intersection"], 0)
+        self.assertEqual(res["sft_n_problems"], 1)
+        self.assertEqual(res["c3_n_problems"], 0)
 
 
 if __name__ == "__main__":

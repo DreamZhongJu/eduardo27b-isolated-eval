@@ -174,8 +174,8 @@ def compare(
         for sid in t063
         if sid in t053.get(sft_arm, {}) and sid in t053.get(c3_arm, {})
     )
-    sft = t053[sft_arm]
-    c3 = t053[c3_arm]
+    sft = t053.get(sft_arm) or {}
+    c3 = t053.get(c3_arm) or {}
     p_pre_mismatch = 0
     for sid in sids:
         t063_pp = None
@@ -191,6 +191,12 @@ def compare(
     out: dict[str, Any] = {
         "n_intersection": len(sids),
         "p_pre_mismatch": p_pre_mismatch,
+        "sft_n_problems": len(sft),
+        "c3_n_problems": len(c3),
+        "sft_self_valid": sum(1 for v in sft.values() if v.get("self") is not None),
+        "sft_author_valid": sum(1 for v in sft.values() if v.get("author") is not None),
+        "c3_self_valid": sum(1 for v in c3.values() if v.get("self") is not None),
+        "c3_author_valid": sum(1 for v in c3.values() if v.get("author") is not None),
         "sft_self_mean": _mean([(sft.get(s) or {}).get("self") for s in sids]),
         "sft_author_mean": _mean([(sft.get(s) or {}).get("author") for s in sids]),
         "c3_self_mean": _mean([(c3.get(s) or {}).get("self") for s in sids]),
@@ -241,6 +247,12 @@ def _print_receipt(result: Mapping[str, Any]) -> None:
     for key in (
         "n_intersection",
         "p_pre_mismatch",
+        "sft_n_problems",
+        "c3_n_problems",
+        "sft_self_valid",
+        "sft_author_valid",
+        "c3_self_valid",
+        "c3_author_valid",
         "sft_self_mean",
         "sft_author_mean",
         "c3_self_mean",
@@ -267,7 +279,13 @@ def _print_receipt(result: Mapping[str, Any]) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--t063-run-dir", type=Path, required=True)
-    ap.add_argument("--t053-transcripts", type=Path, required=True)
+    ap.add_argument(
+        "--t053-transcripts",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="stage-3 transcripts (SFT / C7) and stage-1 transcripts (C3) are merged",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--draws", type=int, default=10000)
     ap.add_argument("--out", type=Path, default=None)
@@ -305,7 +323,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         key=lambda a: int(a.split("-")[1]),
     )
     t063 = load_t063_scores(t063_records)
-    t053 = load_t053_scores(_read(Path(args.t053_transcripts)), arms=(SFT_ARM, C3_ARM))
+    t053_rows = [row for path in args.t053_transcripts for row in _read(Path(path))]
+    t053 = load_t053_scores(t053_rows, arms=(SFT_ARM, C3_ARM))
 
     result = compare(t063, t053, ex_arms=ex_arms, draws=draws, seed=seed)
     result["ex_arms"] = ex_arms
