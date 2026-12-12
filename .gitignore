@@ -63,6 +63,8 @@
 !/training/t061_graph_rl/
 /training/t061_graph_rl/*
 !/training/t061_graph_rl/*.py
+!/training/t061_graph_rl/*.zip
+!/training/t061_graph_rl/*.sha256
 
 
 # Canonical evaluation tree; root names are tracked compatibility symlinks.
