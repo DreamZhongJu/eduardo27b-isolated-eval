@@ -84,7 +84,7 @@ T061 = {
     "save_freq": 20,           # keeps exactly steps 20 and 40
     "test_freq": 20,           # Dev-100 at steps 0 / 20 / 40
     "keep_ckpts": 2,
-    "val_before_train": True,  # step-0 point of the Dev-100 curve (T-035 had false)
+    "val_before_train": False,  # pin_composed requires false; Dev-100 curve = steps 20/40
     "speedup": "v2",           # worker rule 23
     "data_floor_gb": 120,      # card 磁盘 row
     "label_tech_fail_stop": 0.01,
