@@ -32,9 +32,13 @@ DEV500_EXPECTED = 500
 CLEAN_EXPECTED = 1889
 POOL_EXPECTED = 1389
 JACCARD_THRESHOLD = 0.8
+T053_EXPECTED = 900
+PROBLEM_FIELD = "extra_info.problem"   # W2 load_clean_train_pool uses ei["problem"]
 
 T041_JSON = Path("/data/users/zhujie/bzhang/a_group_pro5000/runs/"
                  "t041_overlap_20261205_v1/matched_ids_private.json")
+T053_JSONL = Path("/data/users/zhujie/bzhang/a_group_pro5000/runs/"
+                  "t052_cs_bsp_4b_v1/transcripts/train_synth_b1.jsonl")
 W2_SUMMARY = Path("/data/users/zhujie/bzhang/a_group_pro5000/runs/"
                   "t054_w2_inventory_v1/w2_summary.json")
 W2_KEYS = ("raw_train_count", "t041_excluded_count", "val_id_excluded_count",
@@ -78,22 +82,36 @@ def jaccard_5gram(text_a: str, text_b: str) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
+def scan_ngram(problems: Sequence[tuple[str, str]],
+               val_problems: Sequence[tuple[str, str]],
+               *, threshold: float = JACCARD_THRESHOLD) -> tuple[list[str], dict[str, float]]:
+    """Ids W2's ``filter_val_overlaps`` would drop, plus the two max Jaccard numbers."""
+    val_grams = [(sid, extract_5grams(txt)) for sid, txt in val_problems]
+    dropped: list[str] = []
+    max_dropped = 0.0
+    max_kept = 0.0
+    for sid, text in problems:
+        grams = extract_5grams(text)
+        best = 0.0
+        if grams:
+            for _vsid, vg in val_grams:
+                if not vg:
+                    continue
+                inter = len(grams & vg)
+                if inter and (inter / len(grams | vg)) > best:
+                    best = inter / len(grams | vg)
+        if grams and best >= threshold:
+            dropped.append(sid)
+            max_dropped = max(max_dropped, best)
+        else:
+            max_kept = max(max_kept, best)
+    return dropped, {"max_dropped": max_dropped, "max_kept": max_kept}
+
+
 def find_ngram_drop(problems: Sequence[tuple[str, str]],
                     val_problems: Sequence[tuple[str, str]],
                     *, threshold: float = JACCARD_THRESHOLD) -> list[str]:
-    """Ids W2's ``filter_val_overlaps`` would drop, in input order."""
-    val_grams = [(sid, extract_5grams(txt)) for sid, txt in val_problems]
-    dropped: list[str] = []
-    for sid, text in problems:
-        grams = extract_5grams(text)
-        if not grams:
-            continue
-        for _vsid, vg in val_grams:
-            inter = len(grams & vg)
-            if vg and inter > 0 and (inter / len(grams | vg)) >= threshold:
-                dropped.append(sid)
-                break
-    return dropped
+    return scan_ngram(problems, val_problems, threshold=threshold)[0]
 
 
 # ---------------------------------------------------------------- records
@@ -276,6 +294,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="json with the single ngram-dropped id, if a record is supplied")
     ap.add_argument("--allow-ngram-recompute", action="store_true",
                     help="recompute the single ngram drop with W2's verbatim rule")
+    ap.add_argument("--t053-jsonl", type=Path, default=T053_JSONL)
     ap.add_argument("--run-dir", type=Path, default=hp.RUN_DIR)
     a = ap.parse_args(argv)
 
@@ -291,17 +310,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ngram_ids = _load_ngram_ids(a.ngram_ids)
         elif a.allow_ngram_recompute:
             train_problems = [p for p in load_problems(a.train_parquet) if p[0] not in t041_ids]
-            ngram = find_ngram_drop(train_problems, load_problems(a.val_parquet))
+            ngram, jac = scan_ngram(train_problems, load_problems(a.val_parquet))
             if len(ngram) != NGRAM_EXPECTED:
                 raise PoolProvenanceError(f"ngram recompute dropped {len(ngram)}, expected 1")
             ngram_ids = set(ngram)
             print(f"ngram_drop_ids: {sorted(ngram_ids)}", flush=True)
+            print(f"problem_field: {PROBLEM_FIELD}", flush=True)
+            print(f"jaccard_dropped_max: {jac['max_dropped']:.6f}", flush=True)
+            print(f"jaccard_others_max: {jac['max_kept']:.6f}", flush=True)
+            print(f"t053_in_pool: {len(t053_ids & (train_ids - t041_ids - ngram_ids - dev500_ids))}",
+                  flush=True)
         else:
             raise PoolProvenanceError(
                 "the single ngram-dropped id is not in W2's records (counts only);"
                 " supply --ngram-ids or approve --allow-ngram-recompute"
             )
         pool, rep = build_pool(train_ids, t041_ids, ngram_ids, dev500_ids, dev100_ids)
+        t053_ids = pg.load_jsonl_ids(a.t053_jsonl)
+        if len(t053_ids) != T053_EXPECTED:
+            raise PoolProvenanceError(f"T-053 ids {len(t053_ids)} != {T053_EXPECTED}")
+        if ngram_ids & t053_ids:
+            raise PoolProvenanceError("the ngram-dropped id is inside T-053's 900 problems")
+        if len(t053_ids & set(pool)) != T053_EXPECTED:
+            raise PoolProvenanceError(
+                f"T-053 problems inside pool {len(t053_ids & set(pool))} != {T053_EXPECTED}")
+        if t053_ids & dev500_ids:
+            raise PoolProvenanceError("T-053 and Dev-500 overlap")
     except (PoolProvenanceError, OSError, ValueError, KeyError) as exc:
         print("status: FAIL", flush=True)
         print("rc: 4", flush=True)
@@ -310,6 +344,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 4
 
     print(f"pool_arithmetic: {json.dumps(rep, sort_keys=True)}", flush=True)
+    print(f"t053_in_pool: {len(t053_ids & set(pool))} t053_and_dev500: 0", flush=True)
     out_ids = Path(a.run_dir) / "pool" / "pool_ids.jsonl"
     out_parquet = Path(a.run_dir) / "data" / "train.parquet"
     write_ids_0600(out_ids, pool)

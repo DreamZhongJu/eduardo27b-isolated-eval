@@ -24,6 +24,7 @@ from training.t061_graph_rl import online_labels as ol
 from training.t061_graph_rl import pool_build as pb
 from training.t061_graph_rl import pool_guard as pg
 from training.t061_graph_rl import reward_t061 as rw
+from training.t061_graph_rl import stage1_spines as ss
 from training.t061_graph_rl import stage3_eval as se
 from training.t061_graph_rl import verl_hook as vh
 
@@ -543,6 +544,14 @@ class TestPoolBuild(unittest.TestCase):
             with self.assertRaises(pb.PoolProvenanceError):
                 pb.load_t041_excluded(p, expected_count=5)
 
+    def test_scan_ngram_numbers(self):
+        text = "the quick brown fox jumps over the lazy dog"
+        dropped, jac = pb.scan_ngram([("a", text), ("b", "totally different words here")],
+                                     [("v1", text)])
+        self.assertEqual(dropped, ["a"])
+        self.assertGreaterEqual(jac["max_dropped"], 0.999)
+        self.assertLess(jac["max_kept"], 0.8)
+
     def test_find_ngram_drop(self):
         text = "the quick brown fox jumps over the lazy dog"
         val = [("v1", text)]
@@ -564,6 +573,22 @@ class TestPoolBuild(unittest.TestCase):
                          encoding="utf-8")
             self.assertEqual(pb.w2_recorded_counts(p),
                              {"clean_train_count": 1889, "t041_excluded_count": 5})
+
+
+class TestStage1Spines(unittest.TestCase):
+    def test_spine_stats(self):
+        recs = {"a": {"spine": {"steps": ["x"] * 3}, "outcomes": ["ok"]},
+                "b": {"spine": None, "outcomes": ["wrong_answer", "api_error"]}}
+        st = ss.spine_stats(recs, ["a", "b", "c"])
+        self.assertEqual((st["problems"], st["calls"], st["dropped"]), (2, 3, 1))
+        self.assertAlmostEqual(st["drop_rate"], 0.5)
+        self.assertEqual(st["missing"], 1)
+        self.assertEqual(st["outcomes"], {"ok": 1, "wrong_answer": 1, "api_error": 1})
+
+    def test_prompts_and_vendor_locked(self):
+        got = ss.check_prompts_and_vendor()
+        self.assertEqual(got["spine_prompt.txt"], sg.PROMPT_SHA256["spine_prompt.txt"])
+        self.assertEqual(got["label_prompt.txt"], sg.PROMPT_SHA256["label_prompt.txt"])
 
 
 if __name__ == "__main__":
