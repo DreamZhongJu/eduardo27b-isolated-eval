@@ -5,7 +5,7 @@ dialogue. Nothing is written outside stdout; nothing is downloaded; no GPU is to
 
   python -B -m training.t061_graph_rl.preflight_server_facts [--base ...]
 
-Exit code 0 when every check passes, 2 when the pool disjointness assertion fails, 3 otherwise.
+Exit code 0 when every check passes, 3 otherwise (a failing check never hides the rest).
 """
 from __future__ import annotations
 
@@ -144,7 +144,6 @@ def dev_sets(base: Path, train_ids: Optional[set], dev100: Optional[set]) -> tup
             ok("pool_disjoint", "all 0")
         except pg.PoolOverlapError as exc:
             bad("pool_disjoint", str(exc))
-            raise SystemExit(2)
     return dev500, dev100
 
 
@@ -239,12 +238,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         (ok if v26 == dev100 else bad)("a2_val_same_ids_as_t026", int(v26 == dev100))
     try:
         dev_sets(base, train_ids, dev100)
-    except SystemExit:
-        print("status: FAIL", flush=True)
-        print("rc: 2", flush=True)
-        print(f"calls: {CHECKS['n']}", flush=True)
-        print(f"failures: {CHECKS['fail']}", flush=True)
-        return 2
+    except Exception as exc:  # noqa: BLE001
+        bad("dev_sets", f"{type(exc).__name__}: {exc}")
     extra_info_keys(base)
     interaction(base)
     if not a.skip_verl:
