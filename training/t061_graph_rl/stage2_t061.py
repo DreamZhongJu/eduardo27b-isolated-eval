@@ -91,7 +91,7 @@ def env_extras(*, work: Path, plan: Mapping[str, Any], ctrl_urls: Sequence[str])
     return {
         "PRO5000_REWARD_MODE": "weighted_norm",
         "PRO5000_WNORM_W_BAR": str(hp.T035_STAGE4["wnorm_w_bar"]),
-        "PRO5000_DATA_DIR": str(work.parent / "data"),
+        "PRO5000_DATA_DIR": str(work.parent / "arm_data"),
         "PRO5000_THETA_SCALE": str(hp.T035_STAGE4["theta_scale"]),
         "PRO5000_LADDER_CLIMBS": str(hp.T035_STAGE4["ladder_num_climbs"]),
         "PRO5000_GRADER_CONC": str(plan["grader_max_concurrency"]),
