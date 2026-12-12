@@ -25,6 +25,8 @@ from training.t063_example_homework.t063_core import (
     EXPECTED_REF_SOLUTIONS_SHA256,
     EXPLAIN_PROMPT_PATH,
     LINES,
+    MAX_RESAMPLES_PER_SLOT,
+    MAX_VISIBLE_TOKENS,
     MIN_VALID_EXPLANATIONS,
     TOTAL_ATTEMPTS,
     assert_grader_packages,
@@ -36,8 +38,13 @@ from training.t063_example_homework.t063_core import (
     pa3_style_note_content,
 )
 from training.t063_example_homework.t063_explain import (
+    explanation_attempt_sampler,
     explanation_run_summary,
     generate_explanations_for_problem,
+    invalid_reason_counts,
+    problem_record_from_slots,
+    rejudge_problem_record,
+    rejudge_slots,
 )
 from training.t063_example_homework.t063_posttest import (
     build_author_variant,
@@ -108,11 +115,17 @@ def receipt(status: str, rc: int, *, calls: int, failures: int, **lines: Any) ->
         print(f"{key}: {value}", flush=True)
 
 
-def phase_paths(run_dir: Path) -> dict[str, Path]:
+def phase_paths(run_dir: Path, *, smoke_tag: str = "") -> dict[str, Path]:
+    # Each invocation gets its own smoke directory, so a re-run smoke is fresh
+    # (never silently reuses an earlier run's 3-problem smoke records).
+    if smoke_tag and ("/" in smoke_tag or "\\" in smoke_tag or ".." in smoke_tag):
+        raise ValueError("unsafe smoke tag")
+    smoke_dir = run_dir / "smoke" / smoke_tag if smoke_tag else run_dir / "smoke"
     return {
-        "smoke_explanations": run_dir / "smoke" / "explanations.jsonl",
-        "smoke_posttest": run_dir / "smoke" / "posttest_records.jsonl",
+        "smoke_explanations": smoke_dir / "explanations.jsonl",
+        "smoke_posttest": smoke_dir / "posttest_records.jsonl",
         "explanations": run_dir / "explanations" / "explanations.jsonl",
+        "rejudge": run_dir / "explanations" / "rejudge.jsonl",
         "posttest": run_dir / "posttest" / "records.jsonl",
         "rlt": run_dir / "rlt" / "rlt_scores.jsonl",
         "summary": run_dir / "summary.json",
@@ -277,6 +290,29 @@ def smoke_failures(
     )
 
 
+def _posttest_summary(records: Sequence[Mapping[str, Any]]) -> dict:
+    """Post-test gate; the counters of each record live under ``tech``."""
+    return posttest_tech_failure_summary([r.get("tech") or {} for r in records])
+
+
+def _forbidden_texts(ctx: Mapping[str, Any], sid: str) -> list:
+    """Homework variant texts the teacher request must never contain."""
+    prob = ctx["problems"][sid]
+    forbidden = [str(v.get("problem") or "") for v in (prob.get("variants") or [])]
+    auth = (ctx.get("author_lookup") or {}).get(sid) or {}
+    if str(auth.get("transfer_problem") or "").strip():
+        forbidden.append(str(auth["transfer_problem"]))
+    return [t for t in forbidden if t.strip()]
+
+
+def _explain_records_path(paths: Mapping[str, Path]) -> Path:
+    """Rejudged records once they exist; they are the set the run reports on."""
+    rejudged = paths.get("rejudge")
+    if rejudged is not None and rejudged.is_file():
+        return rejudged
+    return paths["explanations"]
+
+
 def build_notes(ctx: Mapping[str, Any], explanation_records: Sequence[Mapping[str, Any]]) -> dict:
     """Per problem: the note text each arm puts in the student context (PA-0 has none)."""
     ex_by_sid = {str(r.get("source_id")): r for r in explanation_records}
@@ -356,6 +392,8 @@ def receipt_lines_from_summary(summary: Mapping[str, Any]) -> dict:
     per_line = control.get("per_line") or {}
     lines = {
         "n_problems_in_card": summary.get("n_problems_in_card"),
+        "explanation_source": summary.get("explanation_source"),
+        "explanation_cap_tokens": summary.get("explanation_cap_tokens"),
         "delta_cross_mean": main.get("mean"),
         "delta_cross_ci_lo": main.get("ci_lo"),
         "delta_cross_ci_hi": main.get("ci_hi"),
@@ -495,10 +533,6 @@ async def _explain_async(
 
     async def _one(idx: int, sid: str) -> dict:
         prob = ctx["problems"][sid]
-        forbidden = [str(v.get("problem") or "") for v in (prob.get("variants") or [])]
-        auth = (ctx.get("author_lookup") or {}).get(sid) or {}
-        if str(auth.get("transfer_problem") or "").strip():
-            forbidden.append(str(auth["transfer_problem"]))
         return await generate_explanations_for_problem(
             client=clients[idx % len(clients)],
             model=args.teacher_model_name,
@@ -509,7 +543,7 @@ async def _explain_async(
             count_tokens=count_tokens,
             tokenizer=tok,
             max_model_len=int(args.teacher_max_model_len),
-            forbidden_texts=[t for t in forbidden if t.strip()],
+            forbidden_texts=_forbidden_texts(ctx, sid),
             explanations_per_problem=int(explanations_per_problem),
             min_valid=int(min_valid),
             semaphore=sems[idx % len(sems)],
@@ -708,7 +742,12 @@ def _phase_smoke(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mappin
             min_valid=0,
         )
     )
-    records = read_jsonl(paths["smoke_explanations"])
+    records = [
+        rejudge_problem_record(
+            r, explanations_per_problem=SMOKE_EXPLANATIONS, min_valid=0
+        )
+        for r in read_jsonl(paths["smoke_explanations"])
+    ]
     notes = build_notes(ctx, records)
     asyncio.run(
         _posttest_async(
@@ -722,14 +761,17 @@ def _phase_smoke(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mappin
         )
     )
     expl = explanation_run_summary(records)
-    post = posttest_tech_failure_summary(read_jsonl(paths["smoke_posttest"]))
+    post = _posttest_summary(read_jsonl(paths["smoke_posttest"]))
     failures = smoke_failures(expl, post)
     lines = {
         "smoke_problems": len(sids),
         "smoke_explanations_per_problem": SMOKE_EXPLANATIONS,
+        "smoke_max_visible_tokens": int(MAX_VISIBLE_TOKENS),
         "smoke_arms": sorted({a for sid in sids for a in notes.get(sid, {})}),
         "smoke_explanation_attempts": expl["attempts_total"],
         "smoke_explanation_technical_failures": expl["technical_failures"],
+        "smoke_valid_explanations": expl["valid_explanations"],
+        "smoke_invalid_reason_counts": invalid_reason_counts(records),
         "smoke_student_calls": post["student_calls"],
         "smoke_posttest_failures": post["failures"],
     }
@@ -790,6 +832,138 @@ def _phase_explain(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapp
     return 0
 
 
+async def _rejudge_async(
+    *,
+    args: argparse.Namespace,
+    ctx: Mapping[str, Any],
+    urls: Sequence[str],
+    originals: Mapping[str, Mapping[str, Any]],
+    out_path: Path,
+    min_valid: int,
+) -> None:
+    tok, count_tokens = _tokenizer(args.teacher_model_dir)
+    clients = [_client(u, args.api_key) for u in urls]
+    sems = [asyncio.Semaphore(max(1, int(args.explain_concurrency))) for _ in urls]
+    done = done_keys(out_path, ["source_id"])
+
+    async def _one(idx: int, sid: str) -> dict:
+        slots = rejudge_slots(originals[sid])
+        short = [s for s in slots if not any(bool(a.get("valid")) for a in s["attempts"])]
+        if short:
+            prob = ctx["problems"][sid]
+            sampler = explanation_attempt_sampler(
+                client=clients[idx % len(clients)],
+                model=args.teacher_model_name,
+                source_problem=str(prob["problem"]),
+                ref_solution=str(ctx["ref_solutions"][sid]),
+                source_answer=str(prob["answer"]),
+                count_tokens=count_tokens,
+                tokenizer=tok,
+                max_model_len=int(args.teacher_max_model_len),
+                forbidden_texts=_forbidden_texts(ctx, sid),
+                semaphore=sems[idx % len(sems)],
+            )
+            for slot in short:
+                remaining = (MAX_RESAMPLES_PER_SLOT + 1) - len(slot["attempts"])
+                for _ in range(max(0, remaining)):
+                    attempt = await sampler()
+                    slot["attempts"].append(attempt)
+                    if attempt["valid"]:
+                        break
+        return problem_record_from_slots(
+            sid,
+            slots,
+            explanations_per_problem=EXPLANATIONS_PER_PROBLEM,
+            min_valid=int(min_valid),
+        )
+
+    tasks = [_one(i, sid) for i, sid in enumerate(ctx["sids"]) if (sid,) not in done]
+    for fut in asyncio.as_completed(tasks):
+        append_jsonl(out_path, await fut)
+
+
+def _phase_rejudge(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[str, Path]) -> int:
+    """Rejudge existing explanations under the current cap; resample only short slots."""
+    urls = _split_urls(args.teacher_urls)
+    source = paths["explanations"]
+    if not source.is_file():
+        raise StageStop("T063_STAGE1_STOP_NO_EXPLANATIONS")
+    if not urls:
+        raise StageStop("T063_STAGE1_STOP_NO_TEACHER")
+    originals = {str(r.get("source_id")): r for r in read_jsonl(source)}
+    missing = [sid for sid in ctx["sids"] if sid not in originals]
+    if missing:
+        raise StageStop("T063_STAGE1_STOP_EXPLANATION_SET", n_missing=len(missing))
+    asyncio.run(
+        _rejudge_async(
+            args=args,
+            ctx=ctx,
+            urls=urls,
+            originals=originals,
+            out_path=paths["rejudge"],
+            min_valid=MIN_VALID_EXPLANATIONS,
+        )
+    )
+    records = read_jsonl(paths["rejudge"])
+    expl = explanation_run_summary(records)
+    orig_slot_counts = {
+        (sid, s["slot"]): len(s["attempts"])
+        for sid, r in originals.items()
+        for s in (r.get("slots") or [])
+    }
+    orig_totals = {
+        sid: sum(len(s["attempts"]) for s in (r.get("slots") or []))
+        for sid, r in originals.items()
+    }
+    resampled_slots = 0
+    added = 0
+    still_invalid = 0
+    for rec in records:
+        sid = str(rec.get("source_id"))
+        added += max(
+            0,
+            sum(len(s["attempts"]) for s in (rec.get("slots") or []))
+            - orig_totals.get(sid, 0),
+        )
+        for slot in rec.get("slots") or []:
+            before = orig_slot_counts.get((sid, slot["slot"]), 0)
+            if len(slot["attempts"]) > before:
+                resampled_slots += 1
+            if not bool((slot.get("summary") or {}).get("valid")):
+                still_invalid += 1
+    lines = {
+        "rejudge_problems": len(records),
+        "rejudge_max_visible_tokens": int(MAX_VISIBLE_TOKENS),
+        "rejudge_attempts_total": expl["attempts_total"],
+        "rejudge_valid_explanations": expl["valid_explanations"],
+        "rejudge_excluded_problems": expl["excluded_problems"],
+        "rejudge_resamples_used": expl["resamples_used"],
+        "rejudge_slots_resampled": resampled_slots,
+        "rejudge_resamples_added": added,
+        "rejudge_slots_still_invalid": still_invalid,
+        "rejudge_technical_failures": expl["technical_failures"],
+        "rejudge_valid_explanations_histogram": valid_explanation_histogram(records),
+        "rejudge_invalid_reason_counts": invalid_reason_counts(records),
+    }
+    assert_no_text_leak(lines)
+    if expl["stop_tech_failure"] or expl["stop_excluded_problems"]:
+        status = (
+            "T063_STAGE1_STOP_EXPLANATION_TECH"
+            if expl["stop_tech_failure"]
+            else "T063_STAGE1_STOP_EXCLUDED_PROBLEMS"
+        )
+        receipt(status, 2, calls=expl["attempts_total"], failures=expl["technical_failures"], **lines)
+        return 2
+    receipt(
+        "T063_STAGE1_REJUDGE_OK",
+        0,
+        calls=expl["attempts_total"],
+        failures=expl["technical_failures"],
+        **lines,
+    )
+    return 0
+
+
 def _phase_posttest(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[str, Path]) -> int:
     student_urls = _split_urls(args.student_urls)
     if not student_urls or not args.judge_url:
@@ -797,7 +971,7 @@ def _phase_posttest(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Map
     missing = [sid for sid in ctx["sids"] if sid not in (ctx.get("author_lookup") or {})]
     if missing:
         raise StageStop("T063_STAGE1_STOP_AUTHOR_LOOKUP", missing=len(missing))
-    records = read_jsonl(paths["explanations"])
+    records = read_jsonl(_explain_records_path(paths))
     notes = build_notes(ctx, records)
     asyncio.run(
         _posttest_async(
@@ -811,7 +985,7 @@ def _phase_posttest(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Map
         )
     )
     post_records = read_jsonl(paths["posttest"])
-    post = posttest_tech_failure_summary([r.get("tech") or {} for r in post_records])
+    post = _posttest_summary(post_records)
     lines = {
         "posttest_records": len(post_records),
         "posttest_student_calls": post["student_calls"],
@@ -851,7 +1025,7 @@ def _phase_rlt(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[
 
     if not args.rlt_url:
         return _report("T063_STAGE1_RLT_FAILED", 3)
-    notes = build_notes(ctx, read_jsonl(paths["explanations"]))
+    notes = build_notes(ctx, read_jsonl(_explain_records_path(paths)))
     try:
         asyncio.run(
             _rlt_async(args=args, ctx=ctx, url=args.rlt_url, out_path=paths["rlt"], notes=notes)
@@ -875,6 +1049,8 @@ def build_stats_summary(
     wnorm_fn: Optional[Callable[..., Mapping[str, Any]]] = None,
     seed: int = DEFAULT_SEED,
     draws: int = DEFAULT_DRAWS,
+    explanation_source: str = "original",
+    explanation_cap_tokens: int = MAX_VISIBLE_TOKENS,
 ) -> dict:
     """Everything the statistics phase reports; no file I/O and no kit imports."""
     tokens_by_arm_sid = {
@@ -907,6 +1083,8 @@ def build_stats_summary(
         "n_problems_in_card": int(n_problems_in_card),
         "val_parquet_sha256": str(val_parquet_sha256),
         "ref_solutions_sha256": str(ref_solutions_sha256),
+        "explanation_source": str(explanation_source),
+        "explanation_cap_tokens": int(explanation_cap_tokens),
         "explanations": {
             **expl,
             "valid_explanations_histogram": valid_explanation_histogram(expl_records),
@@ -982,7 +1160,8 @@ def final_status(summary: Mapping[str, Any]) -> tuple[str, int]:
 def _phase_stats(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[str, Path]) -> int:
     from training.schema_grounded.schema_validator import validate_g2_math_equivalence
 
-    expl_records = read_jsonl(paths["explanations"])
+    expl_path = _explain_records_path(paths)
+    expl_records = read_jsonl(expl_path)
     post_records = read_jsonl(paths["posttest"])
     rlt_records = read_jsonl(paths["rlt"])
     if not expl_records or not post_records:
@@ -1005,6 +1184,7 @@ def _phase_stats(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mappin
         labels=labels,
         seed=int(args.seed),
         draws=int(args.bootstrap_draws),
+        explanation_source=("rejudge" if expl_path == paths["rejudge"] else "original"),
     )
     status, rc = final_status(summary)
     paths["summary"].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1040,7 +1220,7 @@ def _phase_preflight(args: argparse.Namespace, ctx: Mapping[str, Any]) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
-    paths = phase_paths(Path(args.run_dir))
+    paths = phase_paths(Path(args.run_dir), smoke_tag=str(args.smoke_tag or ""))
     Path(args.run_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
     ctx = _load_inputs(args)
     if args.phase == "preflight":
@@ -1050,6 +1230,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _phase_smoke(args, ctx, paths)
     if args.phase == "explain":
         return _phase_explain(args, ctx, paths)
+    if args.phase == "rejudge":
+        return _phase_rejudge(args, ctx, paths)
     if args.phase == "posttest":
         return _phase_posttest(args, ctx, paths)
     if args.phase == "rlt":
@@ -1061,10 +1243,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="T-063 stage 1 driver (counts and statistics only)")
     ap.add_argument(
         "--phase",
-        choices=("preflight", "smoke", "explain", "posttest", "rlt", "stats"),
+        choices=("preflight", "smoke", "explain", "rejudge", "posttest", "rlt", "stats"),
         required=True,
     )
     ap.add_argument("--run-dir", type=Path, required=True)
+    ap.add_argument("--smoke-tag", default="")
     ap.add_argument("--val-parquet", type=Path, required=True)
     ap.add_argument("--ref-solutions-jsonl", type=Path, required=True)
     ap.add_argument("--author-lookup-json", type=Path, default=None)

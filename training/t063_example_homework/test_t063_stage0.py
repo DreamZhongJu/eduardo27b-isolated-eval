@@ -104,7 +104,7 @@ def _answer_check(pred: str, gold: str) -> tuple[bool, list[str]]:
 
 
 def _token_counter(text: str) -> int:
-    return 5000 if "LONG" in text else 100
+    return core.MAX_VISIBLE_TOKENS + 1 if "LONG" in text else 100
 
 
 def _table(full: Mapping[tuple, float], **kwargs: Any) -> stats.ScoreTable:

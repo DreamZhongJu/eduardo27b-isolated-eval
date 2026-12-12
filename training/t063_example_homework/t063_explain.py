@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from training.t063_example_homework.t063_core import (
     EXPLANATIONS_PER_PROBLEM,
     MAX_RESAMPLES_PER_SLOT,
+    MAX_VISIBLE_TOKENS,
     MIN_VALID_EXPLANATIONS,
     TEACHER_MAX_OUTPUT_TOKENS,
     TEACHER_TEMPERATURE,
@@ -96,11 +97,10 @@ async def sample_teacher_explanation(
     }
 
 
-async def generate_explanations_for_problem(
+def explanation_attempt_sampler(
     *,
     client: Any,
     model: str,
-    source_id: str,
     source_problem: str,
     ref_solution: str,
     source_answer: str,
@@ -111,12 +111,9 @@ async def generate_explanations_for_problem(
     verify_fn: Optional[Callable[[str, str], bool]] = None,
     answer_check: Optional[Callable[[str, str], tuple[bool, list[str]]]] = None,
     forbidden_texts: Iterable[str] = (),
-    explanations_per_problem: int = EXPLANATIONS_PER_PROBLEM,
-    max_resamples_per_slot: int = MAX_RESAMPLES_PER_SLOT,
-    min_valid: int = MIN_VALID_EXPLANATIONS,
     semaphore: Optional[asyncio.Semaphore] = None,
-) -> dict[str, Any]:
-    """Fill ``explanations_per_problem`` slots; first valid attempt wins each slot."""
+) -> Callable[[], Any]:
+    """One teacher attempt against the locked prompt; asserts no variant text leaks."""
     messages = build_teacher_messages(source_problem, ref_solution)
     assert_no_variant_text(messages, forbidden_texts)
 
@@ -172,11 +169,51 @@ async def generate_explanations_for_problem(
             "effective_max_tokens": sampled["effective_max_tokens"],
         }
 
+    return _one_attempt
+
+
+async def generate_explanations_for_problem(
+    *,
+    client: Any,
+    model: str,
+    source_id: str,
+    source_problem: str,
+    ref_solution: str,
+    source_answer: str,
+    count_tokens: Optional[Callable[[str], int]] = None,
+    tokenizer: Any = None,
+    max_model_len: Optional[int] = None,
+    boxed_extract: Optional[Callable[[str], str]] = None,
+    verify_fn: Optional[Callable[[str, str], bool]] = None,
+    answer_check: Optional[Callable[[str, str], tuple[bool, list[str]]]] = None,
+    forbidden_texts: Iterable[str] = (),
+    explanations_per_problem: int = EXPLANATIONS_PER_PROBLEM,
+    max_resamples_per_slot: int = MAX_RESAMPLES_PER_SLOT,
+    min_valid: int = MIN_VALID_EXPLANATIONS,
+    semaphore: Optional[asyncio.Semaphore] = None,
+) -> dict[str, Any]:
+    """Fill ``explanations_per_problem`` slots; first valid attempt wins each slot."""
+    sampler = explanation_attempt_sampler(
+        client=client,
+        model=model,
+        source_problem=source_problem,
+        ref_solution=ref_solution,
+        source_answer=source_answer,
+        count_tokens=count_tokens,
+        tokenizer=tokenizer,
+        max_model_len=max_model_len,
+        boxed_extract=boxed_extract,
+        verify_fn=verify_fn,
+        answer_check=answer_check,
+        forbidden_texts=forbidden_texts,
+        semaphore=semaphore,
+    )
+
     slots: list[dict[str, Any]] = []
     for slot_idx in range(int(explanations_per_problem)):
         attempts: list[dict[str, Any]] = []
         for _ in range(int(max_resamples_per_slot) + 1):
-            attempts.append(await _one_attempt())
+            attempts.append(await sampler())
             if attempts[-1]["valid"]:
                 break
         summary = summarize_slot_attempts(attempts)
@@ -211,6 +248,114 @@ async def generate_explanations_for_problem(
             s["arm"]: s["visible_tokens"] for s in slots if s["visible_tokens"] is not None
         },
     }
+
+
+def rejudge_attempt(
+    attempt: Mapping[str, Any], *, max_visible_tokens: int = MAX_VISIBLE_TOKENS
+) -> dict[str, Any]:
+    """Copy an attempt with only the length rule recomputed under the new cap.
+
+    The other validity reasons (technical failure, empty visible part, boxed answer)
+    do not depend on the cap, so they are reused as recorded.
+    """
+    out = dict(attempt)
+    reasons = [
+        str(r) for r in (attempt.get("reasons") or []) if str(r) != "visible_too_long"
+    ]
+    vt = attempt.get("visible_tokens")
+    if isinstance(vt, int) and int(vt) > int(max_visible_tokens):
+        reasons.append("visible_too_long")
+    out["reasons"] = reasons
+    out["valid"] = not reasons
+    return out
+
+
+def rejudge_slots(
+    record: Mapping[str, Any], *, max_visible_tokens: int = MAX_VISIBLE_TOKENS
+) -> list[dict[str, Any]]:
+    """Per-slot attempts of an existing record, rejudged (no summaries yet)."""
+    return [
+        {
+            "slot": slot["slot"],
+            "arm": slot["arm"],
+            "attempts": [
+                rejudge_attempt(a, max_visible_tokens=max_visible_tokens)
+                for a in (slot.get("attempts") or [])
+            ],
+        }
+        for slot in (record.get("slots") or [])
+    ]
+
+
+def problem_record_from_slots(
+    source_id: str,
+    slots: Sequence[Mapping[str, Any]],
+    *,
+    explanations_per_problem: int = EXPLANATIONS_PER_PROBLEM,
+    min_valid: int = MIN_VALID_EXPLANATIONS,
+) -> dict[str, Any]:
+    """Rebuild a generation record from slots (first valid attempt wins each slot)."""
+    rebuilt: list[dict[str, Any]] = []
+    for slot in slots:
+        attempts = list(slot.get("attempts") or [])
+        summary = summarize_slot_attempts(attempts)
+        chosen = attempts[summary["chosen_attempt_idx"]] if summary["valid"] else None
+        rebuilt.append(
+            {
+                "slot": slot["slot"],
+                "arm": slot["arm"],
+                "attempts": attempts,
+                "summary": summary,
+                "visible": (chosen["visible"] if chosen else None),
+                "visible_tokens": (chosen["visible_tokens"] if chosen else None),
+            }
+        )
+    problem_summary = summarize_problem_explanations(
+        [s["summary"] for s in rebuilt],
+        expected_slots=int(explanations_per_problem),
+        min_valid=int(min_valid),
+    )
+    all_attempts = [a for s in rebuilt for a in s["attempts"]]
+    return {
+        "source_id": str(source_id),
+        "slots": rebuilt,
+        "problem_summary": problem_summary,
+        "attempts_total": len(all_attempts),
+        "technical_failures": sum(1 for a in all_attempts if a["technical_failure"]),
+        "explanations": {
+            s["arm"]: s["visible"] for s in rebuilt if s["visible"] is not None
+        },
+        "visible_tokens": {
+            s["arm"]: s["visible_tokens"] for s in rebuilt if s["visible_tokens"] is not None
+        },
+    }
+
+
+def rejudge_problem_record(
+    record: Mapping[str, Any],
+    *,
+    explanations_per_problem: int = EXPLANATIONS_PER_PROBLEM,
+    min_valid: int = MIN_VALID_EXPLANATIONS,
+    max_visible_tokens: int = MAX_VISIBLE_TOKENS,
+) -> dict[str, Any]:
+    """A generation record rejudged under ``max_visible_tokens`` (no new calls)."""
+    return problem_record_from_slots(
+        str(record.get("source_id")),
+        rejudge_slots(record, max_visible_tokens=max_visible_tokens),
+        explanations_per_problem=int(explanations_per_problem),
+        min_valid=int(min_valid),
+    )
+
+
+def invalid_reason_counts(records: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Counts by validity reason over every attempt of every record (no text)."""
+    counts: dict[str, int] = {}
+    for record in records:
+        for slot in record.get("slots") or []:
+            for attempt in slot.get("attempts") or []:
+                for reason in attempt.get("reasons") or []:
+                    counts[str(reason)] = counts.get(str(reason), 0) + 1
+    return dict(sorted(counts.items()))
 
 
 def explanation_run_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

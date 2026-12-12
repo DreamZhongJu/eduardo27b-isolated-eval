@@ -114,6 +114,15 @@ class TestPhasePathsAndResume(unittest.TestCase):
         self.assertEqual(st._split_urls("http://a/v1, http://b/v1"), ["http://a/v1", "http://b/v1"])
         self.assertEqual(st._split_urls(""), [])
 
+    def test_smoke_tag_gives_each_invocation_its_own_dir(self) -> None:
+        base = st.phase_paths(Path("/tmp/run"))
+        tagged = st.phase_paths(Path("/tmp/run"), smoke_tag="20261212_160000")
+        self.assertNotEqual(base["smoke_explanations"], tagged["smoke_explanations"])
+        self.assertEqual(tagged["smoke_explanations"].parent.name, "20261212_160000")
+        self.assertEqual(base["explanations"], tagged["explanations"])
+        with self.assertRaises(ValueError):
+            st.phase_paths(Path("/tmp/run"), smoke_tag="../x")
+
 
 class TestExplanationAccounting(unittest.TestCase):
     def test_arms_for_explanations_skips_missing_slots(self) -> None:
@@ -505,6 +514,122 @@ class TestStatsSummaryWithBrokenD7(unittest.TestCase):
         self.assertEqual(summary["d7_status"], "computed")
         self.assertIn("self_built", summary["descriptives"]["D7"])
         self.assertEqual(st.final_status(summary), ("T063_STAGE1_DONE", 0))
+
+    def test_summary_marks_the_visible_cap_and_source(self) -> None:
+        summary = self._summary()
+        self.assertEqual(summary["explanation_cap_tokens"], 8192)
+        self.assertEqual(summary["explanation_source"], "original")
+
+
+class TestRejudgeAndSmokeGate(unittest.TestCase):
+    def test_visible_cap_is_8192(self) -> None:
+        self.assertEqual(core.MAX_VISIBLE_TOKENS, 8192)
+
+    def test_rejudged_length_attempt_becomes_valid(self) -> None:
+        att = {
+            "valid": False,
+            "reasons": ["visible_too_long"],
+            "technical_failure": False,
+            "visible": "x",
+            "visible_tokens": 5000,
+        }
+        out = explain.rejudge_attempt(att)
+        self.assertTrue(out["valid"])
+        self.assertEqual(out["reasons"], [])
+        self.assertEqual(att["reasons"], ["visible_too_long"])
+
+    def test_rejudge_keeps_an_attempt_over_the_new_cap_invalid(self) -> None:
+        att = {
+            "valid": False,
+            "reasons": ["visible_too_long"],
+            "technical_failure": False,
+            "visible": "x",
+            "visible_tokens": 9000,
+        }
+        out = explain.rejudge_attempt(att)
+        self.assertFalse(out["valid"])
+        self.assertEqual(out["reasons"], ["visible_too_long"])
+
+    def test_rejudge_keeps_cap_free_reasons(self) -> None:
+        att = {
+            "valid": False,
+            "reasons": ["no_boxed_answer"],
+            "technical_failure": False,
+            "visible": "x",
+            "visible_tokens": 100,
+        }
+        out = explain.rejudge_attempt(att)
+        self.assertFalse(out["valid"])
+        self.assertEqual(out["reasons"], ["no_boxed_answer"])
+
+    def test_problem_rejudge_unexcludes_and_takes_the_first_valid(self) -> None:
+        rec = _explanation_record("s1", valid=0)
+        for slot in rec["slots"]:
+            slot["attempts"][0]["reasons"] = ["visible_too_long"]
+            slot["attempts"][0]["visible_tokens"] = 5000
+        out = explain.rejudge_problem_record(rec)
+        self.assertEqual(out["problem_summary"]["valid_explanations"], 8)
+        self.assertFalse(out["problem_summary"]["excluded"])
+        self.assertEqual(len(out["explanations"]), 8)
+
+        rec2 = _explanation_record("s2", valid=8)
+        rec2["slots"][0]["attempts"] = [
+            {
+                "valid": False,
+                "reasons": ["no_boxed_answer"],
+                "technical_failure": False,
+                "visible": "bad",
+                "visible_tokens": 100,
+            },
+            {
+                "valid": True,
+                "reasons": [],
+                "technical_failure": False,
+                "visible": "good",
+                "visible_tokens": 200,
+            },
+        ]
+        out2 = explain.rejudge_problem_record(rec2)
+        self.assertEqual(out2["slots"][0]["summary"]["chosen_attempt_idx"], 1)
+        self.assertEqual(out2["slots"][0]["visible"], "good")
+        self.assertEqual(out2["attempts_total"], 9)
+
+    def test_invalid_reason_counts(self) -> None:
+        rec = _explanation_record("s1", valid=7)
+        rec["slots"][7]["attempts"][0]["reasons"] = ["answer_mismatch", "parse_error"]
+        self.assertEqual(
+            explain.invalid_reason_counts([rec]),
+            {"answer_mismatch": 1, "parse_error": 1},
+        )
+
+    def test_smoke_gate_reads_the_tech_block(self) -> None:
+        records = [
+            {
+                "sid": "s1",
+                "arm": "PA-0",
+                "tech": {"student_calls": 4, "student_failed": 0, "grader_tech_failed": 0},
+            },
+            {
+                "sid": "s1",
+                "arm": "EX-1",
+                "tech": {"student_calls": 6, "student_failed": 1, "grader_tech_failed": 0},
+            },
+        ]
+        post = st._posttest_summary(records)
+        self.assertEqual(post["student_calls"], 10)
+        self.assertGreater(post["student_calls"], 0)
+        self.assertEqual(post["failures"], 1)
+        self.assertEqual(
+            st.posttest_tech_failure_summary([{"sid": "s1"}])["student_calls"], 0
+        )
+
+    def test_explain_records_prefer_the_rejudged_set(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = st.phase_paths(Path(tmp))
+            self.assertEqual(st._explain_records_path(paths), paths["explanations"])
+            paths["rejudge"].parent.mkdir(parents=True, exist_ok=True)
+            paths["rejudge"].write_text("{}\n", encoding="utf-8")
+            self.assertEqual(st._explain_records_path(paths), paths["rejudge"])
 
 
 if __name__ == "__main__":

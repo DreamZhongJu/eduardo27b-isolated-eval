@@ -259,7 +259,7 @@ on_exit() {
 }
 trap on_exit EXIT INT TERM
 
-echo "restate: T-063 card v2 + stage-0 review (inbox #5): all 94 dev problems, 8 explanations each, cross-line main judge, bf16, Agnes 0, Qwen4 judge, math-verify==0.8.0 / latex2sympy2_extended==1.10.2, no training, speedup n/a"
+echo "restate: T-063 card v2 + inbox #10 (D'): all 94 dev problems, visible cap 8192, rejudge existing explanations + resample only short slots, then post-test / RLT / stats, cross-line main judge, bf16, Agnes 0, Qwen4 judge, math-verify==0.8.0 / latex2sympy2_extended==1.10.2, no training, speedup n/a"
 echo "code_root: ${CODE_ROOT}"
 echo "run_dir: ${RUN_DIR}"
 echo "started: $(date -Is)"
@@ -293,6 +293,8 @@ if [[ "${1:-}" == "--preflight-only" ]]; then
 fi
 
 # ── phase 1: smoke (teacher x2 + judge + students x2) ────────────────────────
+SMOKE_TAG="$(date +%Y%m%d_%H%M%S)"
+echo "smoke_tag: ${SMOKE_TAG}"
 read -r -a SMOKE_PORTS <<< "$(alloc_ports 5)"
 start_teacher "0,1" "${SMOKE_PORTS[0]}" 0
 start_teacher "2,3" "${SMOKE_PORTS[1]}" 1
@@ -305,7 +307,7 @@ wait_ready "${SMOKE_PORTS[2]}" "${PIDS[2]}" judge || { FINAL_STATUS="T063_STAGE1
 wait_ready "${SMOKE_PORTS[3]}" "${PIDS[3]}" student0 || { FINAL_STATUS="T063_STAGE1_STOP_SERVER"; FINAL_RC=2; exit 2; }
 wait_ready "${SMOKE_PORTS[4]}" "${PIDS[4]}" student1 || { FINAL_STATUS="T063_STAGE1_STOP_SERVER"; FINAL_RC=2; exit 2; }
 echo "smoke_servers_ready: True"
-if ! run_phase smoke \
+if ! run_phase smoke --smoke-tag "${SMOKE_TAG}" \
   --teacher-urls "$(urls_from_ports "${SMOKE_PORTS[0]}" "${SMOKE_PORTS[1]}")" \
   --student-urls "$(urls_from_ports "${SMOKE_PORTS[3]}" "${SMOKE_PORTS[4]}")" \
   --judge-url "http://127.0.0.1:${SMOKE_PORTS[2]}/v1"; then
@@ -314,7 +316,12 @@ fi
 stop_servers
 wait_release smoke || { FINAL_STATUS="T063_STAGE1_STOP_GPU_RELEASE"; FINAL_RC=2; exit 2; }
 
-# ── phase 2: explanations (teacher x4 on all 8 GPUs) ─────────────────────────
+# ── phase 2: explanations (teacher x4 on all 8 GPUs); rejudge when records exist ─
+EXPLAIN_MODE=explain
+if [[ -s "${RUN_DIR}/explanations/explanations.jsonl" ]]; then
+  EXPLAIN_MODE=rejudge
+fi
+echo "explain_mode: ${EXPLAIN_MODE} / max_visible_tokens: 8192"
 read -r -a TEACHER_PORTS <<< "$(alloc_ports 4)"
 start_teacher "0,1" "${TEACHER_PORTS[0]}" 0
 start_teacher "2,3" "${TEACHER_PORTS[1]}" 1
@@ -324,7 +331,7 @@ for i in 0 1 2 3; do
   wait_ready "${TEACHER_PORTS[$i]}" "${PIDS[$i]}" "teacher${i}" || { FINAL_STATUS="T063_STAGE1_STOP_SERVER"; FINAL_RC=2; exit 2; }
 done
 echo "explain_servers_ready: True"
-if ! run_phase explain --teacher-urls "$(urls_from_ports "${TEACHER_PORTS[@]}")"; then
+if ! run_phase "${EXPLAIN_MODE}" --teacher-urls "$(urls_from_ports "${TEACHER_PORTS[@]}")"; then
   FINAL_STATUS="T063_STAGE1_STOP_EXPLAIN"; FINAL_RC=2; exit 2
 fi
 stop_servers

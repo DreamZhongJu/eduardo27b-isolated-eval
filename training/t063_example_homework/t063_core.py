@@ -28,7 +28,9 @@ EXPECTED_REF_SOLUTIONS_SHA256 = (
 TEACHER_TEMPERATURE = 0.7
 TEACHER_TOP_P = 1.0
 TEACHER_MAX_OUTPUT_TOKENS = 16384
-MAX_VISIBLE_TOKENS = 4096
+# 12-12 inbox #10 (D'): raised from 4,096 after the explanation phase stopped at 13 > 9
+# problems, all 451 invalid attempts for this cap alone; post-test had not run yet.
+MAX_VISIBLE_TOKENS = 8192
 EXPLANATIONS_PER_PROBLEM = 8
 MAX_RESAMPLES_PER_SLOT = 2
 MIN_VALID_EXPLANATIONS = 6
@@ -184,7 +186,8 @@ def check_explanation_validity(
     answer_check: Optional[Callable[[str, str], tuple[bool, list[str]]]] = None,
 ) -> tuple[bool, list[str]]:
     """Validity rules fixed by the card: no technical failure, non-empty visible
-    part, visible part <= 4096 tokens, final ``\\boxed{}`` equal to source_answer.
+    part, visible part <= ``MAX_VISIBLE_TOKENS``, final ``\\boxed{}`` equal to
+    source_answer.
 
     ``boxed_extract`` / ``answer_check`` default to kit-v19's schema_validator
     (``extract_boxed_answer`` / ``validate_g2_math_equivalence``); the cu04 unit
