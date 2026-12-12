@@ -1,8 +1,12 @@
 """T-062 stage-0 unit tests (synthetic data only, CPU only).
 
-Card groups:
-  1. variance components / ICC vs the analytic solution, incl. the k=1/2/4 half-width formula
-  2. group statistics and the by-problem bootstrap (10,000 draws, seed 42) vs the analytic solution
+Card groups (card v2):
+  1. variance components / ICC vs the analytic solution, incl. the k=1/2/4 half-width formula,
+     plus a rho = 0.8 correlated-arms set where the paired formula matches the bootstrap and
+     the v1 independent-arms formula comes out clearly too wide (counter-example assertion)
+  2. group statistics and the by-problem bootstrap (10,000 draws, seed 42) vs the analytic
+     solution; A/A split of one arm gives sigma2_{b,d} ~ 0; task-3 subset segment counts match
+     the synthetic data
   3. zero-text-leak sentinel (markers never reach stdout / log / JSON; outputs are 0600)
   4. missing-field stop line: exit and name the missing field, never skip silently
 """
@@ -147,6 +151,38 @@ class TestVarianceComponents(unittest.TestCase):
         self.assertLess(abs(1.96 * np.std(deltas, ddof=1) / analytic_hw - 1.0), 0.04)
 
 
+    def test_paired_formula_beats_card_v1_on_correlated_arms(self) -> None:
+        # Card v2 unit test 1: two arms whose problem effects correlate at rho = 0.8.
+        # The paired formula must agree with the by-problem bootstrap, while the
+        # v1 independent-arms formula must come out clearly too wide.
+        rng = np.random.default_rng(42)
+        n, k, sb, sw, rho = 200, 4, 0.05, 0.02, 0.8
+        shared = rng.normal(0.0, math.sqrt(sb), size=n)
+        b_a = shared + rng.normal(0.0, math.sqrt(sb * (1.0 - rho)), size=n)
+        b_b = shared + rng.normal(0.0, math.sqrt(sb * (1.0 - rho)), size=n)
+        vals_a = (b_a[:, None] + rng.normal(0.0, math.sqrt(sw), size=(n, k))).ravel()
+        vals_b = (b_b[:, None] + rng.normal(0.0, math.sqrt(sw), size=(n, k))).ravel()
+        codes = np.repeat(np.arange(n), k)
+        _, mean_a, mean_b = dp.paired_problem_means(vals_a, codes, vals_b, codes)
+        boot = dp.bootstrap_paired_delta(mean_a, mean_b, n, draws=dp.DRAWS, seed=dp.SEED)
+        vc_a = dp.variance_components(vals_a, codes)
+        vc_b = dp.variance_components(vals_b, codes)
+        decomp = dp.paired_variance_decomposition(
+            mean_a - mean_b, vc_a["sigma2_w"], vc_b["sigma2_w"], k
+        )
+        hw_pair = dp.halfwidth_paired(
+            max(0.0, decomp["sigma2_b_pair"]), vc_a["sigma2_w"], vc_b["sigma2_w"], n, k
+        )
+        hw_v1 = dp.halfwidth_card(
+            0.5 * (vc_a["sigma2_b"] + vc_b["sigma2_b"]),
+            0.5 * (vc_a["sigma2_w"] + vc_b["sigma2_w"]),
+            n,
+            k,
+        )
+        self.assertLess(abs(boot["halfwidth"] / hw_pair - 1.0), 0.10)
+        self.assertGreater(hw_v1 / hw_pair, 1.3)
+
+
 class TestGroupStatsAndBootstrap(unittest.TestCase):
     """Card group 2."""
 
@@ -275,6 +311,72 @@ class TestGroupStatsAndBootstrap(unittest.TestCase):
         xr, yr = xd - bx * zd, yd - by * zd
         direct = float((xr @ yr) / math.sqrt((xr @ xr) * (yr @ yr)))
         self.assertAlmostEqual(res["r"], direct, places=10)
+
+    def test_aa_split_gives_zero_paired_between_problem_variance(self) -> None:
+        # Card v2 unit test 2: the A/A split of one arm shares the problem effect
+        # between both halves, so no paired between-problem variance may survive.
+        rows = make_records(n_problems=100, k=4, seed=11)
+        fmap = dp.resolve_fields(rows)
+        pids = sorted({r[fmap.problem] for r in rows}, key=str)
+        index = {pid: i for i, pid in enumerate(pids)}
+        arms = dp.build_arm_data(rows, fmap, index)
+        for arm in arms.values():
+            for mkey in dp.METRIC_KEYS:
+                split = dp.aa_split_by_segment_rank(
+                    arm.metric[mkey], arm.problem_codes, arm.segment_idx
+                )
+                self.assertEqual(split["n_problems_split"], 100)
+                vc_a = dp.variance_components(split["vals_a"], split["codes_a"])
+                vc_b = dp.variance_components(split["vals_b"], split["codes_b"])
+                common, mean_a, mean_b = dp.paired_problem_means(
+                    split["vals_a"], split["codes_a"], split["vals_b"], split["codes_b"]
+                )
+                self.assertEqual(len(common), 100)
+                diffs = mean_a - mean_b
+                decomp = dp.paired_variance_decomposition(
+                    diffs, vc_a["sigma2_w"], vc_b["sigma2_w"], 2
+                )
+                self.assertLess(
+                    abs(decomp["sigma2_b_pair"]) / decomp["within_part"],
+                    0.5,
+                    msg=f"{arm.arm}/{mkey}: sigma2_b_pair={decomp['sigma2_b_pair']:.6f}",
+                )
+                self.assertLess(abs(float(np.mean(diffs))), 0.02)
+
+    def test_task3_subset_counts_match_synthetic_data(self) -> None:
+        rows = make_records(n_problems=100, k=4, seed=7)
+
+        def expected(arm_name: str, gate_ok_required: bool) -> tuple[int, int, int]:
+            per_problem: dict[str, int] = {}
+            masked = 0
+            for rec in rows:
+                if rec["arm_id"] != arm_name or not rec["ever_solved"]:
+                    continue
+                if gate_ok_required and (rec["teach_rej"] or rec["leak_rej"]):
+                    continue
+                masked += 1
+                per_problem[rec["problem_id"]] = per_problem.get(rec["problem_id"], 0) + 1
+            kept = {pid: c for pid, c in per_problem.items() if c >= 2}
+            return masked, sum(kept.values()), len(kept)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = write_jsonl(rows, Path(tmp) / "in.jsonl")
+            outdir = Path(tmp) / "out"
+            with redirect_stdout(io.StringIO()):
+                _lines, summary, rc = stage1.run(src, outdir, 200, dp.SEED)
+            self.assertEqual(rc, 0)
+            by_arm = summary["task3"]["by_arm"]
+            for arm_name in dp.EXPECTED_ARMS:
+                for key, gate_required in (("main", False), ("subset", True)):
+                    masked, n_rows, n_problems = expected(arm_name, gate_required)
+                    entry = by_arm[arm_name]["self"][key]
+                    self.assertEqual(entry["n_rows_masked"], masked)
+                    self.assertEqual(entry["n_rows"], n_rows)
+                    self.assertEqual(entry["n_problems"], n_problems)
+                self.assertLess(
+                    by_arm[arm_name]["self"]["subset"]["n_rows"],
+                    by_arm[arm_name]["self"]["main"]["n_rows"],
+                )
 
 
 class TestLeakSentinel(unittest.TestCase):

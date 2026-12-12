@@ -26,11 +26,22 @@ except ImportError:  # pragma: no cover - direct execution fallback
 # Dev-100 comparison table). No test-set file is ever opened.
 PUBLISHED_TEST = {
     "self": {"n": 499, "k": 4, "point_pp": 2.72, "lo_pp": 1.73, "hi_pp": 3.73, "halfwidth_pp": 1.00},
-    "author": {"n": 493, "k": 4, "point_pp": 8.47, "lo_pp": 6.71, "hi_pp": 10.18, "halfwidth_pp": 1.74},
+    "author": {"n": 493, "k": 4, "point_pp": 8.47, "lo_pp": 6.71, "hi_pp": 10.18, "halfwidth_pp": 1.735},
 }
 PUBLISHED_DEV100 = {
     "self": {"point_pp": 3.61, "lo_pp": 0.14, "hi_pp": 7.09},
     "author": {"point_pp": 8.30, "lo_pp": 4.83, "hi_pp": 11.70},
+}
+# Card v2 事先预测表（12-11 写死；出数后逐行并排对照）。
+PREDICTED = {
+    "self_hw_pp": 1.56,
+    "author_hw_pp": 1.55,
+    "self_rel_pct": 56.0,
+    "author_rel_pct": -11.0,
+    "self_n_002": (616, 255),
+    "author_n_002": (602, 757),
+    "self_n_003": (274, 113),
+    "author_n_003": (268, 337),
 }
 # 笔记/SFT提升归因_20261210.md section 4 (within-problem correlations, no control).
 PUBLISHED_NOTE_CORR = {
@@ -41,6 +52,8 @@ PUBLISHED_NOTE_CORR = {
 }
 
 NK_GRID = ((100, 1), (100, 2), (100, 4), (300, 1), (300, 2), (300, 4), (500, 1), (500, 2), (500, 4))
+AA_N_GRID = (100, 300, 500)
+AA_K_GRID = (1, 2)
 REQUIRED_N_GRID = tuple(range(50, 2001, 50))
 REQUIRED_K_GRID = (1, 2, 4, 8)
 TARGET_EFFECTS = (0.02, 0.03)
@@ -54,11 +67,30 @@ ARM_C7 = "C7_edu27b"
 def _restate_line() -> str:
     extra = os.environ.get("T062_RESTATE", "").strip()
     base = (
-        "按 T-062 卡第 1 版、收件箱读到第 1 条：0 卡（CUDA_VISIBLE_DEVICES=\"\"、nice -n 19、"
-        "最多 4 进程）、Agnes 0 路、本卡无推理（bf16 不适用）、区间统一按题 bootstrap "
+        "按 T-062 卡第 2 版、收件箱读到第 3 条（返工第 1 轮）：0 卡（CUDA_VISIBLE_DEVICES=\"\"、"
+        "nice -n 19、最多 4 进程）、Agnes 0 路、本卡无推理（bf16 不适用）、区间统一按题 bootstrap "
         f"{dp.DRAWS} 次、seed={dp.SEED}"
     )
     return f"{base}；{extra}" if extra else base
+
+
+def _task3_verdict(main: dict[str, Any], sub: dict[str, Any]) -> str:
+    """Card v2 reading rule for task 3 (main口径 against the double-gate-OK subset)."""
+
+    def _finite(row: dict[str, Any]) -> bool:
+        return all(math.isfinite(row[k]) for k in ("r", "lo", "hi"))
+
+    if not _finite(main):
+        return "主口径无法估计（段不足）：不作为结论"
+    if main["lo"] <= 0 <= main["hi"]:
+        return "主口径区间跨 0：解出前 token 不是独立杠杆，不进奖励"
+    if not _finite(sub):
+        return "主口径不跨 0，但双门禁 OK 子集无法估计：不写“可作候选奖励项”"
+    if sub["lo"] <= 0 <= sub["hi"]:
+        return "主口径不跨 0 但子集跨 0：可能混有泄题，不作候选"
+    if (sub["r"] > 0) == (main["r"] > 0):
+        return "主口径不跨 0 且子集同向不跨 0：可作候选奖励项"
+    return "主口径不跨 0 但子集方向相反：可能混有泄题，不作候选"
 
 
 def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str], dict[str, Any], int]:
@@ -191,7 +223,7 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
                 dp.num(decomp["sigma2_b_pair"], 6),
                 f"{dp.pp(one_stage['lo'])} ~ {dp.pp(one_stage['hi'])}",
                 dp.pp(one_stage["halfwidth"]),
-                f"{dp.pp(hw_pub_dev)} (T-056 Dev-100)",
+                f"{dp.pp(hw_pub_dev)} (T-053_阶段3)",
             ]
         )
 
@@ -229,7 +261,7 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
                 dp.pp(pred_boot["halfwidth"]),
                 dp.pp(pred_pair),
                 dp.pp(pred_card),
-                f"±{PUBLISHED_TEST[mkey]['halfwidth_pp']:.2f}",
+                f"±{PUBLISHED_TEST[mkey]['halfwidth_pp']:.3f}",
                 f"{rel_boot * 100:.1f}%",
                 verdict,
             ]
@@ -265,10 +297,12 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
             t1_rows,
         )
     )
+    out.append("对照列出处：`结果/T-053_阶段3.md`（Dev-100 配对差的已公布半宽）。")
     out.append("")
 
     nk_rows: list[list[Any]] = []
     nk_notes: list[str] = []
+    nk_hw: dict[tuple[str, int, int], float] = {}
     for mkey in dp.METRIC_KEYS:
         info = paired[mkey]
         mean_a, mean_b = info["problem_means"]
@@ -290,6 +324,7 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
             else:
                 hw_boot = dp.rescale_halfwidth(ref["halfwidth"], sb_pair, sw_a, sw_b, 4, k)
                 ci_cell = "—（由 k=4 缩放）"
+            nk_hw[(mkey, n, k)] = hw_boot
             nk_rows.append(
                 [
                     dp.METRIC_LABEL[mkey],
@@ -309,27 +344,30 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
     out.append("### 表 1c：(n, k) 配对 Δ 半宽表（单位 pp）")
     out.extend(
         dp.fmt_table(
-            ["指标", "n", "k", "解析-卡面公式", "解析-配对", "bootstrap 一阶段", "bootstrap 95% CI"],
+            ["指标", "n", "k", "解析-卡面公式（第 1 版，已作废）", "解析-配对", "bootstrap 一阶段", "bootstrap 95% CI"],
             nk_rows,
         )
     )
     out.extend(nk_notes)
+    out.append("“解析-卡面公式”一列是第 1 版的独立两臂公式，已作废；本卡判据一律看“解析-配对”与 bootstrap 两列。")
     out.append("")
 
     out.append("### 表 1d：外部校验（n=499, k=4，对 T-056 已公布区间）")
     out.extend(
         dp.fmt_table(
-            ["指标", "n x k", "预测半宽 bootstrap(pp)", "预测半宽 解析-配对(pp)", "预测半宽 解析-卡面(pp)", "已公布(pp)", "相对差(主判)", "判定"],
+            ["指标", "n x k", "预测半宽 bootstrap(pp)", "预测半宽 解析-配对(pp)", "预测半宽 解析-卡面（第 1 版，已作废）(pp)", "已公布(pp)", "相对差(主判)", "判定"],
             ext_rows,
         )
     )
     out.append(
         "主判口径（事先写死）：按题 bootstrap 一阶段（与 T-056 同口径），n=499、k=4；"
+        "相对差 = |预测 − 已公布| / 已公布，分母是已公布值；两条线分开判；"
         "解析两列并列，结论不一致时在汇报里写明。"
     )
     out.extend(ext_notes)
     out.append("")
 
+    req: dict[tuple[str, int], dict[str, dict[float, int | None]]] = {}
     for mkey in dp.METRIC_KEYS:
         info = paired[mkey]
         if info["external"]["verdict"] != "可外推":
@@ -340,8 +378,8 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
             continue
         rows_req: list[list[Any]] = []
         for k in REQUIRED_K_GRID:
-            best = {t: None for t in TARGET_EFFECTS}
-            best80 = None
+            best: dict[float, int | None] = {t: None for t in TARGET_EFFECTS}
+            best80: dict[float, int | None] = {t: None for t in TARGET_EFFECTS}
             for n in REQUIRED_N_GRID:
                 hw = calib[mkey] * dp.halfwidth_paired(
                     max(0.0, info["sigma2_b_pair"]),
@@ -353,8 +391,9 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
                 for t in TARGET_EFFECTS:
                     if best[t] is None and hw <= t:
                         best[t] = n
-                if best80 is None and hw <= POWER80_FACTOR * TARGET_EFFECTS[0]:
-                    best80 = n
+                    if best80[t] is None and hw <= POWER80_FACTOR * t:
+                        best80[t] = n
+            req[(mkey, k)] = {"n50": best, "n80": best80}
             rows_req.append(
                 [
                     dp.METRIC_LABEL[mkey],
@@ -363,16 +402,17 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
                     best[0.02] * k if best[0.02] is not None else "NA",
                     best[0.03] if best[0.03] is not None else f">{REQUIRED_N_GRID[-1]}",
                     best[0.03] * k if best[0.03] is not None else "NA",
-                    best80 if best80 is not None else f">{REQUIRED_N_GRID[-1]}",
+                    best80[0.02] if best80[0.02] is not None else f">{REQUIRED_N_GRID[-1]}",
+                    best80[0.03] if best80[0.03] is not None else f">{REQUIRED_N_GRID[-1]}",
                 ]
             )
         out.append(
             f"### 表 1e：检出 +0.02 / +0.03 所需最少 (n, k)（指标 {dp.METRIC_LABEL[mkey]}，判为可外推）"
         )
         out.append(
-            f"口径（事先写死）：预测半宽 ≤ 目标效应量；bootstrap 标定系数 "
+            f"口径（事先写死）：预测半宽 ≤ 目标效应量（约 50% 功效）；bootstrap 标定系数 "
             f"{dp.num(calib[mkey], 3)}（按题 bootstrap(100,4) / 解析-配对(100,4)）；"
-            f"80% 功效参考列按半宽 ≤ {POWER80_FACTOR} x +0.02。"
+            f"80% 功效列按 SE ≤ δ/2.80，即半宽 ≤ {POWER80_FACTOR} x δ（δ ∈ {{+0.02, +0.03}}）。"
         )
         out.extend(
             dp.fmt_table(
@@ -384,11 +424,251 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
                     "最少 n（+0.03）",
                     "总段数 n x k（+0.03）",
                     "最少 n（+0.02，80% 功效）",
+                    "最少 n（+0.03，80% 功效）",
                 ],
                 rows_req,
             )
         )
         out.append("")
+
+    # ------------------------------------------------------- A/A noise floor (v2)
+    k_aa = dp.EXPECTED_SEGMENTS // 2
+    aa_summary: dict[str, Any] = {}
+    aa_hw: dict[tuple[str, str, int, int], float] = {}
+    aa_tables: dict[str, list[list[Any]]] = {ARM_SFT: [], ARM_C7: []}
+    aa_heads: dict[str, list[str]] = {ARM_SFT: [], ARM_C7: []}
+    for arm_name, arm in ((ARM_SFT, sft), (ARM_C7, c7)):
+        aa_summary[arm_name] = {}
+        for mkey in dp.METRIC_KEYS:
+            split = dp.aa_split_by_segment_rank(
+                arm.metric[mkey], arm.problem_codes, arm.segment_idx
+            )
+            vc_a = dp.variance_components(split["vals_a"], split["codes_a"])
+            vc_b = dp.variance_components(split["vals_b"], split["codes_b"])
+            common_aa, mean_aa, mean_bb = dp.paired_problem_means(
+                split["vals_a"], split["codes_a"], split["vals_b"], split["codes_b"]
+            )
+            diffs_aa = mean_aa - mean_bb
+            decomp_aa = dp.paired_variance_decomposition(
+                diffs_aa, vc_a["sigma2_w"], vc_b["sigma2_w"], k_aa
+            )
+            sb_aa = max(0.0, decomp_aa["sigma2_b_pair"])
+            point_aa = float(np.mean(diffs_aa))
+            boot_by_n_aa = {
+                n: dp.bootstrap_paired_delta(mean_aa, mean_bb, n, draws=draws, seed=seed)
+                for n in AA_N_GRID
+            }
+            aa_summary[arm_name][mkey] = {
+                "n_problems": int(len(common_aa)),
+                "n_problems_split": split["n_problems_split"],
+                "point": point_aa,
+                "var_d": decomp_aa["var_d"],
+                "sigma2_b_pair": decomp_aa["sigma2_b_pair"],
+                "within_part": decomp_aa["within_part"],
+                "sigma2_w_a": vc_a["sigma2_w"],
+                "sigma2_w_b": vc_b["sigma2_w"],
+            }
+            aa_heads[arm_name].append(
+                f"{dp.METRIC_LABEL[mkey]}：配对题数 {len(common_aa)}、A/A 点估 {dp.pp(point_aa)} pp、"
+                f"Var(d) = {dp.num(decomp_aa['var_d'], 6)}、σ²_b,d = "
+                f"{dp.num(decomp_aa['sigma2_b_pair'], 6)}（应 ≈ 0）、σ²_w,A = "
+                f"{dp.num(vc_a['sigma2_w'], 6)}、σ²_w,B = {dp.num(vc_b['sigma2_w'], 6)}、"
+                f"题内噪声项 (σ²_w,A + σ²_w,B)/{k_aa} = {dp.num(decomp_aa['within_part'], 6)}。"
+            )
+            for n in AA_N_GRID:
+                for k in AA_K_GRID:
+                    hw_pair = dp.halfwidth_paired(
+                        sb_aa, vc_a["sigma2_w"], vc_b["sigma2_w"], n, k
+                    )
+                    if k == k_aa:
+                        hw_boot = boot_by_n_aa[n]["halfwidth"]
+                        ci_cell = (
+                            f"{dp.pp(boot_by_n_aa[n]['lo'])} ~ {dp.pp(boot_by_n_aa[n]['hi'])}"
+                        )
+                    else:
+                        hw_boot = dp.rescale_halfwidth(
+                            boot_by_n_aa[n]["halfwidth"],
+                            sb_aa,
+                            vc_a["sigma2_w"],
+                            vc_b["sigma2_w"],
+                            k_aa,
+                            k,
+                        )
+                        ci_cell = f"—（由 k={k_aa} 缩放）"
+                    aa_hw[(arm_name, mkey, n, k)] = hw_boot
+                    aa_tables[arm_name].append(
+                        [
+                            dp.METRIC_LABEL[mkey],
+                            n,
+                            k,
+                            dp.pp(hw_pair),
+                            dp.pp(hw_boot),
+                            ci_cell,
+                        ]
+                    )
+
+    for idx, arm_name in enumerate((ARM_SFT, ARM_C7)):
+        letter = "f" if idx == 0 else "g"
+        out.append(
+            f"### 表 1{letter}：A/A 噪声底（{arm_name}，同一臂 4 段按 dialogue_idx 拆 {{1,2}} 对 {{3,4}}）"
+        )
+        out.extend(aa_heads[arm_name])
+        out.extend(
+            dp.fmt_table(
+                ["指标", "n", "k", "解析-配对(pp)", "bootstrap 一阶段(pp)", "bootstrap 95% CI"],
+                aa_tables[arm_name],
+            )
+        )
+        out.append("")
+
+    out.append("### 表 1h：A/A 噪声底与 `SFT − C7` 在 k=2 并排（半宽 pp，bootstrap 口径）")
+    out.append(
+        "解析-配对列用 σ²_b,d 截到 ≥ 0 的值（A/A 实测可能略为负）；bootstrap 列直接量到，不依赖截断。"
+    )
+    side_rows: list[list[Any]] = []
+    side_notes: list[str] = []
+    for arm_name in (ARM_SFT, ARM_C7):
+        for mkey in dp.METRIC_KEYS:
+            worst = 0.0
+            for n in AA_N_GRID:
+                hw_aa = aa_hw[(arm_name, mkey, n, 2)]
+                hw_sc = nk_hw[(mkey, n, 2)]
+                rel = abs(hw_sc - hw_aa) / hw_sc * 100.0 if hw_sc > 0 else float("nan")
+                if math.isfinite(rel):
+                    worst = max(worst, rel)
+                side_rows.append(
+                    [
+                        arm_name,
+                        dp.METRIC_LABEL[mkey],
+                        n,
+                        dp.pp(hw_aa),
+                        dp.pp(hw_sc),
+                        f"{rel:.1f}%" if math.isfinite(rel) else "NA",
+                    ]
+                )
+            tail = (
+                "两档差 < 20% → 半宽由题内段间噪声主导；下游功效按较宽的 `SFT − C7` 口径算，A/A 只作下限。"
+                if worst < 20.0
+                else "两档差 ≥ 20% → 下游卡要把 `SFT − C7` 与 A/A 两档分开估。"
+            )
+            side_notes.append(
+                f"{arm_name} / {dp.METRIC_LABEL[mkey]}：两档最大相对差 {worst:.1f}%；{tail}"
+            )
+    out.extend(
+        dp.fmt_table(
+            ["臂", "指标", "n", "A/A 半宽(pp)", "SFT − C7 半宽(pp)", "两档相对差"],
+            side_rows,
+        )
+    )
+    out.extend(side_notes)
+    out.append("")
+
+    out.append("### 表 1i：Dev-500 两种设置下检出 +0.02 / +0.03 的功效（双侧 α=0.05，正态近似）")
+    out.append(
+        "口径：SE = 预测半宽 / 1.96（预测半宽取表 1c 的 bootstrap 一阶段列）；"
+        "功效 = Φ(δ/SE − 1.96) + Φ(−δ/SE − 1.96)。"
+    )
+    power_rows: list[list[Any]] = []
+    power_summary: dict[tuple[str, int], dict[str, float]] = {}
+    for mkey in dp.METRIC_KEYS:
+        extrapolable = paired[mkey]["external"]["verdict"] == "可外推"
+        for k in (4, 1):
+            hw = nk_hw[(mkey, 500, k)]
+            se = hw / dp.Z95
+            p002 = dp.power_two_sided(0.02, se)
+            p003 = dp.power_two_sided(0.03, se)
+            power_summary[(mkey, k)] = {"hw": hw, "se": se, "p002": p002, "p003": p003}
+            power_rows.append(
+                [
+                    dp.METRIC_LABEL[mkey],
+                    f"Dev-500 x {k} 段",
+                    dp.pp(hw),
+                    dp.pp(se),
+                    f"{p002 * 100:.0f}%",
+                    f"{p003 * 100:.0f}%",
+                    "可外推"
+                    if extrapolable
+                    else "不可外推（Dev-100 内部口径，不作 Dev-500 结论）",
+                ]
+            )
+    out.extend(
+        dp.fmt_table(
+            [
+                "指标",
+                "设置",
+                "预测半宽(pp)",
+                "SE(pp)",
+                "检出 +0.02 功效",
+                "检出 +0.03 功效",
+                "口径",
+            ],
+            power_rows,
+        )
+    )
+    out.append("")
+
+    out.append("### 表 1j：事先预测（卡面第 2 版写死）与本轮实测并排")
+    pred_rows: list[list[Any]] = []
+    for mkey in dp.METRIC_KEYS:
+        ext = paired[mkey]["external"]
+        label = dp.METRIC_LABEL[mkey]
+        pred_hw = PREDICTED["self_hw_pp"] if mkey == "self" else PREDICTED["author_hw_pp"]
+        pred_rel = PREDICTED["self_rel_pct"] if mkey == "self" else PREDICTED["author_rel_pct"]
+        pred_002 = PREDICTED["self_n_002"] if mkey == "self" else PREDICTED["author_n_002"]
+        pred_003 = PREDICTED["self_n_003"] if mkey == "self" else PREDICTED["author_n_003"]
+        pub_note = (
+            f"已公布 ±{PUBLISHED_TEST[mkey]['halfwidth_pp']:.3f} pp"
+            f"（{PUBLISHED_TEST[mkey]['n']} 题配对）"
+        )
+        pred_rows.append(
+            [
+                f"{label}：n={PRED_N}, k=4 预测半宽",
+                f"≈ ±{pred_hw:.2f} pp",
+                f"bootstrap {dp.pp(ext['pred_boot'])} pp、解析-配对 {dp.pp(ext['pred_pair'])} pp；{pub_note}",
+                "同口径",
+            ]
+        )
+        pred_verdict = "不可外推" if abs(pred_rel) > 50 else "可外推"
+        meas_verdict = "可外推" if ext["verdict"] == "可外推" else "不可外推"
+        signed_rel = (ext["pred_boot"] - ext["published"]) / ext["published"] * 100.0
+        pred_rows.append(
+            [
+                f"{label}：预期外部校验",
+                f"偏差约 {pred_rel:+.0f}%，{pred_verdict}",
+                f"{signed_rel:+.1f}%（|相对差| {ext['rel_boot'] * 100:.1f}%）→ {ext['verdict']}",
+                "一致" if pred_verdict == meas_verdict else "不一致",
+            ]
+        )
+        for target, pred_pair in ((0.02, pred_002), (0.03, pred_003)):
+            key = (mkey, 4)
+            if key in req:
+                n80 = req[key]["n80"][target]
+                n50 = req[key]["n50"][target]
+                measured = (
+                    f"Dev 口径 {n80}（80% 功效档）、{n50}（50% 功效档）"
+                    if n80 is not None and n50 is not None
+                    else "NA"
+                )
+                comparability = "只有 80% 功效档与预测可比"
+            else:
+                measured = "不给（该线判为不可外推，按卡面只给 Dev-100 内部 (n, k) 表）"
+                comparability = "不可核对"
+            pred_rows.append(
+                [
+                    f"{label}：k=4、80% 功效检出 +{target:.2f} 需题数（Dev / 测试集口径）",
+                    f"≈ {pred_pair[0]} / {pred_pair[1]}",
+                    measured,
+                    comparability,
+                ]
+            )
+    out.extend(
+        dp.fmt_table(["项", "事先预测（12-11 写死）", "本轮实测", "可比性"], pred_rows)
+    )
+    out.append(
+        "功效档说明：事先预测用的是 80% 功效口径（SE ≤ δ/2.80）；表 1e 主列（半宽 ≤ δ）约 50% 功效。"
+        "两者不能直接比，只有表 1e 的 80% 功效列与预测同档。"
+    )
+    out.append("")
 
     summary["task1"] = {
         "variance_components": vc,
@@ -397,10 +677,34 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
             for mkey, info in paired.items()
         },
         "calibration": calib,
+        "required_n": {
+            f"{mkey}_k{k}": {
+                "n50": {str(t): v for t, v in val["n50"].items()},
+                "n80": {str(t): v for t, v in val["n80"].items()},
+            }
+            for (mkey, k), val in req.items()
+        },
+        "aa_noise_floor": aa_summary,
+        "aa_vs_sft_c7_k2": {
+            f"{arm_name}_{mkey}_n{n}": {
+                "aa": aa_hw[(arm_name, mkey, n, 2)],
+                "sft_c7": nk_hw[(mkey, n, 2)],
+            }
+            for arm_name in (ARM_SFT, ARM_C7)
+            for mkey in dp.METRIC_KEYS
+            for n in AA_N_GRID
+        },
+        "dev500_power": {
+            f"{mkey}_k{k}": val for (mkey, k), val in power_summary.items()
+        },
     }
 
     # ------------------------------------------------------------------ task 2
     out.append("## 任务 2：被丢掉的对话拆解")
+    out.append(
+        "**本节按第 1 版口径执行，已作废，不进任何下游结论。** 卡面第 2 版把任务 2 挪到 Dev-500；"
+        "这里只保留原表供追溯，表 2a 留作 Dev-500 任务 2 的字段预检。"
+    )
     if pre.missing_task2:
         out.append("TASK2_STOPPED: 缺字段，按卡面停机线只停任务 2（任务 1、3 照做）。")
         for item in pre.missing_task2:
@@ -509,6 +813,7 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
                 }
 
         out.append("### 表 2a：四维分组（段数 / 占比 / 均值与按题 bootstrap 95% CI，单位 pp）")
+        out.append("本表留作 Dev-500 任务 2 的字段预检（分组计数与均值）。")
         out.extend(
             dp.fmt_table(
                 [
@@ -529,6 +834,10 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
         )
         out.append("")
         out.append("### 表 2b：纯算术上界（把该类整体替换成其余对话的均值后，整体 G/W 的变化）")
+        out.append(
+            "**第 1 版口径，已作废，不进任何下游结论。**（全体均值替换正是卡面第 2 版否掉的方法："
+            "它把“题难”算成“对话丢失”。Dev-500 上按同题配对差 + 最小格规则 + 同题替换估计重做。）"
+        )
         out.append("这一列是**上界**，不是预测。")
         out.extend(
             dp.fmt_table(
@@ -549,6 +858,10 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
         )
         out.append("")
         out.append("### 表 2c：被丢类与其余类的区间是否重叠（按题 bootstrap 95% CI）")
+        out.append(
+            "**第 1 版口径，已作废，不进任何下游结论。**（拿各组均值去比“其余”，没有同题配对，"
+            "“不重叠”里混着题目难度；与表 2b 一起作废。）"
+        )
         ov_rows: list[list[Any]] = []
         ov_notes: list[str] = []
         overlap_summary: dict[str, Any] = {}
@@ -597,13 +910,18 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
         out.append("维度事先写死为四个；臂只是分层，不新增维度；并集行由同一批字段派生。")
         out.append("")
         summary["task2"] = {
-            "status": "DONE",
+            "status": "VOID_V1_KEPT_FOR_TRACE",
+            "void_reason": "第 1 版口径，已作废，不进任何下游结论；表 2a 留作 Dev-500 任务 2 的字段预检",
             "by_arm": task2_summary,
             "separated_dimensions": overlap_summary,
         }
 
     # ------------------------------------------------------------------ task 3
-    out.append("## 任务 3：解出前 token 的题内偏相关（控制 ever_solved）")
+    out.append("## 任务 3：解出前 token 的题内相关（只取解出段 + 双门禁 OK 子集）")
+    out.append(
+        "第 2 版口径：只取 `ever_solved = T` 的段，同题内至少 2 段解出的题才进，按题去均值后算相关；"
+        "敏感性：同样的算法只在双门禁 OK 的段上再算一次。"
+    )
     if pre.missing_task3:
         out.append("TASK3_SKIPPED: 缺字段，按卡面跳过任务 3。")
         for item in pre.missing_task3:
@@ -613,66 +931,88 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
     else:
         t3_rows: list[list[Any]] = []
         task3_summary: dict[str, Any] = {}
+
+        def _corr_entry(arm: dp.ArmData, mask: np.ndarray, mkey: str) -> dict[str, Any]:
+            x = np.where(mask, arm.presolve_tokens, np.nan)
+            y = np.where(mask, arm.metric[mkey], np.nan)
+            xs, ys, cs, counts = dp.restrict_to_replicated(x, y, arm.problem_codes)
+            res = dp.within_problem_corr(xs, ys, cs, n_problems, draws=draws, seed=seed)
+            return {
+                "r": res["r"],
+                "lo": res["lo"],
+                "hi": res["hi"],
+                "n_rows": counts["n_rows"],
+                "n_problems": counts["n_problems"],
+                "n_rows_masked": counts["n_rows_masked"],
+                "n_problems_masked": counts["n_problems_masked"],
+            }
+
         for arm_name, arm in ((ARM_SFT, sft), (ARM_C7, c7)):
             task3_summary[arm_name] = {}
-            x = arm.presolve_tokens
-            z = arm.ever_solved.astype(np.float64)
+            solved = arm.ever_solved
+            gate = arm.gate_ok
             for mkey in dp.METRIC_KEYS:
-                y = arm.metric[mkey]
-                plain = dp.within_problem_corr(
-                    x, y, arm.problem_codes, n_problems, draws=draws, seed=seed
-                )
-                part = dp.within_problem_partial_corr(
-                    x, y, z, arm.problem_codes, n_problems, draws=draws, seed=seed
-                )
-                crosses = (
-                    math.isfinite(part["lo"])
-                    and math.isfinite(part["hi"])
-                    and part["lo"] <= 0 <= part["hi"]
-                )
-                verdict = (
-                    "偏相关区间跨 0：解出前 token 不是独立杠杆，不进奖励"
-                    if crosses
-                    else "偏相关区间不跨 0：可作候选奖励项"
-                )
-                if not (math.isfinite(part["lo"]) and math.isfinite(part["hi"])):
-                    verdict = "偏相关无法估计（有效段不足）：不作为结论"
+                entry: dict[str, Any] = {"main": _corr_entry(arm, solved, mkey)}
+                if gate is None:
+                    entry["subset"] = {
+                        "r": float("nan"),
+                        "lo": float("nan"),
+                        "hi": float("nan"),
+                        "n_rows": 0,
+                        "n_problems": 0,
+                        "n_rows_masked": 0,
+                        "n_problems_masked": 0,
+                    }
+                    entry["subset_note"] = "缺门禁字段，子集未算"
+                else:
+                    entry["subset"] = _corr_entry(arm, solved & gate, mkey)
+                verdict = _task3_verdict(entry["main"], entry["subset"])
+                entry["verdict"] = verdict
+                task3_summary[arm_name][mkey] = entry
                 note = PUBLISHED_NOTE_CORR.get((arm_name, mkey))
-                t3_rows.append(
-                    [
-                        arm_name,
-                        dp.METRIC_LABEL[mkey],
-                        part["n_rows"],
-                        part["n_problems_used"],
-                        dp.num(plain["r"], 3),
-                        f"[{dp.num(plain['lo'], 3)}, {dp.num(plain['hi'], 3)}]",
-                        dp.num(part["r"], 3),
-                        f"[{dp.num(part['lo'], 3)}, {dp.num(part['hi'], 3)}]",
-                        "是" if part["control_degenerate"] else "否",
-                        dp.num(note, 2) if note is not None else "NA",
-                        verdict,
-                    ]
-                )
-                task3_summary[arm_name][mkey] = {"plain": plain, "partial": part, "verdict": verdict}
-        out.append("### 表 3：题内偏相关（按题去均值，控制 ever_solved）")
+                for key, label in (
+                    ("main", "主口径（只取解出段）"),
+                    ("subset", "双门禁 OK 子集（解出段 ∩ 双门禁 OK）"),
+                ):
+                    row = entry[key]
+                    t3_rows.append(
+                        [
+                            arm_name,
+                            dp.METRIC_LABEL[mkey],
+                            label,
+                            row["n_rows"],
+                            row["n_problems"],
+                            f"{row['n_rows_masked']} / {row['n_problems_masked']}",
+                            dp.num(row["r"], 3),
+                            f"[{dp.num(row['lo'], 3)}, {dp.num(row['hi'], 3)}]",
+                            dp.num(note, 2) if (key == "main" and note is not None) else "—",
+                            verdict if key == "main" else "—（见主口径行）",
+                        ]
+                    )
+        out.append("### 表 3：题内相关（按题去均值；主口径 = 只取解出段，子集 = 解出段 ∩ 双门禁 OK）")
         out.extend(
             dp.fmt_table(
                 [
                     "臂",
                     "指标",
-                    "有效段数",
-                    "有题内差异的题数",
-                    "题内相关(不控制)",
+                    "口径",
+                    "进入计算的段数",
+                    "进入计算的题数",
+                    "筛前段数 / 题数",
+                    "题内相关 r",
                     "95% CI",
-                    "偏相关(控制 ever_solved)",
-                    "95% CI",
-                    "控制变量退化",
-                    "笔记已报",
+                    "笔记已报（未控制解出）",
                     "读法",
                 ],
                 t3_rows,
             )
         )
+        out.append(
+            "读法（卡面第 2 版事先写死）：主口径区间跨 0 → “解出前 token 不是独立杠杆，不进奖励”；"
+            "主口径不跨 0 且子集同向不跨 0 → “可作候选奖励项”；主口径不跨 0 但子集跨 0 → "
+            "“可能混有泄题，不作候选”。"
+        )
+        out.append("第 1 版汇报里只看主口径写的“可作候选奖励项”已撤回，改按本表读法重判。")
         out.append("")
         summary["task3"] = {"status": "DONE", "by_arm": task3_summary}
 
@@ -715,7 +1055,32 @@ def run(input_path: Path, outdir: Path, draws: int, seed: int) -> tuple[list[str
     out.append(f"t062_task1_author_hw_100_4_pp: {paired['author']['one_stage']['halfwidth'] * 100:.4f}")
     out.append(f"t062_task1_self_external: {paired['self']['external']['verdict']}")
     out.append(f"t062_task1_author_external: {paired['author']['external']['verdict']}")
+    out.append("t062_rework: 1")
+    out.append("t062_card_version: 2")
+    out.append("t062_inbox_item: 3")
+    for arm_name in (ARM_SFT, ARM_C7):
+        for mkey in dp.METRIC_KEYS:
+            aa = aa_summary[arm_name][mkey]
+            out.append(
+                f"t062_aa_{arm_name}_{mkey}_sigma2_b_pair: {aa['sigma2_b_pair']:.6f}"
+            )
+            out.append(
+                f"t062_aa_{arm_name}_{mkey}_hw_100_2_pp: "
+                f"{aa_hw[(arm_name, mkey, 100, 2)] * 100:.4f}"
+            )
+    for (mkey, k), val in power_summary.items():
+        out.append(f"t062_power_dev500_k{k}_{mkey}_002: {val['p002'] * 100:.1f}%")
+        out.append(f"t062_power_dev500_k{k}_{mkey}_003: {val['p003'] * 100:.1f}%")
+    t3_by_arm = summary.get("task3", {}).get("by_arm", {})
+    for arm_name in (ARM_SFT, ARM_C7):
+        for mkey in dp.METRIC_KEYS:
+            entry = t3_by_arm.get(arm_name, {}).get(mkey)
+            if entry:
+                out.append(f"t062_task3_verdict_{arm_name}_{mkey}: {entry['verdict']}")
     out.append(f"t062_task2: {summary['task2_status']}")
+    out.append(
+        "t062_task2_note: 第 1 版口径，已作废，不进任何下游结论；表 2a 留作 Dev-500 任务 2 的字段预检"
+    )
     out.append(f"t062_task3: {summary['task3_status']}")
     out.append("t062_stage1_stop: Stage 1 complete, 0 GPUs used, STOP for review")
     return out, summary, 0

@@ -932,6 +932,94 @@ def within_problem_corr(
     }
 
 
+def restrict_to_replicated(
+    x: np.ndarray,
+    y: np.ndarray,
+    problem_codes: np.ndarray,
+    min_segments: int = 2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, int]]:
+    """Keep only the rows whose problem has at least ``min_segments`` usable rows.
+
+    Card v2 task 3: a problem enters the within-problem demeaning only when it
+    still has two usable segments, so no problem contributes a one-segment
+    "difference" to the bootstrap pool.
+    """
+    ok = np.isfinite(x) & np.isfinite(y)
+    if not ok.any():
+        return (
+            x[:0],
+            y[:0],
+            problem_codes[:0],
+            {"n_rows_masked": 0, "n_problems_masked": 0, "n_rows": 0, "n_problems": 0},
+        )
+    codes = problem_codes[ok]
+    uniq, counts = np.unique(codes, return_counts=True)
+    keep = uniq[counts >= min_segments]
+    sel = ok & np.isin(problem_codes, keep)
+    return (
+        x[sel],
+        y[sel],
+        problem_codes[sel],
+        {
+            "n_rows_masked": int(ok.sum()),
+            "n_problems_masked": int(uniq.size),
+            "n_rows": int(sel.sum()),
+            "n_problems": int(keep.size),
+        },
+    )
+
+
+def aa_split_by_segment_rank(
+    values: np.ndarray,
+    problem_codes: np.ndarray,
+    segment_idx: np.ndarray,
+    min_segments: int = EXPECTED_SEGMENTS,
+) -> dict[str, Any]:
+    """A/A split of one arm: the lower-ranked half against the higher-ranked half.
+
+    Segments are ranked by ``segment_idx`` inside each problem, so a four-segment
+    arm splits into ``{1,2}`` against ``{3,4}``. Problems with fewer than
+    ``min_segments`` stored segments are dropped so both halves stay balanced.
+    """
+    order = np.lexsort((segment_idx, problem_codes))
+    v = values[order]
+    c = problem_codes[order]
+    s = segment_idx[order]
+    uniq, start, counts = np.unique(c, return_index=True, return_counts=True)
+    idx_a: list[int] = []
+    idx_b: list[int] = []
+    for st, cnt in zip(start.tolist(), counts.tolist()):
+        if cnt < min_segments:
+            continue
+        half = cnt // 2
+        idx_a.extend(range(st, st + half))
+        idx_b.extend(range(st + half, st + 2 * half))
+    ia = np.array(idx_a, dtype=np.int64)
+    ib = np.array(idx_b, dtype=np.int64)
+    return {
+        "vals_a": v[ia],
+        "codes_a": c[ia],
+        "seg_a": s[ia],
+        "vals_b": v[ib],
+        "codes_b": c[ib],
+        "seg_b": s[ib],
+        "n_problems_total": int(uniq.size),
+        "n_problems_split": int(np.sum(counts >= min_segments)),
+    }
+
+
+def normal_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def power_two_sided(delta: float, se: float, z: float = Z95) -> float:
+    """Normal-approximation power of a two-sided test at alpha = 0.05."""
+    if not (math.isfinite(delta) and math.isfinite(se)) or se <= 0:
+        return float("nan")
+    shift = abs(delta) / se
+    return normal_cdf(shift - z) + normal_cdf(-shift - z)
+
+
 # ------------------------------------------------------------------- leak guard
 
 

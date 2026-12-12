@@ -2,17 +2,18 @@
 # T-062 Stage 1 runner (Pro 5000, CPU only, 0 GPUs, STOP afterwards):
 #   0. Preflight: unit tests, input path guard, 800 rows / 2 arms / 100 problems / 4 segments,
 #      required metric fields; missing gate or budget fields stop task 2 only.
-#   1. Task 1 variance components + (n, k) half-width table + external check against the
-#      published T-056 intervals (summary numbers only, no test-set file is opened).
-#   2. Task 2 four fixed dimensions, group stats + arithmetic upper bounds.
-#   3. Task 3 within-problem partial correlation of pre-solve student tokens.
+#   1. Task 1 variance components + (n, k) half-width table + A/A noise floor + external check
+#      against the published T-056 intervals (summary numbers only, no test-set file is opened).
+#   2. Task 2 kept for traceability only: v1 method, void, not for any downstream conclusion.
+#   3. Task 3 within-problem correlation of pre-solve student tokens, solved segments only,
+#      plus the double-gate-OK subset.
 #   4. Machine receipt, then STOP for review.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BASE="${PRO5000_BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
-RUN_DIR="${T062_RUN_DIR:-${BASE}/runs/t062_dev_power_v1}"
+RUN_DIR="${T062_RUN_DIR:-${BASE}/runs/t062_dev_power_v2}"
 INPUT="${T062_INPUT:-${BASE}/runs/t053_cs_bsp_27b_v1/stage3_eval/transcripts/dev100_27b_eval.jsonl}"
 
 # 0 GPUs, low priority, at most 4 processes / threads.
