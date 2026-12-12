@@ -574,15 +574,17 @@ def bound_trainer(native):
             except Exception:
                 pass
             t061_hook_orig = None
-            if t061_mode == 'arm_g' and t061_w_g != 0.0:
+            if t061_mode in ('arm_b', 'arm_g'):
                 from training.t061_graph_rl import verl_hook as t061_vh
                 t061_hook_orig = ray_trainer.compute_advantage
                 t061_vh.install_advantage_hook(
                     ray_trainer, enabled=True, w_g=t061_w_g,
                     veto_mode=str(t061_kw.get('t061_veto_mode', 'exclude')),
+                    strict_spans=False,
+                    strict_stop=(os.environ.get('T061_STRICT_STOP', '1') == '1'),
                     report_jsonl=self.formal_work / 't061-advantage-report.jsonl',
                 )
-                print(f'[T-061] arm_g hook installed w_g={t061_w_g}', flush=True)
+                print(f'[T-061] hook installed mode={t061_mode} w_g={t061_w_g}', flush=True)
 
             tracking.Tracking = Tracking
             try:

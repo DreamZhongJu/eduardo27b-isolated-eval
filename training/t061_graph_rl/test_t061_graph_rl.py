@@ -425,6 +425,32 @@ class TestVerlHook(unittest.TestCase):
                                  "response_mask": np.array([[1, 1, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0]])},
                                 self._payload(), w_g=1.0, strict=True)
 
+    def test_label_fail_stop_line(self):
+        n = 200
+        base = {"t061_n_steps": np.zeros(n, dtype=np.int64),
+                "t061_steps": np.zeros((n, ga.MAX_STEPS), dtype=np.int64)}
+        one = np.zeros(n, dtype=np.int64)
+        one[:2] = 1                      # 2/200 = 1.0 %, not above the line
+        over = one.copy()
+        over[:3] = 1                     # 1.5 %
+        self.assertEqual(vh.check_step_health(dict(base, t061_label_fail=one))["stop"], 0)
+        with self.assertRaises(vh.StopLine):
+            vh.check_step_health(dict(base, t061_label_fail=over))
+        soft = vh.check_step_health(dict(base, t061_label_fail=over), strict=False)
+        self.assertEqual(soft["stop"], 1)
+        self.assertEqual(soft["label_fail"], 3)
+
+    def test_stop_line_on_nan_advantages(self):
+        payload = {"t061_n_steps": np.array([1, 1]), "t061_steps": np.zeros((2, ga.MAX_STEPS),
+                                                                            dtype=np.int64)}
+        with self.assertRaises(vh.StopLine):
+            vh.check_step_health(payload, {"advantages": np.array([[np.nan, 0.0], [0.0, 0.0]])})
+        self.assertEqual(vh.check_step_health(payload, {"advantages": np.zeros((2, 2))})["stop"], 0)
+
+    def test_health_absent_payload(self):
+        self.assertEqual(vh.step_health({}), {"samples": 0, "present": 0})
+        self.assertEqual(vh.check_step_health({})["stop"], 0)
+
     def test_switch_off_leaves_trainer_untouched(self):
         class Fake:
             @staticmethod

@@ -7,27 +7,87 @@ prints the installed verl's signatures and the call site that must be confirmed 
     keys back into ``data.non_tensor_batch``; the A-2 reward already relies on that plumbing for
     its own string fields.
   * ``ray_trainer.compute_advantage`` runs in the driver after the reward step and sets
-    ``data.batch['advantages']``. The hook wraps it and applies the step term before the actor
-    update.
-  * A tutor turn is one contiguous run of ``response_mask == 1`` in the response. ``strict=False``
-    counts spans that do not line up with the step payload and leaves those samples unchanged, so
-    a wrong layout guess shows up as ``span_mismatch`` instead of killing the run.
+    ``data.batch['advantages']``. The hook wraps it, checks the card's per-step stop lines
+    (label failure share > 1 %, advantages not finite) and applies the step term before the
+    actor update. It is installed for both arms; only ``arm_g`` adds the step term.
+  * A tutor turn is one contiguous run of ``response_mask == 1`` in the response.
+    ``strict_spans=False`` counts spans that do not line up with the step payload and leaves
+    those samples unchanged, so a wrong layout guess shows up as ``span_mismatch`` instead of
+    killing the run.
 """
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional
 
 import numpy as np
 
 from training.t061_graph_rl import graph_advantage as ga
 
-PAYLOAD_KEYS = (
-    "t061_n_steps", "t061_steps", "t061_teach_rej", "t061_overflow",
-    "t061_no_spine", "t061_label_fail", "t061_no_student_turn",
-)
+LABEL_FAIL_STOP = 0.01
+
+
+class StopLine(RuntimeError):
+    pass
+
+
+def _payload_array(non_tensor_batch: Mapping[str, Any], key: str, n: int) -> np.ndarray:
+    val = non_tensor_batch.get(key)
+    if val is None:
+        return np.zeros(n, dtype=np.int64)
+    return np.asarray(val).astype(np.int64).reshape(-1)
+
+
+def step_health(non_tensor_batch: Mapping[str, Any]) -> dict[str, Any]:
+    """Counts that the card's stop lines are read from; 0/0 when the payload is absent."""
+    if "t061_n_steps" not in non_tensor_batch:
+        return {"samples": 0, "present": 0}
+    n = len(np.asarray(non_tensor_batch["t061_n_steps"]).reshape(-1))
+    lab = _payload_array(non_tensor_batch, "t061_label_fail", n)
+    out = {
+        "present": 1,
+        "samples": n,
+        "label_fail": int(lab.sum()),
+        "label_fail_share": float(lab.sum() / n) if n else 0.0,
+        "overflow": int(_payload_array(non_tensor_batch, "t061_overflow", n).sum()),
+        "no_spine": int(_payload_array(non_tensor_batch, "t061_no_spine", n).sum()),
+        "no_student_turn": int(_payload_array(non_tensor_batch, "t061_no_student_turn", n).sum()),
+        "teach_rej": int(_payload_array(non_tensor_batch, "t061_teach_rej", n).sum()),
+        "reached_consolidated": int(
+            _payload_array(non_tensor_batch, "t061_reached_consolidated", n).sum()),
+    }
+    return out
+
+
+def check_step_health(
+    non_tensor_batch: Mapping[str, Any],
+    batch: Optional[Mapping[str, Any]] = None,
+    *,
+    max_label_fail_share: float = LABEL_FAIL_STOP,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Raise ``StopLine`` when a card stop line trips; the report is still returned otherwise."""
+    health = step_health(non_tensor_batch)
+    reasons: list[str] = []
+    if health.get("present") and health["label_fail_share"] > max_label_fail_share:
+        reasons.append(f"label_fail_share {health['label_fail_share']:.4f} > {max_label_fail_share}")
+    if batch is not None and "advantages" in batch:
+        adv = batch["advantages"]
+        adv = adv.detach().cpu().numpy() if hasattr(adv, "detach") else np.asarray(adv)
+        if not np.isfinite(adv).all():
+            reasons.append("advantages_not_finite")
+    health["stop"] = int(bool(reasons))
+    health["stop_reasons"] = reasons
+    if reasons and strict:
+        raise StopLine("; ".join(reasons))
+    return health
+
+
+def _finite(t: Any) -> bool:
+    arr = t.detach().cpu().numpy() if hasattr(t, "detach") else np.asarray(t)
+    return bool(np.isfinite(arr).all())
 
 
 def decode_rows(non_tensor_batch: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]:
@@ -125,24 +185,32 @@ def apply_graph_term(
 
 
 def install_advantage_hook(ray_trainer: Any, *, enabled: bool, w_g: float,
-                           veto_mode: str = "exclude", strict: bool = False,
+                           veto_mode: str = "exclude", strict_spans: bool = False,
+                           strict_stop: bool = True,
                            report_jsonl: Optional[Path] = None) -> bool:
-    """Wrap ``ray_trainer.compute_advantage``; a no-op (returns False) when the switch is off."""
-    if not enabled or float(w_g) == 0.0:
+    """Wrap ``ray_trainer.compute_advantage``; a no-op (returns False) when T-061 is off.
+
+    Installed for both arms: ``arm_b`` passes ``w_g=0`` and only gets the stop-line check.
+    """
+    if not enabled:
         return False
     original = ray_trainer.compute_advantage
 
     def wrapped(data, *args, **kwargs):
         out = original(data, *args, **kwargs)
+        health = check_step_health(data.non_tensor_batch, data.batch, strict=strict_stop)
         report = apply_graph_term(
-            data.batch, data.non_tensor_batch, w_g=w_g, veto_mode=veto_mode, strict=strict
+            data.batch, data.non_tensor_batch, w_g=w_g, veto_mode=veto_mode, strict=strict_spans
         )
-        if report.get("present"):
-            print("[T-061] " + json.dumps(report, sort_keys=True), flush=True)
+        if report.get("present") and not _finite(data.batch["advantages"]):
+            raise StopLine("advantages_not_finite_after_graph_term")
+        row = {"health": health, "advantage": report}
+        if health.get("present") or report.get("present"):
+            print("[T-061] " + json.dumps(row, sort_keys=True), flush=True)
             if report_jsonl is not None:
                 fd = os.open(Path(report_jsonl), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(report, sort_keys=True) + "\n")
+                    fh.write(json.dumps(row, sort_keys=True) + "\n")
         return out
 
     ray_trainer.compute_advantage = wrapped
