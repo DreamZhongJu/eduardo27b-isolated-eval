@@ -423,8 +423,6 @@ def receipt_lines_from_summary(summary: Mapping[str, Any]) -> dict:
         "posttest_failures": post.get("failures"),
         "posttest_tech_fail_rate": post.get("tech_fail_rate"),
         "d7_status": summary.get("d7_status"),
-        "calls": summary.get("calls"),
-        "failures": summary.get("failures"),
     }
     assert_no_text_leak(lines)
     return lines
@@ -1006,6 +1004,11 @@ def _phase_posttest(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Map
     return 0
 
 
+def rlt_run_status(rc: int, ok: int) -> str:
+    """D7 counts only when the forward pass ran cleanly and produced records."""
+    return "computed" if int(rc) == 0 and int(ok) > 0 else "failed"
+
+
 def _phase_rlt(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[str, Path]) -> int:
     """D7 forward pass; it never stops the run, the statistics phase decides."""
 
@@ -1017,7 +1020,7 @@ def _phase_rlt(args: argparse.Namespace, ctx: Mapping[str, Any], paths: Mapping[
             "rlt_records": len(records),
             "rlt_ok": ok,
             "rlt_technical_failures": failed,
-            "d7_status": "computed" if rc == 0 else "failed",
+            "d7_status": rlt_run_status(rc, ok),
         }
         assert_no_text_leak(lines)
         receipt(status, rc, calls=len(records), failures=failed, **lines)

@@ -333,6 +333,8 @@ class TestStatsHelpers(unittest.TestCase):
         self.assertEqual(lines["delta_cross_mean"], 0.02)
         self.assertEqual(lines["max_tokens_requests_clamped"], 4)
         self.assertEqual(lines["valid_explanations_histogram"], {"6": 1, "7": 2, "8": 91})
+        self.assertNotIn("calls", lines)
+        self.assertNotIn("failures", lines)
 
     def test_leak_guard_rejects_prose(self) -> None:
         with self.assertRaises(AssertionError):
@@ -630,6 +632,12 @@ class TestRejudgeAndSmokeGate(unittest.TestCase):
             paths["rejudge"].parent.mkdir(parents=True, exist_ok=True)
             paths["rejudge"].write_text("{}\n", encoding="utf-8")
             self.assertEqual(st._explain_records_path(paths), paths["rejudge"])
+
+    def test_rlt_status_is_failed_when_every_call_failed(self) -> None:
+        self.assertEqual(st.rlt_run_status(0, 0), "failed")
+        self.assertEqual(st.rlt_run_status(3, 0), "failed")
+        self.assertEqual(st.rlt_run_status(0, 752), "computed")
+        self.assertEqual(st.rlt_run_status(0, 700), "computed")
 
 
 if __name__ == "__main__":
