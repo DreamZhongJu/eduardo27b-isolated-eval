@@ -363,9 +363,10 @@ read -r -a RLT_PORTS <<< "$(alloc_ports 1)"
 start_student "0" "${RLT_PORTS[0]}" rlt no-prefix-cache
 if wait_ready "${RLT_PORTS[0]}" "${PIDS[0]}" rlt_student; then
   echo "rlt_server_ready: True"
-  if run_phase rlt --rlt-url "http://127.0.0.1:${RLT_PORTS[0]}/v1"; then
-    D7_STATUS="computed"
-  fi
+  run_phase rlt --rlt-url "http://127.0.0.1:${RLT_PORTS[0]}/v1" || true
+  D7_STATUS="$(grep -E '^d7_status: (computed|failed)$' "${LOG}" | tail -n 1 | awk '{print $2}' || true)"
+  D7_STATUS="${D7_STATUS:-failed}"
+  echo "d7_status_from_receipt: ${D7_STATUS}"
 fi
 stop_servers
 wait_release rlt || { FINAL_STATUS="T063_STAGE1_STOP_GPU_RELEASE"; FINAL_RC=2; exit 2; }
