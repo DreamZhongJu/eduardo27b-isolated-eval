@@ -194,6 +194,16 @@ def run(
         sleep_fn(float(interval_seconds))
 
 
+def _file_logger(handle: Any) -> Callable[[str], None]:
+    """Write each line once; the launcher already sends stdout to wait.log."""
+
+    def _log(line: str) -> None:
+        handle.write(line + "\n")
+        handle.flush()
+
+    return _log
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="T-064 GPU-idle waiter")
     ap.add_argument("--wait-log", default=None, help="append the heartbeat lines here")
@@ -208,10 +218,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.wait_log:
         log_handle = open(args.wait_log, "a", encoding="utf-8")
 
-        def log_fn(line: str) -> None:  # noqa: F811 - closure over the handle
-            log_handle.write(line + "\n")
-            log_handle.flush()
-            print(line, flush=True)
+        log_fn = _file_logger(log_handle)
 
     try:
         return run(

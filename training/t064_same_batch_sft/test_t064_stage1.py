@@ -165,6 +165,15 @@ class TestMainStopStatuses(unittest.TestCase):
         self.assertIn("status: T064_STOP_INPUT_PIN_MISSING", buf.getvalue())
 
 
+class TestWaitLogger(unittest.TestCase):
+    def test_file_logger_writes_each_line_once(self) -> None:
+        buf = io.StringIO()
+        log = wait._file_logger(buf)
+        log("a")
+        log("b")
+        self.assertEqual(buf.getvalue(), "a\nb\n")
+
+
 class TestWaitParsing(unittest.TestCase):
     def test_parse_gpu_memory(self) -> None:
         got = wait.parse_gpu_memory("0, 12\n1, 300\n\n2, N/A\n")

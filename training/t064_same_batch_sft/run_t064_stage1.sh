@@ -314,6 +314,7 @@ if [[ "${WAIT_FOR_GPUS}" -eq 1 && "${AFTER_WAIT}" -eq 0 ]]; then
   setsid nohup bash "${SCRIPT_FILE}" --after-wait >> "${WAIT_LOG}" 2>&1 < /dev/null &
   child=$!
   echo "${child}" > "${LOCK_FILE}"
+  echo "==== T064 WAIT ARM $(date -Is) pid=${child}" >> "${WAIT_LOG}"
   echo "status: T064_WAIT_ARMED"
   echo "waiter_pid: ${child}"
   echo "wait_log: ${WAIT_LOG}"
