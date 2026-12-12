@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t061-stage2-kit-v2.zip"
+DEFAULT_KIT = "t061-stage2-kit-v3.zip"
 
 FILES = (
     "training/t061_graph_rl/__init__.py",
@@ -43,7 +43,8 @@ FILES = (
     "training/a_group_pro5000/pro5000_config.py",
 )
 # assert_no_forbidden_test_paths lives in cs_bsp_t051 and imports these two packages
-DIRS = ("training/cs_bsp_t051", "training/headroom_test", "training/schema_grounded")
+DIRS = ("training/cs_bsp_t051", "training/a_group_pro5000",
+        "training/headroom_test", "training/schema_grounded")
 
 
 def _collect(root: Path) -> list[str]:
