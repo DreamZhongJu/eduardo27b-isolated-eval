@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from training.t063_example_homework.t063_core import (
     EXPLANATIONS_PER_PROBLEM,
     MAX_RESAMPLES_PER_SLOT,
+    MIN_VALID_EXPLANATIONS,
     TEACHER_MAX_OUTPUT_TOKENS,
     TEACHER_TEMPERATURE,
     TEACHER_TOP_P,
@@ -112,6 +113,7 @@ async def generate_explanations_for_problem(
     forbidden_texts: Iterable[str] = (),
     explanations_per_problem: int = EXPLANATIONS_PER_PROBLEM,
     max_resamples_per_slot: int = MAX_RESAMPLES_PER_SLOT,
+    min_valid: int = MIN_VALID_EXPLANATIONS,
     semaphore: Optional[asyncio.Semaphore] = None,
 ) -> dict[str, Any]:
     """Fill ``explanations_per_problem`` slots; first valid attempt wins each slot."""
@@ -167,6 +169,7 @@ async def generate_explanations_for_problem(
             "finish_reason": sampled["finish_reason"],
             "budget_exhausted": bool(sampled["budget_exhausted"]),
             "max_tokens_clamped": bool(sampled["max_tokens_clamped"]),
+            "effective_max_tokens": sampled["effective_max_tokens"],
         }
 
     slots: list[dict[str, Any]] = []
@@ -189,7 +192,11 @@ async def generate_explanations_for_problem(
             }
         )
 
-    problem_summary = summarize_problem_explanations([s["summary"] for s in slots])
+    problem_summary = summarize_problem_explanations(
+        [s["summary"] for s in slots],
+        expected_slots=int(explanations_per_problem),
+        min_valid=int(min_valid),
+    )
     all_attempts = [a for s in slots for a in s["attempts"]]
     return {
         "source_id": str(source_id),

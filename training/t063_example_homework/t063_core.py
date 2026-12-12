@@ -239,17 +239,24 @@ def summarize_slot_attempts(attempts: Sequence[Mapping[str, Any]]) -> dict[str, 
 
 def summarize_problem_explanations(
     slot_summaries: Sequence[Mapping[str, Any]],
+    *,
+    expected_slots: int = EXPLANATIONS_PER_PROBLEM,
+    min_valid: int = MIN_VALID_EXPLANATIONS,
 ) -> dict[str, Any]:
-    """Problem-level accounting; fewer than 6 valid explanations -> excluded."""
-    if len(slot_summaries) != EXPLANATIONS_PER_PROBLEM:
-        raise ValueError(f"expected {EXPLANATIONS_PER_PROBLEM} slots, got {len(slot_summaries)}")
+    """Problem-level accounting; fewer than ``min_valid`` valid explanations -> excluded.
+
+    The smoke run uses 2 slots per problem, so the slot count and the exclusion
+    threshold are parameters; the full run keeps the card's 8 / 6.
+    """
+    if len(slot_summaries) != int(expected_slots):
+        raise ValueError(f"expected {int(expected_slots)} slots, got {len(slot_summaries)}")
     valid = sum(1 for s in slot_summaries if bool(s.get("valid")))
     resamples = sum(int(s.get("resamples_used") or 0) for s in slot_summaries)
     return {
         "valid_explanations": valid,
         "invalid_slots": len(slot_summaries) - valid,
         "resamples_used": resamples,
-        "excluded": valid < MIN_VALID_EXPLANATIONS,
+        "excluded": valid < int(min_valid),
     }
 
 
