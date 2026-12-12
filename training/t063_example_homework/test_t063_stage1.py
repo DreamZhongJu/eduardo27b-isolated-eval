@@ -12,6 +12,7 @@ from pathlib import Path
 
 from training.t063_example_homework import t063_core as core
 from training.t063_example_homework import t063_explain as explain
+from training.t063_example_homework import t063_sft_compare as cmp
 from training.t063_example_homework import t063_stage1 as st
 from training.t063_example_homework.t063_stats import build_score_table
 
@@ -638,6 +639,80 @@ class TestRejudgeAndSmokeGate(unittest.TestCase):
         self.assertEqual(st.rlt_run_status(3, 0), "failed")
         self.assertEqual(st.rlt_run_status(0, 752), "computed")
         self.assertEqual(st.rlt_run_status(0, 700), "computed")
+
+
+class TestSftCompare(unittest.TestCase):
+    def test_pick_arm_ties_go_to_the_lowest_index(self) -> None:
+        self.assertEqual(
+            cmp.pick_arm({"EX-2": 0.5, "EX-1": 0.5, "EX-3": None}, ["EX-1", "EX-2", "EX-3"]),
+            "EX-1",
+        )
+        self.assertEqual(cmp.pick_arm({"EX-1": None, "EX-2": 0.1}, ["EX-1", "EX-2"]), "EX-2")
+        self.assertIsNone(cmp.pick_arm({}, ["EX-1"]))
+
+    def test_cross_pick_scores_the_other_line(self) -> None:
+        pick = {"s1": {"EX-1": 0.1, "EX-2": 0.3}, "s2": {"EX-1": 0.4, "EX-2": None}}
+        ev = {"s1": {"EX-1": 0.9, "EX-2": 0.2}, "s2": {"EX-1": 0.1, "EX-2": 0.5}}
+        out = cmp.cross_pick(pick, ev, ["EX-1", "EX-2"])
+        self.assertEqual(out, {"s1": 0.2, "s2": 0.1})
+
+    def test_paired_bootstrap_is_deterministic_and_centred(self) -> None:
+        a = cmp.paired_bootstrap([0.1] * 5, draws=200, seed=42)
+        b = cmp.paired_bootstrap([0.1] * 5, draws=200, seed=42)
+        self.assertEqual(a, b)
+        self.assertAlmostEqual(a["mean"], 0.1)
+        self.assertEqual(cmp.paired_bootstrap([])["n"], 0)
+
+    def test_load_t053_averages_dialogues(self) -> None:
+        rows = [
+            {
+                "arm_id": cmp.SFT_ARM,
+                "source_id": "s1",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.2,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.1,
+                "author_transfer_p_pre": 0.3,
+            },
+            {
+                "arm_id": cmp.SFT_ARM,
+                "source_id": "s1",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.4,
+                "author_transfer_valid": False,
+                "author_transfer_g": None,
+                "author_transfer_p_pre": 0.3,
+            },
+            {
+                "arm_id": cmp.C3_ARM,
+                "source_id": "s1",
+                "wnorm_valid": True,
+                "wnorm_g_over_w": 0.1,
+                "author_transfer_valid": True,
+                "author_transfer_g": 0.0,
+                "author_transfer_p_pre": 0.3,
+            },
+        ]
+        out = cmp.load_t053_scores(rows, arms=(cmp.SFT_ARM, cmp.C3_ARM))
+        self.assertAlmostEqual(out[cmp.SFT_ARM]["s1"]["self"], 0.3)
+        self.assertAlmostEqual(out[cmp.SFT_ARM]["s1"]["author"], 0.1)
+        self.assertEqual(out[cmp.SFT_ARM]["s1"]["n"], 2)
+
+    def test_compare_marks_p_pre_mismatch(self) -> None:
+        t063 = {
+            "s1": {
+                "EX-1": {"self": 0.5, "author": 0.4, "p_pre": 0.25},
+                "EX-2": {"self": 0.3, "author": 0.2, "p_pre": 0.25},
+            }
+        }
+        t053 = {
+            cmp.SFT_ARM: {"s1": {"self": 0.3, "author": 0.3, "p_pre": 0.26, "n": 4}},
+            cmp.C3_ARM: {"s1": {"self": 0.2, "author": 0.1, "p_pre": 0.26, "n": 4}},
+        }
+        res = cmp.compare(t063, t053, ex_arms=("EX-1", "EX-2"), draws=100, seed=42)
+        self.assertEqual(res["n_intersection"], 1)
+        self.assertEqual(res["p_pre_mismatch"], 1)
+        self.assertIsNotNone(res["lines"]["self_built"]["cross_minus_sft"]["mean"])
 
 
 if __name__ == "__main__":
