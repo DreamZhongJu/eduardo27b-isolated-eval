@@ -30,6 +30,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_FILE="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 CODE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BASE="${PRO5000_BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
 ENV_DIR="${PRO5000_ENV_DIR:-${BASE}/envs/pro5000-fast}"
@@ -307,7 +308,10 @@ if [[ "${WAIT_FOR_GPUS}" -eq 1 && "${AFTER_WAIT}" -eq 0 ]]; then
     rm -f "${LOCK_FILE}"
   fi
   cpu_checks || { echo "status: ${FINAL_STATUS:-T064_STAGE1_STOP_CPU_CHECKS}"; exit 2; }
-  setsid nohup bash "${BASH_SOURCE[0]}" --after-wait >> "${WAIT_LOG}" 2>&1 < /dev/null &
+  # cpu_checks cd's into CODE_ROOT; come back and re-enter by absolute path.
+  cd "${BASE}"
+  [[ -f "${SCRIPT_FILE}" ]] || { echo "status: T064_WAIT_SCRIPT_MISSING"; exit 2; }
+  setsid nohup bash "${SCRIPT_FILE}" --after-wait >> "${WAIT_LOG}" 2>&1 < /dev/null &
   child=$!
   echo "${child}" > "${LOCK_FILE}"
   echo "status: T064_WAIT_ARMED"
