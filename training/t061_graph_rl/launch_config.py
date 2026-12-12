@@ -28,7 +28,14 @@ def t061_overrides(
     plan: Mapping[str, Any],
     spine_jsonl: Path = hp.SPINE_JSONL,
     label_jsonl: Path = hp.LABEL_JSONL,
+    data_dir: Optional[Path] = None,
+    judge_served_name: str = "qwen4-35b-a3b",
     code_root: Optional[Path] = None,
+    total_steps: Optional[int] = None,
+    save_freq: Optional[int] = None,
+    test_freq: Optional[int] = None,
+    keep_ckpts: Optional[int] = None,
+    val_before_train: Optional[bool] = None,
 ) -> list[str]:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -39,16 +46,16 @@ def t061_overrides(
         raytmp=raytmp,
         student_name=student_name,
         interaction=interaction,
-        total_steps=hp.T061["total_steps"],
-        save_freq=hp.T061["save_freq"],
-        test_freq=hp.T061["test_freq"],
+        total_steps=int(hp.T061["total_steps"] if total_steps is None else total_steps),
+        save_freq=int(hp.T061["save_freq"] if save_freq is None else save_freq),
+        test_freq=int(hp.T061["test_freq"] if test_freq is None else test_freq),
         tutor_gpus=4,
         optimizer_offload=hp.T035_STAGE4["optimizer_offload"],
         student_concurrency=hp.T035_STAGE4["student_concurrency"],
         judge_concurrency=hp.T035_STAGE4["judge_concurrency"],
-        max_actor_ckpt_to_keep=hp.T061["keep_ckpts"],
+        max_actor_ckpt_to_keep=int(hp.T061["keep_ckpts"] if keep_ckpts is None else keep_ckpts),
         reward_mode=hp.T035_STAGE4["reward_mode"],
-        data_dir=hp.DATA_DIR,
+        data_dir=Path(hp.DATA_DIR if data_dir is None else data_dir),
         theta_scale=hp.T035_STAGE4["theta_scale"],
         ladder_num_climbs=hp.T035_STAGE4["ladder_num_climbs"],
         grader_max_concurrency=hp.T035_STAGE4["grader_max_concurrency"],
@@ -67,10 +74,12 @@ def t061_overrides(
     )
     if mode == "off":
         return overrides
+    val0 = bool(hp.T061["val_before_train"] if val_before_train is None else val_before_train)
     return overrides + [
-        "trainer.val_before_train=true",   # step-0 point of the Dev-100 curve
+        f"trainer.val_before_train={str(val0).lower()}",   # step-0 point of the Dev-100 curve
         "custom_reward_function.path=pkg://training.t061_graph_rl.reward_t061",
         "custom_reward_function.name=t061_reward_func",
+        f"vars.judge_model_name={judge_served_name}",
         f"+custom_reward_function.reward_kwargs.t061_mode={mode}",
         f"+custom_reward_function.reward_kwargs.t061_beta_bin={hp.T061['beta_bin']}",
         f"+custom_reward_function.reward_kwargs.t061_w_g={hp.T061['w_g'] if mode == 'arm_g' else 0.0}",

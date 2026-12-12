@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t061-stage2-kit-v1.zip"
+DEFAULT_KIT = "t061-stage2-kit-v2.zip"
 
 FILES = (
     "training/t061_graph_rl/__init__.py",
@@ -21,6 +21,8 @@ FILES = (
     "training/t061_graph_rl/reward_t061.py",
     "training/t061_graph_rl/stage1_spines.py",
     "training/t061_graph_rl/stage2_prepare.py",
+    "training/t061_graph_rl/stage2_t061.py",
+    "training/t061_graph_rl/run_stage2.sh",
     "training/t061_graph_rl/run_stage1.sh",
     "training/t061_graph_rl/stage3_eval.py",
     "training/t061_graph_rl/test_t061_graph_rl.py",

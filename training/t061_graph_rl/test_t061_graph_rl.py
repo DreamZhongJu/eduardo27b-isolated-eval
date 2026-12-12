@@ -27,6 +27,7 @@ from training.t061_graph_rl import pool_guard as pg
 from training.t061_graph_rl import reward_t061 as rw
 from training.t061_graph_rl import stage1_spines as ss
 from training.t061_graph_rl import stage2_prepare as sp
+from training.t061_graph_rl import stage2_t061 as s2
 from training.t061_graph_rl import stage3_eval as se
 from training.t061_graph_rl import verl_hook as vh
 
@@ -322,8 +323,13 @@ class TestLaunchConfig(unittest.TestCase):
     def test_on_adds_only_t061_items(self):
         off = lc.t061_overrides(**self._kw("off"))
         on = lc.t061_overrides(**self._kw("arm_g"))
-        prefix = [x for x in on if "t061" not in x and "val_before_train" not in x]
-        self.assertEqual(prefix, [x for x in off if "val_before_train" not in x])
+        def base(seq):
+            return [x for x in seq if "t061" not in x and "val_before_train" not in x
+                    and not x.startswith("vars.judge_model_name=")]
+
+        self.assertEqual(base(on), base(off))
+        last = [x for x in on if x.startswith("vars.judge_model_name=")][-1]
+        self.assertEqual(last, "vars.judge_model_name=qwen4-35b-a3b")
         self.assertIn("trainer.val_before_train=true", on)
         self.assertIn("custom_reward_function.path=pkg://training.t061_graph_rl.reward_t061", on)
         self.assertIn("custom_reward_function.name=t061_reward_func", on)
@@ -619,6 +625,54 @@ class TestStage2Prepare(unittest.TestCase):
             with self.assertRaises(pb.PoolProvenanceError):
                 sp.prepare(spines=Path('x'), pool_parquet=Path('y'), val_parquet=Path('z'),
                            dev500_ids=Path('w'), out_parquet=Path('o'))
+
+class TestStage2Entry(unittest.TestCase):
+    def test_layout_and_cmds(self):
+        rep = s2.layout_report()
+        self.assertEqual((rep["judge_tp"], rep["student_tp"], rep["tutor_tp"]), (2, 1, 1))
+        self.assertEqual(rep["judge_gpus"], [[4, 5], [6, 7]])
+        j = s2.qwen4_judge_cmd(Path("py"), 1234)
+        self.assertIn("--tensor-parallel-size", j)
+        self.assertEqual(j[j.index("--tensor-parallel-size") + 1], "2")
+        self.assertEqual(j[j.index("--served-model-name") + 1], s2.QWEN4_SERVED)
+        st = s2.student_cmd(Path("py"), 1235, served="s", access_cfg=Path("a.yaml"))
+        self.assertIn("--enable-sleep-mode", st)
+        self.assertEqual(st[st.index("--tensor-parallel-size") + 1], "1")
+
+    def test_parse_step_seconds(self):
+        log = chr(10).join(['step:1 ... timing_s/step: 1234.5', 'step:2 timing_s/step: 987.25', ''])
+        self.assertEqual(s2.parse_step_seconds(log), [1234.5, 987.25])
+
+    def test_env_extras(self):
+        e = s2.env_extras(work=Path("/r/smoke_arm_b"), plan={"grader_max_concurrency": 32,
+                                                            "student_replicas": 2, "student_gpus": [0, 1]},
+                          ctrl_urls=["http://a", "http://b"])
+        self.assertEqual(e["PRO5000_STUDENT_CTRL_URLS"], "http://a,http://b")
+        self.assertEqual(e["PRO5000_WNORM_W_BAR"], "4.192")
+        self.assertEqual(e["PRO5000_NORM_ADV_BY_STD"], "1")
+
+    def test_advantage_and_sidecar_readers(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "a.jsonl").write_text(chr(10).join([
+                json.dumps({"advantage": {"a_g_steps": 3, "a_g_nonzero": 2, "span_mismatch": 0,
+                                          "teach_rej": 1, "applied": 4, "samples": 4},
+                            "health": {"label_fail": 0, "stop": 0}}),
+                json.dumps({"advantage": {"a_g_steps": 0, "a_g_nonzero": 0, "span_mismatch": 1,
+                                          "teach_rej": 0, "applied": 3, "samples": 4},
+                            "health": {"label_fail": 2, "stop": 1}}),
+            ]) + chr(10), encoding="utf-8")
+            rep = s2.advantage_report(d / "a.jsonl")
+            self.assertEqual((rep["lines"], rep["a_g_steps"], rep["span_mismatch"],
+                              rep["label_fail"], rep["stop"]), (2, 3, 1, 2, 1))
+            (d / "l.jsonl").write_text(chr(10).join([
+                json.dumps({"t061_n_label_calls": 4, "t061_label_fail": 0}),
+                json.dumps({"t061_n_label_calls": 3, "t061_label_fail": 1}),
+            ]) + chr(10), encoding="utf-8")
+            lab = s2.label_sidecar(d / "l.jsonl")
+            self.assertEqual((lab["label_calls"], lab["label_fail"]), (7, 1))
+            self.assertAlmostEqual(lab["label_fail_share"], 0.5)
+
 
 class TestStage1Spines(unittest.TestCase):
     def test_spine_stats(self):

@@ -84,7 +84,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir = Path(a.run_dir)
     spines = Path(a.spines) if a.spines else run_dir / "spines" / "spines.jsonl"
     pool = Path(a.pool_parquet) if a.pool_parquet else run_dir / "data" / "train.parquet"
-    out = run_dir / "data" / "train_spine.parquet"
+    out = run_dir / "arm_data" / "train.parquet"
     try:
         rep = prepare(spines=spines, pool_parquet=pool, val_parquet=a.val_parquet,
                       dev500_ids=a.dev500_ids, out_parquet=out,
@@ -95,6 +95,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("failures: 1", flush=True)
         print(f"stop: {type(exc).__name__}: {exc}", flush=True)
         return 4
+    import shutil as _sh
+    val_dst = run_dir / "arm_data" / "val.parquet"
+    _sh.copyfile(a.val_parquet, val_dst)
+    import os as _os
+    _os.chmod(val_dst, 0o600)
+    rep["val_copy"] = str(val_dst)
     print(f"prepare: {json.dumps(rep, sort_keys=True)}", flush=True)
     print(f"train_parquet: {out}", flush=True)
     print("status: OK", flush=True)
