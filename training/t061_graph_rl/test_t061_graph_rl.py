@@ -26,6 +26,7 @@ from training.t061_graph_rl import pool_build as pb
 from training.t061_graph_rl import pool_guard as pg
 from training.t061_graph_rl import reward_t061 as rw
 from training.t061_graph_rl import stage1_spines as ss
+from training.t061_graph_rl import stage2_prepare as sp
 from training.t061_graph_rl import stage3_eval as se
 from training.t061_graph_rl import verl_hook as vh
 
@@ -598,6 +599,26 @@ class TestPoolBuild(unittest.TestCase):
             self.assertEqual(pb.w2_recorded_counts(p),
                              {"clean_train_count": 1889, "t041_excluded_count": 5})
 
+
+class TestStage2Prepare(unittest.TestCase):
+    def test_spine_ids_keeps_only_ok(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 's.jsonl'
+            ok = {'source_id': 'a', 'spine_prompt_sha256': sg.PROMPT_SHA256['spine_prompt.txt'],
+                  'spine': {'steps': ['s1', 's2']}}
+            bad = {'source_id': 'b', 'spine_prompt_sha256': sg.PROMPT_SHA256['spine_prompt.txt'],
+                   'spine': None}
+            p.write_text(chr(10).join([json.dumps(ok), json.dumps(bad)]) + chr(10), encoding='utf-8')
+            self.assertEqual(sp.spine_ids(p), {'a'})
+            p.write_text(json.dumps(dict(ok, spine_prompt_sha256='deadbeef')) + chr(10), encoding='utf-8')
+            with self.assertRaises(pb.PoolProvenanceError):
+                sp.spine_ids(p)
+
+    def test_prepare_count_guard(self):
+        with mock.patch.object(sp, 'spine_ids', return_value={'a', 'b'}), mock.patch.object(sp.pg, 'load_parquet_source_ids', return_value=set()), mock.patch.object(sp.pg, 'load_jsonl_ids', return_value=set()):
+            with self.assertRaises(pb.PoolProvenanceError):
+                sp.prepare(spines=Path('x'), pool_parquet=Path('y'), val_parquet=Path('z'),
+                           dev500_ids=Path('w'), out_parquet=Path('o'))
 
 class TestStage1Spines(unittest.TestCase):
     def test_spine_stats(self):
