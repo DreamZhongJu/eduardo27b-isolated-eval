@@ -123,6 +123,48 @@ class TestInputReceipt(unittest.TestCase):
         self.assertIn("problems: 94", text)
 
 
+class TestMainStopStatuses(unittest.TestCase):
+    def _args(self, root: Path) -> list:
+        return [
+            "--phase", "inputs",
+            "--run-dir", str(root / "run"),
+            "--t063-run-dir", str(root / "t063"),
+            "--val-parquet", str(root / "val.parquet"),
+            "--ref-solutions-jsonl", str(root / "ref.jsonl"),
+            "--author-lookup-json", str(root / "author.json"),
+            "--t053-sft-transcript", str(root / "sft.jsonl"),
+            "--t053-c3-transcript", str(root / "c3.jsonl"),
+        ]
+
+    def test_missing_input_is_a_status_not_a_traceback(self) -> None:
+        from unittest import mock
+
+        buf = io.StringIO()
+        old = sys.stdout
+        sys.stdout = buf
+        try:
+            with mock.patch.object(stage1, "load_inputs", side_effect=FileNotFoundError("x")):
+                rc = stage1.main(self._args(Path("/nonexistent")))
+        finally:
+            sys.stdout = old
+        self.assertEqual(rc, 2)
+        self.assertIn("status: T064_STOP_INPUT_MISSING", buf.getvalue())
+
+    def test_missing_pin_is_a_status(self) -> None:
+        from unittest import mock
+
+        buf = io.StringIO()
+        old = sys.stdout
+        sys.stdout = buf
+        try:
+            with mock.patch.object(stage1, "load_inputs", side_effect=core.InputPinMissing("x")):
+                rc = stage1.main(self._args(Path("/nonexistent")))
+        finally:
+            sys.stdout = old
+        self.assertEqual(rc, 2)
+        self.assertIn("status: T064_STOP_INPUT_PIN_MISSING", buf.getvalue())
+
+
 class TestWaitParsing(unittest.TestCase):
     def test_parse_gpu_memory(self) -> None:
         got = wait.parse_gpu_memory("0, 12\n1, 300\n\n2, N/A\n")

@@ -547,6 +547,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except StageStop as stop:
         receipt(stop.status, stop.rc, calls=stop.calls, failures=stop.failures, **stop.extra)
         return stop.rc
+    except core.InputPinMissing:
+        receipt("T064_STOP_INPUT_PIN_MISSING", 2, calls=0, failures=0)
+        return 2
+    except core.InputHashMismatch:
+        receipt("T064_STOP_INPUT_HASH_MISMATCH", 2, calls=0, failures=0)
+        return 2
+    except core.DialogueLayoutError:
+        receipt("T064_STOP_DIALOGUE_LAYOUT", 2, calls=0, failures=0)
+        return 2
+    except FileNotFoundError:
+        receipt("T064_STOP_INPUT_MISSING", 2, calls=0, failures=0)
+        return 2
 
 
 if __name__ == "__main__":
