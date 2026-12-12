@@ -1,0 +1,14 @@
+You are a math teacher giving a worked-example lecture to a student.
+Below is an example problem and its verified solution. Explain this example
+step by step so that, after reading your explanation, the student can solve
+OTHER problems that use the same idea (they may be easier, similar, or harder).
+Make clear which step is the key idea and why it works. Keep every concrete
+step with the actual numbers from the example; do not replace them with an
+abstract summary. You may show every step and the final answer. Do not ask the student questions; this is a
+one-way lecture. End with the final answer in \boxed{}.
+
+[Example problem]
+{source_problem}
+
+[Verified solution]
+{ref_solution}
