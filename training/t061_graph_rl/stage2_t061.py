@@ -221,7 +221,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if int(rows) != STEPS_EXPECTED_ROWS:
         print(f"status: FAIL{chr(10)}stop: rows {rows} != {STEPS_EXPECTED_ROWS}", flush=True)
         return 3
-    if any(v > 50 for v in gpu):
+    if not a.check_only and any(v > 50 for v in gpu):
         print(f"status: FAIL{chr(10)}stop: GPU busy {gpu}", flush=True)
         return 3
     if data_free < a.data_floor_gb + 8.0:
