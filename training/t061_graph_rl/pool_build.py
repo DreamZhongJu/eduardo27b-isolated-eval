@@ -318,8 +318,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"problem_field: {PROBLEM_FIELD}", flush=True)
             print(f"jaccard_dropped_max: {jac['max_dropped']:.6f}", flush=True)
             print(f"jaccard_others_max: {jac['max_kept']:.6f}", flush=True)
-            print(f"t053_in_pool: {len(t053_ids & (train_ids - t041_ids - ngram_ids - dev500_ids))}",
-                  flush=True)
         else:
             raise PoolProvenanceError(
                 "the single ngram-dropped id is not in W2's records (counts only);"

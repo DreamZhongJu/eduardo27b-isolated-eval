@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tempfile
+import unittest.mock as mock
 import types
 import unittest
 from pathlib import Path
@@ -564,6 +565,29 @@ class TestPoolBuild(unittest.TestCase):
         self.assertEqual(pb.assert_w2_counts({}), {})
         with self.assertRaises(pb.PoolProvenanceError):
             pb.assert_w2_counts({"clean_train_count": 1888})
+
+    def test_main_recompute_path_end_to_end(self):
+        train = {f"s{i:04d}" for i in range(pb.RAW_EXPECTED)}
+        ordered = sorted(train)
+        t041 = set(ordered[:5])
+        ngram_id = ordered[5]
+        dev500 = set(ordered[6:6 + pb.DEV500_EXPECTED])
+        t053 = set(ordered[900:900 + pb.T053_EXPECTED])
+        train_problems = [("v-dup", "the quick brown fox jumps over the lazy dog")]
+        val_problems = [("v-dup", "the quick brown fox jumps over the lazy dog")]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            with mock.patch.object(pb.pg, "load_parquet_source_ids", side_effect=[train, {"dev1"}]),                  mock.patch.object(pb.pg, "load_jsonl_ids",
+                                   side_effect=lambda p: dev500 if "dev500" in str(p) else t053),                  mock.patch.object(pb, "load_t041_excluded", return_value=t041),                  mock.patch.object(pb, "load_problems",
+                                   side_effect=lambda p: train_problems if "train" in str(p) else val_problems),                  mock.patch.object(pb, "scan_ngram", return_value=([ngram_id], {"max_dropped": 0.8, "max_kept": 0.4})),                  mock.patch.object(pb, "filter_parquet_rows", return_value=pb.POOL_EXPECTED),                  mock.patch.object(pb, "write_ids_0600"), mock.patch.object(pb, "_write_json_0600"),                  mock.patch.object(pb, "_free_gib", return_value=1.0):
+                rc = pb.main(["--base", str(d), "--run-dir", str(d / "run"),
+                              "--train-parquet", str(d / "train.parquet"),
+                              "--val-parquet", str(d / "val.parquet"),
+                              "--dev500-ids", str(d / "dev500.jsonl"),
+                              "--t053-jsonl", str(d / "t053.jsonl"),
+                              "--w2-summary", str(d / "none.json"),
+                              "--allow-ngram-recompute"])
+        self.assertEqual(rc, 0)
 
     def test_w2_recorded_counts(self):
         with tempfile.TemporaryDirectory() as td:
