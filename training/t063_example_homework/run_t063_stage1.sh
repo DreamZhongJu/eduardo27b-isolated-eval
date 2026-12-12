@@ -154,9 +154,21 @@ wait_ready() {
   return 1
 }
 
+# pro5000-fast servers need the env's own libstdc++ (libicui18n.so.79 wants CXXABI_1.3.15)
+SERVER_ENV=(
+  "LD_LIBRARY_PATH=${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  HF_HUB_OFFLINE=1
+  HF_DATASETS_OFFLINE=1
+  TRANSFORMERS_OFFLINE=1
+  HF_HUB_DISABLE_TELEMETRY=1
+  VLLM_NO_USAGE_STATS=1
+  NO_PROXY=127.0.0.1,localhost,::1
+  no_proxy=127.0.0.1,localhost,::1
+)
+
 start_teacher() {
   local gpus="$1" port="$2" idx="$3"
-  setsid env CUDA_VISIBLE_DEVICES="${gpus}" \
+  setsid env CUDA_VISIBLE_DEVICES="${gpus}" "${SERVER_ENV[@]}" \
     "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
     --model "${TEACHER_DIR}" --served-model-name t063-teacher --host 127.0.0.1 --port "${port}" \
     --dtype bfloat16 --gpu-memory-utilization 0.9 --max-model-len 32768 --max-num-seqs 128 \
@@ -176,7 +188,7 @@ start_student() {
   else
     args+=(--max-num-seqs 16)
   fi
-  setsid env CUDA_VISIBLE_DEVICES="${gpus}" \
+  setsid env CUDA_VISIBLE_DEVICES="${gpus}" "${SERVER_ENV[@]}" \
     "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server "${args[@]}" \
     > "${RUN_DIR}/logs/vllm_student_${idx}.log" 2>&1 < /dev/null &
   PIDS+=("$!")
