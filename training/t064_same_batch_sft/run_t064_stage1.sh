@@ -271,12 +271,17 @@ cpu_checks() {
 on_exit() {
   local rc=$?
   trap - EXIT INT TERM
+  local had_servers=0
+  [[ ${#PIDS[@]} -gt 0 ]] && had_servers=1
   stop_servers
-  local released="timeout"
-  for _ in $(seq 1 90); do
-    if gpus_idle; then released="ok"; break; fi
-    sleep 2
-  done
+  local released="ok"
+  if [[ "${had_servers}" -eq 1 ]]; then
+    released="timeout"
+    for _ in $(seq 1 90); do
+      if gpus_idle; then released="ok"; break; fi
+      sleep 2
+    done
+  fi
   if [[ -f "${LOCK_FILE}" && "$(cat "${LOCK_FILE}" 2>/dev/null || true)" == "$$" ]]; then
     rm -f "${LOCK_FILE}"
   fi
