@@ -106,12 +106,13 @@ def load_inputs(args: argparse.Namespace) -> dict:
     core.assert_paths_safe([*paths.values(), args.run_dir])
     from training.t063_example_homework.t063_stage1 import _load_inputs as t063_load_inputs
 
+    # t063's loader feeds these straight into kit-v19, which wants Path objects.
     ns = SimpleNamespace(
-        val_parquet=str(paths["val_parquet"]),
-        ref_solutions_jsonl=str(paths["ref_solutions"]),
-        author_lookup_json=str(paths["author_lookup"]),
+        val_parquet=Path(paths["val_parquet"]),
+        ref_solutions_jsonl=Path(paths["ref_solutions"]),
+        author_lookup_json=Path(paths["author_lookup"]),
         method_split_labels_jsonl=None,
-        run_dir=str(args.run_dir),
+        run_dir=Path(args.run_dir),
         num_problems=int(args.num_problems),
         seed=int(args.seed),
         expect_problems=int(args.expect_problems),

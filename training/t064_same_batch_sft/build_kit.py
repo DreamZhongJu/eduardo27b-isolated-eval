@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t064-same-batch-sft-stage1-kit-v2.zip"
+DEFAULT_KIT = "t064-same-batch-sft-stage1-kit-v3.zip"
 
 MODULE_DIR = "training/t064_same_batch_sft"
 CODE_SUFFIXES = (".py", ".sh")

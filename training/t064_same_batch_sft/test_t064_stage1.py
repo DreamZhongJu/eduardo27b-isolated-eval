@@ -332,6 +332,44 @@ class TestWaitLoop(unittest.TestCase):
         self.assertEqual(polls["n"], 15)
 
 
+class TestLoadInputsTypes(unittest.TestCase):
+    def test_load_inputs_hands_paths_to_the_t063_loader(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        captured = {}
+
+        def fake_loader(ns):
+            captured["ns"] = ns
+            return {
+                "problems": {},
+                "sids": [],
+                "ref_solutions": {},
+                "author_lookup": {},
+                "val_parquet_sha256": "",
+                "ref_solutions_sha256": "",
+            }
+
+        args = SimpleNamespace(
+            run_dir="/r", num_problems=100, seed=42, expect_problems=94,
+            val_parquet="/vp.parquet", ref_solutions_jsonl="/ref.jsonl",
+            author_lookup_json="/auth.json", t063_run_dir="/t063",
+            t053_sft_transcript="/sft.jsonl", t053_c3_transcript="/c3.jsonl",
+        )
+        with mock.patch(
+            "training.t063_example_homework.t063_stage1._load_inputs",
+            side_effect=fake_loader,
+        ), mock.patch.object(stage1.core, "read_jsonl", return_value=[]), \
+           mock.patch.object(stage1.core, "load_t053_dialogues", return_value={}), \
+           mock.patch.object(stage1.core, "verify_input_hashes", return_value={}):
+            stage1.load_inputs(args)
+        ns = captured["ns"]
+        self.assertIsInstance(ns.val_parquet, Path)
+        self.assertIsInstance(ns.ref_solutions_jsonl, Path)
+        self.assertIsInstance(ns.author_lookup_json, Path)
+        self.assertIsInstance(ns.run_dir, Path)
+
+
 class TestKitManifest(unittest.TestCase):
     def test_manifest_covers_t063_runtime_imports(self) -> None:
         from training.t064_same_batch_sft import build_kit
