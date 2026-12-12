@@ -101,7 +101,8 @@ def locate_t026(base: Path) -> None:
     hits = []
     root = Path(base) / "data"
     if root.is_dir():
-        for p in sorted(root.rglob("*.parquet")):
+        candidates = sorted(root.glob("**/train.parquet")) + sorted(root.glob("**/val.parquet"))
+        for p in candidates[:40]:
             try:
                 if sha256_file(p) in hp.EXPECTED_T026_PARQUET_SHA256.values():
                     hits.append(str(p))
