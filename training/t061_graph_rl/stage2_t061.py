@@ -52,6 +52,26 @@ class Stage2Stop(RuntimeError):
     pass
 
 
+def full_layout() -> dict[str, Any]:
+    return {
+        "mode": "8gpu_colocated_dual_judge_v2",
+        "speedup": "v2",
+        "is_v2": True,
+        "tutor_gpus": V2["tutor_gpus"],
+        "student_gpus": V2["student_gpus"],
+        "judge_gpus": V2["judge_gpus"],
+        "judge_replicas": V2["judge_replicas"],
+        "student_concurrency": V2["student_concurrency"],
+        "judge_concurrency": V2["judge_concurrency"],
+        "grader_max_concurrency": V2["grader_max_concurrency"],
+        "tutor_rollout_gpu_mem_util": V2["tutor_rollout_gpu_mem_util"],
+        "student_gpu_mem_util": V2["student_gpu_mem_util"],
+        "student_sleep_mode": V2["sleep_mode"],
+        "judge_batch_n": V2["judge_batch_n"],
+        "student_batch_n": V2["student_batch_n"],
+    }
+
+
 def layout_report() -> dict[str, Any]:
     return {
         "mode": "8gpu_colocated_dual_qwen4_v2",
@@ -280,7 +300,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     trainer_env = build_trainer_env(
         base=base, work=work, ckpt_dir=ckpt_dir, raytmp=raytmp,
         tutor_gpus=V2["tutor_gpus"], all_gpus=ALL_GPUS, student_gpus=student_gpus,
-        layout={"mode": "8gpu_colocated_dual_judge_v2"}, repo=repo, tutor_model=tutor_model,
+        layout=full_layout(), repo=repo, tutor_model=tutor_model,
         student_api_base=student_api_base, judge_api_base=judge_api_base,
         start_step=0, total_steps=a.total_steps, save_freq=a.save_freq, test_freq=a.test_freq,
         max_ckpt_keep=a.keep_ckpts, check_step1_judge=False, check_step2_ratio=False,
