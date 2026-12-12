@@ -372,7 +372,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     signal.signal(signal.SIGTERM, on_signal)
     try:
-        qwen4_py = (base / "envs" / "vllm-qwen4" / "bin" / "python").resolve()
+        qwen4_py = base / "envs" / "vllm-qwen4" / "bin" / "python"  # keep the symlink: .resolve() would leave the venv
         print(f"[spawn] qwen4_py={qwen4_py} real={Path(qwen4_py).resolve()} "
               f"exists={Path(qwen4_py).is_file()} sys_executable={sys.executable}", flush=True)
         q4_help = subprocess.run(
