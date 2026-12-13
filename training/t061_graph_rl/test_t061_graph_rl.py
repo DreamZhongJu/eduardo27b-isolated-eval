@@ -331,7 +331,7 @@ class TestLaunchConfig(unittest.TestCase):
         self.assertEqual(base(on), base(off))
         last = [x for x in on if x.startswith("vars.judge_model_name=")][-1]
         self.assertEqual(last, "vars.judge_model_name=judge-local")
-        self.assertIn("trainer.val_before_train=false", on)
+        self.assertIn("trainer.val_before_train=true", on)
         self.assertIn("custom_reward_function.path=pkg://training.t061_graph_rl.reward_t061", on)
         self.assertIn("custom_reward_function.name=t061_reward_func", on)
         self.assertEqual(on[-1], "+custom_reward_function.reward_kwargs.t061_label_concurrency=4")
@@ -715,3 +715,42 @@ class TestStage1Spines(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class TestStage2FormalAdditions(unittest.TestCase):
+    def test_arm_b_dumps_without_touching_advantages(self):
+        import tempfile
+        from training.t061_graph_rl import graph_advantage as ga
+        from training.t061_graph_rl import verl_hook as vh
+        with tempfile.TemporaryDirectory() as td:
+            dump = Path(td) / "segs.jsonl"
+            adv = np.array([[1.5, 2.5, 0.0, 0.0], [-0.5, 0.25, 0.0, 0.0]], dtype=np.float32)
+            orig = adv.copy()
+            mask = np.array([[1, 1, 0, 0], [1, 1, 0, 0]], dtype=np.int32)
+            s0 = ga.encode_step(1, "P0/3", "P1/3")
+            s1 = ga.encode_step(1, "P0/3", "P0/3")
+            ntb = {
+                "uid": np.array(["p1", "p1"], dtype=object),
+                "t061_n_steps": np.array([1, 1], dtype=np.int32),
+                "t061_steps": np.array([[s0, 0], [s1, 0]], dtype=np.int64),
+                "t061_teach_rej": np.array([0, 0], dtype=np.int32),
+            }
+            rep = vh.apply_graph_term({"advantages": adv, "response_mask": mask}, ntb, w_g=0.0, dump_path=dump)
+            self.assertEqual(rep, {"present": 0, "applied": 0, "w_g": 0.0})
+            self.assertTrue(np.array_equal(adv, orig))
+            lines = dump.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+
+    def test_empirical_dual_goal_defined_and_undefined(self):
+        from training.t061_graph_rl import stage1_empirical as se
+        rows = [
+            {"step": 1, "uid": "p1", "didx": 0, "tutor": [1, 2], "anchor": ["P0/3", "P1/3"], "next": ["P1/3", "SOLVED"], "teach_rej": 0, "a_g": [0.1, 0.2]},
+            {"step": 1, "uid": "p1", "didx": 1, "tutor": [1, 2], "anchor": ["P0/3", "P0/3"], "next": ["P0/3", "P1/3"], "teach_rej": 0, "a_g": [-0.1, 0.0]},
+        ]
+        res = se.compare_multi(rows, goals=("CONSOLIDATED", "SOLVED"))
+        self.assertEqual(res["CONSOLIDATED"]["status"], "undefined")
+        self.assertIsNone(res["CONSOLIDATED"]["corr"])
+        self.assertEqual(res["SOLVED"]["status"], "ok")
+        self.assertIn("SOLVED", res["SOLVED"]["dist_empirical"])
+        self.assertEqual(res["SOLVED"]["dist_empirical"]["SOLVED"], 0.0)

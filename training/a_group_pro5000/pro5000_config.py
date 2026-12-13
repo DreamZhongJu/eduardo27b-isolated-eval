@@ -205,6 +205,7 @@ def pin_composed(
     num_student_replicas: int = 2,
     judge_batch_n: bool = False,
     student_batch_n: bool = False,
+    val_before_train: bool = False,
 ):
     trainer = config['trainer']
     ar = config['actor_rollout_ref']
@@ -217,7 +218,7 @@ def pin_composed(
         'total_training_steps': total_steps,
         'save_freq': save_freq,
         'test_freq': test_freq,
-        'val_before_train': False,
+        'val_before_train': bool(val_before_train),
         'val_only': False,
         'logger': ['console'],
         'nnodes': 1,

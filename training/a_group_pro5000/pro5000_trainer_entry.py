@@ -998,6 +998,7 @@ def run(check_only: bool):
         num_student_replicas = int(os.environ.get('PRO5000_STUDENT_REPLICAS', '2'))
         judge_batch_n = os.environ.get('PRO5000_JUDGE_BATCH_N', '0').strip().lower() in ('1', 'true', 'yes')
         student_batch_n = os.environ.get('PRO5000_STUDENT_BATCH_N', '0').strip().lower() in ('1', 'true', 'yes')
+        val_before_train = os.environ.get('PRO5000_VAL_BEFORE_TRAIN', '0').strip().lower() in ('1', 'true', 'yes')
 
         pcfg.pin_composed(
             OmegaConf.to_container(cfg, resolve=True),
@@ -1028,6 +1029,7 @@ def run(check_only: bool):
             tutor_rollout_gpu_mem_util=tutor_rollout_gpu_mem_util,
             num_judge_replicas=num_judge_replicas,
             num_student_replicas=num_student_replicas,
+            val_before_train=val_before_train,
             judge_batch_n=judge_batch_n,
             student_batch_n=student_batch_n,
         )

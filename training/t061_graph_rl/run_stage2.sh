@@ -29,9 +29,9 @@ set +e
 "${PY_EXE}" -B -m training.t061_graph_rl.stage2_t061 --base "${BASE}" --mode "${MODE}" "$@"
 RC=$?
 if [[ "${T061_ANALYZE:-0}" == "1" ]]; then
-  W="${BASE}/runs/t061_graph_rl_v1/smoke_${MODE}"
-  echo "=== empirical compare ==="
-  "${PY_EXE}" -B -m training.t061_graph_rl.stage1_empirical     --segments "${W}/t061-segments.jsonl" --out "${W}/empirical_compare.json"
+  W="${T061_RUN_DIR:-${BASE}/runs/t061_graph_rl_v1/${MODE}}"
+  echo "=== empirical compare (CONSOLIDATED,SOLVED) ==="
+  "${PY_EXE}" -B -m training.t061_graph_rl.stage1_empirical --segments "${W}/t061-segments.jsonl" --goals CONSOLIDATED,SOLVED --out "${W}/empirical_compare.json"
   echo "analysis_rc=$?"
 fi
 exit "${RC}"

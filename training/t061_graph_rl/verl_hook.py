@@ -145,6 +145,11 @@ def apply_graph_term(
 ) -> dict[str, Any]:
     """Mutates ``batch['advantages']`` in place and returns a numeric report."""
     if float(w_g) == 0.0:
+        if dump_path is not None:
+            rows = decode_rows(non_tensor_batch)
+            if rows is not None:
+                a_g = ga.a_g_rows(rows, veto_mode=veto_mode)
+                _dump_rows(dump_path, rows, a_g)
         return {"present": 0, "applied": 0, "w_g": 0.0}
     rows = decode_rows(non_tensor_batch)
     if rows is None:

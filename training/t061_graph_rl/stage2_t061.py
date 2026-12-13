@@ -10,6 +10,7 @@ Nothing here touches T-035 files: overrides come from ``launch_config.t061_overr
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -196,6 +197,69 @@ def _free_gib(path: str) -> float:
     return shutil.disk_usage(path).free / (1 << 30)
 
 
+def export_final_hf(
+    py_exe: Path,
+    work: Path,
+    ckpt_step_dir: Path,
+    target_dir: Path,
+    env_base: Mapping[str, str],
+    *,
+    data_floor_gb: float = 120.0,
+) -> dict[str, Any]:
+    """Export final FSDP actor checkpoint to HF bf16 under /data on CPU."""
+    actor_dir = ckpt_step_dir / "actor"
+    if not actor_dir.is_dir():
+        raise RuntimeError(f"missing actor ckpt dir: {actor_dir}")
+    free_before = _free_gib("/data")
+    if free_before < data_floor_gb + 8.0:
+        raise RuntimeError(f"/data free {free_before:.2f} GiB < {data_floor_gb + 8.0:.1f} GiB before export")
+    target_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging = work / f".export-staging-{ckpt_step_dir.name}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    t0 = time.monotonic()
+    cmd = [
+        str(py_exe), "-B", "-m", "verl.model_merger", "merge",
+        "--backend", "fsdp",
+        "--local_dir", str(actor_dir),
+        "--target_dir", str(staging),
+    ]
+    merge_env = dict(env_base, CUDA_VISIBLE_DEVICES="")
+    log_path = work / f"export_{ckpt_step_dir.name}.log"
+    with log_path.open("ab") as log:
+        proc = subprocess.run(cmd, env=merge_env, cwd=work, stdout=log, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        raise RuntimeError(f"HF export failed rc={proc.returncode} (see {log_path})")
+    shards = sorted(p for p in staging.glob("*.safetensors") if p.is_file() and p.stat().st_size > 0)
+    if not (staging / "config.json").is_file() or not shards:
+        raise RuntimeError("HF export missing config.json or *.safetensors")
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    os.replace(staging, target_dir)
+    manifest: dict[str, str] = {}
+    total_bytes = 0
+    for f in sorted(p for p in target_dir.rglob("*") if p.is_file()):
+        rel = str(f.relative_to(target_dir)).replace("\\", "/")
+        h = hashlib.sha256()
+        with f.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        manifest[rel] = h.hexdigest()
+        total_bytes += f.stat().st_size
+    manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    (target_dir / "sha256_manifest.json").write_bytes(manifest_bytes)
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    free_after = _free_gib("/data")
+    return {
+        "target_dir": str(target_dir),
+        "shards": len(shards),
+        "size_gib": round(total_bytes / (1 << 30), 3),
+        "merge_seconds": round(time.monotonic() - t0, 1),
+        "manifest_sha256": manifest_sha,
+        "data_free_after_gib": round(free_after, 2),
+    }
+
+
 def _gpu_used_mib() -> list[int]:
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], text=True)
@@ -216,6 +280,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--ckpt-root", type=Path, default=Path("/dev/shm/zhujie_a_group/t061_ckpt"))
     ap.add_argument("--data-floor-gb", type=float, default=hp.T061["data_floor_gb"])
     ap.add_argument("--shm-floor-gb", type=float, default=100.0)
+    ap.add_argument("--export-final", action="store_true", default=True)
+    ap.add_argument("--no-export-final", dest="export_final", action="store_false")
     ap.add_argument("--check-only", action="store_true")
     a = ap.parse_args(argv)
     os.umask(0o077)
@@ -230,7 +296,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     base = Path(a.base).resolve()
     py_exe = Path(sys.executable).resolve()
-    work = Path(a.run_dir) if a.run_dir else base / "runs" / "t061_graph_rl_v1" / f"smoke_{a.mode}"
+    work = Path(a.run_dir) if a.run_dir else base / "runs" / "t061_graph_rl_v1" / a.mode
     data_dir = work.parent / "arm_data"
     train_parquet = data_dir / "train.parquet"
     if not train_parquet.is_file():
@@ -324,6 +390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "PRO5000_ALL_GPUS": "0,1,2,3,4,5,6,7",
         "PRO5000_STUDENT_REPLICAS": "2",
         "PRO5000_STUDENT_GPUS": "0,1",
+        "PRO5000_VAL_BEFORE_TRAIN": "1" if a.val_before_train else "0",
     })
 
     pcfg.run_preflight(
@@ -457,6 +524,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             released = "ok"
             break
         time.sleep(2)
+    hf_export: dict[str, Any] = {"skipped": True}
+    final_ckpt = ckpt_dir / f"global_step_{a.total_steps}"
+    if rc == 0 and a.export_final and (final_ckpt / "actor").is_dir():
+        try:
+            export_dir = base / "runs" / "t061_graph_rl_v1" / "exports" / f"{a.mode}_step{a.total_steps}"
+            hf_export = export_final_hf(
+                py_exe, work, final_ckpt, export_dir, env_base,
+                data_floor_gb=float(a.data_floor_gb),
+            )
+        except BaseException as exc:
+            hf_export = {"error": f"{type(exc).__name__}: {exc}"}
+            status = "T061_STAGE2_EXPORT_FAIL"
+            rc = 5
+    print(f"hf_export: {json.dumps(hf_export, sort_keys=True)}", flush=True)
+    print(f"data_free_after_gib: {_free_gib('/data'):.2f}", flush=True)
+    print(f"shm_free_after_gib: {_free_gib('/dev/shm'):.2f}", flush=True)
     print(f"step_seconds: {json.dumps([round(x, 1) for x in steps])}", flush=True)
     print(f"advantage_report: {json.dumps(adv, sort_keys=True)}", flush=True)
     print(f"label_sidecar: {json.dumps(lab, sort_keys=True)}", flush=True)
