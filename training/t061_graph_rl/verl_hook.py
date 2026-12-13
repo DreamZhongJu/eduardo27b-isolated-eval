@@ -112,6 +112,28 @@ def decode_rows(non_tensor_batch: Mapping[str, Any]) -> Optional[list[dict[str, 
     return rows
 
 
+_DUMP_CALLS = {"n": 0}
+
+
+def _dump_rows(path: Path, rows, a_g) -> None:
+    """Append one line per sample: node names / tutor turns / A^G. Never any text."""
+    _DUMP_CALLS["n"] += 1
+    step = _DUMP_CALLS["n"]
+    fd = os.open(Path(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        for i, (r, vals) in enumerate(zip(rows, a_g)):
+            fh.write(json.dumps({
+                "step": step, "uid": r["uid"], "didx": i,
+                "tutor": [t for t, _, _ in r["steps"]],
+                "anchor": [a for _, a, _ in r["steps"]],
+                "next": [b for _, _, b in r["steps"]],
+                "teach_rej": int(r["teach_rej"]),
+                "a_g": [float(v) for v in vals],
+            }) + "
+")
+    os.chmod(path, 0o600)
+
+
 def apply_graph_term(
     batch: Mapping[str, Any],
     non_tensor_batch: Mapping[str, Any],
@@ -120,6 +142,7 @@ def apply_graph_term(
     veto_mode: str = "exclude",
     strict: bool = False,
     max_mismatch_share: float = 0.01,
+    dump_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Mutates ``batch['advantages']`` in place and returns a numeric report."""
     if float(w_g) == 0.0:
@@ -145,6 +168,8 @@ def apply_graph_term(
     except KeyError as exc:
         raise ga.TurnAlignmentError(f"ladder node missing from the distance table: {exc}") from exc
 
+    if dump_path is not None:
+        _dump_rows(dump_path, rows, a_g)
     spans, turns, values, usable = [], [], [], []
     for i, (row, vals) in enumerate(zip(rows, a_g)):
         run = ga.tutor_spans_from_response_mask(mask_np[i])
@@ -188,7 +213,8 @@ def apply_graph_term(
 def install_advantage_hook(ray_trainer: Any, *, enabled: bool, w_g: float,
                            veto_mode: str = "exclude", strict_spans: bool = False,
                            strict_stop: bool = True,
-                           report_jsonl: Optional[Path] = None) -> bool:
+                           report_jsonl: Optional[Path] = None,
+                           dump_path: Optional[Path] = None) -> bool:
     """Wrap ``ray_trainer.compute_advantage``; a no-op (returns False) when T-061 is off.
 
     Installed for both arms: ``arm_b`` passes ``w_g=0`` and only gets the stop-line check.
@@ -203,7 +229,7 @@ def install_advantage_hook(ray_trainer: Any, *, enabled: bool, w_g: float,
         health = check_step_health(target.non_tensor_batch, target.batch, strict=strict_stop)
         report = apply_graph_term(
             target.batch, target.non_tensor_batch, w_g=w_g, veto_mode=veto_mode,
-            strict=strict_spans,
+            strict=strict_spans, dump_path=dump_path,
         )
         if report.get("present") and not _finite(target.batch["advantages"]):
             raise StopLine("advantages_not_finite_after_graph_term")
