@@ -217,6 +217,16 @@ def build_clean_pool_and_split(
         payload = ("\n".join(ids) + "\n").encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
+    self_vals = sorted(
+        k for k, v in self_counts.items() for _ in range(v)
+    )
+    n_sv = len(self_vals)
+    self_median = (
+        float(self_vals[n_sv // 2])
+        if n_sv % 2 == 1
+        else 0.5 * (self_vals[n_sv // 2 - 1] + self_vals[n_sv // 2])
+    ) if n_sv else None
+
     return {
         "counts": {
             "raw_train": len(train_ids),
@@ -238,6 +248,10 @@ def build_clean_pool_and_split(
         },
         "variant_counts_1389": {
             "self_built_hist": {str(k): int(v) for k, v in sorted(self_counts.items())},
+            "self_built_min": self_vals[0] if self_vals else None,
+            "self_built_max": self_vals[-1] if self_vals else None,
+            "self_built_mean": (sum(self_vals) / n_sv) if n_sv else None,
+            "self_built_median": self_median,
             "author_hist": {str(k): int(v) for k, v in sorted(auth_counts.items())},
             "both_lines_present": both_lines,
         },
@@ -264,7 +278,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--t041-matched-json", type=Path, required=True)
     ap.add_argument("--dev500-ids", type=Path, required=True)
     ap.add_argument("--t063-posttest", type=Path, required=True)
-    ap.add_argument("--t061-spines", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = ap.parse_args(argv)
 
@@ -275,8 +288,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.dev500_ids,
         args.t063_posttest,
     ]
-    if args.t061_spines is not None:
-        paths.append(args.t061_spines)
     assert_paths_safe(paths)
 
     train_rows = _load_parquet_extra_info(args.train_parquet)
@@ -300,14 +311,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "t041_matched_sha256": file_sha256(args.t041_matched_json),
         "dev500_ids_sha256": file_sha256(args.dev500_ids),
     }
-    spines_info = {"exists": False}
-    if args.t061_spines is not None and args.t061_spines.is_file():
-        sp_rows = read_jsonl(args.t061_spines)
-        spines_info = {
-            "exists": True,
-            "rows": len(sp_rows),
-            "sha256": file_sha256(args.t061_spines),
-        }
 
     out = {
         "status": "T065_STAGE0_POOL_DONE",
@@ -315,7 +318,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "calls": 0,
         "failures": 0,
         "input_hashes": input_hashes,
-        "t061_spines": spines_info,
         **res,
     }
     assert_no_text_leak(out)

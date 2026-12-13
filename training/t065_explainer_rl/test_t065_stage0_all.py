@@ -197,6 +197,213 @@ class TestStage2Eval(unittest.TestCase):
         res = t065_eval.evaluate_stage2_summary(scores, draws=200, seed=42)
         self.assertEqual(res["verdict"], "positive_control_failed")
         self.assertFalse(res["grpo_gate_passed"])
+        self.assertEqual(res["grpo_gate_reason"], "positive_control_failed")
+
+    def test_impl_pending_undertrained_vs_not_learned(self):
+        # Gate fails (delta_learn = 0.005 < 0.02), both RFT arms within +-0.02 of BASE,
+        # and visible/think medians within < 5% of BASE -> impl_pending_undertrained
+        scores = self._make_scores((0.31, 0.30), (0.30, 0.30), (0.30, 0.30), (0.32, 0.30))
+        lens_close = {
+            "BASE": {"visible_median": 1000.0, "think_median": 2000.0},
+            "RFT-best": {"visible_median": 1030.0, "think_median": 1950.0},
+            "RFT-random": {"visible_median": 980.0, "think_median": 2040.0},
+        }
+        res_under = t065_eval.evaluate_stage2_summary(scores, length_medians=lens_close, draws=200, seed=42)
+        self.assertFalse(res_under["grpo_gate_passed"])
+        self.assertEqual(res_under["grpo_gate_reason"], "impl_pending_undertrained")
+
+        # Same scores, but length shifted by > 5% -> not_learned
+        lens_far = {
+            "BASE": {"visible_median": 1000.0, "think_median": 2000.0},
+            "RFT-best": {"visible_median": 1100.0, "think_median": 2000.0},
+            "RFT-random": {"visible_median": 980.0, "think_median": 2000.0},
+        }
+        res_not = t065_eval.evaluate_stage2_summary(scores, length_medians=lens_far, draws=200, seed=42)
+        self.assertEqual(res_not["grpo_gate_reason"], "not_learned")
+
+
+class TestFakeClientPipelines(unittest.TestCase):
+    def test_stage1_fake_client_pipeline_and_too_few_stop(self):
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import patch
+
+        class _FakeChoice:
+            def __init__(self, text):
+                self.message = SimpleNamespace(content=text)
+
+        class _FakeTeacher:
+            def __init__(self):
+                self.n = 0
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kw):
+                self.n += 1
+                return SimpleNamespace(choices=[_FakeChoice(f"<think>t{self.n}</think>exp \\boxed{{3}}")])
+
+        class _FakeStudent:
+            def __init__(self):
+                self.n = 0
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kw):
+                self.n += 1
+                ans = "3" if self.n % 2 == 0 else "9"
+                return SimpleNamespace(choices=[_FakeChoice(f"ans \\boxed{{{ans}}}")])
+
+        class _FakeGrader:
+            async def grade_response(self, resp, gold):
+                return SimpleNamespace(is_correct=("\\boxed{3}" in resp), technical_failure=False)
+
+        probs = [
+            {
+                "source_id": "p1",
+                "problem": "Solve x=3.",
+                "answer": "3",
+                "variants": [{"variant_id": "v1", "problem": "Solve y=3.", "answer": "3", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 0.0}],
+                "transfer_problem": "Solve z=3.",
+                "transfer_answer": "3",
+                "pre_solve_rate_transfer_problem": 0.0,
+            }
+        ]
+
+        fake_corr = SimpleNamespace(
+            _build_final_attempt_messages=lambda ctx, tp, **kw: list(ctx) + [{"role": "user", "content": tp}]
+        )
+        fake_metrics = SimpleNamespace(correctness=fake_corr)
+        fake_edu = ModuleType("eduardo")
+        fake_edu.metrics = fake_metrics
+        fake_sv = SimpleNamespace(
+            SimpleVariant=lambda **kw: SimpleNamespace(**kw),
+            run_simple_posttest_recorded=None,
+        )
+        async def _fake_pt1(**kw):
+            return {
+                "self_outcomes": [[1, 0] * 4] if "slot-1" in kw["arm"] else [[0] * 8],
+                "author": {"answer": "3", "p_pre": 0.0, "outcomes": [1, 0] * 4 if "slot-1" in kw["arm"] else [0] * 8},
+                "student_calls": 16,
+                "student_failed": 0,
+                "grader_tech_failed": 0,
+            }
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            sys.modules,
+            {
+                "eduardo": fake_edu,
+                "eduardo.metrics": fake_metrics,
+                "eduardo.metrics.correctness": fake_corr,
+            },
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.build_simple_variants",
+            side_effect=lambda p: [SimpleNamespace(**v) for v in p["variants"]],
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.build_author_variant",
+            side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=a["pre_solve_rate_transfer_problem"], n_correct_hybrid=0, b=0.0),
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.run_posttest_seeded",
+            side_effect=_fake_pt1,
+        ):
+            # 1) < 240 verified stops when smoke_mode=False
+            with self.assertRaises(RuntimeError):
+                t065_stage1.run_stage1_pipeline(
+                    problems=probs,
+                    run_dir=Path(td),
+                    selfsolve_fn=lambda ps, path: [{"source_id": "p1", "verified": True, "ref_solution": "x=3"}],
+                    teacher_client=_FakeTeacher(),
+                    student_client=_FakeStudent(),
+                    grader=_FakeGrader(),
+                    token_counter=lambda s: len(s.split()),
+                    boxed_extract=lambda s: "3" if "\\boxed{3}" in s else "",
+                    answer_check=lambda g, a: (g == a, []),
+                    train_fn=lambda arm, j, o, hp: {"arm": arm, "loss": 0.1},
+                    smoke_mode=False,
+                )
+
+            # 2) smoke_mode=True runs end-to-end
+            trained = []
+            res = t065_stage1.run_stage1_pipeline(
+                problems=probs,
+                run_dir=Path(td),
+                selfsolve_fn=lambda ps, path: [{"source_id": "p1", "verified": True, "ref_solution": "x=3"}],
+                teacher_client=_FakeTeacher(),
+                student_client=_FakeStudent(),
+                grader=_FakeGrader(),
+                token_counter=lambda s: len(s.split()),
+                boxed_extract=lambda s: "3" if "\\boxed{3}" in s else "",
+                answer_check=lambda g, a: (g == a, []),
+                train_fn=lambda arm, j, o, hp: trained.append(arm) or {"arm": arm, "loss": 0.1},
+                smoke_mode=True,
+            )
+            self.assertEqual(res["status"], "T065_STAGE1_SMOKE_OK")
+            self.assertEqual(trained, ["RFT-best", "RFT-random"])
+            self.assertEqual(res["rft_selection"]["kept_problems"], 1)
+
+    def test_stage2_fake_client_pipeline(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class _FakeTeacher:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kw):
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="<think>t</think>exp \\boxed{3}"))])
+
+        async def _fake_posttest(**kw):
+            arm = kw["arm"]
+            val = 1 if arm in ("RFT-best", "PA-3") else 0
+            return {
+                "self_outcomes": [[val] * 8],
+                "author": {"answer": "3", "p_pre": 0.0, "outcomes": [val] * 8},
+                "student_calls": 16,
+                "student_failed": 0,
+                "grader_tech_failed": 0,
+            }
+
+        def _dummy_wnorm(variants, p_posts):
+            g = sum(float(p) - float(v.p_pre) for v, p in zip(variants, p_posts)) / len(variants)
+            return {"valid": True, "g_over_w": g}
+
+        probs = [
+            {
+                "source_id": "p1",
+                "problem": "Solve x=3.",
+                "answer": "3",
+                "variants": [{"variant_id": "v1", "problem": "Solve y=3.", "answer": "3", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 0.0}],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as td, patch(
+            "training.t065_explainer_rl.t065_stage2.build_simple_variants",
+            side_effect=lambda p: [SimpleNamespace(**v) for v in p["variants"]],
+        ), patch(
+            "training.t065_explainer_rl.t065_stage2.build_author_variant",
+            side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=a["pre_solve_rate_transfer_problem"], n_correct_hybrid=0, b=0.0),
+        ), patch(
+            "training.t065_explainer_rl.t065_stage2.run_posttest_seeded",
+            side_effect=_fake_posttest,
+        ):
+            res = t065_stage2.run_stage2_pipeline(
+                problems=probs,
+                ref_solutions={"p1": "x=3"},
+                author_lookup={"p1": {"transfer_problem": "Solve z=3.", "transfer_answer": "3", "pre_solve_rate_transfer_problem": 0.0}},
+                sft_dialogues={"p1": [{"dialogue_idx": i, "messages": [{"role": "user", "content": "hi"}]} for i in range(4)]},
+                teacher_clients={"RFT-best": _FakeTeacher(), "RFT-random": _FakeTeacher(), "BASE": _FakeTeacher()},
+                student_client=None,
+                grader=None,
+                token_counter=lambda s: len(s.split()),
+                boxed_extract=lambda s: "3" if "\\boxed{3}" in s else "",
+                answer_check=lambda g, a: (g == a, []),
+                run_dir=Path(td),
+                dialogue_msg_fn=lambda msgs, tp: list(msgs) + [{"role": "user", "content": tp}],
+                wnorm_fn=_dummy_wnorm,
+                smoke_mode=True,
+                draws=100,
+            )
+            self.assertEqual(res["status"], "T065_STAGE2_SMOKE_OK")
+            # 1 problem x (3*4 + 4 + 2) = 18 posttest records
+            self.assertEqual(res["posttest_records"], 18)
+            self.assertEqual(res["verdict"], "go")
+            self.assertTrue(res["grpo_gate_passed"])
 
 
 class TestEntryScriptsAndGuards(unittest.TestCase):
@@ -207,7 +414,6 @@ class TestEntryScriptsAndGuards(unittest.TestCase):
                 "--val-parquet", "/tmp/b.parquet",
                 "--t041-matched", "/tmp/c.json",
                 "--dev500-ids", "/tmp/d.jsonl",
-                "--t061-spines", "/tmp/e.jsonl",
                 "--run-dir", "/tmp/r",
                 "--preflight-only",
             ]),

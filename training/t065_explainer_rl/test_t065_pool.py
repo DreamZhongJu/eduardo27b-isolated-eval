@@ -63,6 +63,23 @@ class TestPoolCheck(unittest.TestCase):
         })
         self.assertEqual(res1["hashes"], res2["hashes"])
         self.assertEqual(res1["variant_counts_1389"]["both_lines_present"], 1389)
+        self.assertEqual(res1["variant_counts_1389"]["self_built_min"], 4)
+        self.assertEqual(res1["variant_counts_1389"]["self_built_max"], 4)
+
+    def test_json_string_variants_parsed(self):
+        train_rows = [_make_train_row(i) for i in range(tp.RAW_EXPECTED)]
+        train_rows[20]["variants"] = json.dumps([{"variant_id": "v0", "problem": "p", "answer": "1", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 0.0}] * 6)
+        shared_prob = "find the exact integer value of alpha beta gamma delta epsilon zeta"
+        train_rows[10]["problem"] = shared_prob
+        val_rows = [{"source_id": "val:0", "problem": shared_prob}]
+        res = tp.build_clean_pool_and_split(
+            train_rows=train_rows,
+            val_rows=val_rows,
+            t041_ids={f"train:{i}" for i in range(tp.T041_EXPECTED)},
+            dev500_ids={f"train:{100 + i}" for i in range(tp.DEV500_EXPECTED)},
+            seed=42,
+        )
+        self.assertEqual(res["variant_counts_1389"]["self_built_max"], 6)
 
     def test_load_t041_excluded_filters_dtr(self):
         payload = {

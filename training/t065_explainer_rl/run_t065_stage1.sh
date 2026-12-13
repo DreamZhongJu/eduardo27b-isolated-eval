@@ -14,7 +14,6 @@ TRAIN_PARQUET="${T065_TRAIN_PARQUET:-${BASE}/data/routeA2_t035/train.parquet}"
 VAL_PARQUET="${T065_VAL_PARQUET:-${BASE}/data/routeA2_t035/val.parquet}"
 T041_MATCHED="${T065_T041_MATCHED:-${BASE}/runs/t041_overlap_20261205_v1/matched_ids_private.json}"
 DEV500_IDS="${T065_DEV500_IDS:-${BASE}/runs/t054_w2_inventory_v1/dev500_ids.jsonl}"
-T061_SPINES="${T065_T061_SPINES:-${BASE}/runs/t061_graph_rl_v1/spines/spines.jsonl}"
 
 export PYTHONPATH="${T053_CODE_ROOT}:${CODE_ROOT}:${BASE}/source/EduardoRL"
 
@@ -35,7 +34,6 @@ if [[ "${MODE}" == "preflight" ]]; then
     --val-parquet "${VAL_PARQUET}" \
     --t041-matched "${T041_MATCHED}" \
     --dev500-ids "${DEV500_IDS}" \
-    --t061-spines "${T061_SPINES}" \
     --run-dir "${RUN_DIR}" \
     --preflight-only
   exit 0
@@ -47,7 +45,6 @@ if [[ "${MODE}" == "wait" ]]; then
     --val-parquet "${VAL_PARQUET}" \
     --t041-matched "${T041_MATCHED}" \
     --dev500-ids "${DEV500_IDS}" \
-    --t061-spines "${T061_SPINES}" \
     --run-dir "${RUN_DIR}" \
     --preflight-only
   setsid nohup "${PY_EXE}" -B -m training.t064_same_batch_sft.t064_wait \
@@ -59,10 +56,19 @@ if [[ "${MODE}" == "wait" ]]; then
   exit 0
 fi
 
+# Auto 3-problem smoke before full run
 "${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage1 \
   --train-parquet "${TRAIN_PARQUET}" \
   --val-parquet "${VAL_PARQUET}" \
   --t041-matched "${T041_MATCHED}" \
   --dev500-ids "${DEV500_IDS}" \
-  --t061-spines "${T061_SPINES}" \
-  --run-dir "${RUN_DIR}"
+  --run-dir "${RUN_DIR}/smoke" \
+  --smoke-problems 3
+
+"${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage1 \
+  --train-parquet "${TRAIN_PARQUET}" \
+  --val-parquet "${VAL_PARQUET}" \
+  --t041-matched "${T041_MATCHED}" \
+  --dev500-ids "${DEV500_IDS}" \
+  --run-dir "${RUN_DIR}" \
+  --smoke-problems 0

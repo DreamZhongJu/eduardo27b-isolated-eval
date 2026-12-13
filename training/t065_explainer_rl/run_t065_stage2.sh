@@ -56,9 +56,19 @@ if [[ "${MODE}" == "wait" ]]; then
   exit 0
 fi
 
+# Auto 3-problem smoke before full run
 "${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage2 \
   --val-parquet "${VAL_PARQUET}" \
   --ref-solutions-dev "${REF_SOLUTIONS_DEV}" \
   --author-lookup-dev "${AUTHOR_LOOKUP_DEV}" \
   --t053-sft "${T053_SFT}" \
-  --run-dir "${RUN_DIR}"
+  --run-dir "${RUN_DIR}/smoke_eval" \
+  --smoke-problems 3
+
+"${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage2 \
+  --val-parquet "${VAL_PARQUET}" \
+  --ref-solutions-dev "${REF_SOLUTIONS_DEV}" \
+  --author-lookup-dev "${AUTHOR_LOOKUP_DEV}" \
+  --t053-sft "${T053_SFT}" \
+  --run-dir "${RUN_DIR}" \
+  --smoke-problems 0
