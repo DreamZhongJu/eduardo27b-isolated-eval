@@ -200,7 +200,10 @@ def build_clean_pool_and_split(
     both_lines = 0
     for sid in pool_ids:
         ei = train_by_sid[sid]
-        n_self = len(ei.get("variants") or [])
+        raw_vars = ei.get("variants")
+        if isinstance(raw_vars, str):
+            raw_vars = json.loads(raw_vars) if raw_vars.strip() else []
+        n_self = len(raw_vars or [])
         has_auth = 1 if (
             str(ei.get("transfer_problem") or "").strip()
             and str(ei.get("transfer_answer") or "").strip()
