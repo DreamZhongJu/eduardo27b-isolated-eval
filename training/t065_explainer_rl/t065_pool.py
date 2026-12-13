@@ -80,25 +80,42 @@ def find_val_ngram_overlaps(
 
 def load_t041_excluded(path: Path) -> set[str]:
     assert_paths_safe([path])
-    obj = json.loads(Path(path).read_text(encoding="utf-8"))
-    found: set[str] = set()
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    excluded: set[str] = set()
 
-    def walk(node: Any) -> None:
-        if isinstance(node, Mapping):
-            for k, v in node.items():
-                if k in ("source_id", "train_source_id") and v is not None:
-                    found.add(str(v))
-                elif k in ("train_ids", "matched_train_ids", "d_our_train_ids") and isinstance(v, list):
-                    for item in v:
-                        found.add(str(item))
-                else:
-                    walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
+    def collect(hits: Any, require_dtr: bool) -> None:
+        if not isinstance(hits, list):
+            return
+        for h in hits:
+            if not isinstance(h, Mapping):
+                continue
+            for ref in h.get("matched_refs") or []:
+                if not isinstance(ref, Mapping):
+                    continue
+                for rr in ref.get("row_refs") or []:
+                    if isinstance(rr, (list, tuple)) and rr:
+                        rid = str(rr[0])
+                    elif isinstance(rr, str):
+                        rid = rr
+                    else:
+                        continue
+                    if require_dtr:
+                        if rid.startswith("Dtr:"):
+                            excluded.add(rid[4:])
+                    else:
+                        excluded.add(rid[4:] if rid.startswith("Dtr:") else rid)
 
-    walk(obj)
-    return found
+    if isinstance(data, Mapping):
+        for left in ("selfbuilt", "author494"):
+            block = data.get(left)
+            if not isinstance(block, Mapping):
+                continue
+            for name, require_dtr in (("D_our_train", False), ("D_our_all", True)):
+                sub = block.get(name)
+                if isinstance(sub, Mapping):
+                    for bucket in ("orig", "variant_all"):
+                        collect(sub.get(bucket), require_dtr)
+    return excluded
 
 
 def load_dev500_ids(path: Path) -> set[str]:

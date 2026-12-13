@@ -1,7 +1,10 @@
 """Unit tests for T-065 Stage 0 item 3 (1,389 pool check & 300/1,089 split)."""
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from training.t065_explainer_rl import t065_pool as tp
 
@@ -60,6 +63,22 @@ class TestPoolCheck(unittest.TestCase):
         })
         self.assertEqual(res1["hashes"], res2["hashes"])
         self.assertEqual(res1["variant_counts_1389"]["both_lines_present"], 1389)
+
+    def test_load_t041_excluded_filters_dtr(self):
+        payload = {
+            "selfbuilt": {
+                "D_our_train": {
+                    "orig": [{"matched_refs": [{"row_refs": [["Dtr:train:1", 0], ["train:2", 1]]}]}],
+                },
+                "D_our_all": {
+                    "variant_all": [{"matched_refs": [{"row_refs": [["Dtr:train:3", 0], ["Dva:val:9", 0]]}]}],
+                },
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "matched.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(tp.load_t041_excluded(p), {"train:1", "train:2", "train:3"})
 
     def test_rejects_test_set_path(self):
         with self.assertRaises(RuntimeError):
