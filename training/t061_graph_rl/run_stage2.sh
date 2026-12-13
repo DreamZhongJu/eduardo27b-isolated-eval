@@ -25,4 +25,13 @@ export TMPDIR="${BASE}/tmp" HF_HOME="${BASE}/hf_cache" TRITON_CACHE_DIR="${BASE}
 export TORCHINDUCTOR_CACHE_DIR="${BASE}/torchinductor_cache" VLLM_CACHE_ROOT="${BASE}/vllm_cache"
 export XDG_CACHE_HOME="${BASE}/xdg_cache"
 
-exec "${PY_EXE}" -B -m training.t061_graph_rl.stage2_t061 --base "${BASE}" --mode "${MODE}" "$@"
+set +e
+"${PY_EXE}" -B -m training.t061_graph_rl.stage2_t061 --base "${BASE}" --mode "${MODE}" "$@"
+RC=$?
+if [[ "${T061_ANALYZE:-0}" == "1" ]]; then
+  W="${BASE}/runs/t061_graph_rl_v1/smoke_${MODE}"
+  echo "=== empirical compare ==="
+  "${PY_EXE}" -B -m training.t061_graph_rl.stage1_empirical     --segments "${W}/t061-segments.jsonl" --out "${W}/empirical_compare.json"
+  echo "analysis_rc=$?"
+fi
+exit "${RC}"
