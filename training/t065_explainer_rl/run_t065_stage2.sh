@@ -64,15 +64,12 @@ if [[ "${WAIT_FOR_GPUS}" -eq 1 ]]; then
     --t053-sft "${T053_SFT}" \
     --run-dir "${RUN_DIR}" \
     --preflight-only
-  THEN_CMD="${SCRIPT_FILE} --after-wait"
+  AFTER_FLAG=""
   if [[ "${SMOKE_ONLY}" -eq 1 ]]; then
-    THEN_CMD="${THEN_CMD} --smoke-only"
+    AFTER_FLAG="--smoke-only"
   fi
-  setsid nohup "${PY_EXE}" -B -m training.t064_same_batch_sft.t064_wait \
-    --log "${RUN_DIR}/wait_stage2.log" \
-    --lock "${RUN_DIR}/wait_stage2.lock" \
-    --then "${THEN_CMD}" \
-    > /dev/null 2>&1 < /dev/null &
+  setsid nohup bash -c "set -euo pipefail; echo \$\$ > '${RUN_DIR}/wait_stage2.lock'; trap 'rm -f ${RUN_DIR}/wait_stage2.lock' EXIT; '${PY_EXE}' -B -m training.t064_same_batch_sft.t064_wait --wait-log '${RUN_DIR}/wait_stage2.log'; exec bash '${SCRIPT_FILE}' --after-wait ${AFTER_FLAG}" \
+    >> "${RUN_DIR}/wait_stage2.log" 2>&1 < /dev/null &
   echo "status: T065_STAGE2_WAIT_ARMED pid=$! smoke_only=${SMOKE_ONLY}"
   exit 0
 fi
