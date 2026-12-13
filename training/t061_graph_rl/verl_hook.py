@@ -129,8 +129,7 @@ def _dump_rows(path: Path, rows, a_g) -> None:
                 "next": [b for _, _, b in r["steps"]],
                 "teach_rej": int(r["teach_rej"]),
                 "a_g": [float(v) for v in vals],
-            }) + "
-")
+            }) + chr(10))
     os.chmod(path, 0o600)
 
 
