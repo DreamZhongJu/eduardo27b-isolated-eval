@@ -583,6 +583,7 @@ def bound_trainer(native):
                     strict_spans=False,
                     strict_stop=(os.environ.get('T061_STRICT_STOP', '1') == '1'),
                     report_jsonl=self.formal_work / 't061-advantage-report.jsonl',
+                    dump_path=(Path(os.environ['T061_DUMP_JSONL']) if os.environ.get('T061_DUMP_JSONL') else None),
                 )
                 print(f'[T-061] hook installed mode={t061_mode} w_g={t061_w_g}', flush=True)
 

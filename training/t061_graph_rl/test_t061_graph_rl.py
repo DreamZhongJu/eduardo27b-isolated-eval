@@ -25,6 +25,7 @@ from training.t061_graph_rl import online_labels as ol
 from training.t061_graph_rl import pool_build as pb
 from training.t061_graph_rl import pool_guard as pg
 from training.t061_graph_rl import reward_t061 as rw
+from training.t061_graph_rl import stage1_empirical as sie
 from training.t061_graph_rl import stage1_spines as ss
 from training.t061_graph_rl import stage2_prepare as sp
 from training.t061_graph_rl import stage2_t061 as s2
@@ -625,6 +626,29 @@ class TestStage2Prepare(unittest.TestCase):
             with self.assertRaises(pb.PoolProvenanceError):
                 sp.prepare(spines=Path('x'), pool_parquet=Path('y'), val_parquet=Path('z'),
                            dev500_ids=Path('w'), out_parquet=Path('o'))
+
+class TestStage1Empirical(unittest.TestCase):
+    def _rows(self):
+        base = {"step": 1, "teach_rej": 0}
+        return [dict(base, uid="p1", didx=0, tutor=[1, 2], anchor=["P0/3", "P1/3"],
+                     **{"next": ["P1/3", "CONSOLIDATED"]}, a_g=[0.0, 0.0]),
+                dict(base, uid="p1", didx=1, tutor=[1], anchor=["P0/3"],
+                     **{"next": ["P0/3"]}, a_g=[0.0])]
+
+    def test_to_segments(self):
+        segs = sie.to_segments(self._rows())
+        self.assertEqual(segs[0]["steps"], [(1, "P0/3", "P1/3"), (2, "P1/3", "CONSOLIDATED")])
+        self.assertEqual(segs[1]["source_id"], "p1")
+
+    def test_compare_empirical(self):
+        res = sie.compare(self._rows())
+        self.assertEqual(res["segments"], 2)
+        self.assertEqual(res["steps"], 3)
+        self.assertGreaterEqual(res["edges_observed"], 2)
+        self.assertIn("CONSOLIDATED", res["dist_empirical"])
+        self.assertEqual(res["dist_empirical"]["CONSOLIDATED"], 0.0)
+        self.assertLessEqual(res["nodes_missing_in_empirical_graph"], 8)
+
 
 class TestStage2Entry(unittest.TestCase):
     def test_layout_and_cmds(self):

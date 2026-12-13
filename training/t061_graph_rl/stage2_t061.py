@@ -106,6 +106,7 @@ def env_extras(*, work: Path, plan: Mapping[str, Any], ctrl_urls: Sequence[str])
         "PRO5000_STUDENT_REPLICAS": str(plan["student_replicas"]),
         "PRO5000_STUDENT_GPUS": ",".join(str(g) for g in plan["student_gpus"]),
         "T061_MODE": "on",
+        "T061_DUMP_JSONL": str(work / "t061-segments.jsonl"),
     }
 
 
