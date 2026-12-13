@@ -772,6 +772,15 @@ def bound_trainer(native):
             return result
 
         def report_step(self, data, step):
+            if step == 0 and self.global_steps == 0 and 'training/global_step' not in data:
+                val_metrics = extract_numeric_metrics(data)
+                append_jsonl(self.formal_work / 'steps.jsonl', {
+                    'step': 0,
+                    'val_before_train': True,
+                    'metrics': val_metrics,
+                    'wall_end': time.time(),
+                })
+                return
             if step < 1 or step != self.global_steps or int(data.get('training/global_step', -1)) != step:
                 raise RuntimeError(f'veRL 指标步号不一致: step={step}, global_steps={self.global_steps}')
             self.formal_monitor.poll()
