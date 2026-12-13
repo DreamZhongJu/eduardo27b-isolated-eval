@@ -505,7 +505,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8003, tp=1), gpus="4", log_path=logs_dir / "student_0.log"),
     ]
     try:
-        wait_for_health([8001, 8002, 8003])
+        wait_for_health([8001, 8002, 8003], procs=procs)
         teacher_cli = openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8001/v1", timeout=1800.0, max_retries=0)
         student_cli = openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8003/v1", timeout=600.0, max_retries=0)
         grader = build_grader(judge_api_base="http://127.0.0.1:8002/v1", api_key="EMPTY")

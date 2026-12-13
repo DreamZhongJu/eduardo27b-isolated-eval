@@ -408,7 +408,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     judge_proc = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8024, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code",)), gpus="6,7", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
     procs = list(teacher_procs) + [judge_proc]
     try:
-        wait_for_health([8021, 8022, 8023, 8024])
+        wait_for_health([8021, 8022, 8023, 8024], procs=procs)
         teacher_clients = {
             RFT_BEST_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8021/v1", timeout=1800.0, max_retries=0),
             RFT_RANDOM_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8022/v1", timeout=1800.0, max_retries=0),
