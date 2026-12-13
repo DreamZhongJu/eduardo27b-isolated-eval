@@ -112,6 +112,88 @@ def assert_paths_safe(paths: Iterable[Any]) -> None:
     _t063_assert_paths_safe(paths)
 
 
+def format_thinking_assistant_output(thinking: str, visible: str) -> str:
+    """Combine thinking and visible parts into Qwen3.6-27B assistant format."""
+    thk = str(thinking or "").strip()
+    vis = str(visible or "").strip()
+    if not thk:
+        return vis
+    if "<think>" in thk and "</think>" in thk:
+        return f"{thk}\n{vis}".strip()
+    return f"<think>\n{thk}\n</think>\n{vis}".strip()
+
+
+def has_closed_thinking_block(text: str) -> bool:
+    """Return True iff text contains a non-empty closed <think>...</think> block."""
+    s = str(text or "")
+    start = s.find("<think>")
+    end = s.find("</think>")
+    if start < 0 or end < 0 or end <= start + len("<think>"):
+        return False
+    inner = s[start + len("<think>") : end].strip()
+    return bool(inner)
+
+
+def render_t053_sft_example(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, str]],
+    thinking: str,
+    visible: str,
+) -> tuple[str, str]:
+    """Render (prompt_text, completion_text) matching T-053 sft_data_27b.py."""
+    prompt_text = tokenizer.apply_chat_template(
+        list(messages),
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=True,
+    )
+    completion_text = format_thinking_assistant_output(thinking, visible)
+    if prompt_text.rstrip().endswith("<think>") and completion_text.startswith("<think>"):
+        completion_text = completion_text[len("<think>") :].lstrip("\n")
+    eos = str(getattr(tokenizer, "eos_token", None) or "")
+    return prompt_text, completion_text + eos
+
+
+class ThinkingCapturingClient:
+    """Thin proxy around AsyncClient to capture thinking without modifying T-063."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.captured: list[tuple[str, str]] = []
+        self.chat = _CapturingChat(inner.chat, self.captured)
+
+    def pop_thinking_for_visible(self, visible: str) -> str:
+        vis = str(visible or "")
+        for i, (v, thk) in enumerate(self.captured):
+            if v == vis:
+                self.captured.pop(i)
+                return thk
+        return ""
+
+
+class _CapturingChat:
+    def __init__(self, inner_chat: Any, captured: list[tuple[str, str]]) -> None:
+        self.completions = _CapturingCompletions(inner_chat.completions, captured)
+
+
+class _CapturingCompletions:
+    def __init__(self, inner_comp: Any, captured: list[tuple[str, str]]) -> None:
+        self._inner = inner_comp
+        self._captured = captured
+
+    async def create(self, **kwargs: Any) -> Any:
+        resp = await self._inner.create(**kwargs)
+        choice = resp.choices[0]
+        msg = choice.message
+        sp = split_explanation(
+            getattr(msg, "content", None),
+            reasoning_content=getattr(msg, "reasoning_content", None),
+            finish_reason=getattr(choice, "finish_reason", None),
+        )
+        self._captured.append((str(sp["visible"]), str(sp["thinking"])))
+        return resp
+
+
 def posttest_seed(
     *,
     line: str,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# T-065 Stage 2 runner (Pro 5000, 8 GPUs): preflight -> wait (optional) -> smoke (3 problems) -> Dev-94 eval.
+# T-065 Stage 2 runner (Pro 5000, 8 GPUs): preflight / dry-run / wait / smoke-only / full.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,12 +17,16 @@ T053_SFT="${T065_T053_SFT:-${BASE}/runs/t053_cs_bsp_27b_v1/stage3_eval/transcrip
 
 export PYTHONPATH="${T053_CODE_ROOT}:${CODE_ROOT}:${BASE}/source/EduardoRL"
 
-MODE="run"
+MODE="full"
+WAIT_FOR_GPUS=0
+SMOKE_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --preflight-only) MODE="preflight" ;;
-    --wait-for-gpus) MODE="wait" ;;
-    --after-wait) MODE="after_wait" ;;
+    --dry-run) MODE="dry_run" ;;
+    --wait-for-gpus) WAIT_FOR_GPUS=1 ;;
+    --smoke-only) SMOKE_ONLY=1 ;;
+    --after-wait) WAIT_FOR_GPUS=0 ;;
   esac
 done
 
@@ -39,7 +43,20 @@ if [[ "${MODE}" == "preflight" ]]; then
   exit 0
 fi
 
-if [[ "${MODE}" == "wait" ]]; then
+if [[ "${MODE}" == "dry_run" ]]; then
+  "${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage2 \
+    --val-parquet "${VAL_PARQUET}" \
+    --ref-solutions-dev "${REF_SOLUTIONS_DEV}" \
+    --author-lookup-dev "${AUTHOR_LOOKUP_DEV}" \
+    --t053-sft "${T053_SFT}" \
+    --run-dir "${RUN_DIR}" \
+    --base-dir "${BASE}" \
+    --smoke-problems "$([[ ${SMOKE_ONLY} -eq 1 ]] && echo 3 || echo 0)" \
+    --dry-run
+  exit 0
+fi
+
+if [[ "${WAIT_FOR_GPUS}" -eq 1 ]]; then
   "${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage2 \
     --val-parquet "${VAL_PARQUET}" \
     --ref-solutions-dev "${REF_SOLUTIONS_DEV}" \
@@ -47,23 +64,18 @@ if [[ "${MODE}" == "wait" ]]; then
     --t053-sft "${T053_SFT}" \
     --run-dir "${RUN_DIR}" \
     --preflight-only
+  THEN_CMD="${SCRIPT_FILE} --after-wait"
+  if [[ "${SMOKE_ONLY}" -eq 1 ]]; then
+    THEN_CMD="${THEN_CMD} --smoke-only"
+  fi
   setsid nohup "${PY_EXE}" -B -m training.t064_same_batch_sft.t064_wait \
     --log "${RUN_DIR}/wait_stage2.log" \
     --lock "${RUN_DIR}/wait_stage2.lock" \
-    --then "${SCRIPT_FILE} --after-wait" \
+    --then "${THEN_CMD}" \
     > /dev/null 2>&1 < /dev/null &
-  echo "status: T065_STAGE2_WAIT_ARMED pid=$!"
+  echo "status: T065_STAGE2_WAIT_ARMED pid=$! smoke_only=${SMOKE_ONLY}"
   exit 0
 fi
-
-# Auto 3-problem smoke before full run
-"${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage2 \
-  --val-parquet "${VAL_PARQUET}" \
-  --ref-solutions-dev "${REF_SOLUTIONS_DEV}" \
-  --author-lookup-dev "${AUTHOR_LOOKUP_DEV}" \
-  --t053-sft "${T053_SFT}" \
-  --run-dir "${RUN_DIR}/smoke_eval" \
-  --smoke-problems 3
 
 "${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage2 \
   --val-parquet "${VAL_PARQUET}" \
@@ -71,4 +83,6 @@ fi
   --author-lookup-dev "${AUTHOR_LOOKUP_DEV}" \
   --t053-sft "${T053_SFT}" \
   --run-dir "${RUN_DIR}" \
-  --smoke-problems 0
+  --base-dir "${BASE}" \
+  --smoke-problems "$([[ ${SMOKE_ONLY} -eq 1 ]] && echo 3 || echo 0)" \
+  2>&1 | tee -a "${RUN_DIR}/stage2.log"

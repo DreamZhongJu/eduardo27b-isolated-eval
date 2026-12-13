@@ -90,6 +90,8 @@ def select_rft_datasets(
             "slot_idx": int(best_slot["slot_idx"]),
             "reward": float(best_slot["reward"]),
             "full_output": str(best_slot["full_output"]),
+            "thinking": str(best_slot.get("thinking") or ""),
+            "visible": str(best_slot.get("visible") or ""),
             "visible_tokens": int(best_slot.get("visible_tokens") or 0),
             "think_tokens": int(best_slot.get("think_tokens") or 0),
         })
@@ -98,6 +100,8 @@ def select_rft_datasets(
             "slot_idx": int(rand_slot["slot_idx"]),
             "reward": float(rand_slot["reward"]),
             "full_output": str(rand_slot["full_output"]),
+            "thinking": str(rand_slot.get("thinking") or ""),
+            "visible": str(rand_slot.get("visible") or ""),
             "visible_tokens": int(rand_slot.get("visible_tokens") or 0),
             "think_tokens": int(rand_slot.get("think_tokens") or 0),
         })

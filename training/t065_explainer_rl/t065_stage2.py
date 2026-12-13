@@ -15,16 +15,15 @@ from training.t063_example_homework.t063_core import (
     assert_no_variant_text,
     build_teacher_messages,
 )
-from training.t063_example_homework.t063_explain import (
-    generate_explanations_for_problem,
-)
+from training.t063_example_homework.t063_explain import generate_explanations_for_problem
 from training.t063_example_homework.t063_posttest import (
     build_author_variant,
+    build_grader,
     build_simple_variants,
     run_posttest_seeded,
     score_rows_from_record,
 )
-from training.t064_same_batch_sft.t064_core import PA0_ARM, PA3_ARM, SFT_ARM
+from training.t064_same_batch_sft.t064_core import PA0_ARM, PA3_ARM, SFT_ARM, load_t053_dialogues
 from training.t064_same_batch_sft.t064_dialogue import build_dialogue_messages
 from training.t064_same_batch_sft.t064_stats import (
     aggregate_arm_scores,
@@ -40,6 +39,7 @@ from training.t065_explainer_rl.t065_core import (
     STUDENT_K,
     T065_HYPERPARAMS,
     TEACHER_SAMPLES_EVAL,
+    ThinkingCapturingClient,
     assert_no_text_leak,
     assert_paths_safe,
     file_sha256,
@@ -47,6 +47,12 @@ from training.t065_explainer_rl.t065_core import (
     verify_input_hashes,
 )
 from training.t065_explainer_rl.t065_eval import evaluate_stage2_summary
+from training.t065_explainer_rl.t065_servers import (
+    build_vllm_server_cmd,
+    start_vllm_server,
+    stop_servers_and_wait_gpus,
+    wait_for_health,
+)
 
 
 def _append_jsonl_0600(path: Path, row: Mapping[str, Any]) -> None:
@@ -71,6 +77,33 @@ def run_preflight(paths: Mapping[str, Path], *, check_packages: bool = True) -> 
     }
 
 
+def build_dry_run_plan(
+    *,
+    base_dir: Path,
+    rft_best_model: Path,
+    rft_random_model: Path,
+    smoke_problems: int,
+) -> dict[str, Any]:
+    py_exe = base_dir / "envs" / "pro5000-fast" / "bin" / "python"
+    qwen4_py = base_dir / "envs" / "vllm-qwen4" / "bin" / "python"
+    return {
+        "mode": "smoke" if smoke_problems > 0 else "full",
+        "smoke_problems": int(smoke_problems),
+        "gpu_allocation": {
+            "rft_best": "0,1 (TP=2)",
+            "rft_random": "2,3 (TP=2)",
+            "base": "4,5 (TP=2)",
+            "judge": "6,7 (TP=2, Qwen4-35B-A3B), then Student on 6,7 after explanation sampling",
+        },
+        "servers": [
+            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2)),
+            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2)),
+            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name=BASE_ARM, port=8023, tp=2)),
+            " ".join(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=base_dir / "weights" / "Qwen4-35B-A3B", served_name="judge-local", port=8024, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code",))),
+        ],
+    }
+
+
 def run_stage2_pipeline(
     *,
     problems: Sequence[Mapping[str, Any]],
@@ -86,6 +119,7 @@ def run_stage2_pipeline(
     run_dir: Path,
     dialogue_msg_fn: Any = None,
     wnorm_fn: Any = None,
+    on_teachers_done: Optional[Callable[[], Any]] = None,
     smoke_mode: bool = False,
     seed: int = DEFAULT_SEED,
     draws: int = DEFAULT_DRAWS,
@@ -104,6 +138,7 @@ def run_stage2_pipeline(
 
     async def _gen_eval_explanations() -> None:
         for arm in (RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM):
+            cap_cli = ThinkingCapturingClient(teacher_clients[arm])
             for p in problems:
                 sid = str(p["source_id"])
                 if (arm, sid) in existing_exp:
@@ -113,8 +148,9 @@ def run_stage2_pipeline(
                 auth_entry = author_lookup.get(sid)
                 if auth_entry and str(auth_entry.get("transfer_problem") or "").strip():
                     forbidden.append(str(auth_entry["transfer_problem"]))
+                assert_no_variant_text(build_teacher_messages(str(p["problem"]), ref_sol), forbidden)
                 rec = await generate_explanations_for_problem(
-                    client=teacher_clients[arm],
+                    client=cap_cli,
                     model=arm,
                     source_id=sid,
                     source_problem=str(p["problem"]),
@@ -126,11 +162,20 @@ def run_stage2_pipeline(
                     forbidden_texts=forbidden,
                     explanations_per_problem=TEACHER_SAMPLES_EVAL,
                 )
+                for slot in rec.get("slots") or []:
+                    if (slot.get("summary") or {}).get("valid") and slot.get("visible") is not None:
+                        thk = cap_cli.pop_thinking_for_visible(str(slot["visible"]))
+                        slot["thinking"] = thk
+                        slot["think_tokens"] = int(token_counter(thk)) if thk.strip() else 0
                 rec["arm"] = arm
                 _append_jsonl_0600(exp_path, rec)
                 existing_exp[(arm, sid)] = rec
 
     asyncio.run(_gen_eval_explanations())
+    if on_teachers_done is not None:
+        new_student = on_teachers_done()
+        if new_student is not None:
+            student_client = new_student
 
     # Step 2: Posttest all 6 arms (resumable)
     pt_path = run_dir / "eval" / "posttest_eval.jsonl"
@@ -146,11 +191,14 @@ def run_stage2_pipeline(
             auth_entry = author_lookup.get(sid)
             auth_var = build_author_variant(auth_entry) if auth_entry else None
 
-            # 3 teacher arms x 4 unpicked explanations
             for arm in (RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM):
                 for idx, slot in enumerate((existing_exp[(arm, sid)].get("slots") or [])[:TEACHER_SAMPLES_EVAL]):
                     if (arm, sid, idx) in existing_pt:
                         continue
+                    summary_slot = slot.get("summary") or {}
+                    chosen_idx = summary_slot.get("chosen_attempt_idx")
+                    attempts = slot.get("attempts") or []
+                    chosen = attempts[int(chosen_idx)] if (chosen_idx is not None and int(chosen_idx) < len(attempts)) else {}
                     pt_res = await run_posttest_seeded(
                         student_client=student_client,
                         grader=grader,
@@ -167,7 +215,7 @@ def run_stage2_pipeline(
                         "sid": sid,
                         "dialogue_idx": idx,
                         "visible_tokens": slot.get("visible_tokens"),
-                        "think_tokens": slot.get("think_tokens"),
+                        "think_tokens": chosen.get("think_tokens") or slot.get("think_tokens"),
                         "self_variants": [vars(v) for v in simple_vars],
                         "self_outcomes": pt_res["self_outcomes"],
                         "author": pt_res.get("author"),
@@ -175,7 +223,6 @@ def run_stage2_pipeline(
                     _append_jsonl_0600(pt_path, row)
                     existing_pt[(arm, sid, idx)] = row
 
-            # SFT dialogue arm (4 dialogues via T-064 / T-053)
             for d_rec in sft_dialogues.get(sid) or []:
                 d_idx = int(d_rec["dialogue_idx"])
                 if (SFT_ARM, sid, d_idx) in existing_pt:
@@ -203,7 +250,6 @@ def run_stage2_pipeline(
                 _append_jsonl_0600(pt_path, row)
                 existing_pt[(SFT_ARM, sid, d_idx)] = row
 
-            # PA-0 and PA-3 positive controls
             for pa_arm, note_txt in ((PA0_ARM, None), (PA3_ARM, str(ref_solutions[sid]))):
                 if (pa_arm, sid, 0) in existing_pt:
                     continue
@@ -272,7 +318,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--author-lookup-dev", type=Path, required=True)
     ap.add_argument("--t053-sft", type=Path, required=True)
     ap.add_argument("--run-dir", type=Path, required=True)
+    ap.add_argument("--base-dir", type=Path, default=Path("/data/users/zhujie/bzhang/a_group_pro5000"))
+    ap.add_argument("--rft-best-model", type=Path, default=Path("/dev/shm/zhujie_a_group/t053_work/t065_explainer_rl_v1/full/rft_best/merged"))
+    ap.add_argument("--rft-random-model", type=Path, default=Path("/dev/shm/zhujie_a_group/t053_work/t065_explainer_rl_v1/full/rft_random/merged"))
     ap.add_argument("--preflight-only", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip-package-check", action="store_true")
     ap.add_argument("--smoke-problems", type=int, default=3)
     args = ap.parse_args(argv)
@@ -302,11 +352,101 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(info, sort_keys=True), flush=True)
         return 0
 
-    print("status: T065_STAGE2_READY_FOR_STAGE2_LAUNCH", flush=True)
-    print("rc: 0", flush=True)
-    print("calls: 0", flush=True)
-    print("failures: 0", flush=True)
-    return 0
+    if args.dry_run:
+        plan = build_dry_run_plan(
+            base_dir=args.base_dir,
+            rft_best_model=args.rft_best_model,
+            rft_random_model=args.rft_random_model,
+            smoke_problems=int(args.smoke_problems),
+        )
+        print("status: T065_STAGE2_DRY_RUN_OK", flush=True)
+        print("rc: 0", flush=True)
+        print("calls: 0", flush=True)
+        print("failures: 0", flush=True)
+        print(json.dumps(plan, sort_keys=True), flush=True)
+        return 0
+
+    # Live execution on Pro 5000 (8 GPUs)
+    import openai
+    import pyarrow.parquet as pq
+    from training.t063_example_homework.t063_explain import make_token_counter
+    from training.t063_example_homework.t063_core import _default_answer_check, _default_boxed_extract
+
+    base = Path(args.base_dir)
+    py_exe = base / "envs" / "pro5000-fast" / "bin" / "python"
+    qwen4_py = base / "envs" / "vllm-qwen4" / "bin" / "python"
+    base_teacher_dir = base / "weights" / "Qwen3.6-27B"
+    qwen4_dir = base / "weights" / "Qwen4-35B-A3B"
+    student_dir = base / "weights" / "Meta-Llama-3.1-8B-Instruct"
+
+    ref_rows = read_jsonl(args.ref_solutions_dev)
+    ref_solutions = {str(r["source_id"]): str(r.get("selected_solution") or r.get("ref_solution") or "") for r in ref_rows}
+    author_lookup = json.loads(args.author_lookup_dev.read_text(encoding="utf-8"))
+    sft_dialogues = load_t053_dialogues(read_jsonl(args.t053_sft), arms=(SFT_ARM,))[SFT_ARM]
+
+    col = pq.ParquetFile(str(args.val_parquet)).read(columns=["extra_info"]).column("extra_info").to_pylist()
+    problems = []
+    for e in col:
+        d = dict(e or {})
+        sid = str(d.get("source_id") or "")
+        if sid in ref_solutions:
+            if isinstance(d.get("variants"), str):
+                d["variants"] = json.loads(d["variants"]) if d["variants"].strip() else []
+            problems.append(d)
+    problems.sort(key=lambda p: str(p["source_id"]))
+    smoke_mode = int(args.smoke_problems) > 0
+    if smoke_mode:
+        problems = problems[: int(args.smoke_problems)]
+
+    tok_counter = make_token_counter(str(base_teacher_dir))
+    logs_dir = args.run_dir / "logs"
+    teacher_procs = [
+        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2), gpus="0,1", log_path=logs_dir / "rft_best.log"),
+        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2), gpus="2,3", log_path=logs_dir / "rft_random.log"),
+        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_teacher_dir, served_name=BASE_ARM, port=8023, tp=2), gpus="4,5", log_path=logs_dir / "base.log"),
+    ]
+    judge_proc = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8024, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code",)), gpus="6,7", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
+    procs = list(teacher_procs) + [judge_proc]
+    try:
+        wait_for_health([8021, 8022, 8023, 8024])
+        teacher_clients = {
+            RFT_BEST_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8021/v1", timeout=1800.0, max_retries=0),
+            RFT_RANDOM_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8022/v1", timeout=1800.0, max_retries=0),
+            BASE_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8023/v1", timeout=1800.0, max_retries=0),
+        }
+        grader = build_grader(judge_api_base="http://127.0.0.1:8024/v1", api_key="EMPTY")
+
+        def _swap_to_student() -> Any:
+            stop_servers_and_wait_gpus(teacher_procs)
+            sp = start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8025, tp=1), gpus="0", log_path=logs_dir / "student.log")
+            procs.append(sp)
+            wait_for_health([8025])
+            return openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8025/v1", timeout=600.0, max_retries=0)
+
+        summary = run_stage2_pipeline(
+            problems=problems,
+            ref_solutions=ref_solutions,
+            author_lookup=author_lookup,
+            sft_dialogues=sft_dialogues,
+            teacher_clients=teacher_clients,
+            student_client=None,
+            grader=grader,
+            token_counter=tok_counter,
+            boxed_extract=_default_boxed_extract,
+            answer_check=_default_answer_check,
+            run_dir=args.run_dir,
+            on_teachers_done=_swap_to_student,
+            smoke_mode=smoke_mode,
+        )
+        (args.run_dir / "stage2_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"status: {summary['status']}", flush=True)
+        print("rc: 0", flush=True)
+        print("calls: 0", flush=True)
+        print("failures: 0", flush=True)
+        print(json.dumps(summary, sort_keys=True), flush=True)
+        return 0
+    finally:
+        stop_servers_and_wait_gpus(procs)
 
 
 if __name__ == "__main__":

@@ -221,6 +221,14 @@ class TestStage2Eval(unittest.TestCase):
         res_not = t065_eval.evaluate_stage2_summary(scores, length_medians=lens_far, draws=200, seed=42)
         self.assertEqual(res_not["grpo_gate_reason"], "not_learned")
 
+        # Missing length_medians must raise ValueError (never silently return not_learned)
+        with self.assertRaises(ValueError):
+            t065_eval.classify_grpo_gate_failure(
+                rft_best_minus_base=res_under["descriptives"]["rft_best_minus_base"],
+                rft_random_minus_base=res_under["descriptives"]["rft_random_minus_base"],
+                length_medians=None,
+            )
+
 
 class TestFakeClientPipelines(unittest.TestCase):
     def test_stage1_fake_client_pipeline_and_too_few_stop(self):
@@ -337,6 +345,13 @@ class TestFakeClientPipelines(unittest.TestCase):
             self.assertEqual(res["status"], "T065_STAGE1_SMOKE_OK")
             self.assertEqual(trained, ["RFT-best", "RFT-random"])
             self.assertEqual(res["rft_selection"]["kept_problems"], 1)
+            # Inbox item 5: verify closed non-empty thinking block in RFT target (no raw_text in T-063 record)
+            self.assertEqual(res["closed_think_ratio"], 1.0)
+            self.assertGreater(res["think_tokens_median"], 0.0)
+            best_row = json.loads((Path(td) / "sft_data" / "rft_best.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertTrue(t065_core.has_closed_thinking_block(best_row["messages"][-1]["content"]))
+            self.assertIn("<think>", best_row["messages"][-1]["content"])
+            self.assertIn("</think>", best_row["messages"][-1]["content"])
 
     def test_stage2_fake_client_pipeline(self):
         from types import SimpleNamespace
@@ -436,6 +451,45 @@ class TestEntryScriptsAndGuards(unittest.TestCase):
         for name in ("run_t065_stage1.sh", "run_t065_stage2.sh"):
             cp = subprocess.run(["bash", "-n", str(root / name)], capture_output=True, text=True)
             self.assertEqual(cp.returncode, 0, msg=cp.stderr)
+
+    def test_dry_run_plans_stage1_and_stage2(self):
+        from unittest.mock import patch
+
+        with patch("training.t065_explainer_rl.t065_stage1.run_preflight", return_value={"ok": True}):
+            rc1 = t065_stage1.main([
+                "--train-parquet", "/tmp/tr.parquet",
+                "--val-parquet", "/tmp/va.parquet",
+                "--t041-matched", "/tmp/t041.json",
+                "--dev500-ids", "/tmp/d500.jsonl",
+                "--run-dir", "/tmp/r1",
+                "--dry-run",
+                "--smoke-problems", "3",
+            ])
+            self.assertEqual(rc1, 0)
+
+        with patch("training.t065_explainer_rl.t065_stage2.run_preflight", return_value={"ok": True}):
+            rc2 = t065_stage2.main([
+                "--val-parquet", "/tmp/va.parquet",
+                "--ref-solutions-dev", "/tmp/ref.jsonl",
+                "--author-lookup-dev", "/tmp/auth.json",
+                "--t053-sft", "/tmp/sft.jsonl",
+                "--run-dir", "/tmp/r2",
+                "--dry-run",
+            ])
+            self.assertEqual(rc2, 0)
+
+    def test_render_t053_sft_example_preserves_thinking(self):
+        class _FakeTok:
+            eos_token = "<|im_end|>"
+
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+                return "<|im_start|>assistant\n<think>\n"
+
+        pt, ct = t065_core.render_t053_sft_example(
+            _FakeTok(), [{"role": "user", "content": "hi"}], "my thought", "my answer"
+        )
+        self.assertTrue(pt.endswith("<think>\n"))
+        self.assertEqual(ct, "my thought\n</think>\nmy answer<|im_end|>")
 
 
 if __name__ == "__main__":

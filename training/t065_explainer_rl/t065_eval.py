@@ -111,7 +111,7 @@ def classify_grpo_gate_failure(
     if abs(float(b_mean)) > UNDERFIT_DELTA_TOL or abs(float(r_mean)) > UNDERFIT_DELTA_TOL:
         return "not_learned"
     if not length_medians:
-        return "not_learned"
+        raise ValueError("length_medians is required when GRPO gate fails")
     base_len = length_medians.get(BASE_ARM) or {}
     best_len = length_medians.get(RFT_BEST_ARM) or {}
     rand_len = length_medians.get(RFT_RANDOM_ARM) or {}
