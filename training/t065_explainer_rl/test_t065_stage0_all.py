@@ -88,7 +88,8 @@ class TestReuseAndByteExactness(unittest.TestCase):
         self.assertEqual(t064_dialogue.build_dialogue_messages.__module__, "training.t064_same_batch_sft.t064_dialogue")
 
     def test_seeds_disjoint_from_t063_and_t064(self):
-        s65 = t065_core.posttest_seed(line="self_built", arm="RFT-best", sid="p1", context_idx=0, variant_id="v1", attempt_idx=0)
+        # Update seed test for stage param
+        s65 = t065_core.posttest_seed(stage="stage2", line="self_built", arm="RFT-best", sid="p1", context_idx=0, variant_id="v1", attempt_idx=0)
         s64 = t064_core.posttest_seed(line="self_built", arm="RFT-best", source_id="p1", dialogue_idx=0, variant_id="v1", attempt_idx=0)
         s63 = t063_core.posttest_seed(line="self_built", arm="RFT-best", source_id="p1", variant_id="v1", attempt_idx=0)
         self.assertEqual(len({s65, s64, s63}), 3)
@@ -286,9 +287,20 @@ class TestFakeClientPipelines(unittest.TestCase):
             run_simple_posttest_recorded=None,
         )
         async def _fake_pt1(**kw):
+            is_s1 = "slot-1" in kw["arm"]
             return {
-                "self_outcomes": [[1, 0] * 4] if "slot-1" in kw["arm"] else [[0] * 8],
-                "author": {"answer": "3", "p_pre": 0.0, "outcomes": [1, 0] * 4 if "slot-1" in kw["arm"] else [0] * 8},
+                "self_outcomes": [[1, 0] * 4] if is_s1 else [[0] * 8],
+                "self_valid_counts": [8],
+                "self_correct_counts": [4 if is_s1 else 0],
+                "author": {
+                    "answer": "3",
+                    "p_pre": 0.0,
+                    "outcomes": [1, 0] * 4 if is_s1 else [0] * 8,
+                    "valid_count": 8,
+                    "correct_count": 4 if is_s1 else 0,
+                },
+                "author_valid_count": 8,
+                "author_correct_count": 4 if is_s1 else 0,
                 "student_calls": 16,
                 "student_failed": 0,
                 "grader_tech_failed": 0,
@@ -308,14 +320,15 @@ class TestFakeClientPipelines(unittest.TestCase):
             "training.t065_explainer_rl.t065_stage1.build_author_variant",
             side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=a["pre_solve_rate_transfer_problem"], n_correct_hybrid=0, b=0.0),
         ), patch(
-            "training.t065_explainer_rl.t065_stage1.run_posttest_seeded",
+            "training.t065_explainer_rl.t065_stage1.run_t065_posttest",
+            autospec=True,
             side_effect=_fake_pt1,
         ):
             # 1) < 240 verified stops when smoke_mode=False
             with self.assertRaises(RuntimeError):
                 t065_stage1.run_stage1_pipeline(
                     problems=probs,
-                    run_dir=Path(td),
+                    run_dir=Path(td) / "full",
                     selfsolve_fn=lambda ps, path: [{"source_id": "p1", "verified": True, "ref_solution": "x=3"}],
                     teacher_client=_FakeTeacher(),
                     student_client=_FakeStudent(),
@@ -331,7 +344,7 @@ class TestFakeClientPipelines(unittest.TestCase):
             trained = []
             res = t065_stage1.run_stage1_pipeline(
                 problems=probs,
-                run_dir=Path(td),
+                run_dir=Path(td) / "smoke",
                 selfsolve_fn=lambda ps, path: [{"source_id": "p1", "verified": True, "ref_solution": "x=3"}],
                 teacher_client=_FakeTeacher(),
                 student_client=_FakeStudent(),
@@ -348,7 +361,7 @@ class TestFakeClientPipelines(unittest.TestCase):
             # Inbox item 5: verify closed non-empty thinking block in RFT target (no raw_text in T-063 record)
             self.assertEqual(res["closed_think_ratio"], 1.0)
             self.assertGreater(res["think_tokens_median"], 0.0)
-            best_row = json.loads((Path(td) / "sft_data" / "rft_best.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            best_row = json.loads((Path(td) / "smoke" / "sft_data" / "rft_best.jsonl").read_text(encoding="utf-8").splitlines()[0])
             self.assertTrue(t065_core.has_closed_thinking_block(best_row["messages"][-1]["content"]))
             self.assertIn("<think>", best_row["messages"][-1]["content"])
             self.assertIn("</think>", best_row["messages"][-1]["content"])
@@ -394,7 +407,8 @@ class TestFakeClientPipelines(unittest.TestCase):
             "training.t065_explainer_rl.t065_stage2.build_author_variant",
             side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=a["pre_solve_rate_transfer_problem"], n_correct_hybrid=0, b=0.0),
         ), patch(
-            "training.t065_explainer_rl.t065_stage2.run_posttest_seeded",
+            "training.t065_explainer_rl.t065_stage2.run_t065_posttest",
+            autospec=True,
             side_effect=_fake_posttest,
         ):
             res = t065_stage2.run_stage2_pipeline(

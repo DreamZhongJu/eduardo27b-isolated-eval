@@ -196,6 +196,7 @@ class _CapturingCompletions:
 
 def posttest_seed(
     *,
+    stage: str = "stage2",
     line: str,
     arm: str,
     sid: str,
@@ -203,7 +204,10 @@ def posttest_seed(
     variant_id: str,
     attempt_idx: int,
 ) -> int:
-    key = f"{SEED_PREFIX}|{line}|{arm}|{sid}|c{int(context_idx)}|{variant_id}|{int(attempt_idx)}"
+    key = (
+        f"{SEED_PREFIX}|{stage}|{line}|{arm}|{sid}|c{int(context_idx)}"
+        f"|{variant_id}|{int(attempt_idx)}"
+    )
     digest = hashlib.sha256(key.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") & SEED_MASK
 

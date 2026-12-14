@@ -22,8 +22,8 @@ from training.t063_example_homework.t063_posttest import (
     build_author_variant,
     build_grader,
     build_simple_variants,
-    run_posttest_seeded,
 )
+from training.t065_explainer_rl.t065_posttest import run_t065_posttest
 from training.t065_explainer_rl.t065_core import (
     DEFAULT_SEED,
     MIN_VERIFIED_REF_SOLUTIONS,
@@ -133,6 +133,26 @@ def build_dry_run_plan(
     }
 
 
+def _assert_or_init_run_meta(run_dir: Path, *, stage: str, budget_k: int, mode: str) -> None:
+    meta_path = run_dir / "run_meta.json"
+    expected = {
+        "schema_version": "t065_v2_per_variant_k8",
+        "stage": stage,
+        "budget_k": int(budget_k),
+        "mode": mode,
+    }
+    if meta_path.is_file():
+        got = json.loads(meta_path.read_text(encoding="utf-8"))
+        for k, v in expected.items():
+            if got.get(k) != v:
+                raise RuntimeError(
+                    f"incompatible checkpoint cache in {run_dir}: {k}={got.get(k)!r} != {v!r}"
+                )
+        return
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def run_stage1_pipeline(
     *,
     problems: Sequence[Mapping[str, Any]],
@@ -149,10 +169,14 @@ def run_stage1_pipeline(
     min_verified: int = MIN_VERIFIED_REF_SOLUTIONS,
     seed: int = DEFAULT_SEED,
     teacher_model_name: str = T065_HYPERPARAMS["teacher_model"],
+    student_model_name: str = "student-local",
 ) -> dict[str, Any]:
     """Execute resumable Stage 1 RFT pipeline; safe for fake clients in unit tests."""
     run_dir = Path(run_dir)
     assert_paths_safe([run_dir])
+    _assert_or_init_run_meta(
+        run_dir, stage="stage1", budget_k=STUDENT_K, mode=("smoke" if smoke_mode else "full")
+    )
     timings: dict[str, float] = {}
 
     # Step 1: T-042 self-solve reference solutions
@@ -246,16 +270,19 @@ def run_stage1_pipeline(
                         "failures": 0,
                     }
                 else:
-                    pt_res = await run_posttest_seeded(
-                        student_client=student_client,
-                        grader=grader,
+                    pt_res = await run_t065_posttest(
+                        stage="stage1",
+                        arm=f"RFT-slot-{s_idx}",
+                        source_id=sid,
+                        context_idx=s_idx,
                         source_problem=str(p["problem"]),
                         note=str(slot.get("visible") or ""),
                         simple_vars=simple_vars,
                         auth_var=auth_var,
-                        total_attempts=STUDENT_K,
-                        arm=f"RFT-slot-{s_idx}",
-                        sid=sid,
+                        student_client=student_client,
+                        student_model=student_model_name,
+                        grader=grader,
+                        attempts_per_variant=STUDENT_K,
                     )
                     r_val = compute_explanation_reward(
                         is_valid=True,
@@ -267,6 +294,10 @@ def run_stage1_pipeline(
                         "slot_idx": s_idx,
                         "is_valid": True,
                         "reward": r_val,
+                        "self_valid_counts": pt_res["self_valid_counts"],
+                        "self_correct_counts": pt_res["self_correct_counts"],
+                        "author_valid_count": (pt_res["author"]["valid_count"] if pt_res.get("author") else None),
+                        "author_correct_count": (pt_res["author"]["correct_count"] if pt_res.get("author") else None),
                         "student_calls": int(pt_res.get("student_calls") or 0),
                         "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
                     }
@@ -358,6 +389,10 @@ def run_stage1_pipeline(
 
     pt_calls = sum(int(r.get("student_calls") or 0) for r in existing_pt.values())
     pt_failures = sum(int(r.get("failures") or 0) for r in existing_pt.values())
+    if pt_calls > 0 and (pt_failures / pt_calls) > 0.01:
+        raise RuntimeError(
+            f"T065_STOP_TECH_FAILURE_RATE: {pt_failures}/{pt_calls} > 1%"
+        )
 
     summary = {
         "status": "T065_STAGE1_SMOKE_OK" if smoke_mode else "T065_STAGE1_DONE",

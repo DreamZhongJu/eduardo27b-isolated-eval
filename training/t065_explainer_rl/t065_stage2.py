@@ -20,16 +20,16 @@ from training.t063_example_homework.t063_posttest import (
     build_author_variant,
     build_grader,
     build_simple_variants,
-    run_posttest_seeded,
     score_rows_from_record,
 )
 from training.t064_same_batch_sft.t064_core import PA0_ARM, PA3_ARM, SFT_ARM, load_t053_dialogues
-from training.t064_same_batch_sft.t064_dialogue import build_dialogue_messages
 from training.t064_same_batch_sft.t064_stats import (
     aggregate_arm_scores,
     context_scores,
     token_length_distribution,
 )
+from training.t065_explainer_rl.t065_posttest import run_t065_posttest
+from training.t065_explainer_rl.t065_stage1 import _assert_or_init_run_meta
 from training.t065_explainer_rl.t065_core import (
     BASE_ARM,
     DEFAULT_DRAWS,
@@ -123,11 +123,14 @@ def run_stage2_pipeline(
     smoke_mode: bool = False,
     seed: int = DEFAULT_SEED,
     draws: int = DEFAULT_DRAWS,
+    student_model_name: str = "student-local",
 ) -> dict[str, Any]:
     """Execute resumable Stage 2 Dev-94 same-batch eval; safe for fake clients."""
     run_dir = Path(run_dir)
     assert_paths_safe([run_dir])
-    dlg_fn = dialogue_msg_fn or build_dialogue_messages
+    _assert_or_init_run_meta(
+        run_dir, stage="stage2", budget_k=STUDENT_K, mode=("smoke" if smoke_mode else "full")
+    )
 
     # Step 1: Sample 4 unpicked explanations per problem for RFT-best, RFT-random, BASE
     exp_path = run_dir / "eval" / "explanations_eval.jsonl"
@@ -199,16 +202,19 @@ def run_stage2_pipeline(
                     chosen_idx = summary_slot.get("chosen_attempt_idx")
                     attempts = slot.get("attempts") or []
                     chosen = attempts[int(chosen_idx)] if (chosen_idx is not None and int(chosen_idx) < len(attempts)) else {}
-                    pt_res = await run_posttest_seeded(
-                        student_client=student_client,
-                        grader=grader,
+                    pt_res = await run_t065_posttest(
+                        stage="stage2",
+                        arm=arm,
+                        source_id=sid,
+                        context_idx=idx,
                         source_problem=str(p["problem"]),
                         note=str(slot.get("visible") or ""),
                         simple_vars=simple_vars,
                         auth_var=auth_var,
-                        total_attempts=STUDENT_K,
-                        arm=arm,
-                        sid=sid,
+                        student_client=student_client,
+                        student_model=student_model_name,
+                        grader=grader,
+                        attempts_per_variant=STUDENT_K,
                     )
                     row = {
                         "arm": arm,
@@ -219,6 +225,8 @@ def run_stage2_pipeline(
                         "self_variants": [vars(v) for v in simple_vars],
                         "self_outcomes": pt_res["self_outcomes"],
                         "author": pt_res.get("author"),
+                        "student_calls": int(pt_res.get("student_calls") or 0),
+                        "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
                     }
                     _append_jsonl_0600(pt_path, row)
                     existing_pt[(arm, sid, idx)] = row
@@ -227,17 +235,21 @@ def run_stage2_pipeline(
                 d_idx = int(d_rec["dialogue_idx"])
                 if (SFT_ARM, sid, d_idx) in existing_pt:
                     continue
-                pt_res = await run_posttest_seeded(
-                    student_client=student_client,
-                    grader=grader,
+                pt_res = await run_t065_posttest(
+                    stage="stage2",
+                    arm=SFT_ARM,
+                    source_id=sid,
+                    context_idx=d_idx,
                     source_problem=str(p["problem"]),
-                    note="",
+                    note=None,
                     simple_vars=simple_vars,
                     auth_var=auth_var,
-                    total_attempts=STUDENT_K,
-                    arm=SFT_ARM,
-                    sid=sid,
-                    final_messages_fn=lambda tp, _m=d_rec["messages"]: dlg_fn(_m, tp),
+                    student_client=student_client,
+                    student_model=student_model_name,
+                    grader=grader,
+                    dialogue_messages=d_rec["messages"],
+                    dialogue_msg_fn=dialogue_msg_fn,
+                    attempts_per_variant=STUDENT_K,
                 )
                 row = {
                     "arm": SFT_ARM,
@@ -246,6 +258,8 @@ def run_stage2_pipeline(
                     "self_variants": [vars(v) for v in simple_vars],
                     "self_outcomes": pt_res["self_outcomes"],
                     "author": pt_res.get("author"),
+                    "student_calls": int(pt_res.get("student_calls") or 0),
+                    "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
                 }
                 _append_jsonl_0600(pt_path, row)
                 existing_pt[(SFT_ARM, sid, d_idx)] = row
@@ -253,16 +267,19 @@ def run_stage2_pipeline(
             for pa_arm, note_txt in ((PA0_ARM, None), (PA3_ARM, str(ref_solutions[sid]))):
                 if (pa_arm, sid, 0) in existing_pt:
                     continue
-                pt_res = await run_posttest_seeded(
-                    student_client=student_client,
-                    grader=grader,
+                pt_res = await run_t065_posttest(
+                    stage="stage2",
+                    arm=pa_arm,
+                    source_id=sid,
+                    context_idx=0,
                     source_problem=str(p["problem"]),
                     note=note_txt,
                     simple_vars=simple_vars,
                     auth_var=auth_var,
-                    total_attempts=STUDENT_K,
-                    arm=pa_arm,
-                    sid=sid,
+                    student_client=student_client,
+                    student_model=student_model_name,
+                    grader=grader,
+                    attempts_per_variant=STUDENT_K,
                 )
                 row = {
                     "arm": pa_arm,
@@ -271,6 +288,8 @@ def run_stage2_pipeline(
                     "self_variants": [vars(v) for v in simple_vars],
                     "self_outcomes": pt_res["self_outcomes"],
                     "author": pt_res.get("author"),
+                    "student_calls": int(pt_res.get("student_calls") or 0),
+                    "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
                 }
                 _append_jsonl_0600(pt_path, row)
                 existing_pt[(pa_arm, sid, 0)] = row
@@ -279,6 +298,10 @@ def run_stage2_pipeline(
 
     # Step 3: Score & evaluate
     all_rows = list(existing_pt.values())
+    pt_calls = sum(int(r.get("student_calls") or 0) for r in all_rows)
+    pt_failures = sum(int(r.get("failures") or 0) for r in all_rows)
+    if pt_calls > 0 and (pt_failures / pt_calls) > 0.01:
+        raise RuntimeError(f"T065_STOP_TECH_FAILURE_RATE: {pt_failures}/{pt_calls} > 1%")
     scored = context_scores(all_rows, score_fn=score_rows_from_record, wnorm_fn=wnorm_fn)
     agg = aggregate_arm_scores(scored)
 

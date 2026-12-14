@@ -216,13 +216,17 @@ def _truncate_record_attempts(rec: Mapping[str, Any], k: int) -> dict[str, Any]:
 
 
 def _has_per_attempt_outcomes(records: Sequence[Mapping[str, Any]], min_k: int = 16) -> bool:
+    """True iff EVERY record and EVERY variant has >= min_k attempts."""
+    if not records:
+        return False
     for rec in records:
-        self_outs = rec.get("self_outcomes") or []
+        self_outs = rec.get("self_outcomes")
+        if not self_outs or any(len(o) < min_k for o in self_outs):
+            return False
         auth = rec.get("author")
-        if self_outs and all(len(o) >= min_k for o in self_outs):
-            if auth is None or len(auth.get("outcomes") or []) >= min_k:
-                return True
-    return False
+        if auth is not None and len(auth.get("outcomes") or []) < min_k:
+            return False
+    return True
 
 
 def _score_table_from_records(
@@ -288,12 +292,14 @@ def evaluate_student_k_choice(
     seed: int = DEFAULT_SEED,
     draws: int = DEFAULT_DRAWS,
 ) -> dict[str, Any]:
-    """Stage 0 item 2: compare k=8 vs k=16 cross-line pick gain over EX-1."""
+    """Stage 0 item 2: check per-variant k=16 availability before comparing 8 vs 16."""
     if not _has_per_attempt_outcomes(t063_records, min_k=16):
         return {
             "has_per_attempt_outcomes": False,
-            "recommended_k": 16,
-            "reason": "no_per_attempt_outcomes_fallback_16",
+            "can_estimate_per_variant_8_vs_16": False,
+            "status_detail": "cannot_estimate_per_variant_8_vs_16_insufficient_attempts",
+            "recommended_k": 8,
+            "reason": "card_v2_cost_choice_old_records_lack_per_variant_k16",
         }
 
     fn = score_fn or score_rows_from_record
@@ -325,6 +331,7 @@ def evaluate_student_k_choice(
     )
     return {
         "has_per_attempt_outcomes": True,
+        "can_estimate_per_variant_8_vs_16": True,
         "k16_pick_eval16": boot_16,
         "k8_pick_eval16": boot_8_eval16,
         "k8_pick_eval8": boot_8_eval8,

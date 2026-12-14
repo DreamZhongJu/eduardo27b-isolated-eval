@@ -144,7 +144,28 @@ class TestStudentKChoice(unittest.TestCase):
         recs = [{"sid": "p1", "arm": "EX-1", "self_outcomes": [], "author": None}]
         res = evaluate_student_k_choice(recs, wnorm_fn=_dummy_wnorm)
         self.assertFalse(res["has_per_attempt_outcomes"])
-        self.assertEqual(res["recommended_k"], 16)
+        self.assertFalse(res["can_estimate_per_variant_8_vs_16"])
+        self.assertNotIn("ratio_eval16", res)
+
+    def test_rejects_mixed_line_shared_16_records(self):
+        # Record 1 has 1 variant x 16, Record 2 has 2 variants x 8 -> cannot pass whole batch!
+        recs = [
+            _make_t063_rec("p1", "EX-1", [1] * 16, [1] * 16),
+            {
+                "sid": "p2",
+                "arm": "EX-1",
+                "self_variants": [
+                    {"variant_id": "v1", "problem": "x", "answer": "1", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 0.0},
+                    {"variant_id": "v2", "problem": "y", "answer": "1", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 0.0},
+                ],
+                "self_outcomes": [[1] * 8, [0] * 8],
+                "author": {"answer": "1", "p_pre": 0.0, "outcomes": [1] * 16},
+            },
+        ]
+        res = evaluate_student_k_choice(recs, wnorm_fn=_dummy_wnorm)
+        self.assertFalse(res["has_per_attempt_outcomes"])
+        self.assertFalse(res["can_estimate_per_variant_8_vs_16"])
+        self.assertEqual(res["status_detail"], "cannot_estimate_per_variant_8_vs_16_insufficient_attempts")
 
 
 class TestCliGuards(unittest.TestCase):
