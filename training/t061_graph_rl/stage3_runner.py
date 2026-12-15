@@ -33,6 +33,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from training.t061_graph_rl import hyperparams as hp
 from training.t061_graph_rl import pool_guard as pg
+from training.t061_graph_rl import stage2_t061 as s2
 from training.t061_graph_rl import stage3_eval as s3e
 
 ARMS = ("S0", "B40", "G40")
@@ -404,11 +405,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
         capture_output=True, text=True,
     ).stdout
-    q4_extra: list[str] = []
-    if "--disable-flashinfer-autotune" in q4_help:
-        q4_extra.append("--disable-flashinfer-autotune")
-    if "--language-model-only" in q4_help:
-        q4_extra.append("--language-model-only")
+    q4_lm_only = "--language-model-only" in q4_help
 
     ports = pick_free_ports([19101, 19102, 19103, 19111, 19112, 19113, 19114, 19121, 19122])
     p_s0, p_b40, p_g40, p_st0, p_st1, p_st2, p_st3, p_j0, p_j1 = ports
@@ -449,10 +446,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "LD_LIBRARY_PATH": str(qwen4_py.parent.parent / "lib"),
             "PATH": f"{qwen4_py.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         }
-        spawn("judge_0", _vllm_cmd(qwen4_py, model=QWEN4_DIR, served=QWEN4_SERVED, port=p_j0, tp=2, mem_util=0.90, max_len=32768, extra_flags=q4_extra),
+        spawn("judge_0", s2.qwen4_judge_cmd(qwen4_py, p_j0, served=QWEN4_SERVED, lm_only=q4_lm_only, help_text=q4_help),
               dict(q4_env_base, CUDA_VISIBLE_DEVICES="4,5"))
         time.sleep(2)
-        spawn("judge_1", _vllm_cmd(qwen4_py, model=QWEN4_DIR, served=QWEN4_SERVED, port=p_j1, tp=2, mem_util=0.90, max_len=32768, extra_flags=q4_extra),
+        spawn("judge_1", s2.qwen4_judge_cmd(qwen4_py, p_j1, served=QWEN4_SERVED, lm_only=q4_lm_only, help_text=q4_help),
               dict(q4_env_base, CUDA_VISIBLE_DEVICES="6,7"))
         spawn("tutor_S0", _vllm_cmd(py_exe, model=a.s0_model, served="S0", port=p_s0, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "0"})
         spawn("tutor_B40", _vllm_cmd(py_exe, model=a.b40_model, served="B40", port=p_b40, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "1"})
