@@ -480,14 +480,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         from openai import AsyncOpenAI
         from eduardo.utils import grade_math_answer
-        from eduardo.prompts import load_prompt
+        from eduardo.utils import load_prompt
         from eduardo.utils import strip_teacher_controls
         from training.routeA_reward.hybrid_grader import HybridGrader
         from training.routeA_reward.reward_function import _majority_vote_with_batch
         from training.routeA_reward.simple_reward import (
             extract_simple_variants, is_unterminated_thinking, wnorm_normalized_gain, wnorm_weight,
         )
-        from training.routeA_reward.stage2_dev_sim import rollout_dialogue
+        from training.routeA_reward.stage2_dev_sim import rollout_one_dialogue
 
         teacher_sys_tpl = load_prompt("teacher_prompt")
         student_sys_tpl = load_prompt("student_prompt")
@@ -528,10 +528,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             s_client, s_sem = _next_student()
             j_client, j_sem = _next_judge()
 
-            transcript, rmeta = await rollout_dialogue(
+            transcript, rmeta = await rollout_one_dialogue(
                 problem=problem,
-                teacher_sys=teacher_sys_tpl.format(problem=problem),
-                student_sys=student_sys_tpl.format(problem=problem),
+                teacher_system_prompt=teacher_sys_tpl,
+                student_system_prompt=student_sys_tpl,
                 tutor_client=t_client,
                 tutor_model=arm,
                 student_client=s_client,
@@ -555,7 +555,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             solved_turn: Optional[int] = None
             worked_boxed_correct = False
             for s_idx, s_text in enumerate(gen_user_turns):
-                if bool(grade_math_answer(s_text, gold_answer)):
+                _gr = grade_math_answer(s_text, gold_answer)
+                if bool(_gr.get("correct", False)) if isinstance(_gr, dict) else bool(_gr):
                     ever_solved = True
                     if solved_turn is None:
                         solved_turn = s_idx + 2
@@ -567,18 +568,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vis_lens = [len(strip_teacher_controls(t, assume_thinking=True)) for t in t_msgs]
             raw_lens = [len(t) for t in t_msgs]
 
-            async def _q4_llm_grade(prompt_text: str) -> str:
-                async with j_sem:
-                    resp = await j_client.chat.completions.create(
-                        model=QWEN4_SERVED,
-                        messages=[{"role": "user", "content": prompt_text}],
-                        temperature=0.0,
-                        max_tokens=256,
-                        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-                    )
-                    return resp.choices[0].message.content or ""
-
-            grader = HybridGrader(llm_call=_q4_llm_grade)
+            grader = HybridGrader(client=j_client, model=QWEN4_SERVED, use_vllm_no_thinking=True, semaphore=j_sem)
 
             svars = extract_simple_variants(dict(ei))
             posttest_variants: list[dict[str, Any]] = []
