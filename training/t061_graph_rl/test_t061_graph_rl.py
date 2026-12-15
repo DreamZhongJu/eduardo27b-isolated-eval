@@ -754,3 +754,76 @@ class TestStage2FormalAdditions(unittest.TestCase):
         self.assertEqual(res["SOLVED"]["status"], "ok")
         self.assertIn("SOLVED", res["SOLVED"]["dist_empirical"])
         self.assertEqual(res["SOLVED"]["dist_empirical"]["SOLVED"], 0.0)
+
+
+class TestStage3ConvAndEval(unittest.TestCase):
+    def test_stage2_conv_fix_survives_finalize_unlink(self):
+        import tempfile, time
+        from training.routeA_reward import reward_function as rf
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            t0 = time.monotonic_ns()
+            rf._emit_conversation_row(
+                {"score": 0.1, "judge_no_leak": "OK", "judge_teaching": "OK"},
+                msgs=[{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                mode="weighted_norm", split="val", source_id="p0",
+                extra_info={"step": 0}, posttest_variants=[], conv_dir_arg=cdir,
+            )
+            t1 = time.monotonic_ns()
+            s0 = rf.finalize_conversation_step(cdir, start_ns=t0, end_ns=t1, step=0, split="val")
+            self.assertEqual(s0["step_rows"], 1)
+            t2 = time.monotonic_ns()
+            rf._emit_conversation_row(
+                {"score": 0.2, "judge_no_leak": "OK", "judge_teaching": "OK"},
+                msgs=[{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}],
+                mode="weighted_norm", split="train", source_id="p1",
+                extra_info={"step": 1}, posttest_variants=[], conv_dir_arg=cdir,
+            )
+            t3 = time.monotonic_ns()
+            s1 = rf.finalize_conversation_step(cdir, start_ns=t2, end_ns=t3, step=1, split="train")
+            self.assertEqual(s1["step_rows"], 1)
+            self.assertTrue((cdir / "val_step_0000.jsonl").is_file())
+            self.assertTrue((cdir / "step_0001.jsonl").is_file())
+
+    def test_stage3_all_three_checkpoints_persist_n_times_4_times_3(self):
+        import asyncio, tempfile
+        from training.t061_graph_rl import stage3_runner as sr
+        from training.t061_graph_rl import stage3_eval as s3e
+        with tempfile.TemporaryDirectory() as td:
+            conv_path = Path(td) / "conversations_stage3.jsonl"
+            probs = [{"source_id": f"dev_{i}"} for i in range(2)]
+            async def fake_eval(arm, prob, didx):
+                rec = {
+                    "arm": arm,
+                    "source_id": prob["source_id"],
+                    "dialogue_idx": didx,
+                    "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+                    "posttest_variants": [{"variant_id": "v0", "p_pre": 0.2, "p_post": 0.5}],
+                    "gates": {"no_leak": "OK", "teaching": "OK", "leak_rej": 0, "teach_rej": 0},
+                    "wnorm_g_over_w": 0.25 if arm == "G40" else 0.15,
+                    "wnorm_valid": True,
+                    "author_transfer_g": 0.10,
+                    "author_transfer_valid": True,
+                    "finish_reason": "eoc" if didx < 3 else "token_budget",
+                    "ever_solved": didx < 3,
+                    "worked_boxed_correct": didx < 2,
+                }
+                return rec, 5, 0
+            stats = asyncio.run(
+                sr.run_all_dialogues(problems=probs, k=4, arms=("S0", "B40", "G40"),
+                                     conv_path=conv_path, eval_one_fn=fake_eval, max_concurrency=6)
+            )
+            self.assertEqual(stats["total_lines"], 2 * 4 * 3)
+            self.assertEqual(stats["by_arm"], {"S0": 8, "B40": 8, "G40": 8})
+            rows = s3e.load_records(conv_path)
+            self.assertEqual(len(rows), 24)
+            t2 = s3e.run_t062_task2(rows)
+            self.assertEqual(t2["B40"]["n_segs"], 8)
+            self.assertEqual(t2["G40"]["n_segs"], 8)
+            self.assertIn("union", t2["G40"]["overlap"])
+
+    def test_stage3_tightened_verdict_1214(self):
+        from training.t061_graph_rl import stage3_eval as s3e
+        self.assertEqual(s3e.tightened_verdict({"n": 500, "lo": 0.01, "hi": 0.05}, False), "useful")
+        self.assertEqual(s3e.tightened_verdict({"n": 500, "lo": 0.01, "hi": 0.05}, True), "close_graphgpo_rl")
+        self.assertEqual(s3e.tightened_verdict({"n": 500, "lo": -0.01, "hi": 0.05}, False), "close_graphgpo_rl")

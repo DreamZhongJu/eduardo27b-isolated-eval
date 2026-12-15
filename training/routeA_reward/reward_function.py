@@ -1203,14 +1203,11 @@ def _emit_conversation_row(
                 "reward": reward_payload,
             }
             line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-            key = f"{raw_dir}::{os.getpid()}"
-            fobj = _CONV_FILES.get(key)
-            if fobj is None or fobj.closed:
-                fpath = dpath / f"conversations_{os.getpid()}.jsonl"
-                fobj = fpath.open("a", encoding="utf-8", buffering=1)
-                _CONV_FILES[key] = fobj
-                weakref.finalize(fobj, fobj.close)
-            fobj.write(line)
+            # Open-append-close per write under _CONV_LOCK so another process calling
+            # finalize_conversation_step() cannot leave this worker writing into an unlinked inode.
+            fpath = dpath / f"conversations_{os.getpid()}.jsonl"
+            with fpath.open("a", encoding="utf-8") as fobj:
+                fobj.write(line)
     except Exception:
         return
 
