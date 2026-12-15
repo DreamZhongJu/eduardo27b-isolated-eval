@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
+from unittest.mock import patch
 
 from training.t065_explainer_rl.t065_audit_records import (
     audit_dialogue_transcripts,
@@ -21,10 +23,10 @@ class TestAuditRecords(unittest.TestCase):
                 "arm": "EX-1",
                 "is_valid": True,
                 "student_calls": 24,
-                "self_outcomes": [[1] * 8, [0] * 8],
                 "self_valid_counts": [8, 8],
-                "author": {"outcomes": [1] * 8},
+                "self_correct_counts": [8, 0],
                 "author_valid_count": 8,
+                "author_correct_count": 8,
                 "reward": 2.0 / 3.0,
             }
         ]
@@ -35,7 +37,7 @@ class TestAuditRecords(unittest.TestCase):
         self.assertEqual(res["duplicate_seed_count"], 0)
         self.assertAlmostEqual(res["reward_hand_calc_max_abs_diff"], 0.0, places=9)
 
-    def test_audit_t063_t064_and_dialogue(self):
+    def test_audit_t063_t064_and_dialogue_raises_on_missing_helper(self):
         exp = [{"slots": [{"visible": "t1 t2\n</think>\n\nv1 v2 v3"}, {"visible": "clean only"}]}]
         r63 = audit_t063_explanations(exp, count_tokens=lambda s: len(s.split()))
         self.assertEqual(r63["total_slots"], 2)
@@ -52,9 +54,21 @@ class TestAuditRecords(unittest.TestCase):
         self.assertEqual(r64["has_close_think_count"], 1)
 
         dlg = [{"dialogue": [{"role": "assistant", "content": "hi"}, {"role": "assistant", "content": "x</think>y"}]}]
-        rd = audit_dialogue_transcripts(dlg)
+        rd = audit_dialogue_transcripts(
+            dlg,
+            to_visible_fn=lambda turns: [
+                {**t, "content": str(t["content"]).split("</think>")[-1]} for t in turns
+            ],
+        )
         self.assertEqual(rd["raw_teacher_turns"], 2)
         self.assertEqual(rd["raw_has_think_tag_turns"], 1)
+        self.assertEqual(rd["student_visible_teacher_turns"], 2)
+        self.assertEqual(rd["student_visible_has_think_tag_turns"], 0)
+
+        # Must raise when cs_bsp_t052 is not importable (no silent fallback)
+        with patch.dict(sys.modules, {"training.cs_bsp_t052.batch_n_clients": None}):
+            with self.assertRaises((ImportError, ModuleNotFoundError)):
+                audit_dialogue_transcripts(dlg)
 
 
 if __name__ == "__main__":

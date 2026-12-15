@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only CPU audit for T-065 Inbox Item 7 (smoke posttest stats + T-063/T-064/T-056/T-053)."""
+"""Read-only CPU audit for T-065 Inbox Item 7 & Item 8 (no silent fallback)."""
 
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import statistics
 from pathlib import Path
@@ -59,7 +60,6 @@ def audit_smoke_posttest(posttest_rows: Sequence[Mapping[str, Any]]) -> dict[str
         if has_auth:
             min_valid_per_var = a_valid if min_valid_per_var is None else min(min_valid_per_var, a_valid)
 
-        # Reconstruct seeds (8 per variant) to verify uniqueness
         for v_idx in range(n_self):
             for a_idx in range(8):
                 seeds.append(
@@ -87,7 +87,6 @@ def audit_smoke_posttest(posttest_rows: Sequence[Mapping[str, Any]]) -> dict[str
                     )
                 )
 
-        # Hand-calculate equal-weight per-variant reward
         var_accs = [(c / float(v) if v > 0 else 0.0) for c, v in zip(s_corrs, s_valids)]
         if has_auth:
             var_accs.append(a_corr / float(a_valid) if a_valid > 0 else 0.0)
@@ -219,21 +218,39 @@ def audit_t064_posttest(
     }
 
 
-def _to_student_visible_turns(turns: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    try:
-        from training.cs_bsp_t052.batch_n_clients import to_visible_judge_messages
+def load_t052_visible_helper() -> tuple[Callable[[Sequence[Mapping[str, Any]]], list[Mapping[str, Any]]], str]:
+    """Import to_visible_judge_messages strictly; never fall back silently."""
+    mod = importlib.import_module("training.cs_bsp_t052.batch_n_clients")
+    fn = getattr(mod, "to_visible_judge_messages")
+    mod_path = str(Path(getattr(mod, "__file__", "<unknown>")).resolve())
+    return fn, mod_path
 
-        return list(to_visible_judge_messages(list(turns)))
-    except Exception:
-        return list(turns)
 
+def audit_dialogue_transcripts(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    to_visible_fn: Optional[Callable[[Sequence[Mapping[str, Any]]], list[Mapping[str, Any]]]] = None,
+) -> dict[str, Any]:
+    if to_visible_fn is None:
+        to_visible_fn, _ = load_t052_visible_helper()
 
-def audit_dialogue_transcripts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     raw_turns = 0
     raw_tag_turns = 0
     vis_turns = 0
     vis_tag_turns = 0
+    omit_true = 0
+    omit_false = 0
+    omit_missing = 0
+
     for r in rows:
+        if "omit_teacher_turns" in r:
+            if bool(r["omit_teacher_turns"]):
+                omit_true += 1
+            else:
+                omit_false += 1
+        else:
+            omit_missing += 1
+
         turns = (
             r.get("dialogue")
             or r.get("turns")
@@ -253,7 +270,7 @@ def audit_dialogue_transcripts(rows: Sequence[Mapping[str, Any]]) -> dict[str, A
                 raw_turns += 1
                 if "<think>" in txt or "</think>" in txt:
                     raw_tag_turns += 1
-        for t in _to_student_visible_turns(turns):
+        for t in list(to_visible_fn(list(turns))):
             if not isinstance(t, Mapping):
                 continue
             role = str(t.get("role") or t.get("speaker") or "").lower()
@@ -263,13 +280,45 @@ def audit_dialogue_transcripts(rows: Sequence[Mapping[str, Any]]) -> dict[str, A
                 if "<think>" in txt or "</think>" in txt:
                     vis_tag_turns += 1
     return {
-        "student_visible_teacher_turns": vis_turns,
-        "student_visible_has_think_tag_turns": vis_tag_turns,
-        "student_visible_has_think_tag_ratio": (vis_tag_turns / vis_turns) if vis_turns else 0.0,
         "raw_teacher_turns": raw_turns,
         "raw_has_think_tag_turns": raw_tag_turns,
-        "raw_has_think_tag_ratio": (raw_tag_turns / raw_turns) if raw_turns else 0.0,
+        "student_visible_teacher_turns": vis_turns,
+        "student_visible_has_think_tag_turns": vis_tag_turns,
+        "omit_teacher_turns_true": omit_true,
+        "omit_teacher_turns_false": omit_false,
+        "omit_teacher_turns_missing": omit_missing,
     }
+
+
+def _scan_omit_teacher_in_configs(root_dir: Path) -> dict[str, int]:
+    counts = {"config_files": 0, "omit_true": 0, "omit_false": 0, "omit_missing": 0}
+    if not root_dir.exists():
+        return counts
+    for p in sorted(root_dir.rglob("*.json")):
+        counts["config_files"] += 1
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        found: list[bool] = []
+        stack: list[Any] = [data]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, Mapping):
+                if "omit_teacher_turns" in cur:
+                    found.append(bool(cur["omit_teacher_turns"]))
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        if not found:
+            counts["omit_missing"] += 1
+        else:
+            for b in found:
+                if b:
+                    counts["omit_true"] += 1
+                else:
+                    counts["omit_false"] += 1
+    return counts
 
 
 def _make_tok_counter(tokenizer_dir: Optional[Path]) -> Callable[[str], int]:
@@ -289,6 +338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     base = Path(args.base_dir)
     assert_paths_safe([base])
+    to_visible_fn, cs_bsp_t052_path = load_t052_visible_helper()
     tok_dir = args.tokenizer_dir or (base / "weights" / "Qwen3.6-27B")
     count_tok = _make_tok_counter(tok_dir if tok_dir.exists() else None)
 
@@ -301,9 +351,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         t056_candidates = sorted((base / "runs").glob("t056*/*.jsonl"))
 
     t063_rows = read_jsonl(t063_exp) if t063_exp.is_file() else []
-    t056_rows: list[dict[str, Any]] = []
-    for p in t056_candidates:
-        t056_rows.extend(read_jsonl(p))
+    t053_files = {
+        t053_sft.name: audit_dialogue_transcripts(read_jsonl(t053_sft), to_visible_fn=to_visible_fn)
+    } if t053_sft.is_file() else {}
+    t056_files = {
+        p.name: audit_dialogue_transcripts(read_jsonl(p), to_visible_fn=to_visible_fn)
+        for p in t056_candidates
+    }
 
     out = {
         "status": "T065_AUDIT_RECORDS_OK",
@@ -311,14 +365,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "smoke_posttest_item3": audit_smoke_posttest(read_jsonl(smoke_pt)) if smoke_pt.is_file() else {"missing": True},
         "t063_explanations_item4": audit_t063_explanations(t063_rows, count_tokens=count_tok) if t063_rows else {"missing": True},
         "t064_posttest_item4": audit_t064_posttest(read_jsonl(t064_pt), t063_exp_rows=t063_rows) if t064_pt.is_file() else {"missing": True},
-        "t053_dialogue_item4": audit_dialogue_transcripts(read_jsonl(t053_sft)) if t053_sft.is_file() else {"missing": True},
-        "t056_dialogue_item4": {
-            "files_found": len(t056_candidates),
-            **(audit_dialogue_transcripts(t056_rows) if t056_rows else {"student_visible_teacher_turns": 0, "student_visible_has_think_tag_turns": 0, "student_visible_has_think_tag_ratio": 0.0}),
+        "t053_dialogue_by_file": t053_files,
+        "t056_dialogue_by_file": t056_files,
+        "t053_omit_teacher_configs": _scan_omit_teacher_in_configs(base / "runs" / "t053_cs_bsp_27b_v1" / "stage3_eval"),
+        "t056_omit_teacher_configs": {
+            d.name: _scan_omit_teacher_in_configs(d)
+            for d in sorted((base / "runs").glob("t056*"))
+            if d.is_dir()
         },
     }
     assert_no_text_leak(out)
     print("status: T065_AUDIT_RECORDS_OK", flush=True)
+    print(f"cs_bsp_t052_path: {cs_bsp_t052_path}", flush=True)
     print(json.dumps(out, sort_keys=True), flush=True)
     return 0
 
