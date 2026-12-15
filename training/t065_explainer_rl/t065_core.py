@@ -154,6 +154,17 @@ def render_t053_sft_example(
     return prompt_text, completion_text + eos
 
 
+class _AttrProxy:
+    def __init__(self, inner: Any, **overrides: Any) -> None:
+        self._inner = inner
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._inner, name)
+
+
 class ThinkingCapturingClient:
     """Thin proxy around AsyncClient to capture thinking without modifying T-063."""
 
@@ -192,19 +203,25 @@ class _CapturingCompletions:
         resp = await self._inner.create(**kwargs)
         choice = resp.choices[0]
         msg = choice.message
-        sp = split_explanation(
-            getattr(msg, "content", None),
-            reasoning_content=getattr(msg, "reasoning_content", None),
-            finish_reason=getattr(choice, "finish_reason", None),
-        )
-        raw_v = str(sp["visible"])
-        thk = str(sp["thinking"])
-        clean_v = raw_v
-        if not thk.strip() and "</think>" in raw_v:
-            head, tail = raw_v.split("</think>", 1)
+        raw_content = getattr(msg, "content", None)
+        reasoning_content = getattr(msg, "reasoning_content", None)
+        raw_str = str(raw_content or "")
+        if reasoning_content is None and "</think>" in raw_str and "<think>" not in raw_str:
+            head, tail = raw_str.split("</think>", 1)
             thk = head.strip()
             clean_v = tail.strip()
-        self._captured.append((raw_v, thk, clean_v))
+            self._captured.append((clean_v, thk, clean_v))
+            wrapped_msg = _AttrProxy(msg, content=clean_v, reasoning_content=thk)
+            wrapped_choice = _AttrProxy(choice, message=wrapped_msg)
+            return _AttrProxy(resp, choices=[wrapped_choice] + list(resp.choices[1:]))
+        sp = split_explanation(
+            raw_content,
+            reasoning_content=reasoning_content,
+            finish_reason=getattr(choice, "finish_reason", None),
+        )
+        vis = str(sp["visible"])
+        thk = str(sp["thinking"])
+        self._captured.append((vis, thk, vis))
         return resp
 
 

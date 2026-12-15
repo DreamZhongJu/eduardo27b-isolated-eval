@@ -170,6 +170,11 @@ def run_stage1_pipeline(
     seed: int = DEFAULT_SEED,
     teacher_model_name: str = T065_HYPERPARAMS["teacher_model"],
     student_model_name: str = "student-local",
+    teacher_clients: Optional[Sequence[Any]] = None,
+    explain_concurrency: int = 16,
+    explain_time_gate_hours: float = 12.0,
+    server_startup_sec: float = 0.0,
+    on_explain_done: Optional[Callable[[], Optional[tuple[Any, Any]]]] = None,
 ) -> dict[str, Any]:
     """Execute resumable Stage 1 RFT pipeline; safe for fake clients in unit tests."""
     run_dir = Path(run_dir)
@@ -177,7 +182,7 @@ def run_stage1_pipeline(
     _assert_or_init_run_meta(
         run_dir, stage="stage1", budget_k=STUDENT_K, mode=("smoke" if smoke_mode else "full")
     )
-    timings: dict[str, float] = {}
+    timings: dict[str, float] = {"server_startup_sec": round(float(server_startup_sec), 3)}
 
     # Step 1: T-042 self-solve reference solutions
     t0 = time.time()
@@ -189,47 +194,93 @@ def run_stage1_pipeline(
         raise RuntimeError(f"T065_STAGE1_STOP_REF_SOLVE_TOO_FEW: {len(verified)} < {min_verified}")
     prob_by_sid = {str(p["source_id"]): p for p in problems}
 
-    # Step 2: 8x explanations per verified problem (resumable)
+    # Step 2: 8x explanations per verified problem (multi-problem concurrent + resumable)
     t0 = time.time()
     exp_path = run_dir / "explanations" / "explanations_300.jsonl"
     existing_exp = {str(r["source_id"]): r for r in read_jsonl(exp_path)} if exp_path.is_file() else {}
-    cap_teacher = ThinkingCapturingClient(teacher_client)
+    raw_teachers = list(teacher_clients) if teacher_clients else [teacher_client]
+    cap_teachers = [ThinkingCapturingClient(c) for c in raw_teachers]
+    pending_items = [vr for vr in verified if str(vr["source_id"]) not in existing_exp]
 
     async def _gen_all() -> None:
-        for vr in verified:
+        if not pending_items:
+            return
+        sem = asyncio.Semaphore(max(1, int(explain_concurrency)))
+        write_lock = asyncio.Lock()
+        progress: dict[str, Any] = {"done": 0, "gate_checked": False}
+        gen_t0 = time.monotonic()
+
+        async def _gen_one(idx: int, vr: Mapping[str, Any]) -> None:
             sid = str(vr["source_id"])
-            if sid in existing_exp:
-                continue
             p = prob_by_sid[sid]
             forbidden = [str(v["problem"]) for v in (p.get("variants") or [])]
             if str(p.get("transfer_problem") or "").strip():
                 forbidden.append(str(p["transfer_problem"]))
-            rec = await generate_explanations_for_problem(
-                client=cap_teacher,
-                model=teacher_model_name,
-                source_id=sid,
-                source_problem=str(p["problem"]),
-                ref_solution=str(vr["ref_solution"]),
-                source_answer=str(p["answer"]),
-                count_tokens=token_counter,
-                boxed_extract=boxed_extract,
-                answer_check=answer_check,
-                forbidden_texts=forbidden,
-                explanations_per_problem=TEACHER_SAMPLES_RFT,
-            )
+            cap_t = cap_teachers[idx % len(cap_teachers)]
+            async with sem:
+                rec = await generate_explanations_for_problem(
+                    client=cap_t,
+                    model=teacher_model_name,
+                    source_id=sid,
+                    source_problem=str(p["problem"]),
+                    ref_solution=str(vr["ref_solution"]),
+                    source_answer=str(p["answer"]),
+                    count_tokens=token_counter,
+                    boxed_extract=boxed_extract,
+                    answer_check=answer_check,
+                    forbidden_texts=forbidden,
+                    explanations_per_problem=TEACHER_SAMPLES_RFT,
+                )
             for slot in rec.get("slots") or []:
                 if (slot.get("summary") or {}).get("valid") and slot.get("visible") is not None:
-                    thk, clean_vis = cap_teacher.pop_thinking_and_visible(str(slot["visible"]))
+                    thk, clean_vis = cap_t.pop_thinking_and_visible(str(slot["visible"]))
                     slot["thinking"] = thk
                     slot["visible"] = clean_vis
                     slot["think_tokens"] = int(token_counter(thk)) if thk.strip() else 0
             rec["problem"] = str(p["problem"])
             rec["ref_solution"] = str(vr["ref_solution"])
-            _append_jsonl_0600(exp_path, rec)
-            existing_exp[sid] = rec
+            async with write_lock:
+                _append_jsonl_0600(exp_path, rec)
+                existing_exp[sid] = rec
+                progress["done"] += 1
+                if (
+                    not smoke_mode
+                    and not progress["gate_checked"]
+                    and progress["done"] >= 24
+                    and float(explain_time_gate_hours) > 0
+                ):
+                    progress["gate_checked"] = True
+                    elapsed = time.monotonic() - gen_t0
+                    projected_sec = elapsed * (len(pending_items) / float(progress["done"]))
+                    limit_sec = float(explain_time_gate_hours) * 3600.0
+                    if projected_sec > limit_sec:
+                        receipt = {
+                            "status": "T065_STAGE1_STOP_EXPLAIN_TIME_GATE",
+                            "done_problems": progress["done"],
+                            "pending_problems": len(pending_items),
+                            "elapsed_sec": round(elapsed, 3),
+                            "projected_sec": round(projected_sec, 3),
+                            "limit_sec": round(limit_sec, 3),
+                        }
+                        (run_dir / "explain_time_gate_stop.json").write_text(
+                            json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8",
+                        )
+                        raise RuntimeError(
+                            f"T065_STAGE1_STOP_EXPLAIN_TIME_GATE: projected {projected_sec:.1f}s > {limit_sec:.1f}s"
+                        )
+
+        await asyncio.gather(*[_gen_one(i, vr) for i, vr in enumerate(pending_items)])
 
     asyncio.run(_gen_all())
     timings["explain_sec"] = round(time.time() - t0, 3)
+
+    if on_explain_done is not None:
+        t_swap = time.time()
+        swapped = on_explain_done()
+        timings["posttest_startup_sec"] = round(time.time() - t_swap, 3)
+        if swapped is not None:
+            student_client, grader = swapped
 
     # Step 3: k=8 posttest for each valid explanation & compute reward r (resumable)
     t0 = time.time()
@@ -573,16 +624,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     smoke_mode = int(args.smoke_problems) > 0
     logs_dir = args.run_dir / "logs"
-    procs = [
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_dir, served_name="t065-teacher", port=8001, tp=2), gpus="0,1", log_path=logs_dir / "teacher_0.log"),
-        start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8002, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="2,3", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"}),
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8003, tp=1), gpus="4", log_path=logs_dir / "student_0.log"),
-    ]
+    startup_t0 = time.time()
+    if smoke_mode:
+        teacher_specs = [("0,1", 8001, "teacher_0.log")]
+        teacher_procs = [
+            start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_dir, served_name="t065-teacher", port=port, tp=2), gpus=gpus, log_path=logs_dir / log_name)
+            for gpus, port, log_name in teacher_specs
+        ]
+        posttest_procs = [
+            start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8002, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="2,3", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"}),
+            start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8003, tp=1), gpus="4", log_path=logs_dir / "student_0.log"),
+        ]
+        procs = teacher_procs + posttest_procs
+    else:
+        teacher_specs = [("0,1", 8001, "teacher_0.log"), ("2,3", 8002, "teacher_1.log"), ("4,5", 8003, "teacher_2.log"), ("6,7", 8004, "teacher_3.log")]
+        teacher_procs = [
+            start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_dir, served_name="t065-teacher", port=port, tp=2), gpus=gpus, log_path=logs_dir / log_name)
+            for gpus, port, log_name in teacher_specs
+        ]
+        posttest_procs = []
+        procs = list(teacher_procs)
     try:
-        wait_for_health([8001, 8002, 8003], procs=procs)
-        teacher_cli = openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8001/v1", timeout=1800.0, max_retries=0)
-        student_cli = openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8003/v1", timeout=600.0, max_retries=0)
-        grader = build_grader(judge_api_base="http://127.0.0.1:8002/v1", api_key="EMPTY")
+        wait_for_health([p for _, p, _ in teacher_specs] + ([8002, 8003] if smoke_mode else []), procs=procs)
+        server_startup_sec = time.time() - startup_t0
+        teacher_clis = [
+            openai.AsyncClient(api_key="EMPTY", base_url=f"http://127.0.0.1:{port}/v1", timeout=1800.0, max_retries=0)
+            for _, port, _ in teacher_specs
+        ]
+        student_cli = openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8003/v1", timeout=600.0, max_retries=0) if smoke_mode else None
+        grader = build_grader(judge_api_base="http://127.0.0.1:8002/v1", api_key="EMPTY") if smoke_mode else None
+
+        def _swap_to_posttest() -> Optional[tuple[Any, Any]]:
+            if smoke_mode:
+                return None
+            stop_servers_and_wait_gpus(teacher_procs)
+            jp = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8012, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="4,5", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
+            sp = start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8013, tp=1), gpus="6", log_path=logs_dir / "student_0.log")
+            posttest_procs.extend([jp, sp])
+            procs.extend([jp, sp])
+            wait_for_health([8012, 8013], procs=posttest_procs)
+            return (
+                openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8013/v1", timeout=600.0, max_retries=0),
+                build_grader(judge_api_base="http://127.0.0.1:8012/v1", api_key="EMPTY"),
+            )
 
         def _selfsolve(ps: Sequence[Mapping[str, Any]], out_path: Path) -> list[dict[str, Any]]:
             if out_path.is_file():
@@ -590,8 +674,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ss_dir = out_path.parent
             ss_dir.mkdir(parents=True, exist_ok=True)
             bucket = build_selfsolve_bucket(ps, split="rft_300")
-            asyncio.run(run_4x_selfsolve_async(buckets=[bucket], shard_dir=ss_dir / "shards", ports=[8001], api_key="EMPTY", model_name="t065-teacher", tokenizer=tok))
-            shard_rows = read_jsonl(ss_dir / "shards" / "selfsolve_shard_0.jsonl")
+            n_ports = len(teacher_specs)
+            buckets = [bucket[i::n_ports] for i in range(n_ports) if bucket[i::n_ports]]
+            ports = [port for _, port, _ in teacher_specs][: len(buckets)]
+            asyncio.run(run_4x_selfsolve_async(buckets=buckets, shard_dir=ss_dir / "shards", ports=ports, api_key="EMPTY", model_name="t065-teacher", tokenizer=tok))
+            shard_rows = []
+            for idx in range(len(buckets)):
+                shard_rows.extend(read_jsonl(ss_dir / "shards" / f"selfsolve_shard_{idx}.jsonl"))
             out_rows = parse_selfsolve_shard_rows(shard_rows)
             _write_jsonl_0600(out_path, out_rows)
             return out_rows
@@ -647,7 +736,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             problems=problems,
             run_dir=args.run_dir,
             selfsolve_fn=_selfsolve,
-            teacher_client=teacher_cli,
+            teacher_client=teacher_clis[0],
+            teacher_clients=teacher_clis,
             student_client=student_cli,
             grader=grader,
             token_counter=tok_counter,
@@ -656,6 +746,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             train_fn=_train_arm,
             smoke_mode=smoke_mode,
             teacher_model_name="t065-teacher",
+            explain_concurrency=(3 if smoke_mode else 16),
+            server_startup_sec=server_startup_sec,
+            on_explain_done=(None if smoke_mode else _swap_to_posttest),
         )
         # Smoke: verify each merged LoRA can serve on vLLM and sample 1 explanation
         if smoke_mode and problems:

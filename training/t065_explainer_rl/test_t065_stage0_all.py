@@ -505,6 +505,104 @@ class TestEntryScriptsAndGuards(unittest.TestCase):
         self.assertTrue(pt.endswith("<think>\n"))
         self.assertEqual(ct, "my thought\n</think>\nmy answer<|im_end|>")
 
+    def test_thinking_capturing_client_strips_close_tag_before_validity(self):
+        import asyncio
+        from types import SimpleNamespace
+        from training.t063_example_homework.t063_explain import generate_explanations_for_problem
+
+        long_thk = " ".join(["step"] * 9000)
+        outputs = [
+            f"{long_thk}\n</think>\n\nShort \\boxed{{3}}",
+            "only thinking\n</think>",
+        ]
+
+        class _FakeComp:
+            async def create(self, **kw):
+                txt = outputs.pop(0) if outputs else f"{long_thk}\n</think>\n\nShort \\boxed{{3}}"
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=txt, reasoning_content=None), finish_reason="stop")],
+                    usage=SimpleNamespace(completion_tokens=20),
+                )
+
+        fake_cli = SimpleNamespace(chat=SimpleNamespace(completions=_FakeComp()))
+        cap = t065_core.ThinkingCapturingClient(fake_cli)
+        rec = asyncio.run(
+            generate_explanations_for_problem(
+                client=cap,
+                model="t065-teacher",
+                source_id="p1",
+                source_problem="1+2=?",
+                ref_solution="3",
+                source_answer="3",
+                count_tokens=lambda s: len(s.split()),
+                boxed_extract=lambda s: "3" if "\\boxed{3}" in s else "",
+                answer_check=lambda g, a: (g == a, []),
+                explanations_per_problem=1,
+            )
+        )
+        sl = rec["slots"][0]
+        self.assertTrue(sl["summary"]["valid"])
+        self.assertEqual(sl["visible"], "Short \\boxed{3}")
+        self.assertEqual(sl["visible_tokens"], 2)
+        thk, clean = cap.pop_thinking_and_visible(sl["visible"])
+        self.assertEqual(len(thk.split()), 9000)
+        self.assertEqual(clean, "Short \\boxed{3}")
+
+    def test_stage1_explain_concurrency_and_12h_time_gate(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        probs = [
+            {
+                "source_id": f"p{i}",
+                "problem": f"prob {i}",
+                "answer": "3",
+                "variants": [{"variant_id": "v1", "problem": "vp", "answer": "3"}],
+                "transfer_problem": "tp",
+                "transfer_answer": "3",
+            }
+            for i in range(25)
+        ]
+
+        class _SlowTeacher:
+            class chat:
+                class completions:
+                    @staticmethod
+                    async def create(**kw):
+                        import asyncio as _aio
+                        await _aio.sleep(0.002)
+                        return SimpleNamespace(
+                            choices=[SimpleNamespace(message=SimpleNamespace(content="think\n</think>\n\nvis \\boxed{3}", reasoning_content=None), finish_reason="stop")],
+                            usage=SimpleNamespace(completion_tokens=5),
+                        )
+
+        with tempfile.TemporaryDirectory() as td, patch(
+            "training.t065_explainer_rl.t065_stage1.build_simple_variants",
+            side_effect=lambda p: [SimpleNamespace(**v) for v in p["variants"]],
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.build_author_variant",
+            side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=0.0, n_correct_hybrid=0, b=0.0),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                t065_stage1.run_stage1_pipeline(
+                    problems=probs,
+                    run_dir=Path(td),
+                    selfsolve_fn=lambda ps, path: [{"source_id": p["source_id"], "verified": True, "ref_solution": "x=3"} for p in ps],
+                    teacher_client=_SlowTeacher(),
+                    student_client=object(),
+                    grader=object(),
+                    token_counter=lambda s: len(s.split()),
+                    boxed_extract=lambda s: "3" if "\\boxed{3}" in s else "",
+                    answer_check=lambda g, a: (g == a, []),
+                    train_fn=lambda arm, j, o, hp: {},
+                    smoke_mode=False,
+                    min_verified=1,
+                    explain_concurrency=4,
+                    explain_time_gate_hours=1e-7,
+                )
+            self.assertIn("T065_STAGE1_STOP_EXPLAIN_TIME_GATE", str(ctx.exception))
+            self.assertTrue((Path(td) / "explain_time_gate_stop.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
