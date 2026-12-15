@@ -617,6 +617,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             work_sub = Path(f"/dev/shm/zhujie_a_group/t053_work/t065_explainer_rl_v1/{work_tag}/{arm_slug}")
             adapter_dir = work_sub / "adapter"
             merged_dir = work_sub / "merged"
+            history_path = args.run_dir / f"{arm_slug}_history.json"
+            if (merged_dir / "config.json").is_file() and history_path.is_file():
+                return {"arm": arm_name, "merged_ready": True, "train_rows": len(rendered)}
             adapter_dir.mkdir(parents=True, exist_ok=True)
             t053_train_py = base / "code" / "t053_code_v5" / "training" / "cs_bsp_t053" / "sft_train_27b.py"
             t053_smoke_py = base / "code" / "t053_code_v5" / "training" / "cs_bsp_t053" / "sft_smoke_27b.py"
@@ -626,7 +629,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 str(t053_train_py), "--base-model", str(teacher_dir),
                 "--train-jsonl", str(t053_train_jsonl), "--val-jsonl", str(t053_val_jsonl),
                 "--best-adapter-dir", str(adapter_dir),
-                "--history-json", str(args.run_dir / f"{arm_slug}_history.json"),
+                "--history-json", str(history_path),
                 "--epochs", str(hp["epochs"]), "--lr", str(hp["lr"]), "--warmup-ratio", str(hp["warmup_ratio"]),
                 "--global-batch-size", str(gbs),
                 "--max-tokens-per-micro", str(hp["max_tokens_per_micro"]), "--max-micro-bs", str(hp["max_micro_bs"]),
@@ -637,7 +640,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 str(py_exe), "-B", str(t053_smoke_py), "merge",
                 "--base-model", str(teacher_dir), "--adapter-dir", str(adapter_dir), "--out-dir", str(merged_dir),
             ], check=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
-            return {"arm": arm_name, "merged_dir": str(merged_dir), "train_rows": len(rendered)}
+            return {"arm": arm_name, "merged_ready": (merged_dir / "config.json").is_file(), "train_rows": len(rendered)}
 
         summary = run_stage1_pipeline(
             problems=problems,
@@ -660,8 +663,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             p0 = next((p for p in problems if str(p["source_id"]) in ss_verified), problems[0])
             p0_ref = ss_verified.get(str(p0["source_id"]), str(ss_rows_all[0]["ref_solution"]) if ss_rows_all else "")
             lora_checks = {}
-            for key, port in (("rft_best_train", 8011), ("rft_random_train", 8012)):
-                m_dir = Path(summary[key]["merged_dir"])
+            for key, arm_slug, port in (("rft_best_train", "rft_best", 8011), ("rft_random_train", "rft_random", 8012)):
+                m_dir = Path(f"/dev/shm/zhujie_a_group/t053_work/t065_explainer_rl_v1/smoke/{arm_slug}/merged")
                 lp = [start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=m_dir, served_name=key, port=port, tp=2), gpus="0,1", log_path=logs_dir / f"{key}_vllm.log")]
                 try:
                     wait_for_health([port], procs=lp)

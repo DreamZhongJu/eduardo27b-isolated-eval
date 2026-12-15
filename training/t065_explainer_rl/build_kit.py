@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t065-explainer-rl-stage1-kit-v8.zip"
+DEFAULT_KIT = "t065-explainer-rl-stage1-kit-v9.zip"
 MODULE_DIR = "training/t065_explainer_rl"
 CODE_SUFFIXES = (".py", ".sh")
 EXTRA_FILES = (
