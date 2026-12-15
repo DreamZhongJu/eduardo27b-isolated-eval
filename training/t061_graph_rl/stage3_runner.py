@@ -453,12 +453,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wait_for_http_health(f"http://127.0.0.1:{p_j0}/health", p0_proc, "judge_0", timeout_s=900)
         spawn("judge_1", s2.qwen4_judge_cmd(qwen4_py, p_j1, served=QWEN4_SERVED, lm_only=q4_lm_only, help_text=q4_help),
               dict(q4_env_base, CUDA_VISIBLE_DEVICES="6,7", FLASHINFER_WORKSPACE_BASE=str(work / "fi_j1")))
-        spawn("tutor_S0", _vllm_cmd(py_exe, model=a.s0_model, served="S0", port=p_s0, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "0"})
-        spawn("tutor_B40", _vllm_cmd(py_exe, model=a.b40_model, served="B40", port=p_b40, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "1"})
-        spawn("tutor_G40", _vllm_cmd(py_exe, model=a.g40_model, served="G40", port=p_g40, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "2"})
-        for idx, (gpu_id, port, mu) in enumerate(((0, p_st0, 0.45), (1, p_st1, 0.45), (2, p_st2, 0.45), (3, p_st3, 0.85))):
+        # Phase 1: launch 3 Tutors on GPU 0/1/2 and wait healthy BEFORE co-locating students on GPU 0/1/2
+        t_procs = [
+            ("tutor_S0", p_s0, spawn("tutor_S0", _vllm_cmd(py_exe, model=a.s0_model, served="S0", port=p_s0, tp=1, mem_util=0.38, max_len=16384),
+                                     {"CUDA_VISIBLE_DEVICES": "0", "VLLM_USE_FLASHINFER_SAMPLER": "0", "FLASHINFER_WORKSPACE_BASE": str(work / "fi_t0")})),
+            ("tutor_B40", p_b40, spawn("tutor_B40", _vllm_cmd(py_exe, model=a.b40_model, served="B40", port=p_b40, tp=1, mem_util=0.38, max_len=16384),
+                                       {"CUDA_VISIBLE_DEVICES": "1", "VLLM_USE_FLASHINFER_SAMPLER": "0", "FLASHINFER_WORKSPACE_BASE": str(work / "fi_t1")})),
+            ("tutor_G40", p_g40, spawn("tutor_G40", _vllm_cmd(py_exe, model=a.g40_model, served="G40", port=p_g40, tp=1, mem_util=0.38, max_len=16384),
+                                       {"CUDA_VISIBLE_DEVICES": "2", "VLLM_USE_FLASHINFER_SAMPLER": "0", "FLASHINFER_WORKSPACE_BASE": str(work / "fi_t2")})),
+        ]
+        for tname, tport, tproc in t_procs:
+            wait_for_http_health(f"http://127.0.0.1:{tport}/health", tproc, tname, timeout_s=600)
+        # Phase 2: launch 4 Students after tutor VRAM is settled
+        for idx, (gpu_id, port, mu) in enumerate(((0, p_st0, 0.42), (1, p_st1, 0.42), (2, p_st2, 0.42), (3, p_st3, 0.85))):
             spawn(f"student_{idx}", _vllm_cmd(py_exe, model=STUDENT_MODEL, served=STUDENT_SERVED, port=port, tp=1, mem_util=mu, max_len=16384),
-                  {"CUDA_VISIBLE_DEVICES": str(gpu_id)})
+                  {"CUDA_VISIBLE_DEVICES": str(gpu_id), "VLLM_USE_FLASHINFER_SAMPLER": "0", "FLASHINFER_WORKSPACE_BASE": str(work / f"fi_s{idx}")})
 
         port_map = {
             "judge_0": p_j0, "judge_1": p_j1,
