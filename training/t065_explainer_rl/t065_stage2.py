@@ -96,9 +96,9 @@ def build_dry_run_plan(
             "judge": "6,7 (TP=2, Qwen4-35B-A3B), then Student on 6,7 after explanation sampling",
         },
         "servers": [
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2)),
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2)),
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name=BASE_ARM, port=8023, tp=2)),
+            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",))),
+            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",))),
+            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name=BASE_ARM, port=8023, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",))),
             " ".join(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=base_dir / "weights" / "Qwen4-35B-A3B", served_name="judge-local", port=8024, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only"))),
         ],
     }
@@ -424,9 +424,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tok_counter = make_token_counter(str(base_teacher_dir))
     logs_dir = args.run_dir / "logs"
     teacher_procs = [
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2), gpus="0,1", log_path=logs_dir / "rft_best.log"),
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2), gpus="2,3", log_path=logs_dir / "rft_random.log"),
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_teacher_dir, served_name=BASE_ARM, port=8023, tp=2), gpus="4,5", log_path=logs_dir / "base.log"),
+        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",)), gpus="0,1", log_path=logs_dir / "rft_best.log"),
+        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",)), gpus="2,3", log_path=logs_dir / "rft_random.log"),
+        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_teacher_dir, served_name=BASE_ARM, port=8023, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",)), gpus="4,5", log_path=logs_dir / "base.log"),
     ]
     judge_proc = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8024, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="6,7", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
     procs = list(teacher_procs) + [judge_proc]

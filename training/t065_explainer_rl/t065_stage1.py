@@ -122,7 +122,7 @@ def build_dry_run_plan(
             "training_phase": "0,1,2,3,4,5,6,7 (8-GPU FSDP after stopping all vLLM servers)",
         },
         "servers": [
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name="t065-teacher", port=8001, tp=2)),
+            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name="t065-teacher", port=8001, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",))),
             " ".join(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=base_dir / "weights" / "Qwen4-35B-A3B", served_name="judge-local", port=8002, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only"))),
             " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Meta-Llama-3.1-8B-Instruct", served_name="student-local", port=8003, tp=1)),
         ],
@@ -573,7 +573,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     smoke_mode = int(args.smoke_problems) > 0
     logs_dir = args.run_dir / "logs"
     procs = [
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_dir, served_name="t065-teacher", port=8001, tp=2), gpus="0,1", log_path=logs_dir / "teacher_0.log"),
+        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_dir, served_name="t065-teacher", port=8001, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",)), gpus="0,1", log_path=logs_dir / "teacher_0.log"),
         start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8002, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="2,3", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"}),
         start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8003, tp=1), gpus="4", log_path=logs_dir / "student_0.log"),
     ]
@@ -665,22 +665,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lora_checks = {}
             for key, arm_slug, port in (("rft_best_train", "rft_best", 8011), ("rft_random_train", "rft_random", 8012)):
                 m_dir = Path(f"/dev/shm/zhujie_a_group/t053_work/t065_explainer_rl_v1/smoke/{arm_slug}/merged")
-                lp = [start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=m_dir, served_name=key, port=port, tp=2), gpus="0,1", log_path=logs_dir / f"{key}_vllm.log")]
+                lp = [start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=m_dir, served_name=key, port=port, tp=2, reasoning_parser="qwen4", extra_args=("--trust-remote-code",)), gpus="0,1", log_path=logs_dir / f"{key}_vllm.log")]
                 try:
                     wait_for_health([port], procs=lp)
                     cli = openai.AsyncClient(api_key="EMPTY", base_url=f"http://127.0.0.1:{port}/v1", timeout=600.0, max_retries=0)
+                    cap_cli = ThinkingCapturingClient(cli)
                     rec = asyncio.run(generate_explanations_for_problem(
-                        client=cli, model=key, source_id=str(p0["source_id"]),
+                        client=cap_cli, model=key, source_id=str(p0["source_id"]),
                         source_problem=str(p0["problem"]), ref_solution=p0_ref,
                         source_answer=str(p0["answer"]), count_tokens=tok_counter,
                         boxed_extract=_default_boxed_extract, answer_check=lambda p, g: _default_answer_check(p, g, None),
                         explanations_per_problem=1,
                     ))
                     sl = (rec.get("slots") or [{}])[0]
-                    att = (sl.get("attempts") or [{}])[0]
+                    vis = str(sl.get("visible") or "")
+                    thk = cap_cli.pop_thinking_for_visible(vis)
                     lora_checks[key] = {
                         "valid": bool((sl.get("summary") or {}).get("valid")),
-                        "thinking_closed": bool(str(att.get("thinking") or "").strip() and str(att.get("visible") or "").strip()),
+                        "thinking_closed": bool(thk.strip() and vis.strip()),
                     }
                 finally:
                     stop_servers_and_wait_gpus(lp)
