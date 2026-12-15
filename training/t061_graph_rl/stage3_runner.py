@@ -445,12 +445,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         q4_env_base = {
             "LD_LIBRARY_PATH": str(qwen4_py.parent.parent / "lib"),
             "PATH": f"{qwen4_py.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "VLLM_USE_FLASHINFER_SAMPLER": "0",
         }
-        spawn("judge_0", s2.qwen4_judge_cmd(qwen4_py, p_j0, served=QWEN4_SERVED, lm_only=q4_lm_only, help_text=q4_help),
-              dict(q4_env_base, CUDA_VISIBLE_DEVICES="4,5"))
-        time.sleep(2)
+        p0_proc = spawn("judge_0", s2.qwen4_judge_cmd(qwen4_py, p_j0, served=QWEN4_SERVED, lm_only=q4_lm_only, help_text=q4_help),
+                        dict(q4_env_base, CUDA_VISIBLE_DEVICES="4,5", FLASHINFER_WORKSPACE_BASE=str(work / "fi_j0")))
+        # Wait for judge_0 healthy before launching judge_1 to avoid any shared JIT cache race
+        wait_for_http_health(f"http://127.0.0.1:{p_j0}/health", p0_proc, "judge_0", timeout_s=900)
         spawn("judge_1", s2.qwen4_judge_cmd(qwen4_py, p_j1, served=QWEN4_SERVED, lm_only=q4_lm_only, help_text=q4_help),
-              dict(q4_env_base, CUDA_VISIBLE_DEVICES="6,7"))
+              dict(q4_env_base, CUDA_VISIBLE_DEVICES="6,7", FLASHINFER_WORKSPACE_BASE=str(work / "fi_j1")))
         spawn("tutor_S0", _vllm_cmd(py_exe, model=a.s0_model, served="S0", port=p_s0, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "0"})
         spawn("tutor_B40", _vllm_cmd(py_exe, model=a.b40_model, served="B40", port=p_b40, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "1"})
         spawn("tutor_G40", _vllm_cmd(py_exe, model=a.g40_model, served="G40", port=p_g40, tp=1, mem_util=0.40, max_len=16384), {"CUDA_VISIBLE_DEVICES": "2"})
