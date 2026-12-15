@@ -459,6 +459,44 @@ def _load_rft_300_problems(train_parquet: Path, val_parquet: Path, t041_matched:
     return probs[:limit] if limit > 0 else probs
 
 
+def build_selfsolve_bucket(
+    problems: Sequence[Mapping[str, Any]],
+    *,
+    split: str = "rft_300",
+) -> list[dict[str, str]]:
+    """Build input items matching training.schema_grounded.self_solve_worker."""
+    return [
+        {
+            "problem_id": str(p["source_id"]),
+            "split": str(split),
+            "source_problem": str(p["problem"]),
+            "source_answer": str(p["answer"]),
+        }
+        for p in problems
+    ]
+
+
+def parse_selfsolve_shard_rows(shard_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Convert self_solve_worker shard records into T-065 ref_solutions rows (latest per problem_id)."""
+    latest: dict[str, Mapping[str, Any]] = {}
+    for r in shard_rows:
+        pid = str(r.get("problem_id") or r.get("source_id") or "")
+        if pid:
+            latest[pid] = r
+    out_rows: list[dict[str, Any]] = []
+    for pid, r in latest.items():
+        payload = r.get("_solution_payload") or {}
+        ref_sol = str(payload.get("ground_truth_solution") or r.get("selected_solution") or r.get("solution") or "")
+        out_rows.append(
+            {
+                "source_id": pid,
+                "verified": bool(r.get("verified")),
+                "ref_solution": ref_sol,
+            }
+        )
+    return out_rows
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="T-065 Stage 1 RFT driver")
     ap.add_argument("--train-parquet", type=Path, required=True)
@@ -550,13 +588,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return read_jsonl(out_path)
             ss_dir = out_path.parent
             ss_dir.mkdir(parents=True, exist_ok=True)
-            bucket = [{"source_id": str(p["source_id"]), "problem": str(p["problem"]), "answer": str(p["answer"])} for p in ps]
+            bucket = build_selfsolve_bucket(ps, split="rft_300")
             asyncio.run(run_4x_selfsolve_async(buckets=[bucket], shard_dir=ss_dir / "shards", ports=[8001], api_key="EMPTY", model_name="t065-teacher", tokenizer=tok))
             shard_rows = read_jsonl(ss_dir / "shards" / "selfsolve_shard_0.jsonl")
-            out_rows = [
-                {"source_id": str(r["source_id"]), "verified": bool(r.get("verified")), "ref_solution": str(r.get("selected_solution") or r.get("solution") or "")}
-                for r in shard_rows
-            ]
+            out_rows = parse_selfsolve_shard_rows(shard_rows)
             _write_jsonl_0600(out_path, out_rows)
             return out_rows
 
@@ -614,18 +649,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         # Smoke: verify each merged LoRA can serve on vLLM and sample 1 explanation
         if smoke_mode and problems:
-            ss_first = read_jsonl(args.run_dir / "selfsolve" / "ref_solutions_300.jsonl")[0]
-            p0 = problems[0]
+            ss_rows_all = read_jsonl(args.run_dir / "selfsolve" / "ref_solutions_300.jsonl")
+            ss_verified = {str(r["source_id"]): str(r["ref_solution"]) for r in ss_rows_all if r.get("verified") and str(r.get("ref_solution") or "").strip()}
+            p0 = next((p for p in problems if str(p["source_id"]) in ss_verified), problems[0])
+            p0_ref = ss_verified.get(str(p0["source_id"]), str(ss_rows_all[0]["ref_solution"]) if ss_rows_all else "")
             lora_checks = {}
             for key, port in (("rft_best_train", 8011), ("rft_random_train", 8012)):
                 m_dir = Path(summary[key]["merged_dir"])
                 lp = [start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=m_dir, served_name=key, port=port, tp=2), gpus="0,1", log_path=logs_dir / f"{key}_vllm.log")]
                 try:
-                    wait_for_health([port])
+                    wait_for_health([port], procs=lp)
                     cli = openai.AsyncClient(api_key="EMPTY", base_url=f"http://127.0.0.1:{port}/v1", timeout=600.0, max_retries=0)
                     rec = asyncio.run(generate_explanations_for_problem(
                         client=cli, model=key, source_id=str(p0["source_id"]),
-                        source_problem=str(p0["problem"]), ref_solution=str(ss_first["ref_solution"]),
+                        source_problem=str(p0["problem"]), ref_solution=p0_ref,
                         source_answer=str(p0["answer"]), count_tokens=tok_counter,
                         boxed_extract=_default_boxed_extract, answer_check=_default_answer_check,
                         explanations_per_problem=1,

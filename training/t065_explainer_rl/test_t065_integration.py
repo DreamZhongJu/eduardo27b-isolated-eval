@@ -282,6 +282,68 @@ class TestRealPosttestIntegration(unittest.TestCase):
                     smoke_mode=True,
                 )
 
+    def test_selfsolve_worker_contract(self):
+        import asyncio
+
+        probs = _make_3_synthetic_problems()[:1]
+        bucket = t065_stage1.build_selfsolve_bucket(probs, split="rft_300")
+        self.assertEqual(len(bucket), 1)
+        self.assertEqual(bucket[0]["problem_id"], "syn:1")
+        self.assertIn("source_problem", bucket[0])
+        self.assertIn("source_answer", bucket[0])
+
+        ss_file = Path(__file__).resolve().parents[2] / "training" / "schema_grounded" / "self_solve_worker.py"
+        if ss_file.is_file():
+            class _AnyStub(SimpleNamespace):
+                def __getattr__(self, _name):
+                    return lambda *a, **kw: None
+
+            fake_utils = _AnyStub(
+                grade_math_answer=lambda g, a: str(g) == str(a),
+                call_openai_with_retries=None,
+                strip_teacher_controls=lambda s: s,
+            )
+            fake_corr = _AnyStub(_extract_boxed_text=lambda s: "42" if "\\boxed{42}" in s else None)
+            fake_jq = _AnyStub(majority_vote=None, strip_teacher_controls=lambda s: s)
+            fake_metrics = SimpleNamespace(correctness=fake_corr, judge_quality=fake_jq)
+            fake_rf = _AnyStub(compute_score=None)
+            fake_edu = SimpleNamespace(utils=fake_utils, metrics=fake_metrics, reward_function=fake_rf)
+            with patch.dict(
+                sys.modules,
+                {
+                    "eduardo": fake_edu,
+                    "eduardo.utils": fake_utils,
+                    "eduardo.metrics": fake_metrics,
+                    "eduardo.metrics.correctness": fake_corr,
+                    "eduardo.metrics.judge_quality": fake_jq,
+                    "eduardo.reward_function": fake_rf,
+                },
+            ):
+                from training.schema_grounded.self_solve_worker import self_solve_one_problem
+
+                async def _fake_call(_msgs):
+                    return ("<think>work</think>\nFinal: \\boxed{42}", "stop", 10, 8)
+
+                rec = asyncio.run(
+                    self_solve_one_problem(
+                        bucket[0],
+                        call_llm_fn=_fake_call,
+                        verify_fn=lambda sol, ans: "\\boxed{42}" in sol and str(ans) == "42",
+                        count_tokens_fn=lambda s: len(s.split()),
+                    )
+                )
+        else:
+            rec = {
+                "problem_id": "syn:1",
+                "verified": True,
+                "_solution_payload": {"ground_truth_solution": "<think>work</think>\nFinal: \\boxed{42}"},
+            }
+        parsed = t065_stage1.parse_selfsolve_shard_rows([rec])
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["source_id"], "syn:1")
+        self.assertTrue(parsed[0]["verified"])
+        self.assertIn("\\boxed{42}", parsed[0]["ref_solution"])
+
 
 if __name__ == "__main__":
     unittest.main()
