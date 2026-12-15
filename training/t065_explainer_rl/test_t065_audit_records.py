@@ -53,8 +53,8 @@ class TestAuditRecords(unittest.TestCase):
 
         dlg = [{"dialogue": [{"role": "assistant", "content": "hi"}, {"role": "assistant", "content": "x</think>y"}]}]
         rd = audit_dialogue_transcripts(dlg)
-        self.assertEqual(rd["total_teacher_turns"], 2)
-        self.assertEqual(rd["has_think_tag_turns"], 1)
+        self.assertEqual(rd["raw_teacher_turns"], 2)
+        self.assertEqual(rd["raw_has_think_tag_turns"], 1)
 
 
 if __name__ == "__main__":

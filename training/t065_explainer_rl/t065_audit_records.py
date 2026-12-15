@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
-import sys
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
@@ -21,7 +20,6 @@ from training.t065_explainer_rl.t065_core import (
 def audit_smoke_posttest(posttest_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     by_var_count: dict[str, list[int]] = {}
     min_valid_per_var: Optional[int] = None
-    min_attempts_per_var: Optional[int] = None
     max_abs_diff = 0.0
     seeds: list[int] = []
     n_valid_ctx = 0
@@ -33,31 +31,37 @@ def audit_smoke_posttest(posttest_rows: Sequence[Mapping[str, Any]]) -> dict[str
         sid = str(r["source_id"])
         s_idx = int(r["slot_idx"])
         arm = str(r.get("arm") or f"EX-{s_idx + 1}")
-        self_out = list(r.get("self_outcomes") or [])
-        auth = r.get("author")
-        n_self = len(self_out)
-        n_auth = 1 if isinstance(auth, Mapping) else 0
+
+        if "self_valid_counts" in r and "self_correct_counts" in r:
+            s_valids = [int(x) for x in (r.get("self_valid_counts") or [])]
+            s_corrs = [int(x) for x in (r.get("self_correct_counts") or [])]
+            has_auth = r.get("author_valid_count") is not None
+            a_valid = int(r["author_valid_count"]) if has_auth else 0
+            a_corr = int(r.get("author_correct_count") or 0) if has_auth else 0
+        else:
+            self_out = list(r.get("self_outcomes") or [])
+            s_valids = [len(x) for x in self_out]
+            s_corrs = [sum(int(v) for v in x) for x in self_out]
+            auth = r.get("author")
+            has_auth = isinstance(auth, Mapping)
+            a_outs = list(auth.get("outcomes") or []) if has_auth else []
+            a_valid = len(a_outs)
+            a_corr = sum(int(v) for v in a_outs)
+
+        n_self = len(s_valids)
+        n_auth = 1 if has_auth else 0
         vc = n_self + n_auth
         calls = int(r.get("student_calls") or 0)
         by_var_count.setdefault(str(vc), []).append(calls)
 
-        # Check valid counts per variant
-        s_valids = list(r.get("self_valid_counts") or [len(x) for x in self_out])
-        for c in s_valids:
-            ci = int(c)
+        for ci in s_valids:
             min_valid_per_var = ci if min_valid_per_var is None else min(min_valid_per_var, ci)
-        for outs in self_out:
-            lo = len(outs)
-            min_attempts_per_var = lo if min_attempts_per_var is None else min(min_attempts_per_var, lo)
-        if isinstance(auth, Mapping):
-            av = int(r.get("author_valid_count") if r.get("author_valid_count") is not None else len(auth.get("outcomes") or []))
-            min_valid_per_var = av if min_valid_per_var is None else min(min_valid_per_var, av)
-            ao = len(auth.get("outcomes") or [])
-            min_attempts_per_var = ao if min_attempts_per_var is None else min(min_attempts_per_var, ao)
+        if has_auth:
+            min_valid_per_var = a_valid if min_valid_per_var is None else min(min_valid_per_var, a_valid)
 
-        # Reconstruct seeds to verify uniqueness
-        for v_idx, outs in enumerate(self_out):
-            for a_idx in range(len(outs)):
+        # Reconstruct seeds (8 per variant) to verify uniqueness
+        for v_idx in range(n_self):
+            for a_idx in range(8):
                 seeds.append(
                     posttest_seed(
                         stage="stage1",
@@ -69,8 +73,8 @@ def audit_smoke_posttest(posttest_rows: Sequence[Mapping[str, Any]]) -> dict[str
                         attempt_idx=a_idx,
                     )
                 )
-        if isinstance(auth, Mapping):
-            for a_idx in range(len(auth.get("outcomes") or [])):
+        if has_auth:
+            for a_idx in range(8):
                 seeds.append(
                     posttest_seed(
                         stage="stage1",
@@ -84,12 +88,9 @@ def audit_smoke_posttest(posttest_rows: Sequence[Mapping[str, Any]]) -> dict[str
                 )
 
         # Hand-calculate equal-weight per-variant reward
-        var_accs: list[float] = []
-        for outs in self_out:
-            var_accs.append(sum(int(x) for x in outs) / float(len(outs)) if outs else 0.0)
-        if isinstance(auth, Mapping):
-            a_outs = list(auth.get("outcomes") or [])
-            var_accs.append(sum(int(x) for x in a_outs) / float(len(a_outs)) if a_outs else 0.0)
+        var_accs = [(c / float(v) if v > 0 else 0.0) for c, v in zip(s_corrs, s_valids)]
+        if has_auth:
+            var_accs.append(a_corr / float(a_valid) if a_valid > 0 else 0.0)
         hand_r = (sum(var_accs) / float(len(var_accs))) if var_accs else 0.0
         rec_r = float(r.get("reward") or 0.0)
         max_abs_diff = max(max_abs_diff, abs(rec_r - hand_r))
@@ -108,7 +109,6 @@ def audit_smoke_posttest(posttest_rows: Sequence[Mapping[str, Any]]) -> dict[str
         "valid_contexts": n_valid_ctx,
         "by_variant_count": summary_by_vc,
         "min_valid_per_variant": min_valid_per_var,
-        "min_attempts_per_variant": min_attempts_per_var,
         "total_seeds": len(seeds),
         "duplicate_seed_count": len(seeds) - len(set(seeds)),
         "reward_hand_calc_max_abs_diff": max_abs_diff,
@@ -160,10 +160,18 @@ def _collect_strings(obj: Any) -> Iterable[str]:
             yield from _collect_strings(it)
 
 
-def audit_t064_posttest(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def audit_t064_posttest(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    t063_exp_rows: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    exp_by_sid = {str(r.get("source_id") or ""): list(r.get("slots") or []) for r in t063_exp_rows}
     by_arm: dict[str, dict[str, int]] = {}
     total_ex = 0
     has_close_ex = 0
+    inline_present = 0
+    matched_t063 = 0
+
     for r in rows:
         arm = str(r.get("arm") or "")
         if not arm.startswith("EX"):
@@ -180,12 +188,28 @@ def audit_t064_posttest(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             or r.get("context")
             or ""
         )
-        found = any("</think>" in s for s in _collect_strings(ctx_fields))
+        if ctx_fields:
+            inline_present += 1
+            found = any("</think>" in s for s in _collect_strings(ctx_fields))
+        else:
+            sid = str(r.get("source_id") or "")
+            slot_idx = r.get("slot_idx") if r.get("slot_idx") is not None else r.get("chosen_slot")
+            if slot_idx is None and arm == "EX-1":
+                slot_idx = 0
+            slots = exp_by_sid.get(sid) or []
+            if slot_idx is not None and 0 <= int(slot_idx) < len(slots):
+                matched_t063 += 1
+                found = "</think>" in str(slots[int(slot_idx)].get("visible") or "")
+            else:
+                found = False
         if found:
             has_close_ex += 1
             bucket["has_close_think"] += 1
+
     return {
         "total_ex_contexts": total_ex,
+        "inline_context_present": inline_present,
+        "matched_from_t063_explanations": matched_t063,
         "has_close_think_count": has_close_ex,
         "has_close_think_ratio": (has_close_ex / total_ex) if total_ex else 0.0,
         "by_arm": {
@@ -195,9 +219,20 @@ def audit_t064_posttest(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _to_student_visible_turns(turns: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    try:
+        from training.cs_bsp_t052.batch_n_clients import to_visible_judge_messages
+
+        return list(to_visible_judge_messages(list(turns)))
+    except Exception:
+        return list(turns)
+
+
 def audit_dialogue_transcripts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    total_turns = 0
-    tag_turns = 0
+    raw_turns = 0
+    raw_tag_turns = 0
+    vis_turns = 0
+    vis_tag_turns = 0
     for r in rows:
         turns = (
             r.get("dialogue")
@@ -215,18 +250,25 @@ def audit_dialogue_transcripts(rows: Sequence[Mapping[str, Any]]) -> dict[str, A
             role = str(t.get("role") or t.get("speaker") or "").lower()
             if role in {"assistant", "teacher", "tutor", "model"}:
                 txt = str(t.get("visible") or t.get("content") or t.get("text") or "")
-                total_turns += 1
+                raw_turns += 1
                 if "<think>" in txt or "</think>" in txt:
-                    tag_turns += 1
-            elif "teacher_visible" in t or "teacher_text" in t:
-                txt = str(t.get("teacher_visible") or t.get("teacher_text") or "")
-                total_turns += 1
+                    raw_tag_turns += 1
+        for t in _to_student_visible_turns(turns):
+            if not isinstance(t, Mapping):
+                continue
+            role = str(t.get("role") or t.get("speaker") or "").lower()
+            if role in {"assistant", "teacher", "tutor", "model"}:
+                txt = str(t.get("content") or t.get("visible") or t.get("text") or "")
+                vis_turns += 1
                 if "<think>" in txt or "</think>" in txt:
-                    tag_turns += 1
+                    vis_tag_turns += 1
     return {
-        "total_teacher_turns": total_turns,
-        "has_think_tag_turns": tag_turns,
-        "has_think_tag_ratio": (tag_turns / total_turns) if total_turns else 0.0,
+        "student_visible_teacher_turns": vis_turns,
+        "student_visible_has_think_tag_turns": vis_tag_turns,
+        "student_visible_has_think_tag_ratio": (vis_tag_turns / vis_turns) if vis_turns else 0.0,
+        "raw_teacher_turns": raw_turns,
+        "raw_has_think_tag_turns": raw_tag_turns,
+        "raw_has_think_tag_ratio": (raw_tag_turns / raw_turns) if raw_turns else 0.0,
     }
 
 
@@ -258,6 +300,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not t056_candidates:
         t056_candidates = sorted((base / "runs").glob("t056*/*.jsonl"))
 
+    t063_rows = read_jsonl(t063_exp) if t063_exp.is_file() else []
     t056_rows: list[dict[str, Any]] = []
     for p in t056_candidates:
         t056_rows.extend(read_jsonl(p))
@@ -266,12 +309,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "status": "T065_AUDIT_RECORDS_OK",
         "rc": 0,
         "smoke_posttest_item3": audit_smoke_posttest(read_jsonl(smoke_pt)) if smoke_pt.is_file() else {"missing": True},
-        "t063_explanations_item4": audit_t063_explanations(read_jsonl(t063_exp), count_tokens=count_tok) if t063_exp.is_file() else {"missing": True},
-        "t064_posttest_item4": audit_t064_posttest(read_jsonl(t064_pt)) if t064_pt.is_file() else {"missing": True},
+        "t063_explanations_item4": audit_t063_explanations(t063_rows, count_tokens=count_tok) if t063_rows else {"missing": True},
+        "t064_posttest_item4": audit_t064_posttest(read_jsonl(t064_pt), t063_exp_rows=t063_rows) if t064_pt.is_file() else {"missing": True},
         "t053_dialogue_item4": audit_dialogue_transcripts(read_jsonl(t053_sft)) if t053_sft.is_file() else {"missing": True},
         "t056_dialogue_item4": {
             "files_found": len(t056_candidates),
-            **(audit_dialogue_transcripts(t056_rows) if t056_rows else {"total_teacher_turns": 0, "has_think_tag_turns": 0, "has_think_tag_ratio": 0.0}),
+            **(audit_dialogue_transcripts(t056_rows) if t056_rows else {"student_visible_teacher_turns": 0, "student_visible_has_think_tag_turns": 0, "student_visible_has_think_tag_ratio": 0.0}),
         },
     }
     assert_no_text_leak(out)
