@@ -1,0 +1,554 @@
+"""T-069 core: constants, pinned hashes, seeds, disjointness checks, reading
+rules, and test-set / zero-text-leak guards.
+
+Import time is stdlib only so cu04 unit tests need no Pro 5000 environment.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional, Sequence
+
+HERE = Path(__file__).resolve().parent
+
+SFT_ARM = "CS-BSP-27B-SFT"
+PA0_ARM = "PA-0"
+PA3_ARM = "PA-3"
+
+EXPLANATIONS_PER_PROBLEM = 8
+MIN_PAIRED_SLOTS = 6
+MAX_EXCLUDED_PROBLEMS = 10
+MAX_VISIBLE_TOKENS = 8192
+DIALOGUES_PER_PROBLEM = 4
+TOTAL_ATTEMPTS = 16
+
+EX_SLOTS = tuple(range(1, EXPLANATIONS_PER_PROBLEM + 1))
+EX_ARMS = tuple(f"EX-{j}" for j in EX_SLOTS)
+CLEAN_EX_ARMS = tuple(f"CLEAN-EX-{j}" for j in EX_SLOTS)
+RAW_EX_ARMS = tuple(f"RAW-EX-{j}" for j in EX_SLOTS)
+
+DIALOGUE_ARMS = (SFT_ARM,)
+STATIC_NOTE_ARMS = (PA0_ARM, PA3_ARM)
+ALL_ARM_NAMES = STATIC_NOTE_ARMS + CLEAN_EX_ARMS + RAW_EX_ARMS + DIALOGUE_ARMS
+
+LINES = ("self_built", "author")
+DEFAULT_SEED = 42
+DEFAULT_DRAWS = 10000
+POSITIVE_CONTROL_THRESHOLD = 0.20
+T065_GATE_MIN_TWO_LINE_MEAN = 0.02
+
+SEED_PREFIX = "t069"
+SEED_MASK = (1 << 63) - 1
+
+# Audited T-053 kit v5 builder lock (identical to T-064; never copied or rewritten).
+T053_BATCH_N_CLIENTS_REL = "training/cs_bsp_t052/batch_n_clients.py"
+T053_BATCH_N_CLIENTS_SHA256 = (
+    "947a39c670a1ad5fdbea022551e33d8a0472cbd9d073ff7cc02fcb86f47e39ce"
+)
+T053_KIT_V5_SHA256 = (
+    "5b30d5c4e59c415f8d130be4277ca616f60c1e22eaf8ae46d7ba4b7624bf5aa9"
+)
+
+INPUT_KEYS = (
+    "val_parquet",
+    "ref_solutions",
+    "author_lookup",
+    "t063_rejudge",
+    "t053_sft",
+)
+
+# All five inputs are identical to T-064 (same hashes locked in T-064 stage 0).
+EXPECTED_INPUT_SHA256 = {
+    "val_parquet": "9a6808eacdf3facfdeb39566dce26f13f6b46c8b9c332e1fd2853709f398355f",
+    "ref_solutions": "2816082b0eb4136b5716c2d217e46e7aeedf84a90900ea25e07636ad08a35279",
+    "author_lookup": "4747764f1ed578b712d67093ebbbb6b1a55f8d7497fb05580c334293a95bdbe9",
+    "t063_rejudge": "2c1b630ef6fd9daa7b6247eb1ad1ddabb446212cb47ec19159a66bba7e408a11",
+    "t053_sft": "e0e45baec2fae6c03b9be29286cd560803e4ed44cb2511756e15c3d85170de1e",
+}
+
+FORBIDDEN_PATH_TOKENS = (
+    "author494",
+    "t021_bundle",
+    "t049_test",
+    "t049_sw",
+    "t056_test500",
+    "test500",
+    "test_set",
+    "testset",
+)
+
+
+class InputPinMissing(RuntimeError):
+    """An input file has no pinned sha256 yet; the run must not start."""
+
+
+class InputHashMismatch(RuntimeError):
+    """An input file does not match its pinned sha256."""
+
+
+class DialogueLayoutError(RuntimeError):
+    """A T-053 transcript file does not hold the expected dialogues."""
+
+
+class VariantOverlapError(AssertionError):
+    """Self-built homework variants overlap with the author transfer problem."""
+
+
+class SeedCollisionError(AssertionError):
+    """Duplicate or cross-line overlapping post-test seeds detected."""
+
+
+class BudgetMismatchError(AssertionError):
+    """Per-variant attempt allocation does not match T-064's 16-attempt budget."""
+
+
+def clean_arm_name(slot: int) -> str:
+    return f"CLEAN-EX-{int(slot)}"
+
+
+def raw_arm_name(slot: int) -> str:
+    return f"RAW-EX-{int(slot)}"
+
+
+def ex_arm_name(slot: int) -> str:
+    return f"EX-{int(slot)}"
+
+
+def parse_explanation_arm(arm: str) -> Optional[tuple]:
+    """Return ('CLEAN'|'RAW', slot_int) for explanation arms, else None."""
+    s = str(arm or "")
+    for prefix, kind in (("CLEAN-EX-", "CLEAN"), ("RAW-EX-", "RAW")):
+        if s.startswith(prefix):
+            tail = s[len(prefix) :]
+            if tail.isdigit():
+                return kind, int(tail)
+    return None
+
+
+def file_sha256(path: Any) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_jsonl(path: Any) -> list:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"missing input file: {p.name}")
+    out = []
+    with p.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            raw = line.strip()
+            if raw:
+                out.append(json.loads(raw))
+    return out
+
+
+# ── post-test seeds ─────────────────────────────────────────────────────────
+
+
+def posttest_seed(
+    *,
+    line: str,
+    arm: str,
+    source_id: str,
+    dialogue_idx: int,
+    variant_id: str,
+    attempt_idx: int,
+) -> int:
+    """Deterministic per-answer seed with ``t069|`` prefix."""
+    key = (
+        f"{SEED_PREFIX}|{line}|{arm}|{source_id}|d{int(dialogue_idx)}"
+        f"|{variant_id}|{int(attempt_idx)}"
+    )
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") & SEED_MASK
+
+
+def _t065_seed_local(
+    *,
+    stage: str,
+    line: str,
+    arm: str,
+    sid: str,
+    context_idx: int,
+    variant_id: str,
+    attempt_idx: int,
+) -> int:
+    key = (
+        f"t065|{stage}|{line}|{arm}|{sid}|c{int(context_idx)}"
+        f"|{variant_id}|{int(attempt_idx)}"
+    )
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") & SEED_MASK
+
+
+def assert_seed_sets_disjoint(a: Iterable[int], b: Iterable[int]) -> None:
+    sa, sb = set(int(x) for x in a), set(int(x) for x in b)
+    overlap = sa & sb
+    if overlap:
+        raise SeedCollisionError(f"post-test seed sets overlap on {len(overlap)} seeds")
+
+
+def assert_seeds_disjoint_from_prior_tasks(
+    *,
+    source_ids: Sequence[str],
+    variant_id: str = "v1",
+    attempt_idx: int = 0,
+) -> dict:
+    """Assert T-069 seeds never collide with T-063, T-064, or T-065 seeds."""
+    from training.t063_example_homework.t063_core import posttest_seed as t063_seed
+    from training.t064_same_batch_sft.t064_core import posttest_seed as t064_seed
+
+    t069_seeds: set = set()
+    t063_seeds: set = set()
+    t064_seeds: set = set()
+    t065_seeds: set = set()
+
+    for sid in source_ids:
+        for line in LINES:
+            for arm in ALL_ARM_NAMES:
+                d_indices = range(DIALOGUES_PER_PROBLEM) if arm == SFT_ARM else (0,)
+                for d_idx in d_indices:
+                    s69 = posttest_seed(
+                        line=line,
+                        arm=arm,
+                        source_id=sid,
+                        dialogue_idx=d_idx,
+                        variant_id=variant_id,
+                        attempt_idx=attempt_idx,
+                    )
+                    t069_seeds.add(s69)
+                    t063_seeds.add(
+                        t063_seed(
+                            line=line,
+                            arm=arm,
+                            source_id=sid,
+                            variant_id=variant_id,
+                            attempt_idx=attempt_idx,
+                        )
+                    )
+                    t064_seeds.add(
+                        t064_seed(
+                            line=line,
+                            arm=arm,
+                            source_id=sid,
+                            dialogue_idx=d_idx,
+                            variant_id=variant_id,
+                            attempt_idx=attempt_idx,
+                        )
+                    )
+                    for stage in ("stage1", "stage2"):
+                        t065_seeds.add(
+                            _t065_seed_local(
+                                stage=stage,
+                                line=line,
+                                arm=arm,
+                                sid=sid,
+                                context_idx=d_idx,
+                                variant_id=variant_id,
+                                attempt_idx=attempt_idx,
+                            )
+                        )
+            for old_arm in EX_ARMS + ("EX-pickA", "EX-pickS"):
+                t063_seeds.add(
+                    t063_seed(
+                        line=line,
+                        arm=old_arm,
+                        source_id=sid,
+                        variant_id=variant_id,
+                        attempt_idx=attempt_idx,
+                    )
+                )
+                t064_seeds.add(
+                    t064_seed(
+                        line=line,
+                        arm=old_arm,
+                        source_id=sid,
+                        dialogue_idx=0,
+                        variant_id=variant_id,
+                        attempt_idx=attempt_idx,
+                    )
+                )
+
+    assert_seed_sets_disjoint(t069_seeds, t063_seeds)
+    assert_seed_sets_disjoint(t069_seeds, t064_seeds)
+    assert_seed_sets_disjoint(t069_seeds, t065_seeds)
+    return {
+        "t069_checked": len(t069_seeds),
+        "t063_checked": len(t063_seeds),
+        "t064_checked": len(t064_seeds),
+        "t065_checked": len(t065_seeds),
+    }
+
+
+# ── variant non-overlap between self-built and author lines ──────────────────
+
+
+def _norm_text(text: Any) -> str:
+    return " ".join(str(text or "").split()).strip()
+
+
+def assert_two_line_variants_disjoint(
+    problems: Mapping[str, Mapping[str, Any]],
+    author_lookup: Mapping[str, Mapping[str, Any]],
+    sids: Sequence[str],
+) -> dict:
+    """Assert self-built homework variants never overlap with the author transfer
+    problem (by normalized text or variant_id), and self-built variant_ids are
+    unique within each problem.
+    """
+    n_problems = 0
+    n_self_variants = 0
+    n_author_variants = 0
+    for sid in sids:
+        prob = problems[str(sid)]
+        self_vars = list(prob.get("variants") or [])
+        if not self_vars:
+            raise VariantOverlapError(f"problem {sid} has no self-built variants")
+        seen_ids: set = set()
+        self_texts: set = set()
+        for idx, v in enumerate(self_vars):
+            vid = str(v.get("variant_id") or f"v{idx}")
+            if vid in seen_ids:
+                raise VariantOverlapError(f"duplicate self-built variant_id in {sid}")
+            seen_ids.add(vid)
+            t = _norm_text(v.get("problem"))
+            if t:
+                self_texts.add(t)
+            n_self_variants += 1
+        auth = author_lookup.get(str(sid)) or {}
+        auth_prob = _norm_text(auth.get("transfer_problem"))
+        if auth_prob:
+            n_author_variants += 1
+            if auth_prob in self_texts:
+                raise VariantOverlapError(
+                    f"self-built variant text overlaps author transfer problem in {sid}"
+                )
+            if "author_transfer" in seen_ids:
+                raise VariantOverlapError(
+                    f"self-built variant_id collides with author_transfer in {sid}"
+                )
+        n_problems += 1
+    return {
+        "problems_checked": n_problems,
+        "self_variants_checked": n_self_variants,
+        "author_variants_checked": n_author_variants,
+        "overlaps": 0,
+    }
+
+
+# ── T-053 SFT dialogue loader ────────────────────────────────────────────────
+
+
+def load_t053_sft_dialogues(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    arms: Sequence[str] = DIALOGUE_ARMS,
+    dialogues_per_problem: int = DIALOGUES_PER_PROBLEM,
+) -> dict:
+    """Per arm -> problem -> [{dialogue_idx, messages}], validated."""
+    want = set(str(a) for a in arms)
+    acc: dict = {a: {} for a in want}
+    for rec in rows:
+        arm = str(rec.get("arm_id"))
+        if arm not in want:
+            continue
+        sid = str(rec.get("source_id"))
+        d_idx = int(rec.get("dialogue_idx"))
+        messages = rec.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise DialogueLayoutError(
+                f"{arm} {sid} dialogue {d_idx} has no message list"
+            )
+        per = acc[arm].setdefault(sid, {})
+        if d_idx in per:
+            raise DialogueLayoutError(f"{arm} {sid} repeats dialogue {d_idx}")
+        per[d_idx] = list(messages)
+    out: dict = {}
+    for arm, per_sid in acc.items():
+        out[arm] = {}
+        for sid, by_idx in per_sid.items():
+            idxs = sorted(by_idx)
+            if len(idxs) != int(dialogues_per_problem):
+                raise DialogueLayoutError(
+                    f"{arm} {sid} has {len(idxs)} dialogues, "
+                    f"expected {int(dialogues_per_problem)}"
+                )
+            if idxs != list(range(int(dialogues_per_problem))):
+                raise DialogueLayoutError(f"{arm} {sid} dialogue indices are {idxs}")
+            out[arm][sid] = [
+                {"dialogue_idx": i, "messages": by_idx[i]} for i in idxs
+            ]
+    return out
+
+
+def dialogue_counts(dialogues: Mapping[str, Mapping[str, Sequence[Any]]]) -> dict:
+    out: dict = {}
+    for arm, per_sid in dialogues.items():
+        sizes = [len(v) for v in per_sid.values()]
+        out[arm] = {
+            "problems": len(per_sid),
+            "dialogues_total": int(sum(sizes)),
+            "min_per_problem": (min(sizes) if sizes else 0),
+            "max_per_problem": (max(sizes) if sizes else 0),
+            "problems_not_4": sum(1 for s in sizes if s != DIALOGUES_PER_PROBLEM),
+        }
+    return out
+
+
+# ── author-line p_pre ───────────────────────────────────────────────────────
+
+
+def assert_shared_author_p_pre(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    tol: float = 1e-9,
+) -> int:
+    """Every arm on a problem must carry the exact same author-line ``p_pre``."""
+    by_sid: dict = {}
+    for rec in records:
+        auth = rec.get("author")
+        if auth is None:
+            continue
+        pp = auth.get("p_pre")
+        if pp is None:
+            continue
+        by_sid.setdefault(str(rec.get("sid")), []).append(float(pp))
+    for sid, vals in by_sid.items():
+        lo, hi = min(vals), max(vals)
+        if hi - lo > float(tol):
+            raise AssertionError(
+                f"author p_pre differs across arms on {len(vals)} records"
+            )
+    return len(by_sid)
+
+
+# ── input hash pins ────────────────────────────────────────────────────────
+
+
+def verify_input_hashes(
+    paths: Mapping[str, Any],
+    *,
+    expected: Optional[Mapping[str, Optional[str]]] = None,
+) -> dict:
+    """sha256 of every input; stop when a pin is missing or does not match."""
+    pins = dict(EXPECTED_INPUT_SHA256 if expected is None else expected)
+    got: dict = {}
+    for key in INPUT_KEYS:
+        path = Path(paths[key])
+        sha = file_sha256(path)
+        want = pins.get(key)
+        if want is None:
+            raise InputPinMissing(f"input {key} has no pinned sha256 yet")
+        if sha != want:
+            raise InputHashMismatch(f"input {key} sha256 mismatch")
+        got[key] = sha
+    return got
+
+
+# ── reading rules (card v2) ────────────────────────────────────────────────
+
+
+def read_delta_clean(
+    result: Mapping[str, Any],
+    *,
+    positive_control_passed: bool,
+    stop_line_triggered: bool = False,
+) -> str:
+    """Card v2 main judge reading rule.
+
+    Only Delta_clean decides. On No-Go, it only states clean explanations did
+    not win in this batch (never attributes T-064's lead to thinking).
+    """
+    if stop_line_triggered:
+        return "not_read_stop_line"
+    if not positive_control_passed:
+        return "not_read_positive_control_failed"
+    main = result or {}
+    if main.get("mean") is None:
+        return "not_read_no_valid_problems"
+    if main.get("ci_lo") is not None and float(main["ci_lo"]) > 0.0:
+        return "go"
+    if float(main["mean"]) > 0.0:
+        return "conditional"
+    return "no_go"
+
+
+def read_t065_gate(
+    selection_gain: Mapping[str, Any],
+    *,
+    positive_control_passed: bool,
+    stop_line_triggered: bool = False,
+    min_two_line_mean: float = T065_GATE_MIN_TWO_LINE_MEAN,
+) -> dict:
+    """Card v2 T-065 gate (read independently of main judge).
+
+    Not read if any stop line triggered or either line PA-3 - PA-0 < +0.20.
+    Otherwise passes iff CLEAN (EX-pick - EX-mean) has point estimate > 0 on
+    BOTH lines AND two-line average >= +0.02.
+    """
+    if stop_line_triggered:
+        return {
+            "verdict": "not_read_stop_line",
+            "passed": False,
+            "readable": False,
+            "min_two_line_mean": float(min_two_line_mean),
+        }
+    if not positive_control_passed:
+        return {
+            "verdict": "not_read_positive_control_failed",
+            "passed": False,
+            "readable": False,
+            "min_two_line_mean": float(min_two_line_mean),
+        }
+    per_line = (selection_gain or {}).get("per_line") or {}
+    self_mean = (per_line.get("self_built") or {}).get("mean")
+    auth_mean = (per_line.get("author") or {}).get("mean")
+    two_line_mean = ((selection_gain or {}).get("two_line_mean") or {}).get("mean")
+    if self_mean is None or auth_mean is None or two_line_mean is None:
+        return {
+            "verdict": "not_read_no_valid_problems",
+            "passed": False,
+            "readable": False,
+            "min_two_line_mean": float(min_two_line_mean),
+        }
+    both_pos = (float(self_mean) > 0.0) and (float(auth_mean) > 0.0)
+    above_thresh = float(two_line_mean) >= float(min_two_line_mean)
+    passed = bool(both_pos and above_thresh)
+    return {
+        "verdict": ("pass_queue_t065" if passed else "fail_stop_for_user"),
+        "passed": passed,
+        "readable": True,
+        "self_built_mean": float(self_mean),
+        "author_mean": float(auth_mean),
+        "two_line_mean": float(two_line_mean),
+        "both_lines_positive": both_pos,
+        "above_threshold": above_thresh,
+        "min_two_line_mean": float(min_two_line_mean),
+    }
+
+
+# ── guards ─────────────────────────────────────────────────────────────────
+
+
+def assert_not_test_set_path(path: Any) -> None:
+    s = str(path).lower()
+    for tok in FORBIDDEN_PATH_TOKENS:
+        if tok in s:
+            raise RuntimeError(f"forbidden test-set path token {tok!r} in {path}")
+
+
+def assert_paths_safe(paths: Iterable[Any]) -> None:
+    for p in paths:
+        assert_not_test_set_path(p)
+
+
+def assert_no_text_leak(obj: Any) -> None:
+    """Reuse T-063's sentinel so receipts and summaries never carry prose."""
+    from training.t063_example_homework.t063_core import assert_no_text_leak as _guard
+
+    _guard(obj)
