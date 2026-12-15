@@ -129,8 +129,7 @@ def _load_existing_keys(conv_path: Path) -> set[tuple[str, str, int]]:
 def append_conversation_record(conv_path: Path, record: Mapping[str, Any]) -> None:
     """Atomic-append one conversation record with 0600 permissions; never holds a stale fd."""
     conv_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "
-"
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     fd = os.open(conv_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(line)
@@ -372,16 +371,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     shm_free = _free_gib("/dev/shm")
     print(f"[preflight] pkgs={pkgs} gpus={gpu} /data={data_free:.2f}GiB /dev/shm={shm_free:.2f}GiB", flush=True)
     if any(v > 50 for v in gpu):
-        print(f"status: FAIL
-stop: GPU busy {gpu}", flush=True)
+        print(f"status: FAIL\nstop: GPU busy {gpu}", flush=True)
         return 3
     if data_free < a.data_floor_gb:
-        print(f"status: FAIL
-stop: /data {data_free:.2f} < {a.data_floor_gb}", flush=True)
+        print(f"status: FAIL\nstop: /data {data_free:.2f} < {a.data_floor_gb}", flush=True)
         return 3
     if shm_free < a.shm_floor_gb:
-        print(f"status: FAIL
-stop: /dev/shm {shm_free:.2f} < {a.shm_floor_gb}", flush=True)
+        print(f"status: FAIL\nstop: /dev/shm {shm_free:.2f} < {a.shm_floor_gb}", flush=True)
         return 3
 
     base = Path(a.base).resolve()
@@ -475,7 +471,7 @@ stop: /dev/shm {shm_free:.2f} < {a.shm_floor_gb}", flush=True)
         print(f"[serving] 3 tutors + 4 students + 2 qwen4 judges up ({time.time() - t_start:.0f}s)", flush=True)
 
         from openai import AsyncOpenAI
-        from eduardo.grading import grade_math_answer
+        from eduardo.utils import grade_math_answer
         from eduardo.prompts import load_prompt
         from eduardo.utils import strip_teacher_controls
         from training.routeA_reward.hybrid_grader import HybridGrader
@@ -555,7 +551,7 @@ stop: /dev/shm {shm_free:.2f} < {a.shm_floor_gb}", flush=True)
                     ever_solved = True
                     if solved_turn is None:
                         solved_turn = s_idx + 2
-                    if "\boxed{" in s_text:
+                    if "\\boxed{" in s_text:
                         worked_boxed_correct = True
 
             t_msgs = [str(m.get("content") or "") for m in transcript if m.get("role") == "assistant"]
@@ -715,8 +711,7 @@ stop: /dev/shm {shm_free:.2f} < {a.shm_floor_gb}", flush=True)
         if int(a.k) >= 2:
             res["t062_task2"] = s3e.run_t062_task2(rows)
         res["run_stats"] = run_stats
-        summary_out.write_text(json.dumps(res, ensure_ascii=False, indent=2, sort_keys=True) + "
-", encoding="utf-8")
+        summary_out.write_text(json.dumps(res, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         m = res["main"]
         lg = res["leak_guardrail"]
         print(f"main_delta: {m.get('delta')} / main_ci: [{m.get('lo')}, {m.get('hi')}]", flush=True)

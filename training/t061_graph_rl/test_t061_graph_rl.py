@@ -758,7 +758,10 @@ class TestStage2FormalAdditions(unittest.TestCase):
 
 class TestStage3ConvAndEval(unittest.TestCase):
     def test_stage2_conv_fix_survives_finalize_unlink(self):
-        import tempfile, time
+        import sys, tempfile, time
+        edu = Path.home() / "项目/数学迁移/代码与工作树/EduardoRL_A组源码_20261117"
+        if edu.is_dir() and str(edu) not in sys.path:
+            sys.path.insert(0, str(edu))
         from training.routeA_reward import reward_function as rf
         with tempfile.TemporaryDirectory() as td:
             cdir = Path(td)
