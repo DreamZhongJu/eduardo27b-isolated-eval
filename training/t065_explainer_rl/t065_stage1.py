@@ -603,10 +603,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for r in rows:
                 pt, ct = render_t053_sft_example(tok, r["messages"][:-1], r["thinking"], r["visible"])
                 rendered.append({"source_id": r["source_id"], "prompt_text": pt, "completion_text": ct})
+            train_rendered = list(rendered)
+            if smoke_mode and train_rendered:
+                while len(train_rendered) < 8:
+                    train_rendered.extend(rendered)
+                train_rendered = train_rendered[: max(8, len(rendered))]
             t053_train_jsonl = data_jsonl.with_name(f"{data_jsonl.stem}_t053.jsonl")
             t053_val_jsonl = data_jsonl.with_name(f"{data_jsonl.stem}_t053_val.jsonl")
-            _write_jsonl_0600(t053_train_jsonl, rendered)
-            _write_jsonl_0600(t053_val_jsonl, rendered[:1])
+            _write_jsonl_0600(t053_train_jsonl, train_rendered)
+            _write_jsonl_0600(t053_val_jsonl, train_rendered[:8] if smoke_mode else train_rendered[:1])
             work_tag = "smoke" if smoke_mode else "full"
             arm_slug = arm_name.lower().replace("-", "_")
             work_sub = Path(f"/dev/shm/zhujie_a_group/t053_work/t065_explainer_rl_v1/{work_tag}/{arm_slug}")
@@ -615,6 +620,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             adapter_dir.mkdir(parents=True, exist_ok=True)
             t053_train_py = base / "code" / "t053_code_v5" / "training" / "cs_bsp_t053" / "sft_train_27b.py"
             t053_smoke_py = base / "code" / "t053_code_v5" / "training" / "cs_bsp_t053" / "sft_smoke_27b.py"
+            gbs = min(len(train_rendered), int(hp["global_batch_size"]))
             subprocess.run([
                 str(py_exe), "-B", "-m", "torch.distributed.run", "--nproc_per_node=8",
                 str(t053_train_py), "--base-model", str(teacher_dir),
@@ -622,7 +628,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--best-adapter-dir", str(adapter_dir),
                 "--history-json", str(args.run_dir / f"{arm_slug}_history.json"),
                 "--epochs", str(hp["epochs"]), "--lr", str(hp["lr"]), "--warmup-ratio", str(hp["warmup_ratio"]),
-                "--global-batch-size", str(min(len(rendered), int(hp["global_batch_size"]))),
+                "--global-batch-size", str(gbs),
                 "--max-tokens-per-micro", str(hp["max_tokens_per_micro"]), "--max-micro-bs", str(hp["max_micro_bs"]),
                 "--max-seq-len", str(hp["max_seq_len"]), "--lora-r", str(hp["lora_r"]), "--lora-alpha", str(hp["lora_alpha"]),
                 "--seed", str(hp["seed"]),
