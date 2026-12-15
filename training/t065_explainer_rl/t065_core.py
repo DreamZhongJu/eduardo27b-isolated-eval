@@ -159,25 +159,32 @@ class ThinkingCapturingClient:
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self.captured: list[tuple[str, str]] = []
+        self.captured: list[tuple[str, str, str]] = []
         self.chat = _CapturingChat(inner.chat, self.captured)
 
-    def pop_thinking_for_visible(self, visible: str) -> str:
+    def pop_thinking_and_visible(self, visible: str) -> tuple[str, str]:
         vis = str(visible or "")
-        for i, (v, thk) in enumerate(self.captured):
-            if v == vis:
+        for i, (raw_v, thk, clean_v) in enumerate(self.captured):
+            if raw_v == vis or clean_v == vis:
                 self.captured.pop(i)
-                return thk
-        return ""
+                return thk, clean_v
+        if "</think>" in vis:
+            head, tail = vis.split("</think>", 1)
+            return head.strip(), tail.strip()
+        return "", vis
+
+    def pop_thinking_for_visible(self, visible: str) -> str:
+        thk, _ = self.pop_thinking_and_visible(visible)
+        return thk
 
 
 class _CapturingChat:
-    def __init__(self, inner_chat: Any, captured: list[tuple[str, str]]) -> None:
+    def __init__(self, inner_chat: Any, captured: list[tuple[str, str, str]]) -> None:
         self.completions = _CapturingCompletions(inner_chat.completions, captured)
 
 
 class _CapturingCompletions:
-    def __init__(self, inner_comp: Any, captured: list[tuple[str, str]]) -> None:
+    def __init__(self, inner_comp: Any, captured: list[tuple[str, str, str]]) -> None:
         self._inner = inner_comp
         self._captured = captured
 
@@ -190,7 +197,14 @@ class _CapturingCompletions:
             reasoning_content=getattr(msg, "reasoning_content", None),
             finish_reason=getattr(choice, "finish_reason", None),
         )
-        self._captured.append((str(sp["visible"]), str(sp["thinking"])))
+        raw_v = str(sp["visible"])
+        thk = str(sp["thinking"])
+        clean_v = raw_v
+        if not thk.strip() and "</think>" in raw_v:
+            head, tail = raw_v.split("</think>", 1)
+            thk = head.strip()
+            clean_v = tail.strip()
+        self._captured.append((raw_v, thk, clean_v))
         return resp
 
 
