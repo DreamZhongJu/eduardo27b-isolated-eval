@@ -642,7 +642,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             grader=grader,
             token_counter=tok_counter,
             boxed_extract=_default_boxed_extract,
-            answer_check=_default_answer_check,
+            answer_check=lambda p, g: _default_answer_check(p, g, None),
             train_fn=_train_arm,
             smoke_mode=smoke_mode,
             teacher_model_name="t065-teacher",
@@ -664,7 +664,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         client=cli, model=key, source_id=str(p0["source_id"]),
                         source_problem=str(p0["problem"]), ref_solution=p0_ref,
                         source_answer=str(p0["answer"]), count_tokens=tok_counter,
-                        boxed_extract=_default_boxed_extract, answer_check=_default_answer_check,
+                        boxed_extract=_default_boxed_extract, answer_check=lambda p, g: _default_answer_check(p, g, None),
                         explanations_per_problem=1,
                     ))
                     sl = (rec.get("slots") or [{}])[0]

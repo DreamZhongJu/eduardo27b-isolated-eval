@@ -24,12 +24,14 @@ export PYTHONPATH="${T053_CODE_ROOT}:${CODE_ROOT}:${BASE}/source/EduardoRL"
 MODE="full"
 WAIT_FOR_GPUS=0
 SMOKE_ONLY=0
+BACKGROUND=0
 for arg in "$@"; do
   case "$arg" in
     --preflight-only) MODE="preflight" ;;
     --dry-run) MODE="dry_run" ;;
     --wait-for-gpus) WAIT_FOR_GPUS=1 ;;
     --smoke-only) SMOKE_ONLY=1 ;;
+    --background) BACKGROUND=1 ;;
     --after-wait) WAIT_FOR_GPUS=0 ;;
   esac
 done
@@ -79,6 +81,19 @@ if [[ "${WAIT_FOR_GPUS}" -eq 1 ]]; then
 fi
 
 if [[ "${SMOKE_ONLY}" -eq 1 ]]; then
+  if [[ "${BACKGROUND}" -eq 1 ]]; then
+    setsid nohup "${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage1 \
+      --train-parquet "${TRAIN_PARQUET}" \
+      --val-parquet "${VAL_PARQUET}" \
+      --t041-matched "${T041_MATCHED}" \
+      --dev500-ids "${DEV500_IDS}" \
+      --run-dir "${RUN_DIR}/smoke" \
+      --base-dir "${BASE}" \
+      --smoke-problems 3 \
+      >> "${RUN_DIR}/stage1_smoke.log" 2>&1 < /dev/null &
+    echo "status: T065_STAGE1_SMOKE_BG_STARTED pid=$! log=${RUN_DIR}/stage1_smoke.log"
+    exit 0
+  fi
   "${PY_EXE}" -B -m training.t065_explainer_rl.t065_stage1 \
     --train-parquet "${TRAIN_PARQUET}" \
     --val-parquet "${VAL_PARQUET}" \
