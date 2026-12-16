@@ -85,8 +85,8 @@ _METADATA_KEY_RE = re.compile(r"(?i)\b(?:turn|step|diag|conf|phase|plan|status|r
 @dataclass(frozen=True)
 class ExtractedUnit:
     unit_type: str  # "number" | "equation"
-    raw_text: st
-    canonical_key: st
+    raw_text: str
+    canonical_key: str
     start: int
     end: int
     category: str  # "eligible" | "ordinal" | "constant"
@@ -97,8 +97,8 @@ class AnnotatedUnit:
     turn_idx: int
     role: str  # "problem" | "student" | "tutor"
     unit_type: str  # "number" | "equation"
-    raw_text: st
-    canonical_key: st
+    raw_text: str
+    canonical_key: str
     start: int
     end: int
     category: str  # "eligible" | "problem_given" | "ordinal" | "constant"

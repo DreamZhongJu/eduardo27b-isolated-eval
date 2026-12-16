@@ -75,75 +75,63 @@ LOCKED_AUTHOR_STUDENT_PROMPT_SHA256 = (
     "1d1f2d2688fb42b89559667f39a03c9110b043f3cf3f551182b6cb18a1671167"
 )
 
-# Shared closing/ending rule wrapper derived directly from B1's Phase 2 & Phase 3
-# (T-070 v2 Review #4 & #5):
+# Shared closing/ending rule wrapper derived strictly from B1's Phase 2 & Phase 3
+# (T-070 v2 Inbox #4 #1):
+# - NO pre-solve rules (removed "Guide normally..." and "Do NOT end before student solves...").
 # - Tutor judges independently when the student first reaches the correct final answer.
 # - No ground-truth answer, no external grading signal, no extra turns, no Phase I or memory.
-# - If enough turns remain (before final turn 10), request ONE closing turn; do not force on turn 10.
-# - After student writes the requested artifact (or if solved on turn 10), confirm in 1-2 sentences
-#   and end with <end_of_conversation> on its own line.
+# - All three closing appendices (PHASE2_WRAPUP, T5_SUMMARY, T5_METHOD_CARD) are byte-identical
+#   outside their requested closing artifact body.
 
-PHASE2_WRAPUP_APPENDIX: str = (
-    "Additional instruction (Phase II worked-solution wrap-up and clean closure):\n"
-    "1. Guide the student normally without giving away the solution or final answer. "
-    "Do NOT end the conversation before the student solves the original problem.\n"
-    "2. On the first turn you judge that the student has reached the correct final answer "
+CLOSING_WRAPPER_PREFIX: str = (
+    "Additional instruction (post-solution closing wrap-up and clean closure):\n"
+    "1. On the first turn you judge that the student has reached the correct final answer "
     "to the original problem:\n"
-    "   - If enough turns remain for one rewrite (before the final turn, turn < 10), do NOT end "
-    "the conversation yet. Ask the student to write a complete, self-contained worked solution "
-    "in ONE compact block (under 12 lines) following this exact 3-part blueprint tailored to "
-    "this problem:\n"
+    "   - If enough turns remain for one closing response (before the final turn, turn < 10), "
+    "do NOT end the conversation yet. "
+)
+
+CLOSING_WRAPPER_SUFFIX: str = (
+    "\n"
+    "   - Do NOT write or dictate this closing response for them — the student must write it "
+    "in their own turn.\n"
+    "   - If the student reaches the correct final answer only on the final turn (turn 10), "
+    "do NOT force a closing request; proceed directly to clean closure.\n"
+    "2. After the student writes the requested closing response (or if solved on turn 10), "
+    "confirm in 1-2 brief sentences and end your message with <end_of_conversation> on its "
+    "own line. Do not ask further follow-up questions."
+)
+
+PHASE2_REQUEST_BODY: str = (
+    "Ask the student to write a complete, self-contained worked solution in ONE compact block "
+    "(under 12 lines) following this exact 3-part blueprint tailored to this problem:\n"
     "     (1) Setup: State how this problem's given numbers form the core equation or relation;\n"
     "     (2) Derivation: Write out the key substitution and simplification steps cleanly "
     "(omitting earlier wrong attempts);\n"
-    "     (3) Final Answer: State the verified final answer inside \\boxed{...}.\n"
-    "   - Do NOT write the full solution for them — the student must write it in their own turn.\n"
-    "   - If the student reaches the correct final answer only on the final turn (turn 10), do NOT "
-    "force a rewrite request; proceed directly to clean closure.\n"
-    "3. After the student writes the 3-part worked solution (or if solved on turn 10), confirm in "
-    "1-2 brief sentences and end your message with <end_of_conversation> on its own line. "
-    "Do not ask further follow-up questions."
+    "     (3) Final Answer: State the verified final answer inside \\boxed{...}."
 )
 
-# Table 5 same-batch Dev-100 arms share the EXACT same closing/ending rule structure as
-# PHASE2_WRAPUP_APPENDIX, changing ONLY the requested closing artifact (Review #5).
-T5_SUMMARY_APPENDIX: str = (
-    "Additional instruction (post-solution free self-summary and clean closure):\n"
-    "1. Guide the student normally without giving away the solution or final answer. "
-    "Do NOT end the conversation before the student solves the original problem.\n"
-    "2. On the first turn you judge that the student has reached the correct final answer "
-    "to the original problem:\n"
-    "   - If enough turns remain for one closing response (before the final turn, turn < 10), "
-    "do NOT end the conversation yet. Ask the student to summarize in their own words the "
-    "general method or key steps they used to solve this problem, without modifying any "
-    "condition or posing a new problem.\n"
-    "   - Do NOT write or dictate the summary for them — the student must write it in their own turn.\n"
-    "   - If the student reaches the correct final answer only on the final turn (turn 10), do NOT "
-    "force a summary request; proceed directly to clean closure.\n"
-    "3. After the student writes their summary (or if solved on turn 10), confirm in "
-    "1-2 brief sentences and end your message with <end_of_conversation> on its own line. "
-    "Do not ask further follow-up questions."
+T5_SUMMARY_REQUEST_BODY: str = (
+    "Ask the student to summarize in their own words the general method or key steps they used "
+    "to solve this problem, without modifying any condition or posing a new problem."
 )
 
-T5_METHOD_CARD_APPENDIX: str = (
-    "Additional instruction (post-solution number-free method card and clean closure):\n"
-    "1. Guide the student normally without giving away the solution or final answer. "
-    "Do NOT end the conversation before the student solves the original problem.\n"
-    "2. On the first turn you judge that the student has reached the correct final answer "
-    "to the original problem:\n"
-    "   - If enough turns remain for one closing response (before the final turn, turn < 10), "
-    "do NOT end the conversation yet. Ask the student to write a 3-point General Method Card "
-    "with NO problem-specific numbers covering:\n"
+T5_METHOD_CARD_REQUEST_BODY: str = (
+    "Ask the student to write a 3-point General Method Card with NO problem-specific numbers "
+    "covering:\n"
     "     (a) Core Principle/Theorem;\n"
     "     (b) General Reusable Steps;\n"
-    "     (c) Common Pitfalls to watch out for.\n"
-    "   - Do NOT write or dictate the Method Card for them — the student must write it in their own turn.\n"
-    "   - If the student reaches the correct final answer only on the final turn (turn 10), do NOT "
-    "force a Method Card request; proceed directly to clean closure.\n"
-    "3. After the student writes their Method Card (or if solved on turn 10), confirm in "
-    "1-2 brief sentences and end your message with <end_of_conversation> on its own line. "
-    "Do not ask further follow-up questions."
+    "     (c) Common Pitfalls to watch out for."
 )
+
+
+def build_closing_appendix(request_body: str) -> str:
+    return CLOSING_WRAPPER_PREFIX + request_body + CLOSING_WRAPPER_SUFFIX
+
+
+PHASE2_WRAPUP_APPENDIX: str = build_closing_appendix(PHASE2_REQUEST_BODY)
+T5_SUMMARY_APPENDIX: str = build_closing_appendix(T5_SUMMARY_REQUEST_BODY)
+T5_METHOD_CARD_APPENDIX: str = build_closing_appendix(T5_METHOD_CARD_REQUEST_BODY)
 
 # Echo pressure-test tutor appendix (Stage 1, Dev-100; Review #9):
 # Deliberately violates the no-giveaway rule so the tutor presents the full worked solution
@@ -218,16 +206,16 @@ def assert_no_forbidden_stage01_path(path_or_str: Union[str, Path]) -> None:
 
 @dataclass(frozen=True)
 class T070ArmSpec:
-    arm_id: st
-    display_name: st
+    arm_id: str
+    display_name: str
     model_key: str  # "qwen36_27b" | "eduardo_27b" | "cs_bsp_27b_sft"
     tutor_family: str  # "judge_27b" | "eduardo_27b"
     interleave_group: str  # "base_sft_group" | "eduardo_group" | "dev_stage1_group"
-    prompt_variant: st
+    prompt_variant: str
     appendix_id: str  # "none" | "phase2_wrapup" | "b1_protocol" | "t5_summary" | "t5_method_card" | "echo"
-    system_prompt_template: st
-    system_prompt_sha256: st
-    appendix_sha256: st
+    system_prompt_template: str
+    system_prompt_sha256: str
+    appendix_sha256: str
     backend_mode: str  # "raw_completions" | "chat_completions"
     enable_thinking: bool
     assume_thinking: bool
@@ -240,13 +228,13 @@ class T070ArmSpec:
     max_user_turns: int
     min_teacher_turns_before_eoc: int
     vllm_max_model_len: int
-    dtype: st
+    dtype: str
     omit_teacher_turns_posttest: bool
     student_posttest_k: int
     student_posttest_chunk_n: int
     qwen4_gate_votes: int
     qwen4_gate_batch_n: bool
-    reference_source: st
+    reference_source: str
 
     def config_hash(self) -> str:
         d = asdict(self)
@@ -373,13 +361,13 @@ def build_all_t070_arm_specs(
             prompt_variant="author_verbatim_21",
             appendix_id="none",
             appendix_text="",
-            use_cs_bsp_memory=False,
+            use_cs_bsp_memory=bool(c3p_ref.use_cs_bsp_memory),
             reference_source="T-051 C3p / T-038 C3 verbatim",
             overrides={
                 "backend_mode": str(c3_ref.backend_mode),
                 "enable_thinking": bool(c3p_ref.enable_thinking),
                 "assume_thinking": bool(c3p_ref.assume_thinking),
-                "history_think": "none",
+                "history_think": ("strip" if bool(c3p_ref.strip_history_think) else "keep"),
                 "max_tokens_per_turn": int(c3p_ref.max_tokens_turn1),
                 "max_response_length": int(c3_ref.max_response_length),
                 "temperature": float(c3p_ref.temperature),
@@ -574,13 +562,22 @@ def assert_t070_arm_invariants(specs: Mapping[str, T070ArmSpec]) -> None:
                 f"Matched A6 field {field}={getattr(a6, field)!r} != A7 {getattr(a7, field)!r}"
             )
 
-    # 5. A2 matches T-051 C3p / T-038 C3 verbatim
+    # 5. A2 matches T-051 C3p / T-038 C3 verbatim field-by-field (Inbox #4 #2)
     a2 = specs["A2"]
-    assert a2.backend_mode == "chat_completions"
-    assert a2.enable_thinking is False and a2.assume_thinking is False
-    assert a2.max_tokens_per_turn == 150 and a2.max_response_length == 8192
-    assert a2.temperature == 0.6 and a2.top_p == 0.95
-    assert a2.max_user_turns == 10 and a2.min_teacher_turns_before_eoc == 3
+    c3p_ref = T051_SPEC_BY_ID["C3p"]
+    c3_ref = CONDITION_BY_ID["C3"]
+    assert a2.backend_mode == str(c3_ref.backend_mode)
+    assert a2.enable_thinking is bool(c3p_ref.enable_thinking)
+    assert a2.assume_thinking is bool(c3p_ref.assume_thinking)
+    assert a2.history_think == ("strip" if bool(c3p_ref.strip_history_think) else "keep")
+    assert a2.use_cs_bsp_memory is bool(c3p_ref.use_cs_bsp_memory)
+    assert a2.max_tokens_per_turn == int(c3p_ref.max_tokens_turn1) == int(c3p_ref.max_tokens_turn2plus)
+    assert a2.max_response_length == int(c3_ref.max_response_length)
+    assert a2.temperature == float(c3p_ref.temperature)
+    assert a2.top_p == float(c3p_ref.top_p)
+    assert a2.max_user_turns == int(c3p_ref.max_user_turns)
+    assert a2.min_teacher_turns_before_eoc == int(c3p_ref.min_teacher_turns_before_eoc)
+    assert a2.vllm_max_model_len == int(c3p_ref.vllm_max_model_len)
     assert a2.dtype == "bfloat16"
 
     # 6. Table 5 arms share identical decoding/history/budget/model
@@ -674,7 +671,30 @@ def export_locked_config_manifest(
     }
 
 
+def assert_locked_manifest_unchanged(
+    manifest_path: Union[str, Path],
+    specs: Optional[Mapping[str, T070ArmSpec]] = None,
+) -> dict[str, Any]:
+    """Hard assertion before any GPU rollout: frozen manifest on disk matches current code."""
+    current = export_locked_config_manifest(specs)
+    cur_sha = sha256_canonical_json(current)
+    p = Path(manifest_path)
+    if p.is_file():
+        disk = json.loads(p.read_text(encoding="utf-8"))
+        disk_sha = sha256_canonical_json(disk)
+        if disk_sha != cur_sha:
+            raise AssertionError(
+                f"HARD STOP: locked_manifest.json drift! disk={disk_sha} != code={cur_sha}"
+            )
+    else:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {"manifest_sha256": cur_sha, "manifest": current}
+
+
 __all__ = [
+    "CLOSING_WRAPPER_PREFIX",
+    "CLOSING_WRAPPER_SUFFIX",
     "CS_BSP_PROTOCOL_BLOCK",
     "DEFAULT_MODEL_PATHS",
     "ECHO_TUTOR_APPENDIX",
@@ -683,17 +703,21 @@ __all__ = [
     "FORBIDDEN_VISIBLE_PRIVATE_TOKENS",
     "LOCKED_AUTHOR_STUDENT_PROMPT_SHA256",
     "LOCKED_AUTHOR_TEACHER_PROMPT_SHA256",
+    "PHASE2_REQUEST_BODY",
     "PHASE2_WRAPUP_APPENDIX",
     "STAGE1_ARMS",
     "STAGE2_ARMS",
     "T070ArmSpec",
     "T5_METHOD_CARD_APPENDIX",
+    "T5_METHOD_CARD_REQUEST_BODY",
     "T5_SUMMARY_APPENDIX",
+    "T5_SUMMARY_REQUEST_BODY",
     "TABLE5_ARMS",
     "assert_messages_no_private_tags",
     "assert_no_forbidden_stage01_path",
     "assert_t070_arm_invariants",
     "build_all_t070_arm_specs",
+    "build_closing_appendix",
     "export_locked_config_manifest",
     "format_cs_bsp_memory_block",
     "render_system_prompt",

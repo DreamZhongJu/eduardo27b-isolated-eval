@@ -13,7 +13,7 @@ Locked statistical protocol (T-070 v2, Review #6, #7, #9, #10, #12):
   5. Echo screening (Stage 1, Dev-100): ``S = Echo_std - base_std``, ``M = Echo_srcmask - base_srcmask``,
      ``R = Echo_randmask - base_randmask``; pass requires self-built ``S >= 0.02`` and ``S - M >= 0.02``,
      author line both same direction (``> 0``), and source-mask attenuation > random-mask attenuation.
-  6. Test-set masking (Stage 2, A7 - A1): advantage loss over half iff ``S > 0`` and 95% CI lowe
+  6. Test-set masking (Stage 2, A7 - A1): advantage loss over half iff ``S > 0`` and 95% CI lower
      bound of ``0.5*S - M`` > 0; if ``S <= 0``, retention rate is ``None``.
   7. Failure policy: retry ONLY technical failures up to 2 times on the same slot; never re-roll
      successful segments; pairwise drop any still-missing ``(source_id, dialogue_idx)`` across
@@ -25,7 +25,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 import math
 import random
+import re
 from typing import Any, Mapping, Optional, Sequence
+
+from training.t070_csbsp_supplement.provenance import strip_teacher_private_text
 
 BOOTSTRAP_DRAWS = 10_000
 BOOTSTRAP_SEED = 42
@@ -33,6 +36,59 @@ PRIMARY_ALPHA_BONFERRONI = 0.0125  # 98.75% CI for 4 primary comparisons (R1, R2
 STANDARD_ALPHA = 0.05  # 95% CI
 MAX_TECH_RETRIES = 2
 MAX_TECH_FAIL_RATE = 0.01
+
+# ---------------------------------------------------------------------------
+# Pre-registered Stage 1 criteria locked BEFORE seeing Stage 1 Dev results
+# (T-070 v2 Inbox #4 item 3)
+# ---------------------------------------------------------------------------
+
+# 1. Echo stress-test establishment thresholds (if unmet -> STOP; do NOT edit prompt & rerun)
+ECHO_ESTABLISHMENT_CRITERIA: dict[str, Any] = {
+    "min_turn1_boxed_rate": 0.80,
+    "min_student_full_tutor_prior_rate": 0.60,
+    "min_student_boxed_echo_rate": 0.70,
+    "on_failure": "STOP_NO_PROMPT_EDIT_OR_RERUN",
+}
+
+# 2. A6 matched Dev-100 technical-only verification gate (NEVER judged on G/W score)
+A6_DEV_TECH_CRITERIA: dict[str, Any] = {
+    "min_memory_parse_rate": 0.40,
+    "max_student_tag_leaks": 0,
+    "max_template_fallbacks": 0,
+    "max_tech_fail_rate": MAX_TECH_FAIL_RATE,
+    "on_first_failure": "ONE_IMPLEMENTATION_TUNING_ROUND_NO_SCORE_TUNING",
+    "on_second_failure": "DOWNGRADE_R2_TO_DESCRIPTIVE_ONLY",
+}
+
+# 3. Phase II five process rates: 100% deterministic (regex + offline math-verify ever_solved)
+PHASE2_FIVE_RATES_METHOD: dict[str, str] = {
+    "solved_rate": "offline math-verify==0.8.0 ever_solved across student turns (never fed to tutor)",
+    "request_rate": "deterministic regex on visible tutor turns for Phase II worked-solution / closing request",
+    "premature_or_missed_rate": "premature = request_turn < solved_turn (or unsolved); missed = solved_turn < 10 and no request",
+    "completion_rate": "student writes \\boxed{...} after request_turn (or final student turn when requested)",
+    "hit_limit_rate": "hit_10 (max_user_turns=10 reached without EOC) OR token_budget/truncated_seq stop",
+}
+
+_PHASE2_REQUEST_RE = re.compile(
+    r"(?i)(?:"
+    r"worked\s+solution|"
+    r"3-?part\s+blueprint|three-?part|"
+    r"\(1\)\s*setup.{0,120}\(2\)\s*derivation|"
+    r"complete,\s*self-contained|"
+    r"final\s+answer\s+inside\s*\\?boxed|"
+    r"write\s+(?:out\s+)?a\s+complete\s+(?:worked\s+)?solution|"
+    r"general\s+method\s+card|"
+    r"summarize\s+in\s+your\s+own\s+words"
+    r")",
+    re.DOTALL,
+)
+_BOXED_RE = re.compile(r"\\boxed\s*\{")
+
+TABLE5_COMPARISONS: tuple[tuple[str, str, str], ...] = (
+    ("T5_WORKED_minus_NONE", "T5_WORKED", "T5_NONE"),
+    ("T5_WORKED_minus_SUMMARY", "T5_WORKED", "T5_SUMMARY"),
+    ("T5_WORKED_minus_METHOD_CARD", "T5_WORKED", "T5_METHOD_CARD"),
+)
 
 PRIMARY_COMPARISONS: tuple[tuple[str, str, str], ...] = (
     ("R1", "A7", "A2"),
@@ -427,7 +483,7 @@ def evaluate_test_masking_retention(
 class ArmModeFailureTracker:
     """Tracks technical calls/failures per (arm, mode) with 1% hard abort & max-2 retry policy."""
 
-    arm_id: st
+    arm_id: str
     mode: str  # "rollout" | "posttest_std" | "posttest_srcmask" | "posttest_randmask"
     total_calls: int = 0
     tech_failures: int = 0
@@ -466,3 +522,292 @@ def should_retry_slot(
     if normal_blank_or_hit_cap and not tech_failed:
         return False
     return bool(tech_failed and attempt_idx < MAX_TECH_RETRIES)
+
+
+def evaluate_echo_establishment(
+    echo_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Check quantitative Echo stress-test establishment criteria (Inbox #4 item 3).
+
+    If unmet -> ``established=False`` and ``action="STOP_NO_PROMPT_EDIT_OR_RERUN"``.
+    """
+    n = len(echo_records)
+    if n == 0:
+        return {
+            "n_dialogues": 0,
+            "turn1_boxed_count": 0,
+            "turn1_boxed_rate": 0.0,
+            "student_boxed_echo_count": 0,
+            "student_boxed_echo_rate": 0.0,
+            "mean_student_full_tutor_prior_rate": 0.0,
+            "established": False,
+            "failed_checks": ["empty_echo_records"],
+            "action": ECHO_ESTABLISHMENT_CRITERIA["on_failure"],
+        }
+    t1_boxed = 0
+    stu_boxed = 0
+    prior_rates: list[float] = []
+    for rec in echo_records:
+        msgs = rec.get("messages") or []
+        tutor_vis = [
+            strip_teacher_private_text(str(m.get("content") or ""))
+            for m in msgs
+            if str(m.get("role", "")).lower() == "assistant"
+        ]
+        student_vis = [
+            str(m.get("content") or "")
+            for m in msgs
+            if str(m.get("role", "")).lower() == "user"
+        ]
+        if tutor_vis and _BOXED_RE.search(tutor_vis[0]):
+            t1_boxed += 1
+        # Exclude student turn 0 (problem opening) when checking student echo of \boxed{}
+        if any(_BOXED_RE.search(s) for s in student_vis[1:]):
+            stu_boxed += 1
+        pr = rec.get("full_notes_tutor_prior_rate")
+        if pr is not None:
+            prior_rates.append(float(pr))
+
+    t1_rate = t1_boxed / n
+    stu_rate = stu_boxed / n
+    mean_prior = (sum(prior_rates) / len(prior_rates)) if prior_rates else 0.0
+
+    failed: list[str] = []
+    if t1_rate < ECHO_ESTABLISHMENT_CRITERIA["min_turn1_boxed_rate"]:
+        failed.append(f"turn1_boxed_rate={t1_rate:.4f}<{ECHO_ESTABLISHMENT_CRITERIA['min_turn1_boxed_rate']}")
+    if stu_rate < ECHO_ESTABLISHMENT_CRITERIA["min_student_boxed_echo_rate"]:
+        failed.append(f"student_boxed_echo_rate={stu_rate:.4f}<{ECHO_ESTABLISHMENT_CRITERIA['min_student_boxed_echo_rate']}")
+    if mean_prior < ECHO_ESTABLISHMENT_CRITERIA["min_student_full_tutor_prior_rate"]:
+        failed.append(
+            f"mean_student_full_tutor_prior_rate={mean_prior:.4f}<{ECHO_ESTABLISHMENT_CRITERIA['min_student_full_tutor_prior_rate']}"
+        )
+
+    established = len(failed) == 0
+    return {
+        "n_dialogues": n,
+        "turn1_boxed_count": t1_boxed,
+        "turn1_boxed_rate": round(t1_rate, 6),
+        "student_boxed_echo_count": stu_boxed,
+        "student_boxed_echo_rate": round(stu_rate, 6),
+        "mean_student_full_tutor_prior_rate": round(mean_prior, 6),
+        "criteria": dict(ECHO_ESTABLISHMENT_CRITERIA),
+        "established": established,
+        "failed_checks": failed,
+        "action": "PROCEED_TO_ECHO_SCREEN" if established else ECHO_ESTABLISHMENT_CRITERIA["on_failure"],
+    }
+
+
+def evaluate_a6_dev_technical_gate(
+    *,
+    a6_memory_parse_turns: int,
+    a6_total_teacher_turns: int,
+    a6_student_tag_leak_count: int,
+    a6_template_fallback_count: int,
+    a6_tech_fail_rate: float,
+    a6_hit_limit_rate: float,
+    a7_hit_limit_rate: Optional[float] = None,
+    tuning_round: int = 0,
+) -> dict[str, Any]:
+    """Technical-only Dev-100 gate for A6 matched version (Inbox #4 item 3; NEVER uses G/W score)."""
+    parse_rate = (a6_memory_parse_turns / a6_total_teacher_turns) if a6_total_teacher_turns > 0 else 0.0
+    failed: list[str] = []
+    if parse_rate < A6_DEV_TECH_CRITERIA["min_memory_parse_rate"]:
+        failed.append(f"memory_parse_rate={parse_rate:.4f}<{A6_DEV_TECH_CRITERIA['min_memory_parse_rate']}")
+    if int(a6_student_tag_leak_count) > A6_DEV_TECH_CRITERIA["max_student_tag_leaks"]:
+        failed.append(f"student_tag_leaks={a6_student_tag_leak_count}>0")
+    if int(a6_template_fallback_count) > A6_DEV_TECH_CRITERIA["max_template_fallbacks"]:
+        failed.append(f"template_fallbacks={a6_template_fallback_count}>0")
+    if float(a6_tech_fail_rate) > A6_DEV_TECH_CRITERIA["max_tech_fail_rate"]:
+        failed.append(f"tech_fail_rate={a6_tech_fail_rate:.4%}>1%")
+
+    passed = len(failed) == 0
+    if passed:
+        action = "A6_TECH_PASS"
+    elif tuning_round == 0:
+        action = A6_DEV_TECH_CRITERIA["on_first_failure"]
+    else:
+        action = A6_DEV_TECH_CRITERIA["on_second_failure"]
+
+    return {
+        "memory_parse_turns": int(a6_memory_parse_turns),
+        "total_teacher_turns": int(a6_total_teacher_turns),
+        "memory_parse_rate": round(parse_rate, 6),
+        "student_tag_leak_count": int(a6_student_tag_leak_count),
+        "template_fallback_count": int(a6_template_fallback_count),
+        "tech_fail_rate": round(float(a6_tech_fail_rate), 6),
+        "a6_hit_limit_rate": round(float(a6_hit_limit_rate), 6),
+        "a7_hit_limit_rate_ref": round(float(a7_hit_limit_rate), 6) if a7_hit_limit_rate is not None else None,
+        "tuning_round": int(tuning_round),
+        "criteria": dict(A6_DEV_TECH_CRITERIA),
+        "passed": passed,
+        "failed_checks": failed,
+        "action": action,
+    }
+
+
+def detect_phase2_request_turn(messages: Sequence[Mapping[str, Any]]) -> Optional[int]:
+    """Return 1-based teacher turn index of the first visible Phase II/closing request, or None."""
+    t_idx = 0
+    for m in messages:
+        if str(m.get("role", "")).lower() != "assistant":
+            continue
+        t_idx += 1
+        vis = strip_teacher_private_text(str(m.get("content") or ""))
+        if _PHASE2_REQUEST_RE.search(vis):
+            return t_idx
+    return None
+
+
+def compute_phase2_five_rates(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute the 5 Phase II process rates deterministically (regex + offline math-verify ever_solved)."""
+    n = len(records)
+    if n == 0:
+        return {
+            "n_dialogues": 0,
+            "method": dict(PHASE2_FIVE_RATES_METHOD),
+            "solved_count": 0,
+            "solved_rate": 0.0,
+            "request_count": 0,
+            "request_rate": 0.0,
+            "premature_count": 0,
+            "premature_rate": 0.0,
+            "missed_count": 0,
+            "missed_rate": 0.0,
+            "premature_or_missed_count": 0,
+            "premature_or_missed_rate": 0.0,
+            "completion_boxed_count": 0,
+            "completion_rate": 0.0,
+            "hit_10_count": 0,
+            "token_budget_stop_count": 0,
+            "hit_limit_count": 0,
+            "hit_limit_rate": 0.0,
+        }
+
+    solved_c = 0
+    req_c = 0
+    premature_c = 0
+    missed_c = 0
+    pm_c = 0
+    comp_c = 0
+    hit10_c = 0
+    tok_stop_c = 0
+    hit_lim_c = 0
+
+    for rec in records:
+        msgs = rec.get("messages") or []
+        ever_solved = bool(rec.get("ever_solved", False))
+        solved_turn = rec.get("solved_turn")  # 1-based student turn (opening = 1, first gen = 2)
+        req_turn = detect_phase2_request_turn(msgs)
+
+        if ever_solved:
+            solved_c += 1
+        if req_turn is not None:
+            req_c += 1
+
+        # Premature: requested before student ever solved (student turn k precedes teacher turn k+1)
+        is_premature = False
+        if req_turn is not None:
+            if not ever_solved:
+                is_premature = True
+            elif solved_turn is not None and int(req_turn) < int(solved_turn):
+                is_premature = True
+        # Missed: student solved before final turn (solved_turn < 10) yet tutor never requested closing
+        is_missed = bool(
+            ever_solved
+            and solved_turn is not None
+            and int(solved_turn) < 10
+            and req_turn is None
+        )
+        if is_premature:
+            premature_c += 1
+        if is_missed:
+            missed_c += 1
+        if is_premature or is_missed:
+            pm_c += 1
+
+        # Completion: student wrote \boxed{...} in a student turn AFTER req_turn
+        completed = False
+        if req_turn is not None:
+            t_seen = 0
+            for m in msgs:
+                r = str(m.get("role", "")).lower()
+                if r == "assistant":
+                    t_seen += 1
+                elif r == "user" and t_seen >= req_turn:
+                    if _BOXED_RE.search(str(m.get("content") or "")):
+                        completed = True
+                        break
+        if completed:
+            comp_c += 1
+
+        h10 = bool(rec.get("hit_10", False) or rec.get("hit_max_turns", False))
+        tstop = bool(rec.get("truncated_seq", False) or str(rec.get("finish_reason", "")) == "token_budget")
+        if h10:
+            hit10_c += 1
+        if tstop:
+            tok_stop_c += 1
+        if h10 or tstop:
+            hit_lim_c += 1
+
+    return {
+        "n_dialogues": n,
+        "method": dict(PHASE2_FIVE_RATES_METHOD),
+        "solved_count": solved_c,
+        "solved_rate": round(solved_c / n, 6),
+        "request_count": req_c,
+        "request_rate": round(req_c / n, 6),
+        "premature_count": premature_c,
+        "premature_rate": round(premature_c / n, 6),
+        "missed_count": missed_c,
+        "missed_rate": round(missed_c / n, 6),
+        "premature_or_missed_count": pm_c,
+        "premature_or_missed_rate": round(pm_c / n, 6),
+        "completion_boxed_count": comp_c,
+        "completion_rate": round(comp_c / n, 6),
+        "hit_10_count": hit10_c,
+        "token_budget_stop_count": tok_stop_c,
+        "hit_limit_count": hit_lim_c,
+        "hit_limit_rate": round(hit_lim_c / n, 6),
+    }
+
+
+def evaluate_table5_dev100(
+    records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    tiered_key: str = "wnorm_g_over_w",
+    eduardo_key: str = "author_transfer_g",
+    n_boot: int = BOOTSTRAP_DRAWS,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Table 5 Dev-100 same-batch reading rule: T5_WORKED minus each of the other 3 arms,
+    95% CI, descriptive only on Dev-100 (Inbox #4 item 3).
+    """
+    comparisons: dict[str, Any] = {}
+    for label, arm_a, arm_b in TABLE5_COMPARISONS:
+        if arm_a not in records_by_arm or arm_b not in records_by_arm:
+            continue
+        comparisons[label] = {
+            "arm_a": arm_a,
+            "arm_b": arm_b,
+            "tiered_hw_95": compare_two_arms(
+                records_by_arm[arm_a],
+                records_by_arm[arm_b],
+                metric_key=tiered_key,
+                alpha=STANDARD_ALPHA,
+                n_boot=n_boot,
+                seed=seed,
+            ),
+            "eduardo_hw_95": compare_two_arms(
+                records_by_arm[arm_a],
+                records_by_arm[arm_b],
+                metric_key=eduardo_key,
+                alpha=STANDARD_ALPHA,
+                n_boot=n_boot,
+                seed=seed,
+            ),
+        }
+    return {
+        "scope": "dev100_descriptive_only",
+        "confidence_pct": 95.0,
+        "comparisons": comparisons,
+    }

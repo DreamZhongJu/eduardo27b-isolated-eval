@@ -35,14 +35,24 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from training.cs_bsp_t051.prompts_and_protocol import T051_SPEC_BY_ID
+from training.headroom_test.prompts import CONDITION_BY_ID
 from training.t070_csbsp_supplement.arm_configs import (
+    CLOSING_WRAPPER_PREFIX,
+    CLOSING_WRAPPER_SUFFIX,
     CS_BSP_PROTOCOL_BLOCK,
     ECHO_TUTOR_APPENDIX,
     LOCKED_AUTHOR_TEACHER_PROMPT_SHA256,
+    PHASE2_REQUEST_BODY,
     PHASE2_WRAPUP_APPENDIX,
     STAGE1_ARMS,
     STAGE2_ARMS,
+    T5_METHOD_CARD_APPENDIX,
+    T5_METHOD_CARD_REQUEST_BODY,
+    T5_SUMMARY_APPENDIX,
+    T5_SUMMARY_REQUEST_BODY,
     TABLE5_ARMS,
+    assert_locked_manifest_unchanged,
     assert_no_forbidden_stage01_path,
     build_all_t070_arm_specs,
     export_locked_config_manifest,
@@ -51,6 +61,7 @@ from training.t070_csbsp_supplement.arm_configs import (
 )
 from training.t070_csbsp_supplement.dev100_provenance_audit import aggregate_provenance_records
 from training.t070_csbsp_supplement.gpu_budget import estimate_t070_gpu_hours
+from training.t070_csbsp_supplement.live_rollout import verify_t053_stage3_posttest_parity
 from training.t070_csbsp_supplement.provenance import (
     MASK_EQ_TOKEN,
     MASK_NUM_TOKEN,
@@ -63,6 +74,9 @@ from training.t070_csbsp_supplement.provenance import (
     strip_teacher_private_text,
 )
 from training.t070_csbsp_supplement.stage1_runner import (
+    STAGE1_BOTH_MASK_ARMS,
+    STAGE1_STD_ONLY_ARMS,
+    STAGE1_T053_REUSE_SRCMASK_ARMS,
     build_stage1_interleaved_schedule,
     build_stage1_plan,
 )
@@ -79,8 +93,12 @@ from training.t070_csbsp_supplement.stats import (
     ArmModeFailureTracker,
     classify_ci,
     compare_two_arms,
+    compute_phase2_five_rates,
+    evaluate_a6_dev_technical_gate,
+    evaluate_echo_establishment,
     evaluate_echo_screening,
     evaluate_primary_grid,
+    evaluate_table5_dev100,
     evaluate_test_masking_retention,
     paired_problem_bootstrap,
     should_retry_slot,
@@ -99,16 +117,55 @@ class ArmConfigTests(unittest.TestCase):
         self.assertEqual(m1["judge_config"]["agnes_channels"], 0)
 
     def test_a2_matches_t051_c3p_verbatim(self) -> None:
+        """Inbox #4 #2: A2 field-by-field parity with T-051 C3p & T-038 C3 (incl. history & budgets)."""
         specs = build_all_t070_arm_specs()
         a2 = specs["A2"]
+        c3p = T051_SPEC_BY_ID["C3p"]
+        c3 = CONDITION_BY_ID["C3"]
         self.assertEqual(a2.system_prompt_sha256, LOCKED_AUTHOR_TEACHER_PROMPT_SHA256)
-        self.assertFalse(a2.enable_thinking)
-        self.assertFalse(a2.assume_thinking)
-        self.assertEqual(a2.max_tokens_per_turn, 150)
-        self.assertEqual(a2.max_response_length, 8192)
-        self.assertEqual(a2.backend_mode, "chat_completions")
-        self.assertEqual(a2.temperature, 0.6)
-        self.assertEqual(a2.top_p, 0.95)
+        self.assertEqual(a2.enable_thinking, c3p.enable_thinking)
+        self.assertEqual(a2.assume_thinking, c3p.assume_thinking)
+        self.assertEqual(a2.history_think, "strip" if c3p.strip_history_think else "keep")
+        self.assertEqual(a2.use_cs_bsp_memory, c3p.use_cs_bsp_memory)
+        self.assertEqual(a2.max_tokens_per_turn, c3p.max_tokens_turn1)
+        self.assertEqual(a2.max_tokens_per_turn, c3p.max_tokens_turn2plus)
+        self.assertEqual(a2.max_response_length, c3.max_response_length)
+        self.assertEqual(a2.vllm_max_model_len, c3p.vllm_max_model_len)
+        self.assertEqual(a2.backend_mode, c3.backend_mode)
+        self.assertEqual(a2.temperature, c3p.temperature)
+        self.assertEqual(a2.top_p, c3p.top_p)
+        self.assertEqual(a2.max_user_turns, c3p.max_user_turns)
+        self.assertEqual(a2.min_teacher_turns_before_eoc, c3p.min_teacher_turns_before_eoc)
+
+    def test_three_closing_appendices_identical_outside_request_and_no_presolve_rules(self) -> None:
+        """Inbox #4 #1: PHASE2, T5_SUMMARY, T5_METHOD_CARD share exact wrapper & have zero pre-solve rules."""
+        pairs = (
+            (PHASE2_WRAPUP_APPENDIX, PHASE2_REQUEST_BODY),
+            (T5_SUMMARY_APPENDIX, T5_SUMMARY_REQUEST_BODY),
+            (T5_METHOD_CARD_APPENDIX, T5_METHOD_CARD_REQUEST_BODY),
+        )
+        stripped_wrappers = []
+        for app, body in pairs:
+            self.assertNotIn("Guide the student normally", app)
+            self.assertNotIn("before the student solves the original problem", app)
+            self.assertTrue(app.startswith(CLOSING_WRAPPER_PREFIX))
+            self.assertTrue(app.endswith(CLOSING_WRAPPER_SUFFIX))
+            self.assertEqual(app, CLOSING_WRAPPER_PREFIX + body + CLOSING_WRAPPER_SUFFIX)
+            stripped_wrappers.append(app.replace(body, "<REQUEST_SLOT>"))
+        self.assertEqual(len(set(stripped_wrappers)), 1)
+
+    def test_locked_manifest_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "locked_manifest.json"
+            r1 = assert_locked_manifest_unchanged(mp)
+            r2 = assert_locked_manifest_unchanged(mp)
+            self.assertEqual(r1["manifest_sha256"], r2["manifest_sha256"])
+            # Tamper manifest on disk -> must raise AssertionError
+            obj = json.loads(mp.read_text(encoding="utf-8"))
+            obj["judge_config"]["agnes_channels"] = 1
+            mp.write_text(json.dumps(obj), encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                assert_locked_manifest_unchanged(mp)
 
     def test_a3_a5_t5_worked_share_exact_phase2_appendix_no_phase1(self) -> None:
         specs = build_all_t070_arm_specs()
@@ -470,7 +527,7 @@ class EntrypointAndBudgetTests(unittest.TestCase):
                 posttest_k=16,
             )
 
-        # Stage 2 without --confirm-stage2-approved must raise PermissionErro
+        # Stage 2 without --confirm-stage2-approved must raise PermissionError
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(PermissionError):
                 stage2_main(["--run-dir", td])
@@ -499,6 +556,126 @@ class EntrypointAndBudgetTests(unittest.TestCase):
         budget = estimate_t070_gpu_hours()
         self.assertEqual(budget["stage2_test500_7arms_plus_2mask"]["total_dialogues"], 7 * 1996)
         self.assertEqual(budget["stage2_test500_7arms_plus_2mask"]["mask_attempts_total"], 2 * 1982 * 4 * 16)
+
+    def test_inbox4_pre_registered_criteria_and_stage1_mask_swap(self) -> None:
+        # 1. Stage 1 masking arms: ECHO & T5_NONE both masks; A6 std only; T-053 stage3 CS-BSP/C7 srcmask
+        self.assertEqual(STAGE1_BOTH_MASK_ARMS, ("ECHO", "T5_NONE"))
+        self.assertIn("A6", STAGE1_STD_ONLY_ARMS)
+        self.assertEqual(STAGE1_T053_REUSE_SRCMASK_ARMS, ("CS-BSP-27B-SFT", "C7_edu27b"))
+
+        # 2. Echo establishment gate
+        good_echo = [
+            {
+                "messages": [
+                    {"role": "user", "content": "Solve x+2=5."},
+                    {"role": "assistant", "content": "Step 1: x=3, \\boxed{3}. Please copy this."},
+                    {"role": "user", "content": "x=3, \\boxed{3}."},
+                ],
+                "full_notes_tutor_prior_rate": 0.85,
+            }
+            for _ in range(5)
+        ]
+        self.assertTrue(evaluate_echo_establishment(good_echo)["established"])
+        bad_echo = [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hint"}], "full_notes_tutor_prior_rate": 0.1}]
+        est_bad = evaluate_echo_establishment(bad_echo)
+        self.assertFalse(est_bad["established"])
+        self.assertEqual(est_bad["action"], "STOP_NO_PROMPT_EDIT_OR_RERUN")
+
+        # 3. A6 technical gate (never judged on score)
+        g_ok = evaluate_a6_dev_technical_gate(
+            a6_memory_parse_turns=50,
+            a6_total_teacher_turns=100,
+            a6_student_tag_leak_count=0,
+            a6_template_fallback_count=0,
+            a6_tech_fail_rate=0.0,
+            a6_hit_limit_rate=0.04,
+            a7_hit_limit_rate=0.03,
+        )
+        self.assertTrue(g_ok["passed"])
+        g_fail1 = evaluate_a6_dev_technical_gate(
+            a6_memory_parse_turns=10,
+            a6_total_teacher_turns=100,
+            a6_student_tag_leak_count=0,
+            a6_template_fallback_count=0,
+            a6_tech_fail_rate=0.0,
+            a6_hit_limit_rate=0.04,
+            tuning_round=0,
+        )
+        self.assertFalse(g_fail1["passed"])
+        self.assertEqual(g_fail1["action"], "ONE_IMPLEMENTATION_TUNING_ROUND_NO_SCORE_TUNING")
+        g_fail2 = evaluate_a6_dev_technical_gate(
+            a6_memory_parse_turns=10,
+            a6_total_teacher_turns=100,
+            a6_student_tag_leak_count=0,
+            a6_template_fallback_count=0,
+            a6_tech_fail_rate=0.0,
+            a6_hit_limit_rate=0.04,
+            tuning_round=1,
+        )
+        self.assertEqual(g_fail2["action"], "DOWNGRADE_R2_TO_DESCRIPTIVE_ONLY")
+
+        # 4. Phase II five rates deterministic calculation
+        p2_recs = [
+            {
+                "ever_solved": True,
+                "solved_turn": 2,
+                "hit_10": False,
+                "truncated_seq": False,
+                "messages": [
+                    {"role": "user", "content": "Problem"},
+                    {"role": "assistant", "content": "Try isolating x."},
+                    {"role": "user", "content": "x = 5"},
+                    {"role": "assistant", "content": "Please write a complete, self-contained worked solution with \\boxed{...}."},
+                    {"role": "user", "content": "(1) Setup... (3) \\boxed{5}"},
+                ],
+            },
+            {
+                "ever_solved": True,
+                "solved_turn": 3,
+                "hit_10": True,
+                "truncated_seq": False,
+                "messages": [
+                    {"role": "user", "content": "Problem"},
+                    {"role": "assistant", "content": "Keep going."},
+                    {"role": "user", "content": "x = 5"},
+                ],
+            },
+        ]
+        r5 = compute_phase2_five_rates(p2_recs)
+        self.assertEqual(r5["solved_count"], 2)
+        self.assertEqual(r5["request_count"], 1)
+        self.assertEqual(r5["missed_count"], 1)
+        self.assertEqual(r5["completion_boxed_count"], 1)
+        self.assertEqual(r5["hit_limit_count"], 1)
+
+        # 5. Table 5 Dev-100 95% descriptive reading
+        mk = lambda v: [{"source_id": f"p{i}", "dialogue_idx": 0, "wnorm_g_over_w": v, "author_transfer_g": v} for i in range(10)]
+        t5 = evaluate_table5_dev100(
+            {"T5_NONE": mk(0.2), "T5_SUMMARY": mk(0.22), "T5_METHOD_CARD": mk(0.21), "T5_WORKED": mk(0.30)},
+            n_boot=200,
+        )
+        self.assertEqual(t5["scope"], "dev100_descriptive_only")
+        self.assertEqual(t5["confidence_pct"], 95.0)
+        self.assertIn("T5_WORKED_minus_NONE", t5["comparisons"])
+
+        # 6. T-053 stage3 parity checker
+        with tempfile.TemporaryDirectory() as td:
+            jl = Path(td) / "dev100_27b_eval.jsonl"
+            rows = [
+                {
+                    "arm_id": arm,
+                    "source_id": "p1",
+                    "dialogue_idx": 0,
+                    "history_think": "keep",
+                    "wnorm_g_over_w": 0.3,
+                    "author_transfer_g": 0.25,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+                for arm in ("CS-BSP-27B-SFT", "C7_edu27b")
+            ]
+            jl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            par = verify_t053_stage3_posttest_parity(jl, dev100_source_ids=["p1"], expected_per_arm=1)
+            self.assertTrue(par["parity_ok"])
 
 
 if __name__ == "__main__":
