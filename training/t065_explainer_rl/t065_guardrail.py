@@ -403,16 +403,29 @@ def run_t069_clean_baseline(
             d["variants"] = json.loads(d["variants"]) if d["variants"].strip() else []
         prob_by_sid[str(d["source_id"])] = d
 
-    # Determine retained CLEAN (sid, slot) from T-069 posttest if present
+    # Determine retained CLEAN (sid, slot) and retained self_variants from T-069 posttest if present
     clean_slots_by_sid: dict[str, set[int]] = {}
+    retained_vids_by_sid: dict[str, set[str]] = {}
     if t069_pt_path.is_file():
         for r in read_jsonl(t069_pt_path):
             arm = str(r.get("arm") or r.get("mode") or "")
             if "CLEAN" in arm.upper():
-                sid = str(r["source_id"])
-                slot_val = r.get("slot") if r.get("slot") is not None else r.get("slot_idx")
+                sid = str(r.get("source_id") or r.get("sid") or "")
+                if not sid:
+                    continue
+                slot_val = (
+                    r.get("slot")
+                    if r.get("slot") is not None
+                    else (r.get("slot_idx") if r.get("slot_idx") is not None else r.get("context_idx"))
+                )
                 if slot_val is not None:
                     clean_slots_by_sid.setdefault(sid, set()).add(int(slot_val))
+                if r.get("self_variants"):
+                    vset = retained_vids_by_sid.setdefault(sid, set())
+                    for sv in r.get("self_variants") or []:
+                        vid = str(sv.get("variant_id") or "")
+                        if vid:
+                            vset.add(vid)
 
     rejudge_rows = read_jsonl(rejudge_path)
     small_int_variants = 0
@@ -459,6 +472,8 @@ def run_t069_clean_baseline(
                 continue
             for v in p.get("variants") or []:
                 vid = str(v.get("variant_id") or "")
+                if sid in retained_vids_by_sid and vid not in retained_vids_by_sid[sid]:
+                    continue
                 res = check_explanation_variant_hit(clean_vis, str(v.get("answer") or ""), verify_fn=verify_fn)
                 if res["skipped_small_int"]:
                     sb_vals.append(None)
