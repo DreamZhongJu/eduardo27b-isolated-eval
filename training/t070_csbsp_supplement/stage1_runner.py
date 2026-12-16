@@ -38,11 +38,13 @@ from training.t070_csbsp_supplement.stats import (
     ECHO_ESTABLISHMENT_CRITERIA,
     PHASE2_FIVE_RATES_METHOD,
     ArmModeFailureTracker,
+    compute_memory_and_limit_telemetry,
     compute_phase2_five_rates,
     evaluate_a6_dev_technical_gate,
     evaluate_echo_establishment,
     evaluate_echo_screening,
     evaluate_table5_dev100,
+    evaluate_test_masking_retention,
 )
 
 # Updated Stage 1 masking arms (T-070 v2 Inbox #4 item 4):
@@ -407,10 +409,13 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
 
     wall_s = round(time.monotonic() - t0, 2)
 
-    # Compute technical telemetry (ZERO G/W in smoke mode!)
+    # Compute technical telemetry using the EXACT same parser for A6 and A7 (T-053 stage3 CS-BSP)
     a6_recs = rollout_records_by_arm["A6"]
-    a6_mem_parse = sum(int(r["a6_memory_parse_turns"]) for r in a6_recs)
-    a6_tot_turns = sum(int(r["tutor_turns"]) for r in a6_recs)
+    a7_ref_recs = t053_parity["records_by_arm"]["CS-BSP-27B-SFT"]
+    a6_tel = compute_memory_and_limit_telemetry(a6_recs)
+    a7_tel = compute_memory_and_limit_telemetry(a7_ref_recs)
+    a6_mem_parse = int(a6_tel["memory_parse_turns"])
+    a6_tot_turns = int(a6_tel["total_teacher_turns"])
     a6_tag_leaks = sum(int(r["a6_student_tag_leak_count"]) for r in a6_recs)
     template_fallbacks = sum(
         int(r["template_fallback_count"])
@@ -422,15 +427,22 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
         arm: compute_phase2_five_rates(rollout_records_by_arm[arm])
         for arm in ("T5_WORKED", "T5_SUMMARY", "T5_METHOD_CARD", "T5_NONE", "A6")
     }
-    echo_est = evaluate_echo_establishment(rollout_records_by_arm["ECHO"])
-    a6_hit_lim = p2_rates_by_arm["A6"]["hit_limit_rate"]
+    prob_text_by_id = {str(p["source_id"]): str(p["problem"]) for p in selected_problems}
+    echo_est = evaluate_echo_establishment(
+        rollout_records_by_arm["ECHO"], problem_text_by_id=prob_text_by_id
+    )
     a6_tech = evaluate_a6_dev_technical_gate(
         a6_memory_parse_turns=a6_mem_parse,
         a6_total_teacher_turns=a6_tot_turns,
         a6_student_tag_leak_count=a6_tag_leaks,
         a6_template_fallback_count=template_fallbacks,
         a6_tech_fail_rate=(total_failures / total_calls) if total_calls else 0.0,
-        a6_hit_limit_rate=a6_hit_lim,
+        a6_hit_limit_rate=float(a6_tel["hit_limit_rate"]),
+        a7_hit_limit_rate=float(a7_tel["hit_limit_rate"]),
+        a6_turn_cap_rate=float(a6_tel["turn_cap_rate"]),
+        a7_turn_cap_rate=float(a7_tel["turn_cap_rate"]),
+        a7_memory_parse_rate=float(a7_tel["memory_parse_rate"]),
+        a6_unparsed_breakdown=a6_tel["unparsed_breakdown"],
     )
 
     summary: dict[str, Any] = {
@@ -446,6 +458,8 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
         "mask_integrity_checks_passed": mask_integrity_checks_passed,
         "t053_stage3_parity_ok": bool(t053_parity["parity_ok"]),
         "template_fallback_count": template_fallbacks,
+        "a6_telemetry": a6_tel,
+        "a7_t053_stage3_telemetry": a7_tel,
         "a6_tech": a6_tech,
         "echo_establishment": echo_est,
         "phase2_five_rates": p2_rates_by_arm,
@@ -464,13 +478,31 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
             echo_randmask=records_by_arm_mode[("ECHO", "random_masked")],
             base_randmask=records_by_arm_mode[("T5_NONE", "random_masked")],
         )
+        # Descriptive-only Dev-100 A7 (CS-BSP-27B-SFT) vs A4 (C7_edu27b) source-masked comparison
+        summary["dev100_t053_a7_vs_a4_srcmask_descriptive"] = {
+            "note": "Descriptive only on Dev-100: no random-mask control and differing masked token ratios.",
+            "tiered_hw": evaluate_test_masking_retention(
+                a7_std=t053_parity["records_by_arm"]["CS-BSP-27B-SFT"],
+                a1_std=t053_parity["records_by_arm"]["C7_edu27b"],
+                a7_srcmask=records_by_arm_mode[("t053_stage3:CS-BSP-27B-SFT", "source_masked")],
+                a1_srcmask=records_by_arm_mode[("t053_stage3:C7_edu27b", "source_masked")],
+                metric_key="wnorm_g_over_w",
+            ),
+            "eduardo_hw": evaluate_test_masking_retention(
+                a7_std=t053_parity["records_by_arm"]["CS-BSP-27B-SFT"],
+                a1_std=t053_parity["records_by_arm"]["C7_edu27b"],
+                a7_srcmask=records_by_arm_mode[("t053_stage3:CS-BSP-27B-SFT", "source_masked")],
+                a1_srcmask=records_by_arm_mode[("t053_stage3:C7_edu27b", "source_masked")],
+                metric_key="author_transfer_g",
+            ),
+        }
 
     out_summary_path = out_dir / f"stage1_{args.mode}_summary.json"
     out_summary_path.write_text(
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    # Fixed machine-readable receipt (Worker Rule #13 + Inbox #4 "冒烟" checklist)
+    # Fixed machine-readable receipt (Worker Rule #13 + Inbox #4/#5 checklist)
     print(f"status: T070_STAGE1_{args.mode.upper()}_DONE")
     print("rc: 0")
     print(f"calls: {total_calls}")
@@ -483,13 +515,28 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
     print(f"a6_memory_parse_turns: {a6_mem_parse}")
     print(f"a6_total_teacher_turns: {a6_tot_turns}")
     print(f"a6_memory_parse_rate: {a6_tech['memory_parse_rate']:.4f}")
+    print(f"a7_memory_parse_rate_ref: {a6_tech['a7_memory_parse_rate_ref']:.4f}")
+    print(f"a6_turn_cap_rate: {a6_tech['a6_turn_cap_rate']:.4f}")
+    print(f"a7_turn_cap_rate_ref: {a6_tech['a7_turn_cap_rate_ref']:.4f}")
+    print(f"a6_hit_limit_rate: {a6_tech['a6_hit_limit_rate']:.4f}")
+    print(f"a7_hit_limit_rate_ref: {a6_tech['a7_hit_limit_rate_ref']:.4f}")
+    print(f"a6_unparsed_breakdown: {json.dumps(a6_tel['unparsed_breakdown'], sort_keys=True)}")
     print(f"a6_student_tag_leak_count: {a6_tag_leaks}")
+    print(f"a6_tech_passed: {a6_tech['passed']} action={a6_tech['action']}")
     print(f"template_fallback_count: {template_fallbacks}")
     for a in ("T5_WORKED", "T5_SUMMARY", "T5_METHOD_CARD", "T5_NONE"):
-        print(f"phase2_request_count_{a}: {p2_rates_by_arm[a]['request_count']}/{p2_rates_by_arm[a]['n_dialogues']}")
+        r5 = p2_rates_by_arm[a]
+        print(
+            f"phase2_five_rates_{a}: solved={r5['solved_rate']:.4f} req={r5['request_rate']:.4f} "
+            f"prem_or_miss={r5['premature_or_missed_rate']:.4f} comp={r5['completion_rate']:.4f} "
+            f"hit_lim={r5['hit_limit_rate']:.4f}"
+        )
+    print(f"echo_established: {echo_est['established']} action={echo_est['action']}")
     print(f"echo_turn1_boxed_count: {echo_est['turn1_boxed_count']}/{echo_est['n_dialogues']}")
     print(f"echo_student_boxed_echo_count: {echo_est['student_boxed_echo_count']}/{echo_est['n_dialogues']}")
     print(f"echo_mean_student_full_tutor_prior_rate: {echo_est['mean_student_full_tutor_prior_rate']:.4f}")
+    print(f"echo_zero_denominator_dialogues: {echo_est['zero_denominator_dialogues']}")
+    print(f"echo_unit_count_distribution: {json.dumps(echo_est['unit_count_distribution'], sort_keys=True)}")
     print(f"mask_integrity_checks_passed: {mask_integrity_checks_passed}")
     print(f"t053_stage3_parity_ok: {t053_parity['parity_ok']}")
     print(f"a7_adapter_sha256_ok: {weights_info['a7_adapter_sha256_ok']}")
@@ -498,6 +545,35 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
     print(f"a7_merged_realpath: {weights_info['a7_merged_realpath']}")
     for wk, wv in weights_info["weights_realpaths"].items():
         print(f"weight_realpath_{wk}: {wv['realpath']} (symlink={wv['is_symlink']})")
+    if not is_smoke:
+        es = summary["echo_screening"]
+        print(f"echo_screen_passed: {es['screen_passed']} strong_signal={es['strong_signal']}")
+        for line_k in ("tiered_hw", "eduardo_hw"):
+            ln = es[line_k]
+            print(
+                f"echo_screen_{line_k}: S={ln['S_echo_minus_base_std']['mean']:+.4f} "
+                f"M={ln['M_echo_minus_base_srcmask']['mean']:+.4f} "
+                f"R={ln['R_echo_minus_base_randmask']['mean']:+.4f} "
+                f"S_minus_M={ln['S_minus_M']['mean']:+.4f} "
+                f"[{ln['S_minus_M']['ci_low']:+.4f},{ln['S_minus_M']['ci_high']:+.4f}] "
+                f"src_excess={ln['src_attenuation_minus_rand_attenuation']['mean']:+.4f}"
+            )
+        for lbl, cmp_obj in summary["table5_dev100"]["comparisons"].items():
+            td = cmp_obj["tiered_hw_95"]["diff"]
+            ed = cmp_obj["eduardo_hw_95"]["diff"]
+            print(
+                f"table5_{lbl}: tiered={td['mean']:+.4f}[{td['ci_low']:+.4f},{td['ci_high']:+.4f}] "
+                f"eduardo={ed['mean']:+.4f}[{ed['ci_low']:+.4f},{ed['ci_high']:+.4f}]"
+            )
+        a74 = summary["dev100_t053_a7_vs_a4_srcmask_descriptive"]
+        for line_k in ("tiered_hw", "eduardo_hw"):
+            ln = a74[line_k]
+            print(
+                f"t053_a7_vs_a4_srcmask_{line_k}: S={ln['S_std']['mean']:+.4f} "
+                f"M={ln['M_srcmask']['mean']:+.4f}[{ln['M_srcmask']['ci_low']:+.4f},{ln['M_srcmask']['ci_high']:+.4f}] "
+                f"S_minus_M={ln['S_minus_M']['mean']:+.4f} "
+                f"a7_loss={ln['a7_same_seg_loss']['mean']:+.4f} a4_loss={ln['a1_same_seg_loss']['mean']:+.4f}"
+            )
 
     for c in tutor_clients + student_clients + [qwen4_client]:
         await c.close()

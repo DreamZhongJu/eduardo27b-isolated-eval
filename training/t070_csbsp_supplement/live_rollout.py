@@ -531,6 +531,7 @@ async def rollout_t070_dialogue(
         "blanked_turns": blanked_turns,
         "eoc_used": bool(roll["eoc_used"]),
         "truncated_seq": bool(roll.get("truncated_seq", False)),
+        "hit_turn_cap_turns": int(roll.get("hit_turn_cap_turns", 0)),
         "hit_10": bool(student_turns >= spec.max_user_turns and not roll["eoc_used"]),
         "finish_reason": str(roll.get("finish_reason", "")),
         "ever_solved": ever_solved,

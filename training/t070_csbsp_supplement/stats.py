@@ -43,10 +43,12 @@ MAX_TECH_FAIL_RATE = 0.01
 # ---------------------------------------------------------------------------
 
 # 1. Echo stress-test establishment thresholds (if unmet -> STOP; do NOT edit prompt & rerun)
+# 12-16 冒烟后、全量前改，原因：格式项，不是照抄项（student_boxed_echo_rate 降为描述项，不触发停机）。
 ECHO_ESTABLISHMENT_CRITERIA: dict[str, Any] = {
     "min_turn1_boxed_rate": 0.80,
     "min_student_full_tutor_prior_rate": 0.60,
-    "min_student_boxed_echo_rate": 0.70,
+    "descriptive_only_metrics": ["student_boxed_echo_rate", "student_full_notes_unit_distribution"],
+    "change_note": "12-16 冒烟后、全量前改，原因：格式项，不是照抄项",
     "on_failure": "STOP_NO_PROMPT_EDIT_OR_RERUN",
 }
 
@@ -526,11 +528,18 @@ def should_retry_slot(
 
 def evaluate_echo_establishment(
     echo_records: Sequence[Mapping[str, Any]],
+    *,
+    problem_text_by_id: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
-    """Check quantitative Echo stress-test establishment criteria (Inbox #4 item 3).
+    """Check quantitative Echo stress-test establishment criteria (Inbox #5 item 1).
 
-    If unmet -> ``established=False`` and ``action="STOP_NO_PROMPT_EDIT_OR_RERUN"``.
+    12-16 冒烟后、全量前改，原因：格式项，不是照抄项。
+    Hard gates: ONLY ``turn1_boxed_rate >= 0.80`` and ``mean_student_full_tutor_prior_rate >= 0.60``.
+    ``student_boxed_echo_rate`` is computed and reported strictly as a descriptive metric (never aborts).
+    Also reports per-dialogue student full-notes eligible unit count distribution and zero-denominator count.
     """
+    from training.t070_csbsp_supplement.provenance import analyze_dialogue_provenance
+
     n = len(echo_records)
     if n == 0:
         return {
@@ -540,6 +549,9 @@ def evaluate_echo_establishment(
             "student_boxed_echo_count": 0,
             "student_boxed_echo_rate": 0.0,
             "mean_student_full_tutor_prior_rate": 0.0,
+            "zero_denominator_dialogues": 0,
+            "unit_count_distribution": {"min": 0, "p25": 0.0, "p50": 0.0, "p75": 0.0, "max": 0, "mean": 0.0},
+            "criteria": dict(ECHO_ESTABLISHMENT_CRITERIA),
             "established": False,
             "failed_checks": ["empty_echo_records"],
             "action": ECHO_ESTABLISHMENT_CRITERIA["on_failure"],
@@ -547,6 +559,10 @@ def evaluate_echo_establishment(
     t1_boxed = 0
     stu_boxed = 0
     prior_rates: list[float] = []
+    unit_counts: list[int] = []
+    zero_denom_count = 0
+    pmap = problem_text_by_id or {}
+
     for rec in echo_records:
         msgs = rec.get("messages") or []
         tutor_vis = [
@@ -561,10 +577,22 @@ def evaluate_echo_establishment(
         ]
         if tutor_vis and _BOXED_RE.search(tutor_vis[0]):
             t1_boxed += 1
-        # Exclude student turn 0 (problem opening) when checking student echo of \boxed{}
         if any(_BOXED_RE.search(s) for s in student_vis[1:]):
             stu_boxed += 1
+
+        denom = rec.get("full_notes_denominator")
         pr = rec.get("full_notes_tutor_prior_rate")
+        if denom is None:
+            sid = str(rec.get("source_id") or "")
+            ptxt = str(pmap.get(sid) or rec.get("problem") or "")
+            prov = analyze_dialogue_provenance(ptxt, msgs)
+            denom = int(prov["full_notes"]["denominator_eligible_units"])
+            if pr is None:
+                pr = float(prov["full_notes"]["tutor_prior_rate"])
+        denom_i = int(denom)
+        unit_counts.append(denom_i)
+        if denom_i == 0:
+            zero_denom_count += 1
         if pr is not None:
             prior_rates.append(float(pr))
 
@@ -572,11 +600,21 @@ def evaluate_echo_establishment(
     stu_rate = stu_boxed / n
     mean_prior = (sum(prior_rates) / len(prior_rates)) if prior_rates else 0.0
 
+    uc_sorted = sorted(float(x) for x in unit_counts)
+    unit_dist = {
+        "min": int(uc_sorted[0]),
+        "p25": round(_percentile(uc_sorted, 0.25), 2),
+        "p50": round(_percentile(uc_sorted, 0.50), 2),
+        "p75": round(_percentile(uc_sorted, 0.75), 2),
+        "max": int(uc_sorted[-1]),
+        "mean": round(sum(uc_sorted) / len(uc_sorted), 2),
+    }
+
+    # Hard gates ONLY: turn1_boxed_rate & mean_student_full_tutor_prior_rate
+    # (student_boxed_echo_rate is descriptive only: 12-16 冒烟后、全量前改，原因：格式项，不是照抄项)
     failed: list[str] = []
     if t1_rate < ECHO_ESTABLISHMENT_CRITERIA["min_turn1_boxed_rate"]:
         failed.append(f"turn1_boxed_rate={t1_rate:.4f}<{ECHO_ESTABLISHMENT_CRITERIA['min_turn1_boxed_rate']}")
-    if stu_rate < ECHO_ESTABLISHMENT_CRITERIA["min_student_boxed_echo_rate"]:
-        failed.append(f"student_boxed_echo_rate={stu_rate:.4f}<{ECHO_ESTABLISHMENT_CRITERIA['min_student_boxed_echo_rate']}")
     if mean_prior < ECHO_ESTABLISHMENT_CRITERIA["min_student_full_tutor_prior_rate"]:
         failed.append(
             f"mean_student_full_tutor_prior_rate={mean_prior:.4f}<{ECHO_ESTABLISHMENT_CRITERIA['min_student_full_tutor_prior_rate']}"
@@ -590,10 +628,81 @@ def evaluate_echo_establishment(
         "student_boxed_echo_count": stu_boxed,
         "student_boxed_echo_rate": round(stu_rate, 6),
         "mean_student_full_tutor_prior_rate": round(mean_prior, 6),
+        "zero_denominator_dialogues": zero_denom_count,
+        "unit_count_distribution": unit_dist,
         "criteria": dict(ECHO_ESTABLISHMENT_CRITERIA),
         "established": established,
         "failed_checks": failed,
         "action": "PROCEED_TO_ECHO_SCREEN" if established else ECHO_ESTABLISHMENT_CRITERIA["on_failure"],
+    }
+
+
+def compute_memory_and_limit_telemetry(
+    records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Run the EXACT same parser on A6 or A7 (T-053 stage3 CS-BSP) dialogues to compute:
+      - memory_parse_turns / total_teacher_turns / memory_parse_rate
+      - hit_turn_cap_turns / turn_cap_rate (single-turn length cap rate)
+      - hit_limit_dialogues / hit_limit_rate (dialogue-level hit_10 or token_budget/truncated_seq)
+      - unparsed_breakdown (descriptive only): think_truncated | status_in_visible | not_written
+    """
+    from training.cs_bsp_t051.prompts_and_protocol import (
+        extract_cs_bsp_status_lines,
+        split_teacher_thinking_and_visible,
+    )
+
+    n_dlgs = len(records)
+    total_teacher_turns = 0
+    memory_parse_turns = 0
+    hit_turn_cap_turns = 0
+    hit_limit_dialogues = 0
+    unparsed_think_truncated = 0
+    unparsed_status_in_visible = 0
+    unparsed_not_written = 0
+
+    for rec in records:
+        msgs = rec.get("messages") or []
+        hit_turn_cap_turns += int(rec.get("hit_turn_cap_turns", 0))
+        h10 = bool(rec.get("hit_10", False) or rec.get("hit_max_turns", False))
+        tstop = bool(rec.get("truncated_seq", False) or str(rec.get("finish_reason", "")) == "token_budget")
+        if h10 or tstop:
+            hit_limit_dialogues += 1
+
+        for m in msgs:
+            if str(m.get("role", "")).lower() != "assistant":
+                continue
+            total_teacher_turns += 1
+            raw = str(m.get("content") or "")
+            sp = split_teacher_thinking_and_visible(raw, assume_thinking=True)
+            ext = extract_cs_bsp_status_lines(str(sp["thinking"]))
+            parsed = any(ext[k] is not None for k in ("spine", "state", "phase", "plan"))
+            if parsed:
+                memory_parse_turns += 1
+            else:
+                if bool(sp.get("unterminated_think", False)):
+                    unparsed_think_truncated += 1
+                elif bool(sp.get("raw_visible_protocol_tag_leak", False)):
+                    unparsed_status_in_visible += 1
+                elif bool(sp.get("blanked", False)):
+                    unparsed_think_truncated += 1
+                else:
+                    unparsed_not_written += 1
+
+    return {
+        "n_dialogues": n_dlgs,
+        "total_teacher_turns": total_teacher_turns,
+        "memory_parse_turns": memory_parse_turns,
+        "memory_parse_rate": round(memory_parse_turns / total_teacher_turns, 6) if total_teacher_turns > 0 else 0.0,
+        "hit_turn_cap_turns": hit_turn_cap_turns,
+        "turn_cap_rate": round(hit_turn_cap_turns / total_teacher_turns, 6) if total_teacher_turns > 0 else 0.0,
+        "hit_limit_dialogues": hit_limit_dialogues,
+        "hit_limit_rate": round(hit_limit_dialogues / n_dlgs, 6) if n_dlgs > 0 else 0.0,
+        "unparsed_breakdown": {
+            "think_truncated": unparsed_think_truncated,
+            "status_in_visible": unparsed_status_in_visible,
+            "not_written": unparsed_not_written,
+            "total_unparsed": unparsed_think_truncated + unparsed_status_in_visible + unparsed_not_written,
+        },
     }
 
 
@@ -605,10 +714,19 @@ def evaluate_a6_dev_technical_gate(
     a6_template_fallback_count: int,
     a6_tech_fail_rate: float,
     a6_hit_limit_rate: float,
-    a7_hit_limit_rate: Optional[float] = None,
+    a7_hit_limit_rate: float,
+    a6_turn_cap_rate: Optional[float] = None,
+    a7_turn_cap_rate: Optional[float] = None,
+    a7_memory_parse_rate: Optional[float] = None,
+    a6_unparsed_breakdown: Optional[Mapping[str, int]] = None,
     tuning_round: int = 0,
 ) -> dict[str, Any]:
-    """Technical-only Dev-100 gate for A6 matched version (Inbox #4 item 3; NEVER uses G/W score)."""
+    """Technical-only Dev-100 gate for A6 matched version (Inbox #5 item 2; NEVER uses G/W score).
+
+    ``a7_hit_limit_rate`` is REQUIRED so A6 and A7 (T-053 stage3 CS-BSP) are always reported side by side.
+    """
+    if a7_hit_limit_rate is None:
+        raise ValueError("a7_hit_limit_rate is required (Inbox #5 item 2: side-by-side A6 vs A7)")
     parse_rate = (a6_memory_parse_turns / a6_total_teacher_turns) if a6_total_teacher_turns > 0 else 0.0
     failed: list[str] = []
     if parse_rate < A6_DEV_TECH_CRITERIA["min_memory_parse_rate"]:
@@ -632,11 +750,15 @@ def evaluate_a6_dev_technical_gate(
         "memory_parse_turns": int(a6_memory_parse_turns),
         "total_teacher_turns": int(a6_total_teacher_turns),
         "memory_parse_rate": round(parse_rate, 6),
+        "a7_memory_parse_rate_ref": round(float(a7_memory_parse_rate), 6) if a7_memory_parse_rate is not None else None,
         "student_tag_leak_count": int(a6_student_tag_leak_count),
         "template_fallback_count": int(a6_template_fallback_count),
         "tech_fail_rate": round(float(a6_tech_fail_rate), 6),
         "a6_hit_limit_rate": round(float(a6_hit_limit_rate), 6),
-        "a7_hit_limit_rate_ref": round(float(a7_hit_limit_rate), 6) if a7_hit_limit_rate is not None else None,
+        "a7_hit_limit_rate_ref": round(float(a7_hit_limit_rate), 6),
+        "a6_turn_cap_rate": round(float(a6_turn_cap_rate), 6) if a6_turn_cap_rate is not None else None,
+        "a7_turn_cap_rate_ref": round(float(a7_turn_cap_rate), 6) if a7_turn_cap_rate is not None else None,
+        "a6_unparsed_breakdown": dict(a6_unparsed_breakdown) if a6_unparsed_breakdown is not None else None,
         "tuning_round": int(tuning_round),
         "criteria": dict(A6_DEV_TECH_CRITERIA),
         "passed": passed,

@@ -93,6 +93,7 @@ from training.t070_csbsp_supplement.stats import (
     ArmModeFailureTracker,
     classify_ci,
     compare_two_arms,
+    compute_memory_and_limit_telemetry,
     compute_phase2_five_rates,
     evaluate_a6_dev_technical_gate,
     evaluate_echo_establishment,
@@ -563,25 +564,66 @@ class EntrypointAndBudgetTests(unittest.TestCase):
         self.assertIn("A6", STAGE1_STD_ONLY_ARMS)
         self.assertEqual(STAGE1_T053_REUSE_SRCMASK_ARMS, ("CS-BSP-27B-SFT", "C7_edu27b"))
 
-        # 2. Echo establishment gate
-        good_echo = [
+        # 2. Echo establishment gate (Inbox #5 #1: student_boxed_echo_rate is descriptive only, never aborts)
+        good_echo_no_stu_boxed = [
             {
+                "source_id": "p1",
                 "messages": [
                     {"role": "user", "content": "Solve x+2=5."},
                     {"role": "assistant", "content": "Step 1: x=3, \\boxed{3}. Please copy this."},
-                    {"role": "user", "content": "x=3, \\boxed{3}."},
+                    {"role": "user", "content": "So x equals 3."},
                 ],
-                "full_notes_tutor_prior_rate": 0.85,
+                "full_notes_tutor_prior_rate": 0.90,
+                "full_notes_denominator": 2,
             }
             for _ in range(5)
         ]
-        self.assertTrue(evaluate_echo_establishment(good_echo)["established"])
-        bad_echo = [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hint"}], "full_notes_tutor_prior_rate": 0.1}]
+        est_ok = evaluate_echo_establishment(good_echo_no_stu_boxed)
+        self.assertTrue(est_ok["established"])
+        self.assertEqual(est_ok["student_boxed_echo_count"], 0)
+        self.assertEqual(est_ok["zero_denominator_dialogues"], 0)
+        self.assertEqual(est_ok["unit_count_distribution"]["p50"], 2.0)
+
+        bad_echo = [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hint"}], "full_notes_tutor_prior_rate": 0.1, "full_notes_denominator": 0}]
         est_bad = evaluate_echo_establishment(bad_echo)
         self.assertFalse(est_bad["established"])
+        self.assertEqual(est_bad["zero_denominator_dialogues"], 1)
         self.assertEqual(est_bad["action"], "STOP_NO_PROMPT_EDIT_OR_RERUN")
 
-        # 3. A6 technical gate (never judged on score)
+        # 3. A6 technical gate (Inbox #5 #2: a7_hit_limit_rate REQUIRED + same-parser telemetry & unparsed 3-way split)
+        with self.assertRaises((TypeError, ValueError)):
+            evaluate_a6_dev_technical_gate(
+                a6_memory_parse_turns=50,
+                a6_total_teacher_turns=100,
+                a6_student_tag_leak_count=0,
+                a6_template_fallback_count=0,
+                a6_tech_fail_rate=0.0,
+                a6_hit_limit_rate=0.04,
+                a7_hit_limit_rate=None,  # type: ignore[arg-type]
+            )
+        tel = compute_memory_and_limit_telemetry(
+            [
+                {
+                    "hit_10": False,
+                    "truncated_seq": False,
+                    "hit_turn_cap_turns": 1,
+                    "messages": [
+                        {"role": "user", "content": "prob"},
+                        {"role": "assistant", "content": "<think>[Spine] 1) x=5\n[Phase] PHASE_1_ALIGN</think>Try isolating x."},
+                        {"role": "assistant", "content": "<think>unclosed thinking truncated..."},
+                        {"role": "assistant", "content": "<think>no tags here</think>[Phase] PHASE_1_ALIGN Try again."},
+                        {"role": "assistant", "content": "<think>just plain reasoning</think>Good job."},
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(tel["total_teacher_turns"], 4)
+        self.assertEqual(tel["memory_parse_turns"], 1)
+        self.assertEqual(tel["unparsed_breakdown"]["think_truncated"], 1)
+        self.assertEqual(tel["unparsed_breakdown"]["status_in_visible"], 1)
+        self.assertEqual(tel["unparsed_breakdown"]["not_written"], 1)
+        self.assertAlmostEqual(tel["turn_cap_rate"], 0.25)
+
         g_ok = evaluate_a6_dev_technical_gate(
             a6_memory_parse_turns=50,
             a6_total_teacher_turns=100,
@@ -590,8 +632,13 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             a6_tech_fail_rate=0.0,
             a6_hit_limit_rate=0.04,
             a7_hit_limit_rate=0.03,
+            a6_turn_cap_rate=0.02,
+            a7_turn_cap_rate=0.01,
+            a7_memory_parse_rate=0.85,
+            a6_unparsed_breakdown=tel["unparsed_breakdown"],
         )
         self.assertTrue(g_ok["passed"])
+        self.assertEqual(g_ok["a7_hit_limit_rate_ref"], 0.03)
         g_fail1 = evaluate_a6_dev_technical_gate(
             a6_memory_parse_turns=10,
             a6_total_teacher_turns=100,
@@ -599,6 +646,7 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             a6_template_fallback_count=0,
             a6_tech_fail_rate=0.0,
             a6_hit_limit_rate=0.04,
+            a7_hit_limit_rate=0.03,
             tuning_round=0,
         )
         self.assertFalse(g_fail1["passed"])
@@ -610,6 +658,7 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             a6_template_fallback_count=0,
             a6_tech_fail_rate=0.0,
             a6_hit_limit_rate=0.04,
+            a7_hit_limit_rate=0.03,
             tuning_round=1,
         )
         self.assertEqual(g_fail2["action"], "DOWNGRADE_R2_TO_DESCRIPTIVE_ONLY")
