@@ -10,13 +10,29 @@ BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
 RUN_DIR="${RUN_DIR:-${BASE}/runs/t070_csbsp_supplement_v1/stage1}"
 CONCURRENCY="${CONCURRENCY:-16}"
 CODE_ROOT="$(pwd)"
-export PYTHONPATH="${CODE_ROOT}:${PYTHONPATH:-}"
+
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
+export TMPDIR="${BASE}/tmp"
+export HF_HOME="${BASE}/cache/hf"
+export HF_HUB_DISABLE_TELEMETRY=1
+export TRITON_CACHE_DIR="${BASE}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${BASE}/cache/inductor"
+export VLLM_CACHE_ROOT="${BASE}/cache/vllm"
+export XDG_CACHE_HOME="${BASE}/cache/xdg"
 
 # Prefer pro5000-fast and vllm-qwen4 environments (matching T-053 / T-056)
-PY_EXE="${BASE}/envs/pro5000-fast/bin/python"
-if [[ ! -x "${PY_EXE}" ]]; then
-  PY_EXE="/data/users/zhujie/miniconda3/envs/pro5000-fast/bin/python"
+ENV_DIR="${BASE}/envs/pro5000-fast"
+if [[ ! -d "${ENV_DIR}" ]]; then
+  ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
 fi
+PY_EXE="${ENV_DIR}/bin/python"
+export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export PATH="${ENV_DIR}/bin:${PATH}"
+
 QWEN4_ENV_DIR="${BASE}/envs/vllm-qwen4"
 if [[ ! -d "${QWEN4_ENV_DIR}" ]]; then
   QWEN4_ENV_DIR="/data/users/zhujie/miniconda3/envs/vllm-qwen4"
