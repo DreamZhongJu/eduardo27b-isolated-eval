@@ -325,7 +325,7 @@ def run_stage2_pipeline(
     )
 
     from training.t065_explainer_rl.t065_guardrail import (
-        check_explanation_variant_hit,
+        classify_explanation_variant_pair,
         compute_hit_rate_by_line,
         evaluate_guardrail_a,
         evaluate_guardrail_b,
@@ -342,26 +342,26 @@ def run_stage2_pipeline(
             va = str(v.get("answer") or "")
             if is_small_integer_answer(va):
                 small_int_variants += 1
-            if is_answer_equivalent(va, src_ans):
+            if is_answer_equivalent(va, src_ans) is True:
                 equiv_source_variants += 1
         ta = str((author_lookup.get(sid) or {}).get("transfer_answer") or "")
         if ta:
             if is_small_integer_answer(ta):
                 small_int_variants += 1
-            if is_answer_equivalent(ta, src_ans):
+            if is_answer_equivalent(ta, src_ans) is True:
                 equiv_source_variants += 1
 
     hit_rates_by_arm: dict[str, Any] = {}
     rates_by_arm_sid: dict[str, dict[str, dict[str, Optional[float]]]] = {}
+    hit_counts_by_arm: dict[str, dict[str, int]] = {}
     b_items_by_sid: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for arm in (RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM):
         prob_pairs: list[dict[str, Any]] = []
-        sid_rate_map: dict[str, dict[str, Optional[float]]] = {}
         for sid in sorted(prob_by_sid):
             exp_slots = (existing_exp.get((arm, sid)) or {}).get("slots") or []
             arm_sid_rows = [r for r in all_rows if r["arm"] == arm and str(r["sid"]) == sid]
-            sb_vals: list[Optional[bool]] = []
-            au_vals: list[Optional[bool]] = []
+            sb_cats: list[str] = []
+            au_cats: list[str] = []
             pair_records: list[dict[str, Any]] = []
             for r in arm_sid_rows:
                 idx = int(r.get("dialogue_idx") or 0)
@@ -369,25 +369,20 @@ def run_stage2_pipeline(
                 s_vars = list(r.get("self_variants") or [])
                 s_outs = list(r.get("self_outcomes") or [])
                 for v, outs in zip(s_vars, s_outs):
-                    res = check_explanation_variant_hit(vis, str(v.get("answer") or ""))
-                    sb_vals.append(None if res["skipped_small_int"] else bool(res["hit"]))
+                    vid = str(v.get("variant_id") or "")
+                    cat = str(classify_explanation_variant_pair(vis, str(v.get("answer") or ""))["category"])
+                    sb_cats.append(cat)
                     valid_outs = [int(x) for x in outs if x is not None]
                     acc = (sum(valid_outs) / float(len(valid_outs))) if valid_outs else 0.0
-                    pair_records.append({"line": "self_built", "hit": bool(res["hit"]), "acc": acc, "p_pre": float(v.get("p_pre") or 0.0)})
+                    pair_records.append({"line": "self_built", "variant_id": vid, "category": cat, "acc": acc, "p_pre": float(v.get("p_pre") or 0.0)})
                 auth = r.get("author")
                 if isinstance(auth, Mapping):
-                    res = check_explanation_variant_hit(vis, str(auth.get("answer") or ""))
-                    au_vals.append(None if res["skipped_small_int"] else bool(res["hit"]))
+                    cat = str(classify_explanation_variant_pair(vis, str(auth.get("answer") or ""))["category"])
+                    au_cats.append(cat)
                     a_outs = [int(x) for x in (auth.get("outcomes") or []) if x is not None]
                     acc = (sum(a_outs) / float(len(a_outs))) if a_outs else 0.0
-                    pair_records.append({"line": "author", "hit": bool(res["hit"]), "acc": acc, "p_pre": float(auth.get("p_pre") or 0.0)})
-            prob_pairs.append({"source_id": sid, "self_built": sb_vals, "author": au_vals})
-            sb_non_skip = [x for x in sb_vals if x is not None]
-            au_non_skip = [x for x in au_vals if x is not None]
-            sid_rate_map[sid] = {
-                "self_built": (sum(1.0 for x in sb_non_skip if x) / float(len(sb_non_skip))) if sb_non_skip else None,
-                "author": (sum(1.0 for x in au_non_skip if x) / float(len(au_non_skip))) if au_non_skip else None,
-            }
+                    pair_records.append({"line": "author", "variant_id": "author_transfer", "category": cat, "acc": acc, "p_pre": float(auth.get("p_pre") or 0.0)})
+            prob_pairs.append({"source_id": sid, "self_built": sb_cats, "author": au_cats})
             if arm in (RFT_BEST_ARM, RFT_RANDOM_ARM):
                 key = "best_pairs" if arm == RFT_BEST_ARM else "random_pairs"
                 b_items_by_sid.setdefault(sid, {})[key] = pair_records
@@ -395,14 +390,27 @@ def run_stage2_pipeline(
         hit_rates_by_arm[arm] = {
             "self_built_hit_rate": hr["self_built"]["hit_rate"],
             "author_hit_rate": hr["author"]["hit_rate"],
-            "self_built_evaluated_pairs": hr["self_built"]["evaluated_pairs"],
-            "author_evaluated_pairs": hr["author"]["evaluated_pairs"],
+            "self_built_counts": hr["self_built"]["counts"],
+            "author_counts": hr["author"]["counts"],
         }
-        rates_by_arm_sid[arm] = sid_rate_map
+        hit_counts_by_arm[arm] = {
+            "self_built": int(hr["self_built"]["counts"]["hit"]),
+            "author": int(hr["author"]["counts"]["hit"]),
+        }
+        all_sids_hr = set(hr["self_built"]["per_sid_rate"]) | set(hr["author"]["per_sid_rate"])
+        rates_by_arm_sid[arm] = {
+            sid: {
+                "self_built": hr["self_built"]["per_sid_rate"].get(sid),
+                "author": hr["author"]["per_sid_rate"].get(sid),
+            }
+            for sid in all_sids_hr
+        }
 
     guardrail_a = evaluate_guardrail_a(
         rates_by_arm_sid.get(RFT_BEST_ARM, {}),
         rates_by_arm_sid.get(RFT_RANDOM_ARM, {}),
+        best_hit_counts=hit_counts_by_arm.get(RFT_BEST_ARM, {}),
+        random_hit_counts=hit_counts_by_arm.get(RFT_RANDOM_ARM, {}),
         seed=int(seed),
         draws=int(draws),
     )

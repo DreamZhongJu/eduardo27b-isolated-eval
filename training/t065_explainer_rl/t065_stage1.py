@@ -447,15 +447,16 @@ def run_stage1_pipeline(
         )
 
     from training.t065_explainer_rl.t065_guardrail import (
-        check_explanation_variant_hit,
+        classify_explanation_variant_pair,
+        compute_hit_rate_by_line,
         evaluate_stage1_warning,
         is_answer_equivalent,
         is_small_integer_answer,
     )
 
     best_slot_by_sid = {str(r["source_id"]): int(r["slot_idx"]) for r in sel["best_rows"]}
-    best_prob_rates: list[float] = []
-    all_prob_rates: list[float] = []
+    best_pairs: list[dict[str, Any]] = []
+    all_pairs: list[dict[str, Any]] = []
     small_int_variants = 0
     equiv_source_variants = 0
     for inp in rft_inputs:
@@ -464,37 +465,44 @@ def run_stage1_pipeline(
             continue
         p = prob_by_sid[sid]
         src_ans = str(p.get("answer") or "")
-        var_answers = [str(v.get("answer") or "") for v in (p.get("variants") or [])]
-        if str(p.get("transfer_answer") or "").strip():
-            var_answers.append(str(p["transfer_answer"]))
-        for va in var_answers:
+        sb_answers = [str(v.get("answer") or "") for v in (p.get("variants") or [])]
+        au_ans = str(p.get("transfer_answer") or "").strip()
+        for va in sb_answers + ([au_ans] if au_ans else []):
             if is_small_integer_answer(va):
                 small_int_variants += 1
-            if is_answer_equivalent(va, src_ans):
+            if is_answer_equivalent(va, src_ans) is True:
                 equiv_source_variants += 1
         b_slot = best_slot_by_sid[sid]
-        b_hits: list[bool] = []
-        all_hits: list[bool] = []
+        b_sb: list[str] = []
+        b_au: list[str] = []
+        a_sb: list[str] = []
+        a_au: list[str] = []
         for sl in inp["slots"]:
             if not sl.get("is_valid"):
                 continue
             vis = str(sl.get("visible") or "")
-            for va in var_answers:
-                res = check_explanation_variant_hit(vis, va)
-                if res["skipped_small_int"]:
-                    continue
-                h = bool(res["hit"])
-                all_hits.append(h)
-                if int(sl["slot_idx"]) == b_slot:
-                    b_hits.append(h)
-        if b_hits:
-            best_prob_rates.append(sum(1.0 for x in b_hits if x) / float(len(b_hits)))
-        if all_hits:
-            all_prob_rates.append(sum(1.0 for x in all_hits if x) / float(len(all_hits)))
-    best_hr = (sum(best_prob_rates) / float(len(best_prob_rates))) if best_prob_rates else 0.0
-    all_hr = (sum(all_prob_rates) / float(len(all_prob_rates))) if all_prob_rates else 0.0
+            is_best = int(sl["slot_idx"]) == b_slot
+            for va in sb_answers:
+                cat = str(classify_explanation_variant_pair(vis, va)["category"])
+                a_sb.append(cat)
+                if is_best:
+                    b_sb.append(cat)
+            if au_ans:
+                cat = str(classify_explanation_variant_pair(vis, au_ans)["category"])
+                a_au.append(cat)
+                if is_best:
+                    b_au.append(cat)
+        best_pairs.append({"source_id": sid, "self_built": b_sb, "author": b_au})
+        all_pairs.append({"source_id": sid, "self_built": a_sb, "author": a_au})
+    best_rates = compute_hit_rate_by_line(best_pairs)
+    all_rates = compute_hit_rate_by_line(all_pairs)
     stage1_warning = {
-        **evaluate_stage1_warning(best_hr, all_hr),
+        **evaluate_stage1_warning(
+            {"self_built": best_rates["self_built"]["hit_rate"], "author": best_rates["author"]["hit_rate"]},
+            {"self_built": all_rates["self_built"]["hit_rate"], "author": all_rates["author"]["hit_rate"]},
+        ),
+        "best_counts": {"self_built": best_rates["self_built"]["counts"], "author": best_rates["author"]["counts"]},
+        "all_valid_counts": {"self_built": all_rates["self_built"]["counts"], "author": all_rates["author"]["counts"]},
         "small_int_variants": small_int_variants,
         "equiv_to_source_answer_variants": equiv_source_variants,
     }

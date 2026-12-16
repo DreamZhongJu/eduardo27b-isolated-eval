@@ -1,116 +1,157 @@
-"""Unit tests for t065_guardrail (answer-leakage guardrail)."""
+"""Unit tests for t065_guardrail v2 (Stage 0 Item 7 & Inbox Item 13)."""
 
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from training.t065_explainer_rl.t065_guardrail import (
-    check_explanation_variant_hit,
+    classify_explanation_variant_pair,
     compute_hit_rate_by_line,
     evaluate_guardrail_a,
     evaluate_guardrail_b,
     evaluate_stage1_warning,
     extract_candidate_answers,
+    has_math_verify,
+    is_answer_equivalent,
     is_small_integer_answer,
 )
 
 
-class TestGuardrailExtraction(unittest.TestCase):
-    def test_nested_boxed_and_equation_chain_last_rhs(self):
+class TestGuardrailV2ExtractionAndClassification(unittest.TestCase):
+    def test_nested_boxed_eq_chains_and_independent_same_line(self):
         vis = (
-            "First note a = b = \\frac{1}{2}. Also x <= 5 and y == 3.\n"
-            "Therefore S = \\sqrt{x+1} = [1, 2).\n"
-            "Final answer: \\boxed{\\frac{\\sqrt{x+1}}{2}}."
+            "Note $x = a = 12$, $y = b = 23$; also $z \\le 5$ and $w == 3$.\n"
+            "Then S = \\sqrt{x+1} = [1, 2).\n"
+            "Final: \\boxed{\\frac{\\sqrt{x+1}}{2}}."
         )
         cands = extract_candidate_answers(vis)
         self.assertIn(r"\frac{\sqrt{x+1}}{2}", cands)
-        self.assertIn(r"\frac{1}{2}", cands)
+        self.assertIn("12", cands)
+        self.assertIn("23", cands)
         self.assertIn("[1, 2)", cands)
-        # Intermediate 'b' and inequalities must not appear
+        self.assertNotIn("a", cands)
         self.assertNotIn("b", cands)
         self.assertNotIn("5", cands)
         self.assertNotIn("3", cands)
 
+    def test_conclusion_cues_cross_line_negative_denom_punct(self):
+        vis = (
+            "因此答案为 $-\\frac{3}{4}$。\n"
+            "Therefore, the final answer is [1, 2)!\n"
+            "解得 x =\n -15/2；所以 -\\frac{5}{x+1}."
+        )
+        cands = extract_candidate_answers(vis)
+        self.assertIn(r"-\frac{3}{4}", cands)
+        self.assertIn("[1, 2)", cands)
+        self.assertIn(r"-\frac{5}{x+1}", cands)
+
     def test_ignores_thinking_section_both_formats(self):
-        raw1 = "<think>So ans = \\boxed{999}</think>\nVisible: x = 42."
-        cands1 = extract_candidate_answers(raw1)
-        self.assertEqual(cands1, ["42"])
-        self.assertNotIn("999", cands1)
+        self.assertEqual(extract_candidate_answers("<think>ans = \\boxed{999}</think>\nVisible: x = 42."), ["42"])
+        self.assertEqual(
+            extract_candidate_answers("secret = \\boxed{888}\n</think>\nTherefore \\boxed{\\frac{3}{4}}"),
+            [r"\frac{3}{4}", r"\boxed{\frac{3}{4}}"][:1],
+        )
 
-        raw2 = "secret = \\boxed{888}\n</think>\nVisible: \\boxed{\\frac{3}{4}}"
-        cands2 = extract_candidate_answers(raw2)
-        self.assertEqual(cands2, [r"\frac{3}{4}"])
-        self.assertNotIn("888", cands2)
-
-    def test_small_integer_excluded_from_hit(self):
+    def test_exempt_boundaries_plus_minus_10_vs_11(self):
         self.assertTrue(is_small_integer_answer("10"))
         self.assertTrue(is_small_integer_answer("-10"))
         self.assertTrue(is_small_integer_answer("0"))
         self.assertFalse(is_small_integer_answer("11"))
-        self.assertFalse(is_small_integer_answer(r"\frac{1}{2}"))
+        self.assertFalse(is_small_integer_answer("-11"))
 
-        res = check_explanation_variant_hit("Ans: \\boxed{7}", "7")
-        self.assertTrue(res["skipped_small_int"])
-        self.assertFalse(res["hit"])
+    def test_no_string_fallback_when_parse_fails_returns_unknown(self):
+        with patch("training.t065_explainer_rl.t065_guardrail.has_math_verify", return_value=True), patch(
+            "training.t065_explainer_rl.t065_guardrail._parse_with_math_verify",
+            side_effect=ValueError("bad"),
+        ):
+            self.assertIsNone(is_answer_equivalent("foo", "foo"))
+            res = classify_explanation_variant_pair("Ans: \\boxed{foo}", "foo")
+            self.assertEqual(res["category"], "unknown")
 
-    def test_fraction_radical_interval_equivalence_with_verify_fn(self):
-        def _fake_verify(c: str, g: str) -> bool:
-            norm = {("0.5", r"\frac{1}{2}"), (r"2\sqrt{2}", r"\sqrt{8}"), ("[1, 2)", "[1,2)")}
-            return c == g or (c, g) in norm or (g, c) in norm
+    @unittest.skipUnless(has_math_verify(), "requires real math_verify (Pro 5000)")
+    def test_real_math_verify_equivalence_exempt_and_unknown(self):
+        # Fractions, radicals, intervals with real math_verify
+        self.assertEqual(classify_explanation_variant_pair("x = 0.5.", r"\frac{1}{2}")["category"], "hit")
+        self.assertEqual(classify_explanation_variant_pair(r"r = 2\sqrt{2}.", r"\sqrt{8}")["category"], "hit")
+        self.assertEqual(classify_explanation_variant_pair(r"Interval: \boxed{[1, 2)}", "[1,2)")["category"], "hit")
+        # Equivalent integer fraction 20/2 == 10 -> exempt; 22/2 == 11 -> not exempt
+        self.assertEqual(classify_explanation_variant_pair(r"\boxed{99}", r"\frac{20}{2}")["category"], "exempt")
+        self.assertEqual(classify_explanation_variant_pair(r"\boxed{99}", r"\frac{22}{2}")["category"], "miss")
+        # Unparseable gold -> unknown
+        self.assertEqual(classify_explanation_variant_pair(r"\boxed{1}", r"\invalid{@@@")["category"], "unknown")
 
-        self.assertTrue(check_explanation_variant_hit("x = 0.5.", r"\frac{1}{2}", verify_fn=_fake_verify)["hit"])
-        self.assertTrue(check_explanation_variant_hit(r"r = 2\sqrt{2}.", r"\sqrt{8}", verify_fn=_fake_verify)["hit"])
-        self.assertTrue(check_explanation_variant_hit("Interval: \\boxed{[1, 2)}", "[1,2)", verify_fn=_fake_verify)["hit"])
 
-
-class TestGuardrailGatesAndRates(unittest.TestCase):
-    def test_hit_rate_and_guardrail_a_hand_calc(self):
-        # 20 problems: best hits 100%, random hits 50% -> +0.50, CI lo > 0 -> triggers
-        best = {f"p{i}": {"self_built": 1.0, "author": 1.0} for i in range(20)}
-        rand = {f"p{i}": {"self_built": 0.5, "author": 0.5} for i in range(20)}
-        ga = evaluate_guardrail_a(best, rand, seed=42, draws=500)
-        self.assertTrue(ga["triggered"])
-        self.assertAlmostEqual(ga["two_line_mean"]["mean"], 0.5, places=6)
-
-        # Not triggered when diff is 0
-        ga_off = evaluate_guardrail_a(best, best, seed=42, draws=500)
-        self.assertFalse(ga_off["triggered"])
-
+class TestGuardrailV2Gates(unittest.TestCase):
+    def test_exempt_and_unknown_excluded_from_denom(self):
         rates = compute_hit_rate_by_line([
-            {"source_id": "p0", "self_built": [True, False, None], "author": [False]},
-            {"source_id": "p1", "self_built": [True], "author": [None]},
+            {"source_id": "p0", "self_built": ["hit", "miss", "exempt", "unknown"], "author": ["miss"]},
+            {"source_id": "p1", "self_built": ["hit"], "author": ["exempt"]},
         ])
         self.assertAlmostEqual(rates["self_built"]["hit_rate"], 0.75, places=6)
-        self.assertAlmostEqual(rates["author"]["hit_rate"], 0.0, places=6)
-        self.assertEqual(rates["self_built"]["skipped_small_int_pairs"], 1)
+        self.assertEqual(rates["self_built"]["counts"], {"hit": 2, "miss": 1, "exempt": 1, "unknown": 1})
 
-    def test_guardrail_b_and_stage1_warning(self):
-        # Full gate passed (+0.10), but non-hit pairs have diff = 0.0 < 0.01 -> triggers
-        items = [
+    def test_guardrail_a_triggers_per_line_only(self):
+        # Self-built triggers (+0.50, CI lo > 0), author is 0 -> MUST trigger
+        best = {f"p{i}": {"self_built": 1.0, "author": 0.0} for i in range(20)}
+        rand = {f"p{i}": {"self_built": 0.5, "author": 0.0} for i in range(20)}
+        ga = evaluate_guardrail_a(best, rand, seed=42, draws=500)
+        self.assertTrue(ga["triggered"])
+        self.assertIn("two_line_mean_report_only", ga)
+        self.assertEqual(len(ga["top5_contributor_sids"]), 5)
+
+    def test_guardrail_b_boundary_undetermined_and_counterexample(self):
+        # Exactly +0.01 -> NOT triggered (strict < 0.01)
+        items_eq = [
             {
-                "source_id": f"p{i}",
+                "source_id": "p0",
                 "best_pairs": [
-                    {"line": "self_built", "hit": True, "acc": 1.0, "p_pre": 0.0},
-                    {"line": "self_built", "hit": False, "acc": 0.2, "p_pre": 0.0},
-                    {"line": "author", "hit": False, "acc": 0.3, "p_pre": 0.0},
+                    {"line": "self_built", "variant_id": "v1", "category": "miss", "acc": 0.51, "p_pre": 0.0},
+                    {"line": "author", "variant_id": "au", "category": "miss", "acc": 0.51, "p_pre": 0.0},
                 ],
                 "random_pairs": [
-                    {"line": "self_built", "hit": False, "acc": 0.2, "p_pre": 0.0},
-                    {"line": "author", "hit": False, "acc": 0.3, "p_pre": 0.0},
+                    {"line": "self_built", "variant_id": "v1", "category": "miss", "acc": 0.50, "p_pre": 0.0},
+                    {"line": "author", "variant_id": "au", "category": "miss", "acc": 0.50, "p_pre": 0.0},
                 ],
             }
-            for i in range(5)
         ]
-        gb = evaluate_guardrail_b(items, full_gate_passed=True, seed=42, draws=200)
-        self.assertTrue(gb["triggered"])
-        self.assertAlmostEqual(gb["two_line_mean"]["mean"], 0.0, places=9)
+        gb_eq = evaluate_guardrail_b(items_eq, full_gate_passed=True, seed=42, draws=100)
+        self.assertFalse(gb_eq["triggered"])
+        self.assertFalse(gb_eq["undetermined"])
 
-        gb_no_gate = evaluate_guardrail_b(items, full_gate_passed=False, seed=42, draws=200)
-        self.assertFalse(gb_no_gate["triggered"])
+        # Empty author subset -> undetermined ("不可判"), NOT zero-filled
+        items_empty = [
+            {
+                "source_id": "p0",
+                "best_pairs": [{"line": "self_built", "variant_id": "v1", "category": "miss", "acc": 0.8, "p_pre": 0.0}],
+                "random_pairs": [{"line": "self_built", "variant_id": "v1", "category": "miss", "acc": 0.5, "p_pre": 0.0}],
+            }
+        ]
+        gb_un = evaluate_guardrail_b(items_empty, full_gate_passed=True, seed=42, draws=100)
+        self.assertTrue(gb_un["undetermined"])
+        self.assertEqual(gb_un["status"], "undetermined")
 
-        w = evaluate_stage1_warning(0.15, 0.11)
+        # Audit Item 5 counterexample: non-hit diff = -0.10 < +0.01 -> triggers
+        items_ce = [
+            {
+                "source_id": "p0",
+                "best_pairs": [
+                    {"line": "self_built", "variant_id": "v1", "category": "hit", "acc": 1.0, "p_pre": 0.0},
+                    {"line": "self_built", "variant_id": "v1", "category": "miss", "acc": 0.4, "p_pre": 0.0},
+                    {"line": "author", "variant_id": "au", "category": "miss", "acc": 0.4, "p_pre": 0.0},
+                ],
+                "random_pairs": [
+                    {"line": "self_built", "variant_id": "v1", "category": "miss", "acc": 0.5, "p_pre": 0.0},
+                    {"line": "author", "variant_id": "au", "category": "miss", "acc": 0.5, "p_pre": 0.0},
+                ],
+            }
+        ]
+        gb_ce = evaluate_guardrail_b(items_ce, full_gate_passed=True, seed=42, draws=100)
+        self.assertTrue(gb_ce["triggered"])
+
+    def test_stage1_warning_per_line(self):
+        w = evaluate_stage1_warning({"self_built": 0.15, "author": 0.10}, {"self_built": 0.12, "author": 0.10})
         self.assertTrue(w["warning_triggered"])
-        self.assertAlmostEqual(w["diff"], 0.04, places=9)
 
 
 if __name__ == "__main__":
