@@ -446,6 +446,59 @@ def run_stage1_pipeline(
             f"T065_STOP_TECH_FAILURE_RATE: {pt_failures}/{pt_calls} > 1%"
         )
 
+    from training.t065_explainer_rl.t065_guardrail import (
+        check_explanation_variant_hit,
+        evaluate_stage1_warning,
+        is_answer_equivalent,
+        is_small_integer_answer,
+    )
+
+    best_slot_by_sid = {str(r["source_id"]): int(r["slot_idx"]) for r in sel["best_rows"]}
+    best_prob_rates: list[float] = []
+    all_prob_rates: list[float] = []
+    small_int_variants = 0
+    equiv_source_variants = 0
+    for inp in rft_inputs:
+        sid = str(inp["source_id"])
+        if sid not in best_slot_by_sid:
+            continue
+        p = prob_by_sid[sid]
+        src_ans = str(p.get("answer") or "")
+        var_answers = [str(v.get("answer") or "") for v in (p.get("variants") or [])]
+        if str(p.get("transfer_answer") or "").strip():
+            var_answers.append(str(p["transfer_answer"]))
+        for va in var_answers:
+            if is_small_integer_answer(va):
+                small_int_variants += 1
+            if is_answer_equivalent(va, src_ans):
+                equiv_source_variants += 1
+        b_slot = best_slot_by_sid[sid]
+        b_hits: list[bool] = []
+        all_hits: list[bool] = []
+        for sl in inp["slots"]:
+            if not sl.get("is_valid"):
+                continue
+            vis = str(sl.get("visible") or "")
+            for va in var_answers:
+                res = check_explanation_variant_hit(vis, va)
+                if res["skipped_small_int"]:
+                    continue
+                h = bool(res["hit"])
+                all_hits.append(h)
+                if int(sl["slot_idx"]) == b_slot:
+                    b_hits.append(h)
+        if b_hits:
+            best_prob_rates.append(sum(1.0 for x in b_hits if x) / float(len(b_hits)))
+        if all_hits:
+            all_prob_rates.append(sum(1.0 for x in all_hits if x) / float(len(all_hits)))
+    best_hr = (sum(best_prob_rates) / float(len(best_prob_rates))) if best_prob_rates else 0.0
+    all_hr = (sum(all_prob_rates) / float(len(all_prob_rates))) if all_prob_rates else 0.0
+    stage1_warning = {
+        **evaluate_stage1_warning(best_hr, all_hr),
+        "small_int_variants": small_int_variants,
+        "equiv_to_source_answer_variants": equiv_source_variants,
+    }
+
     summary = {
         "status": "T065_STAGE1_SMOKE_OK" if smoke_mode else "T065_STAGE1_DONE",
         "rc": 0,
@@ -461,6 +514,7 @@ def run_stage1_pipeline(
         "closed_think_ratio": closed_ratio,
         "think_tokens_median": think_med,
         "rft_selection": sel["counts"],
+        "guardrail_stage1_warning": stage1_warning,
         "rft_best_train": best_train,
         "rft_random_train": rand_train,
         "timings_sec": timings,
