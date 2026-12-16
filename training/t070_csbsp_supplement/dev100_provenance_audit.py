@@ -31,33 +31,45 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _load_dev100_problem_map(problem_jsonl_or_dir: Optional[Path]) -> dict[str, str]:
-    """Load {source_id: problem_text} from Dev-100 dataset (never printed)."""
-    if problem_jsonl_or_dir is None:
+def _load_dev100_problem_map(problem_path: Optional[Path]) -> dict[str, str]:
+    """Load {source_id: problem_text} from Dev-100 val.parquet / JSON / JSONL (never printed)."""
+    if problem_path is None:
         return {}
-    assert_no_forbidden_stage01_path(problem_jsonl_or_dir)
+    assert_no_forbidden_stage01_path(problem_path)
     pmap: dict[str, str] = {}
-    p = Path(problem_jsonl_or_dir)
-    if p.is_file():
-        if p.suffix == ".json":
-            obj = json.loads(p.read_text(encoding="utf-8"))
-            items = obj if isinstance(obj, list) else obj.get("problems", obj.get("items", []))
-            for row in items:
+    p = Path(problem_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Dev-100 problem file not found: {p}")
+    if p.suffix == ".parquet":
+        import pandas as pd  # available on Pro 5000
+
+        df = pd.read_parquet(p)
+        for idx in range(len(df)):
+            ei_raw = df.iloc[idx]["extra_info"]
+            ei = dict(ei_raw) if isinstance(ei_raw, dict) else json.loads(str(ei_raw))
+            sid = str(ei.get("source_id") or idx)
+            prob = str(ei.get("problem") or "")
+            if sid and prob:
+                pmap[sid] = prob
+    elif p.suffix == ".json":
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        items = obj if isinstance(obj, list) else obj.get("problems", obj.get("items", []))
+        for row in items:
+            sid = str(row.get("source_id") or row.get("problem_id") or row.get("id") or "")
+            prob = str(row.get("problem") or row.get("source_problem") or "")
+            if sid and prob:
+                pmap[sid] = prob
+    else:
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
                 sid = str(row.get("source_id") or row.get("problem_id") or row.get("id") or "")
                 prob = str(row.get("problem") or row.get("source_problem") or "")
                 if sid and prob:
                     pmap[sid] = prob
-        else:
-            with p.open("r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    row = json.loads(line)
-                    sid = str(row.get("source_id") or row.get("problem_id") or row.get("id") or "")
-                    prob = str(row.get("problem") or row.get("source_problem") or "")
-                    if sid and prob:
-                        pmap[sid] = prob
     return pmap
 
 
@@ -235,7 +247,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--dev100-problems",
         default=None,
-        help="Optional Dev-100 problem file (JSON/JSONL) for exact problem_text matching",
+        help="Dev-100 problem file (val.parquet / JSON / JSONL) for exact problem_text matching",
+    )
+    parser.add_argument(
+        "--require-problem-text",
+        action="store_true",
+        help="Fail with rc=2 if any dialogue is missing problem_text",
     )
     parser.add_argument(
         "--out-json",
@@ -248,22 +265,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     records: list[dict[str, Any]] = []
     input_manifests: list[dict[str, Any]] = []
+    multi_inputs = len(args.transcript_jsonl) > 1
     for raw_p in args.transcript_jsonl:
         p = Path(raw_p)
         assert_no_forbidden_stage01_path(p)
         if not p.is_file():
             raise FileNotFoundError(f"Transcript file not found: {p}")
+        # Derive a clean batch tag (e.g., stage1_eval / stage3_eval) when reading multiple files
+        batch_tag = p.parents[1].name if len(p.parents) >= 2 else p.stem
         n_lines = 0
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
-                records.append(json.loads(line))
+                row = json.loads(line)
+                if multi_inputs:
+                    orig_arm = str(row.get("arm_id") or row.get("condition") or "unknown")
+                    row["arm_id"] = f"{batch_tag}:{orig_arm}"
+                records.append(row)
                 n_lines += 1
         input_manifests.append(
             {
                 "path": str(p),
+                "batch_tag": batch_tag,
                 "bytes": int(p.stat().st_size),
                 "lines": n_lines,
                 "sha256": _sha256_file(p),
@@ -272,6 +297,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     summary = aggregate_provenance_records(records, problem_map=problem_map)
     summary["inputs"] = input_manifests
+    if args.dev100_problems:
+        summary["dev100_problems_sha256"] = _sha256_file(Path(args.dev100_problems))
+        summary["dev100_problems_loaded"] = len(problem_map)
+
+    if args.require_problem_text and summary["missing_problem_text_count"] > 0:
+        print("status: T070_STAGE0_MISSING_PROBLEM_TEXT")
+        print("rc: 2")
+        print(f"missing_problem_text_count: {summary['missing_problem_text_count']}")
+        return 2
 
     out_path = Path(args.out_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -284,6 +318,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("failures: 0")
     print(f"integrity_checks_passed: {summary['integrity_checks_passed']}")
     print(f"missing_problem_text_count: {summary['missing_problem_text_count']}")
+    if args.dev100_problems:
+        print(f"dev100_problems_loaded: {summary['dev100_problems_loaded']}")
+        print(f"dev100_problems_sha256: {summary['dev100_problems_sha256']}")
     for arm, info in sorted(summary["arms"].items()):
         fn = info["full_notes"]
         fd = info["final_draft"]
@@ -291,6 +328,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"arm_{arm}_full: n={info['n_dialogues']} denom={fn['denominator_eligible_units']} "
             f"hits={fn['tutor_prior_hits']} rate={fn['tutor_prior_rate']:.4f} "
             f"mask_tok_ratio={fn['masked_token_ratio']:.4f} "
+            f"excl_prob={fn['excluded_problem_given']} excl_ord={fn['excluded_ordinals']} excl_const={fn['excluded_constants']} "
             f"ng5_denom={fn['ngram5_denominator']} ng5_hits={fn['ngram5_tutor_prior_hits']} "
             f"ng5_word_ratio={fn['ngram5_masked_word_ratio']:.4f}"
         )
@@ -298,6 +336,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"arm_{arm}_final: n={info['n_dialogues']} denom={fd['denominator_eligible_units']} "
             f"hits={fd['tutor_prior_hits']} rate={fd['tutor_prior_rate']:.4f} "
             f"mask_tok_ratio={fd['masked_token_ratio']:.4f} "
+            f"excl_prob={fd['excluded_problem_given']} excl_ord={fd['excluded_ordinals']} excl_const={fd['excluded_constants']} "
             f"ng5_denom={fd['ngram5_denominator']} ng5_hits={fd['ngram5_tutor_prior_hits']} "
             f"ng5_word_ratio={fd['ngram5_masked_word_ratio']:.4f}"
         )

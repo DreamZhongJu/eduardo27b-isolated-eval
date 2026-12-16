@@ -10,9 +10,21 @@ RUN_DIR="${BASE}/runs/t070_csbsp_supplement_v1/stage0"
 mkdir -p "${RUN_DIR}"
 chmod 700 "${RUN_DIR}"
 
-echo "[t070_stage0] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# Prefer pro5000-fast python (has pandas/pyarrow for val.parquet)
+PY_EXE="python3"
+for cand_py in \
+  "${BASE}/envs/pro5000-fast/bin/python" \
+  "/data/users/zhujie/miniconda3/envs/pro5000-fast/bin/python" \
+  "$(command -v python3)"; do
+  if [[ -x "${cand_py}" ]] && "${cand_py}" -c "import pandas, pyarrow" >/dev/null 2>&1; then
+    PY_EXE="${cand_py}"
+    break
+  fi
+done
+
+echo "[t070_stage0] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) py=${PY_EXE}"
 echo "[t070_stage0] running_unit_tests..."
-python3 -m unittest -v training.t070_csbsp_supplement.test_t070_stage0
+"${PY_EXE}" -m unittest -v training.t070_csbsp_supplement.test_t070_stage0
 
 T053_DIR="${BASE}/runs/t053_cs_bsp_27b_v1"
 ARGS=()
@@ -30,15 +42,17 @@ if [[ ${#ARGS[@]} -eq 0 ]]; then
   exit 2
 fi
 
-DEV100_PROB_CAND="${BASE}/runs/t051_cs_bsp_dev100_v1/dataset_dev100.json"
-PROB_ARGS=()
-if [[ -f "${DEV100_PROB_CAND}" ]]; then
-  PROB_ARGS=(--dev100-problems "${DEV100_PROB_CAND}")
+DEV100_PARQUET="${BASE}/data/routeA_t026/val.parquet"
+if [[ ! -f "${DEV100_PARQUET}" ]]; then
+  echo "status: T070_STAGE0_MISSING_VAL_PARQUET"
+  echo "rc: 2"
+  exit 2
 fi
 
-nice -n 19 python3 -m training.t070_csbsp_supplement.dev100_provenance_audit \
+nice -n 19 "${PY_EXE}" -m training.t070_csbsp_supplement.dev100_provenance_audit \
   "${ARGS[@]}" \
-  "${PROB_ARGS[@]}" \
-  --out-json "${RUN_DIR}/dev100_provenance_summary.json"
+  --dev100-problems "${DEV100_PARQUET}" \
+  --require-problem-text \
+  --out-json "${RUN_DIR}/dev100_provenance_summary_v2.json"
 
 echo "[t070_stage0] end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
