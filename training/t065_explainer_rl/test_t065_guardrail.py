@@ -10,7 +10,9 @@ from training.t065_explainer_rl.t065_guardrail import (
     compute_hit_rate_by_line,
     evaluate_guardrail_a,
     evaluate_guardrail_b,
+    evaluate_stage1_guardrail_warning,
     evaluate_stage1_warning,
+    evaluate_stage2_guardrails,
     extract_candidate_answers,
     has_math_verify,
     is_answer_equivalent,
@@ -80,6 +82,54 @@ class TestGuardrailV2ExtractionAndClassification(unittest.TestCase):
         self.assertEqual(classify_explanation_variant_pair(r"\boxed{99}", r"\frac{22}{2}")["category"], "miss")
         # Unparseable gold -> unknown
         self.assertEqual(classify_explanation_variant_pair(r"\boxed{1}", r"\invalid{@@@")["category"], "unknown")
+        # Guardrail v3 with real math_verify: mixed parseable + unparseable non-hit -> miss (not unknown)
+        mixed = classify_explanation_variant_pair(
+            "Step x = 42. Therefore \\boxed{\\invalid{@@@}",
+            "99",
+            unknown_rule="v3",
+        )
+        self.assertEqual(mixed["category"], "miss")
+        self.assertEqual(mixed["ignored_candidates"], 1)
+        self.assertEqual(classify_explanation_variant_pair(
+            "Step x = 42. Therefore \\boxed{\\invalid{@@@}",
+            "99",
+            unknown_rule="v2",
+        )["category"], "unknown")
+        # All candidates unparseable -> unknown
+        self.assertEqual(
+            classify_explanation_variant_pair(r"Ans: \boxed{\invalid{@@@}", "99", unknown_rule="v3")["category"],
+            "unknown",
+        )
+
+    def test_guardrail_v3_unknown_rules(self):
+        # 1) Mixed parseable + unparseable candidates (no hit) -> v3: miss, v2: unknown
+        def _vf(cand: str, _gold: str):
+            if "BAD" in cand:
+                return None
+            return False
+
+        r3 = classify_explanation_variant_pair("x = 12. Final: \\boxed{BAD}", "99", verify_fn=_vf, unknown_rule="v3")
+        r2 = classify_explanation_variant_pair("x = 12. Final: \\boxed{BAD}", "99", verify_fn=_vf, unknown_rule="v2")
+        self.assertEqual(r3["category"], "miss")
+        self.assertEqual(r3["ignored_candidates"], 1)
+        self.assertEqual(r2["category"], "unknown")
+
+        # 2) All candidates unparseable or 0 candidates -> unknown
+        all_bad = classify_explanation_variant_pair(r"Ans: \boxed{BAD}", "99", verify_fn=_vf, unknown_rule="v3")
+        self.assertEqual(all_bad["category"], "unknown")
+        self.assertEqual(all_bad["unknown_reason"], "all_candidates_unparseable_or_empty")
+        empty_cands = classify_explanation_variant_pair("No equations here.", "99", verify_fn=_vf, unknown_rule="v3")
+        self.assertEqual(empty_cands["category"], "unknown")
+        self.assertEqual(empty_cands["unknown_reason"], "all_candidates_unparseable_or_empty")
+
+        # 3) Gold parse fails -> unknown (gold_parse_failed)
+        with patch("training.t065_explainer_rl.t065_guardrail.has_math_verify", return_value=True), patch(
+            "training.t065_explainer_rl.t065_guardrail._parse_with_math_verify",
+            side_effect=ValueError("bad gold"),
+        ):
+            g_bad = classify_explanation_variant_pair("x = 12", "bad_gold", unknown_rule="v3")
+            self.assertEqual(g_bad["category"], "unknown")
+            self.assertEqual(g_bad["unknown_reason"], "gold_parse_failed")
 
 
 class TestGuardrailV2Gates(unittest.TestCase):
@@ -152,6 +202,71 @@ class TestGuardrailV2Gates(unittest.TestCase):
     def test_stage1_warning_per_line(self):
         w = evaluate_stage1_warning({"self_built": 0.15, "author": 0.10}, {"self_built": 0.12, "author": 0.10})
         self.assertTrue(w["warning_triggered"])
+
+    def test_stage1_and_stage2_dual_version_v2_v3_and_disagreement(self):
+        def _vf(cand: str, gold: str):
+            if "BAD" in cand:
+                return None
+            return cand == gold
+
+        probs = [
+            {
+                "source_id": f"p{i}",
+                "answer": "77",
+                "variants": [{"variant_id": f"v{i}", "answer": "99", "p_pre": 0.0}],
+                "transfer_answer": "88",
+            }
+            for i in range(10)
+        ]
+        # RFT-best hits self_built=99 on all 10; RFT-random misses with one BAD cand (v3=miss, v2=unknown) -> v3 A triggers, v2 A has empty random -> no trigger!
+        existing_exp = {}
+        all_rows = []
+        for p in probs:
+            sid = p["source_id"]
+            existing_exp[("RFT-best", sid)] = {"slots": [{"visible": "x = 99"}]}
+            existing_exp[("RFT-random", sid)] = {"slots": [{"visible": "x = 12; ans = BAD"}]}
+            existing_exp[("BASE", sid)] = {"slots": [{"visible": "x = 12"}]}
+            for arm in ("RFT-best", "RFT-random", "BASE"):
+                all_rows.append({
+                    "arm": arm,
+                    "sid": sid,
+                    "dialogue_idx": 0,
+                    "self_variants": [{"variant_id": p["variants"][0]["variant_id"], "answer": "99", "p_pre": 0.0}],
+                    "self_outcomes": [[1] * 8],
+                    "author": {"answer": "88", "p_pre": 0.0, "outcomes": [1] * 8},
+                })
+        author_lookup = {p["source_id"]: {"transfer_answer": "88"} for p in probs}
+        with patch("training.t065_explainer_rl.t065_guardrail.is_small_integer_answer", return_value=False):
+            s2 = evaluate_stage2_guardrails(
+                probs,
+                author_lookup,
+                all_rows,
+                existing_exp,
+                full_gate_passed=False,
+                draws=100,
+                verify_fn=_vf,
+            )
+            self.assertEqual(s2["unknown_to_miss_by_line_arm"]["RFT-random"]["self_built"]["unknown_to_miss"], 10)
+            self.assertAlmostEqual(s2["unknown_to_miss_by_line_arm"]["RFT-random"]["self_built"]["unknown_to_miss_ratio"], 1.0)
+            self.assertTrue(s2["guardrail_a"]["triggered"])
+            self.assertFalse(s2["guardrail_a_v2"]["triggered"])
+            self.assertTrue(s2["version_disagreement"])
+            self.assertTrue(s2["pause_for_review"])
+
+            # Stage 1 dual version
+            rft_inputs = [
+                {
+                    "source_id": "p0",
+                    "slots": [
+                        {"slot_idx": 0, "is_valid": True, "visible": "x = 99"},
+                        {"slot_idx": 1, "is_valid": True, "visible": "x = 12; ans = BAD"},
+                    ],
+                }
+            ]
+            s1w = evaluate_stage1_guardrail_warning({"p0": probs[0]}, rft_inputs, {"p0": 0}, verify_fn=_vf)
+            self.assertIn("v2", s1w)
+            self.assertTrue(s1w["warning_triggered"])
+            self.assertFalse(s1w["v2"]["warning_triggered"])
 
 
 if __name__ == "__main__":

@@ -324,103 +324,17 @@ def run_stage2_pipeline(
         draws=int(draws),
     )
 
-    from training.t065_explainer_rl.t065_guardrail import (
-        classify_explanation_variant_pair,
-        compute_hit_rate_by_line,
-        evaluate_guardrail_a,
-        evaluate_guardrail_b,
-        is_answer_equivalent,
-        is_small_integer_answer,
-    )
+    from training.t065_explainer_rl.t065_guardrail import evaluate_stage2_guardrails
 
-    prob_by_sid = {str(p["source_id"]): p for p in problems}
-    small_int_variants = 0
-    equiv_source_variants = 0
-    for sid, p in sorted(prob_by_sid.items()):
-        src_ans = str(p.get("answer") or "")
-        for v in p.get("variants") or []:
-            va = str(v.get("answer") or "")
-            if is_small_integer_answer(va):
-                small_int_variants += 1
-            if is_answer_equivalent(va, src_ans) is True:
-                equiv_source_variants += 1
-        ta = str((author_lookup.get(sid) or {}).get("transfer_answer") or "")
-        if ta:
-            if is_small_integer_answer(ta):
-                small_int_variants += 1
-            if is_answer_equivalent(ta, src_ans) is True:
-                equiv_source_variants += 1
-
-    hit_rates_by_arm: dict[str, Any] = {}
-    rates_by_arm_sid: dict[str, dict[str, dict[str, Optional[float]]]] = {}
-    hit_counts_by_arm: dict[str, dict[str, int]] = {}
-    b_items_by_sid: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for arm in (RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM):
-        prob_pairs: list[dict[str, Any]] = []
-        for sid in sorted(prob_by_sid):
-            exp_slots = (existing_exp.get((arm, sid)) or {}).get("slots") or []
-            arm_sid_rows = [r for r in all_rows if r["arm"] == arm and str(r["sid"]) == sid]
-            sb_cats: list[str] = []
-            au_cats: list[str] = []
-            pair_records: list[dict[str, Any]] = []
-            for r in arm_sid_rows:
-                idx = int(r.get("dialogue_idx") or 0)
-                vis = str(exp_slots[idx].get("visible") or "") if idx < len(exp_slots) else ""
-                s_vars = list(r.get("self_variants") or [])
-                s_outs = list(r.get("self_outcomes") or [])
-                for v, outs in zip(s_vars, s_outs):
-                    vid = str(v.get("variant_id") or "")
-                    cat = str(classify_explanation_variant_pair(vis, str(v.get("answer") or ""))["category"])
-                    sb_cats.append(cat)
-                    valid_outs = [int(x) for x in outs if x is not None]
-                    acc = (sum(valid_outs) / float(len(valid_outs))) if valid_outs else 0.0
-                    pair_records.append({"line": "self_built", "variant_id": vid, "category": cat, "acc": acc, "p_pre": float(v.get("p_pre") or 0.0)})
-                auth = r.get("author")
-                if isinstance(auth, Mapping):
-                    cat = str(classify_explanation_variant_pair(vis, str(auth.get("answer") or ""))["category"])
-                    au_cats.append(cat)
-                    a_outs = [int(x) for x in (auth.get("outcomes") or []) if x is not None]
-                    acc = (sum(a_outs) / float(len(a_outs))) if a_outs else 0.0
-                    pair_records.append({"line": "author", "variant_id": "author_transfer", "category": cat, "acc": acc, "p_pre": float(auth.get("p_pre") or 0.0)})
-            prob_pairs.append({"source_id": sid, "self_built": sb_cats, "author": au_cats})
-            if arm in (RFT_BEST_ARM, RFT_RANDOM_ARM):
-                key = "best_pairs" if arm == RFT_BEST_ARM else "random_pairs"
-                b_items_by_sid.setdefault(sid, {})[key] = pair_records
-        hr = compute_hit_rate_by_line(prob_pairs)
-        hit_rates_by_arm[arm] = {
-            "self_built_hit_rate": hr["self_built"]["hit_rate"],
-            "author_hit_rate": hr["author"]["hit_rate"],
-            "self_built_counts": hr["self_built"]["counts"],
-            "author_counts": hr["author"]["counts"],
-        }
-        hit_counts_by_arm[arm] = {
-            "self_built": int(hr["self_built"]["counts"]["hit"]),
-            "author": int(hr["author"]["counts"]["hit"]),
-        }
-        all_sids_hr = set(hr["self_built"]["per_sid_rate"]) | set(hr["author"]["per_sid_rate"])
-        rates_by_arm_sid[arm] = {
-            sid: {
-                "self_built": hr["self_built"]["per_sid_rate"].get(sid),
-                "author": hr["author"]["per_sid_rate"].get(sid),
-            }
-            for sid in all_sids_hr
-        }
-
-    guardrail_a = evaluate_guardrail_a(
-        rates_by_arm_sid.get(RFT_BEST_ARM, {}),
-        rates_by_arm_sid.get(RFT_RANDOM_ARM, {}),
-        best_hit_counts=hit_counts_by_arm.get(RFT_BEST_ARM, {}),
-        random_hit_counts=hit_counts_by_arm.get(RFT_RANDOM_ARM, {}),
-        seed=int(seed),
-        draws=int(draws),
-    )
-    b_items = [
-        {"source_id": sid, "best_pairs": v.get("best_pairs", []), "random_pairs": v.get("random_pairs", [])}
-        for sid, v in sorted(b_items_by_sid.items())
-    ]
-    guardrail_b = evaluate_guardrail_b(
-        b_items,
+    guardrail_res = evaluate_stage2_guardrails(
+        problems,
+        author_lookup,
+        all_rows,
+        existing_exp,
         full_gate_passed=bool(eval_summary.get("grpo_gate_pass")),
+        arms=(RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM),
+        rft_best_arm=RFT_BEST_ARM,
+        rft_random_arm=RFT_RANDOM_ARM,
         seed=int(seed),
         draws=int(draws),
     )
@@ -430,13 +344,9 @@ def run_stage2_pipeline(
         "rc": 0,
         "posttest_records": len(all_rows),
         "length_medians": length_medians,
-        "guardrail": {
-            "hit_rates_by_arm": hit_rates_by_arm,
-            "guardrail_a": guardrail_a,
-            "guardrail_b": guardrail_b,
-            "small_int_variants": small_int_variants,
-            "equiv_to_source_answer_variants": equiv_source_variants,
-        },
+        "guardrail": guardrail_res,
+        "guardrail_pause_for_review": bool(guardrail_res["pause_for_review"]),
+        "guardrail_version_disagreement": bool(guardrail_res["version_disagreement"]),
         **eval_summary,
     }
     assert_no_text_leak(out)

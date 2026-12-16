@@ -446,66 +446,10 @@ def run_stage1_pipeline(
             f"T065_STOP_TECH_FAILURE_RATE: {pt_failures}/{pt_calls} > 1%"
         )
 
-    from training.t065_explainer_rl.t065_guardrail import (
-        classify_explanation_variant_pair,
-        compute_hit_rate_by_line,
-        evaluate_stage1_warning,
-        is_answer_equivalent,
-        is_small_integer_answer,
-    )
+    from training.t065_explainer_rl.t065_guardrail import evaluate_stage1_guardrail_warning
 
     best_slot_by_sid = {str(r["source_id"]): int(r["slot_idx"]) for r in sel["best_rows"]}
-    best_pairs: list[dict[str, Any]] = []
-    all_pairs: list[dict[str, Any]] = []
-    small_int_variants = 0
-    equiv_source_variants = 0
-    for inp in rft_inputs:
-        sid = str(inp["source_id"])
-        if sid not in best_slot_by_sid:
-            continue
-        p = prob_by_sid[sid]
-        src_ans = str(p.get("answer") or "")
-        sb_answers = [str(v.get("answer") or "") for v in (p.get("variants") or [])]
-        au_ans = str(p.get("transfer_answer") or "").strip()
-        for va in sb_answers + ([au_ans] if au_ans else []):
-            if is_small_integer_answer(va):
-                small_int_variants += 1
-            if is_answer_equivalent(va, src_ans) is True:
-                equiv_source_variants += 1
-        b_slot = best_slot_by_sid[sid]
-        b_sb: list[str] = []
-        b_au: list[str] = []
-        a_sb: list[str] = []
-        a_au: list[str] = []
-        for sl in inp["slots"]:
-            if not sl.get("is_valid"):
-                continue
-            vis = str(sl.get("visible") or "")
-            is_best = int(sl["slot_idx"]) == b_slot
-            for va in sb_answers:
-                cat = str(classify_explanation_variant_pair(vis, va)["category"])
-                a_sb.append(cat)
-                if is_best:
-                    b_sb.append(cat)
-            if au_ans:
-                cat = str(classify_explanation_variant_pair(vis, au_ans)["category"])
-                a_au.append(cat)
-                if is_best:
-                    b_au.append(cat)
-        best_pairs.append({"source_id": sid, "self_built": b_sb, "author": b_au})
-        all_pairs.append({"source_id": sid, "self_built": a_sb, "author": a_au})
-    best_rates = compute_hit_rate_by_line(best_pairs)
-    all_rates = compute_hit_rate_by_line(all_pairs)
-    stage1_warning = {
-        **evaluate_stage1_warning(
-            {"self_built": best_rates["self_built"]["hit_rate"], "author": best_rates["author"]["hit_rate"]},
-            {"self_built": all_rates["self_built"]["hit_rate"], "author": all_rates["author"]["hit_rate"]},
-        ),
-        "best_counts": {"self_built": best_rates["self_built"]["counts"], "author": best_rates["author"]["counts"]},
-        "all_valid_counts": {"self_built": all_rates["self_built"]["counts"], "author": all_rates["author"]["counts"]},
-        "small_int_variants": small_int_variants,
-        "equiv_to_source_answer_variants": equiv_source_variants,
-    }
+    stage1_warning = evaluate_stage1_guardrail_warning(prob_by_sid, rft_inputs, best_slot_by_sid)
 
     summary = {
         "status": "T065_STAGE1_SMOKE_OK" if smoke_mode else "T065_STAGE1_DONE",
