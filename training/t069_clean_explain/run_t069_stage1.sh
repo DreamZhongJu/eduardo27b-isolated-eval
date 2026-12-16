@@ -233,10 +233,10 @@ cpu_checks() {
     || { FINAL_STATUS="T069_STAGE1_STOP_INPUTS"; FINAL_RC=2; return 2; }
   CUDA_VISIBLE_DEVICES="" run_phase clean_audit \
     || { FINAL_STATUS="T069_STAGE1_STOP_CLEAN_AUDIT"; FINAL_RC=2; return 2; }
-  CUDA_VISIBLE_DEVICES="" run_phase checks \
-    || { FINAL_STATUS="T069_STAGE1_STOP_CHECKS"; FINAL_RC=2; return 2; }
   CUDA_VISIBLE_DEVICES="" run_phase preflight \
     || { FINAL_STATUS="T069_STAGE1_STOP_PREFLIGHT"; FINAL_RC=2; return 2; }
+  CUDA_VISIBLE_DEVICES="" run_phase checks \
+    || { FINAL_STATUS="T069_STAGE1_STOP_CHECKS"; FINAL_RC=2; return 2; }
   return 0
 }
 

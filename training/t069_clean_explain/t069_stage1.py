@@ -349,7 +349,7 @@ def _phase_checks(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
     _check_clean_stops(clean_res)
     included_sids = list(clean_res["included_sids"])
 
-    var_chk = core.assert_two_line_variants_disjoint(
+    var_chk = core.inspect_two_line_variants(
         ctx["problems"], ctx.get("author_lookup") or {}, included_sids
     )
     note_chk = checks.check_note_contexts_vs_t064(
@@ -377,6 +377,16 @@ def _phase_checks(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
         "included_problems": len(included_sids),
         "variants_checked_self": var_chk["self_variants_checked"],
         "variants_checked_author": var_chk["author_variants_checked"],
+        "variant_empty_self_problems": var_chk["empty_self_variants_problems"],
+        "variant_dup_id_problems": var_chk["duplicate_self_variant_id_problems"],
+        "variant_auth_id_coll_problems": var_chk["author_id_collision_problems"],
+        "variant_exact_overlap_problems": var_chk["exact_text_overlap_problems"],
+        "variant_exact_overlap_variants": var_chk["exact_text_overlap_variants"],
+        "variant_nfkc_overlap_problems": var_chk["nfkc_overlap_problems"],
+        "variant_nfkc_overlap_variants": var_chk["nfkc_overlap_variants"],
+        "variant_overlap_paper_transfer_id": var_chk["overlap_with_paper_transfer_id"],
+        "variant_nonoverlap_self_total": var_chk["nonoverlap_self_variants_total"],
+        "variant_problems_with_nonoverlap_self": var_chk["problems_with_nonoverlap_self_variant"],
         "variant_overlaps": var_chk["overlaps"],
         "raw_contexts_checked": note_chk["raw_checked"],
         "raw_contexts_mismatches": note_chk["raw_mismatches"],
@@ -396,6 +406,9 @@ def _phase_checks(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
         "two_line_seed_overlap": seed_chk["two_line_seed_overlap"],
     }
     core.assert_no_text_leak(lines)
+    if var_chk["has_overlap"]:
+        receipt("T069_STOP_VARIANT_OVERLAP", 2, calls=dlg_chk["calls"], failures=var_chk["overlaps"], **lines)
+        return 2
     if note_chk["stop_mismatch"]:
         receipt("T069_STOP_RAW_CONTEXT_MISMATCH", 2, calls=dlg_chk["calls"], failures=note_chk["raw_mismatches"], **lines)
         return 2

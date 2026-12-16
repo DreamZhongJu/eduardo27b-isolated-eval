@@ -288,8 +288,131 @@ def assert_seeds_disjoint_from_prior_tasks(
 # ── variant non-overlap between self-built and author lines ──────────────────
 
 
+import re as _re
+import unicodedata as _unicodedata
+
+_LATEX_SPACE_RE = _re.compile(
+    r"\\(?:qquad|quad|enspace|thinspace|medspace|thickspace|,|;|:|!|[ \t])"
+    r"|\\hspace\*?\{[^}]*\}"
+    r"|~"
+)
+_WS_RE = _re.compile(r"\s+")
+
+
 def _norm_text(text: Any) -> str:
     return " ".join(str(text or "").split()).strip()
+
+
+def _norm_t023(text: Any) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _unicodedata.normalize("NFKC", s)
+    s = _LATEX_SPACE_RE.sub("", s)
+    return _WS_RE.sub("", s)
+
+
+def inspect_two_line_variants(
+    problems: Mapping[str, Mapping[str, Any]],
+    author_lookup: Mapping[str, Mapping[str, Any]],
+    sids: Sequence[str],
+) -> dict:
+    """Counts-only diagnostic of self-built vs author homework variant overlap.
+
+    Never emits any problem text; returns counts and reason breakdown only.
+    """
+    n_problems = 0
+    n_self_variants = 0
+    n_author_variants = 0
+    empty_self = 0
+    dup_id_probs = 0
+    auth_id_coll_probs = 0
+    exact_overlap_probs = 0
+    exact_overlap_vars = 0
+    nfkc_overlap_probs = 0
+    nfkc_overlap_vars = 0
+    overlap_paper_transfer_id = 0
+    nonoverlap_self_vars_total = 0
+    probs_with_nonoverlap_self = 0
+
+    for sid in sids:
+        n_problems += 1
+        prob = problems[str(sid)]
+        self_vars = list(prob.get("variants") or [])
+        if not self_vars:
+            empty_self += 1
+            continue
+        seen_ids: set = set()
+        has_dup = False
+        auth = author_lookup.get(str(sid)) or {}
+        auth_exact = _norm_text(auth.get("transfer_problem"))
+        auth_nfkc = _norm_t023(auth.get("transfer_problem"))
+        if auth_exact:
+            n_author_variants += 1
+
+        prob_exact_hit = False
+        prob_nfkc_hit = False
+        prob_nonoverlap = 0
+
+        for idx, v in enumerate(self_vars):
+            n_self_variants += 1
+            vid = str(v.get("variant_id") or f"v{idx}")
+            if vid in seen_ids:
+                has_dup = True
+            seen_ids.add(vid)
+
+            v_exact = _norm_text(v.get("problem"))
+            v_nfkc = _norm_t023(v.get("problem"))
+            is_exact = bool(auth_exact and v_exact and v_exact == auth_exact)
+            is_nfkc = bool(auth_nfkc and v_nfkc and v_nfkc == auth_nfkc)
+            if is_exact:
+                exact_overlap_vars += 1
+                prob_exact_hit = True
+            if is_nfkc:
+                nfkc_overlap_vars += 1
+                prob_nfkc_hit = True
+            if is_exact or is_nfkc:
+                meta_id = f"{vid}|{v.get('source', '')}|{v.get('origin', '')}".lower()
+                if "paper" in meta_id or "transfer" in meta_id:
+                    overlap_paper_transfer_id += 1
+            else:
+                prob_nonoverlap += 1
+
+        if has_dup:
+            dup_id_probs += 1
+        if auth_exact and "author_transfer" in seen_ids:
+            auth_id_coll_probs += 1
+        if prob_exact_hit:
+            exact_overlap_probs += 1
+        if prob_nfkc_hit:
+            nfkc_overlap_probs += 1
+        nonoverlap_self_vars_total += prob_nonoverlap
+        if prob_nonoverlap > 0:
+            probs_with_nonoverlap_self += 1
+
+    overlaps = (
+        empty_self
+        + dup_id_probs
+        + auth_id_coll_probs
+        + max(exact_overlap_vars, nfkc_overlap_vars)
+    )
+    return {
+        "problems_checked": n_problems,
+        "self_variants_checked": n_self_variants,
+        "author_variants_checked": n_author_variants,
+        "empty_self_variants_problems": empty_self,
+        "duplicate_self_variant_id_problems": dup_id_probs,
+        "author_id_collision_problems": auth_id_coll_probs,
+        "exact_text_overlap_problems": exact_overlap_probs,
+        "exact_text_overlap_variants": exact_overlap_vars,
+        "nfkc_overlap_problems": nfkc_overlap_probs,
+        "nfkc_overlap_variants": nfkc_overlap_vars,
+        "overlap_with_paper_transfer_id": overlap_paper_transfer_id,
+        "nonoverlap_self_variants_total": nonoverlap_self_vars_total,
+        "problems_with_nonoverlap_self_variant": probs_with_nonoverlap_self,
+        "overlaps": overlaps,
+        "has_overlap": bool(overlaps > 0),
+    }
 
 
 def assert_two_line_variants_disjoint(
@@ -301,44 +424,14 @@ def assert_two_line_variants_disjoint(
     problem (by normalized text or variant_id), and self-built variant_ids are
     unique within each problem.
     """
-    n_problems = 0
-    n_self_variants = 0
-    n_author_variants = 0
-    for sid in sids:
-        prob = problems[str(sid)]
-        self_vars = list(prob.get("variants") or [])
-        if not self_vars:
-            raise VariantOverlapError(f"problem {sid} has no self-built variants")
-        seen_ids: set = set()
-        self_texts: set = set()
-        for idx, v in enumerate(self_vars):
-            vid = str(v.get("variant_id") or f"v{idx}")
-            if vid in seen_ids:
-                raise VariantOverlapError(f"duplicate self-built variant_id in {sid}")
-            seen_ids.add(vid)
-            t = _norm_text(v.get("problem"))
-            if t:
-                self_texts.add(t)
-            n_self_variants += 1
-        auth = author_lookup.get(str(sid)) or {}
-        auth_prob = _norm_text(auth.get("transfer_problem"))
-        if auth_prob:
-            n_author_variants += 1
-            if auth_prob in self_texts:
-                raise VariantOverlapError(
-                    f"self-built variant text overlaps author transfer problem in {sid}"
-                )
-            if "author_transfer" in seen_ids:
-                raise VariantOverlapError(
-                    f"self-built variant_id collides with author_transfer in {sid}"
-                )
-        n_problems += 1
-    return {
-        "problems_checked": n_problems,
-        "self_variants_checked": n_self_variants,
-        "author_variants_checked": n_author_variants,
-        "overlaps": 0,
-    }
+    info = inspect_two_line_variants(problems, author_lookup, sids)
+    if info["has_overlap"]:
+        raise VariantOverlapError(
+            f"variant overlap detected: exact_probs={info['exact_text_overlap_problems']} "
+            f"nfkc_probs={info['nfkc_overlap_problems']} dup_id={info['duplicate_self_variant_id_problems']} "
+            f"auth_id={info['author_id_collision_problems']} empty={info['empty_self_variants_problems']}"
+        )
+    return info
 
 
 # ── T-053 SFT dialogue loader ────────────────────────────────────────────────

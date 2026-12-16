@@ -592,6 +592,21 @@ class TestSeedsVariantsAndBudgets(unittest.TestCase):
         with self.assertRaises(core.VariantOverlapError):
             core.assert_two_line_variants_disjoint(problems, bad_auth, ["p1"])
 
+        probs2 = {
+            "p1": {
+                "variants": [
+                    {"variant_id": "self_gen_1", "problem": "Solve y = 3."},
+                    {"variant_id": "paper_transfer_1", "problem": "Find\,x + 1."},
+                ]
+            }
+        }
+        info = core.inspect_two_line_variants(probs2, bad_auth, ["p1"])
+        self.assertTrue(info["has_overlap"])
+        self.assertEqual(info["nfkc_overlap_problems"], 1)
+        self.assertEqual(info["overlap_with_paper_transfer_id"], 1)
+        self.assertEqual(info["nonoverlap_self_variants_total"], 1)
+        self.assertEqual(info["problems_with_nonoverlap_self_variant"], 1)
+
     def test_plan_seeds_unique_and_two_line_disjoint_and_budget_16(self):
         problems = {
             "p1": {"problem": "P1", "variants": [{"variant_id": "v1", "problem": "S1"}, {"variant_id": "v2", "problem": "S2"}]},
