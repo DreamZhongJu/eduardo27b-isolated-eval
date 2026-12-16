@@ -565,8 +565,8 @@ async def evaluate_dialogue_posttest_mode(
     base_seed: int = 42,
 ) -> dict[str, Any]:
     """Run standard, source-masked, or random-masked student post-test with integrity guard."""
-    from training.cs_bsp_t051.analysis_t051 import score_dialogue_t051_parity
     from training.cs_bsp_t052.batch_n_clients import evaluate_student_variants_batched
+    from training.cs_bsp_t052.eval_dev100_4b import score_dialogue_t051_parity
 
     problem_text = str(prob["problem"])
     sid = str(prob["source_id"])

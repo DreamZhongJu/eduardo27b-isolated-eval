@@ -115,8 +115,32 @@ assert pkgs["math-verify"] == "0.8.0", f"math-verify mismatch: {pkgs['math-verif
 assert pkgs["latex2sympy2-extended"] == "1.10.2", f"latex2sympy2-extended mismatch: {pkgs['latex2sympy2-extended']}"
 PY
 
-# 2. Run Stage 0/kit-v3 CPU unit tests on Pro 5000 before launching GPUs
+# 2. Run Stage 0/kit CPU unit tests & live runtime import check on Pro 5000 BEFORE touching GPUs
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t070_csbsp_supplement.test_t070_stage0
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B - <<'PY'
+import eduardo
+from openai import AsyncOpenAI
+from transformers import AutoTokenizer
+from training.cs_bsp_t051.analysis_t051 import compute_t051_teacher_and_student_tokens
+from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
+from training.cs_bsp_t052.batch_n_clients import evaluate_student_variants_batched
+from training.cs_bsp_t052.eval_dev100_4b import (
+    _seed_t051_author_lookup_cache,
+    attach_t051_pretest_strict,
+    score_dialogue_t051_parity,
+)
+from training.cs_bsp_t053.author_rollout import rollout_author_rerender_loop
+from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
+from training.t049_test_sw.pretest import load_pretest_ckpt
+from training.t070_csbsp_supplement.live_rollout import (
+    evaluate_dialogue_posttest_mode,
+    rollout_t070_dialogue,
+    verify_t053_stage3_posttest_parity,
+    verify_weights_and_a7_lock,
+)
+print("runtime_imports_check: OK")
+PY
 
 # 3. Check 8 free GPUs (< 500 MiB, no processes)
 FREE_LINE="$("${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}")"

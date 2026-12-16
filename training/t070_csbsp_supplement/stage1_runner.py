@@ -147,12 +147,12 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
     from openai import AsyncOpenAI
     from transformers import AutoTokenizer
 
-    from training.cs_bsp_t051.dataset_and_pretest import (
-        attach_t051_pretest_strict,
-        load_t051_dev100_dataset,
-    )
+    from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
     from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
-    from training.cs_bsp_t053.eval_dev100_27b import _seed_t051_author_lookup_cache
+    from training.cs_bsp_t052.eval_dev100_4b import (
+        _seed_t051_author_lookup_cache,
+        attach_t051_pretest_strict,
+    )
     from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
     from training.t049_test_sw.pretest import load_pretest_ckpt
     from training.t070_csbsp_supplement.live_rollout import (
