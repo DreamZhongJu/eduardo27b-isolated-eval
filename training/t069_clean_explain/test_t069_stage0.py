@@ -980,8 +980,9 @@ class TestCardV3VariantFilterAndOldBatchRecompute(unittest.TestCase):
             _rec("p1", "PA-0", 0, 0.00, 0.00, 0.00),
             _rec("p1", "PA-3", 0, 0.50, 0.50, 0.50),
             *[_rec("p1", "CS-BSP-27B-SFT", d, 0.20, 0.20, 0.20) for d in range(4)],
+            # Distinct self-built seed draw on EX-pickS (0.95 vs 0.70) to prove EX-pickA draw is preserved!
             _rec("p2", "EX-pickA", 0, 0.70, 0.70, 0.60, picked_arm="EX-2"),
-            _rec("p2", "EX-pickS", 0, 0.70, 0.70, 0.60, picked_arm="EX-2"),
+            _rec("p2", "EX-pickS", 0, 0.95, 0.95, 0.60, picked_arm="EX-2"),
             _rec("p2", "EX-1", 0, 0.10, 0.10, 0.20),
             _rec("p2", "PA-0", 0, 0.00, 0.00, 0.00),
             _rec("p2", "PA-3", 0, 0.50, 0.50, 0.50),
@@ -1035,6 +1036,7 @@ class TestCardV3VariantFilterAndOldBatchRecompute(unittest.TestCase):
         self.assertEqual(rp["n_new_self_pick_missing_in_t064"], 1)
         # Self-built full 2/2: (0.10 + 0.40)/2 = 0.25
         self.assertAlmostEqual(rp["self_built_full94"]["mean"], 0.25, places=12)
+        self.assertAlmostEqual(rp["self_built_full94"]["mean"], kp["per_line"]["self_built"]["mean"], places=12)
         # Hybrid full 2/2 (uses T-063 EX-3 author=0.40 for p1 -> 0.40-0.20=0.20):
         # p1: 0.5*(0.10+0.20)=0.15; p2: 0.5*(0.40+0.40)=0.40 -> mean=0.275
         self.assertAlmostEqual(rp["cross_batch_t063_author_fallback_full94"]["delta_sft"]["mean"], 0.275, places=12)

@@ -264,7 +264,9 @@ def _recompute_t064_mode(
     pa0_auth: dict = {}
     pa3_self: dict = {}
     pa3_auth: dict = {}
-    # Map sid -> EX-j -> {self_built, author} for arms actually executed in T-064
+    # Keep EX-pickA / EX-pickS / EX-1 separately so same-pick arms never swap seed draws
+    t064_pick_a_arm: dict = {}
+    t064_pick_s_arm: dict = {}
     t064_ex_scores_by_slot: dict = {}
 
     for sid in sids:
@@ -287,6 +289,8 @@ def _recompute_t064_mode(
         pa3_self[sid] = _mean([r["self_built"] for r in pa3_rows])
         pa3_auth[sid] = _mean([r["author"] for r in pa3_rows])
 
+        t064_pick_a_arm[sid] = str(pa_rows[0]["picked_arm"]) if (pa_rows and pa_rows[0].get("picked_arm")) else None
+        t064_pick_s_arm[sid] = str(ps_rows[0]["picked_arm"]) if (ps_rows and ps_rows[0].get("picked_arm")) else None
         slot_map: dict = {}
         for r in ps_rows:
             pa_lbl = r.get("picked_arm")
@@ -329,6 +333,9 @@ def _recompute_t064_mode(
         "_sft_self": sft_self,
         "_sft_auth": sft_auth,
         "_pick_a_self": pick_a_self,
+        "_pick_s_auth": pick_s_auth,
+        "_pick_a_arm": t064_pick_a_arm,
+        "_pick_s_arm": t064_pick_s_arm,
         "_t064_ex_scores_by_slot": t064_ex_scores_by_slot,
     }
 
@@ -433,14 +440,20 @@ def recompute_old_batches(
                     if new_ps != old_ps:
                         self_changed_n += 1
 
-                    # Author pick did not change -> EX-pickA in T-064 is already exact
-                    if new_pa and new_pa in (slot_scores_t064.get(sid) or {}):
+                    # Author pick: always keep EX-pickA's own seed draw when unchanged
+                    if new_pa == t064_keep["_pick_a_arm"].get(sid):
+                        repick_a_self[sid] = t064_keep["_pick_a_self"].get(sid)
+                    elif new_pa and new_pa in (slot_scores_t064.get(sid) or {}):
                         repick_a_self[sid] = slot_scores_t064[sid][new_pa]["self_built"]
                     else:
-                        repick_a_self[sid] = t064_keep["_pick_a_self"].get(sid)
+                        repick_a_self[sid] = None
 
-                    # Self pick may point to an EX-j arm that T-064 never executed
-                    if new_ps and new_ps in (slot_scores_t064.get(sid) or {}):
+                    # Self pick: always keep EX-pickS's own seed draw when unchanged;
+                    # only fall back to EX-pickA / EX-1 if changed and that slot ran in T-064
+                    if new_ps == t064_keep["_pick_s_arm"].get(sid):
+                        repick_s_auth_in_t064[sid] = t064_keep["_pick_s_auth"].get(sid)
+                        avail_sids.append(sid)
+                    elif new_ps and new_ps in (slot_scores_t064.get(sid) or {}):
                         repick_s_auth_in_t064[sid] = slot_scores_t064[sid][new_ps]["author"]
                         avail_sids.append(sid)
                     else:

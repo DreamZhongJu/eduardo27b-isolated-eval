@@ -32,6 +32,7 @@ REF_SOLUTIONS="${T069_REF_SOLUTIONS:-${BASE}/runs/t042_smoke_run2/selfsolve/ref_
 AUTHOR_LOOKUP="${T069_AUTHOR_LOOKUP:-${BASE}/runs/t042_method_split_dev94/author_transfer_lookup.json}"
 SFT_TRANSCRIPT="${T069_SFT_TRANSCRIPT:-${T053_RUN_DIR}/stage3_eval/transcripts/dev100_27b_eval.jsonl}"
 T064_POSTTEST="${T069_T064_POSTTEST:-${BASE}/runs/t064_same_batch_sft_v1/posttest/records.jsonl}"
+T023_MEASURED="${T069_T023_MEASURED:-${BASE}/runs/t023_stage2_20261125_163319/routeA_stage2_measured.jsonl}"
 
 POSTTEST_CONCURRENCY="${T069_POSTTEST_CONCURRENCY:-24}"
 
@@ -202,6 +203,7 @@ run_phase() {
     --author-lookup-json "${AUTHOR_LOOKUP}" \
     --t053-sft-transcript "${SFT_TRANSCRIPT}" \
     --t064-posttest-records "${T064_POSTTEST}" \
+    --t023-measured-jsonl "${T023_MEASURED}" \
     --t053-code-root "${T053_CODE_ROOT}" \
     --teacher-model-dir "${TEACHER_DIR}" \
     --student-model-dir "${STUDENT_DIR}" \

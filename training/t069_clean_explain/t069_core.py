@@ -71,6 +71,9 @@ EXPECTED_INPUT_SHA256 = {
 EXPECTED_T063_POSTTEST_SHA256 = (
     "77b16f27485ab887427c0a1b7bd50bcc0f585c8e29e6097ca4dd8b82b8008490"
 )
+EXPECTED_T023_MEASURED_SHA256 = (
+    "9ff8449b781906290f9b671bc5be1982ca31e5401ebfba485474d475a60752ce"
+)
 NGRAM_N = 5
 JACCARD_NUM = 4
 JACCARD_DEN = 5
@@ -361,8 +364,49 @@ def jaccard_5gram_ge(
     return inter * int(den) >= union * int(num)
 
 
-def classify_variant_origin(v: Mapping[str, Any]) -> str:
+def load_t023_origin_map(
+    path: Any,
+    *,
+    expected_sha256: Optional[str] = EXPECTED_T023_MEASURED_SHA256,
+) -> dict:
+    """Read (source_id, variant_id) -> origin from T-023 routeA_stage2_measured.jsonl."""
+    p = Path(path)
+    assert_not_test_set_path(p)
+    if not p.is_file():
+        raise FileNotFoundError(f"missing T-023 measured file: {p.name}")
+    if expected_sha256:
+        sha = file_sha256(p)
+        if sha != str(expected_sha256).strip().lower():
+            raise InputHashMismatch("t023_measured sha256 mismatch")
+    out: dict = {}
+    with p.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            raw = line.strip()
+            if not raw:
+                continue
+            row = json.loads(raw)
+            sid = str(row.get("source_id"))
+            for v in row.get("variants") or []:
+                vid = str(v.get("variant_id") or "")
+                orig = str(v.get("origin") or "").strip()
+                if vid and orig:
+                    out[(sid, vid)] = orig
+    return out
+
+
+def classify_variant_origin(
+    v: Mapping[str, Any],
+    *,
+    sid: Optional[str] = None,
+    origin_map: Optional[Mapping[tuple, str]] = None,
+) -> str:
     """Classify a self-built variant's origin into a safe ID-like label."""
+    if origin_map is not None and sid is not None:
+        vid0 = str(v.get("variant_id") or "")
+        mapped = origin_map.get((str(sid), vid0))
+        if mapped:
+            low = str(mapped).strip().lower().replace(" ", "_")
+            return _re.sub(r"[^A-Za-z0-9_.-]+", "_", low)[:40] or "other"
     for key in ("origin", "source", "generation_tier", "tier"):
         val = str(v.get(key) or "").strip()
         if val:
@@ -373,7 +417,7 @@ def classify_variant_origin(v: Mapping[str, Any]) -> str:
                 return "self_generated"
             return _re.sub(r"[^A-Za-z0-9_.-]+", "_", low)[:40] or "other"
     vid = str(v.get("variant_id") or "").lower()
-    if "paper_transfer" in vid or ("paper" in vid and "transfer" in vid):
+    if "paper_transfer" in vid or "transfer" in vid:
         return "paper_transfer"
     if "self_generated" in vid or "self_gen" in vid or vid.startswith("self"):
         return "self_generated"
@@ -399,6 +443,8 @@ def inspect_two_line_variants(
     problems: Mapping[str, Mapping[str, Any]],
     author_lookup: Mapping[str, Mapping[str, Any]],
     sids: Sequence[str],
+    *,
+    origin_map: Optional[Mapping[tuple, str]] = None,
 ) -> dict:
     """Counts-only 3-way diagnostic of self-built vs author variant overlap.
 
@@ -443,7 +489,7 @@ def inspect_two_line_variants(
 
         for idx, v in enumerate(self_vars):
             n_self_variants += 1
-            orig = classify_variant_origin(v)
+            orig = classify_variant_origin(v, sid=str(sid), origin_map=origin_map)
             by_origin[orig] = by_origin.get(orig, 0) + 1
             vid = str(v.get("variant_id") or f"v{idx}")
             if vid in seen_ids:
@@ -513,6 +559,8 @@ def filter_self_built_variants(
     problems: Mapping[str, Mapping[str, Any]],
     author_lookup: Mapping[str, Mapping[str, Any]],
     sids: Sequence[str],
+    *,
+    origin_map: Optional[Mapping[tuple, str]] = None,
 ) -> dict:
     """Card v3 pre-run filter: drop self-built variants matching the problem's
     author transfer problem under exact, NFKC, OR 5-gram Jaccard >= 0.8.
@@ -544,7 +592,7 @@ def filter_self_built_variants(
         kept: list = []
         for idx, v in enumerate(prob.get("variants") or []):
             before_total += 1
-            orig = classify_variant_origin(v)
+            orig = classify_variant_origin(v, sid=str(sid), origin_map=origin_map)
             before_by_origin[orig] = before_by_origin.get(orig, 0) + 1
             is_exact, is_nfkc, is_jac5 = _variant_overlap_flags(v.get("problem"), auth_raw)
             if is_exact or is_nfkc or is_jac5:
@@ -574,7 +622,7 @@ def filter_self_built_variants(
         else:
             empty_after_filter_sids.append(sid)
 
-    post_check = inspect_two_line_variants(filtered_problems, author_lookup, retained_sids)
+    post_check = inspect_two_line_variants(filtered_problems, author_lookup, retained_sids, origin_map=origin_map)
     if post_check["has_overlap"]:
         raise VariantOverlapError(
             f"post-filter overlap remained: {post_check['overlaps']}"

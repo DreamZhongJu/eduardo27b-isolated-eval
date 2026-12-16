@@ -143,6 +143,14 @@ def load_inputs(args: argparse.Namespace) -> dict:
     ctx["t053_rows"] = t053_rows
     ctx["dialogues"] = core.load_t053_sft_dialogues(t053_rows)
     ctx["input_sha256"] = core.verify_input_hashes(paths)
+    origin_map = None
+    t023_path_str = getattr(args, "t023_measured_jsonl", "")
+    if t023_path_str:
+        tp = Path(t023_path_str)
+        core.assert_not_test_set_path(tp)
+        if tp.is_file():
+            origin_map = core.load_t023_origin_map(tp)
+    ctx["variant_origin_map"] = origin_map
     ctx["paths"] = paths
     return ctx
 
@@ -250,7 +258,8 @@ def prepare_unified_context(
         answer_check=answer_check,
     )
     var_filter = core.filter_self_built_variants(
-        ctx["problems"], ctx.get("author_lookup") or {}, ctx["sids"]
+        ctx["problems"], ctx.get("author_lookup") or {}, ctx["sids"],
+        origin_map=ctx.get("variant_origin_map"),
     )
     unified = combine_unified_exclusions(
         all_sids=ctx["sids"],
@@ -480,7 +489,8 @@ def _phase_checks(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
 
     # Re-run 3-way overlap assertion on the filtered unified set (must be 0!)
     post_chk = core.inspect_two_line_variants(
-        fctx["problems"], fctx.get("author_lookup") or {}, included_sids
+        fctx["problems"], fctx.get("author_lookup") or {}, included_sids,
+        origin_map=fctx.get("variant_origin_map"),
     )
     note_chk = checks.check_note_contexts_vs_t064(
         problems=fctx["problems"],
@@ -565,7 +575,8 @@ def _phase_old_batch(args: argparse.Namespace, paths: Mapping[str, Path]) -> int
     """Card v3 0-GPU old-batch recomputation on T-063 and T-064 posttest records."""
     ctx = load_inputs(args)
     var_filter = core.filter_self_built_variants(
-        ctx["problems"], ctx.get("author_lookup") or {}, ctx["sids"]
+        ctx["problems"], ctx.get("author_lookup") or {}, ctx["sids"],
+        origin_map=ctx.get("variant_origin_map"),
     )
     excluded_by_pairing: list = []
     if paths["clean_audit"].is_file():
@@ -1037,6 +1048,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--author-lookup-json", required=True)
     ap.add_argument("--t053-sft-transcript", required=True)
     ap.add_argument("--t064-posttest-records", default="")
+    ap.add_argument("--t023-measured-jsonl", default="")
     ap.add_argument("--t053-code-root", default="")
     ap.add_argument("--teacher-model-dir", default="")
     ap.add_argument("--student-model-dir", default="")
