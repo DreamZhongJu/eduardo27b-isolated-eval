@@ -278,7 +278,7 @@ def _parse_with_math_verify(expr: str) -> Any:
         raise ValueError("empty expression")
     wrapped = s if "$" in s else f"${s}$"
     parsed = parse(wrapped)
-    if not parsed:
+    if not parsed or all(isinstance(x, str) for x in parsed):
         raise ValueError(f"math_verify failed to parse: {s[:40]}")
     return parsed
 
