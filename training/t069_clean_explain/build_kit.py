@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t069-clean-explain-stage1-kit-v2.zip"
+DEFAULT_KIT = "t069-clean-explain-stage1-kit-v3.zip"
 
 MODULE_DIR = "training/t069_clean_explain"
 CODE_SUFFIXES = (".py", ".sh")

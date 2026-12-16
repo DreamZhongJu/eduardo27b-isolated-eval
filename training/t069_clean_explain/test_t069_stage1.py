@@ -327,6 +327,7 @@ class TestEntryScriptAndKit(unittest.TestCase):
             "training/t069_clean_explain/t069_posttest.py",
             "training/t069_clean_explain/t069_checks.py",
             "training/t069_clean_explain/t069_stats.py",
+            "training/t069_clean_explain/t069_old_batch.py",
             "training/t069_clean_explain/t069_wait.py",
             "training/t069_clean_explain/t069_stage1.py",
             "training/t069_clean_explain/run_t069_stage1.sh",
@@ -370,6 +371,29 @@ class TestEntryScriptAndKit(unittest.TestCase):
             with self.assertRaises(stage1.StageStop) as cm:
                 stage1._check_clean_stops(bad)
             self.assertEqual(cm.exception.status, want_status)
+
+
+
+    def test_combine_unified_exclusions_caps_at_10(self):
+        sids = [f"p{i}" for i in range(20)]
+        # 6 excluded by pairing + 5 excluded by empty variants (1 overlap -> 10 total -> OK)
+        r10 = stage1.combine_unified_exclusions(
+            all_sids=sids,
+            excluded_by_pairing=[f"p{i}" for i in range(6)],
+            excluded_by_empty_variants=[f"p{i}" for i in range(5, 10)],
+        )
+        self.assertEqual(len(r10["excluded_combined"]), 10)
+        self.assertFalse(r10["too_many_excluded"])
+        self.assertEqual(len(r10["included_sids"]), 10)
+
+        # 6 + 5 disjoint -> 11 total -> STOP!
+        r11 = stage1.combine_unified_exclusions(
+            all_sids=sids,
+            excluded_by_pairing=[f"p{i}" for i in range(6)],
+            excluded_by_empty_variants=[f"p{i}" for i in range(6, 11)],
+        )
+        self.assertEqual(len(r11["excluded_combined"]), 11)
+        self.assertTrue(r11["too_many_excluded"])
 
 
 if __name__ == "__main__":

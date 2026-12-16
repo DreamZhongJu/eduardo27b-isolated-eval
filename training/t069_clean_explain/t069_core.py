@@ -67,6 +67,14 @@ EXPECTED_INPUT_SHA256 = {
     "t053_sft": "e0e45baec2fae6c03b9be29286cd560803e4ed44cb2511756e15c3d85170de1e",
 }
 
+# T-063 posttest records sha256 (same pin as T-064 stage 0; read-only for old-batch recompute)
+EXPECTED_T063_POSTTEST_SHA256 = (
+    "77b16f27485ab887427c0a1b7bd50bcc0f585c8e29e6097ca4dd8b82b8008490"
+)
+NGRAM_N = 5
+JACCARD_NUM = 4
+JACCARD_DEN = 5
+
 FORBIDDEN_PATH_TOKENS = (
     "author494",
     "t021_bundle",
@@ -285,8 +293,7 @@ def assert_seeds_disjoint_from_prior_tasks(
     }
 
 
-# ── variant non-overlap between self-built and author lines ──────────────────
-
+# ── variant non-overlap & card v3 3-way filtering ────────────────────────────
 
 import re as _re
 import unicodedata as _unicodedata
@@ -312,14 +319,91 @@ def _norm_t023(text: Any) -> str:
     return _WS_RE.sub("", s)
 
 
+def char_ngrams(norm_text: str, n: int = NGRAM_N) -> frozenset:
+    """Character n-gram set matching T-041 overlap_check.py."""
+    s = str(norm_text or "")
+    if not s:
+        return frozenset()
+    if len(s) < int(n):
+        return frozenset((s,))
+    return frozenset(s[i : i + int(n)] for i in range(len(s) - int(n) + 1))
+
+
+def jaccard_5gram_score(norm_a: str, norm_b: str, n: int = NGRAM_N) -> float:
+    a = char_ngrams(norm_a, n=n)
+    b = char_ngrams(norm_b, n=n)
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if inter == 0:
+        return 0.0
+    return inter / (len(a) + len(b) - inter)
+
+
+def jaccard_5gram_ge(
+    norm_a: str,
+    norm_b: str,
+    *,
+    num: int = JACCARD_NUM,
+    den: int = JACCARD_DEN,
+    n: int = NGRAM_N,
+) -> bool:
+    """Exact integer comparison |A & B| / |A | B| >= num / den (default 4/5 = 0.8)."""
+    a = char_ngrams(norm_a, n=n)
+    b = char_ngrams(norm_b, n=n)
+    if not a or not b:
+        return False
+    la, lb = len(a), len(b)
+    if la * int(den) < lb * int(num) or lb * int(den) < la * int(num):
+        return False
+    inter = len(a & b)
+    union = la + lb - inter
+    return inter * int(den) >= union * int(num)
+
+
+def classify_variant_origin(v: Mapping[str, Any]) -> str:
+    """Classify a self-built variant's origin into a safe ID-like label."""
+    for key in ("origin", "source", "generation_tier", "tier"):
+        val = str(v.get(key) or "").strip()
+        if val:
+            low = val.lower().replace(" ", "_")
+            if "paper_transfer" in low or ("paper" in low and "transfer" in low):
+                return "paper_transfer"
+            if "self_generated" in low or "self_gen" in low:
+                return "self_generated"
+            return _re.sub(r"[^A-Za-z0-9_.-]+", "_", low)[:40] or "other"
+    vid = str(v.get("variant_id") or "").lower()
+    if "paper_transfer" in vid or ("paper" in vid and "transfer" in vid):
+        return "paper_transfer"
+    if "self_generated" in vid or "self_gen" in vid or vid.startswith("self"):
+        return "self_generated"
+    for tier in ("easier", "nearby", "harder"):
+        if tier in vid:
+            return tier
+    return "other"
+
+
+def _variant_overlap_flags(v_problem: Any, auth_problem: Any) -> tuple:
+    """Return (is_exact, is_nfkc, is_jaccard5) against the author transfer problem."""
+    a_exact = _norm_text(auth_problem)
+    a_nfkc = _norm_t023(auth_problem)
+    v_exact = _norm_text(v_problem)
+    v_nfkc = _norm_t023(v_problem)
+    is_exact = bool(a_exact and v_exact and v_exact == a_exact)
+    is_nfkc = bool(a_nfkc and v_nfkc and v_nfkc == a_nfkc)
+    is_jac5 = bool(a_nfkc and v_nfkc and jaccard_5gram_ge(v_nfkc, a_nfkc))
+    return is_exact, is_nfkc, is_jac5
+
+
 def inspect_two_line_variants(
     problems: Mapping[str, Mapping[str, Any]],
     author_lookup: Mapping[str, Mapping[str, Any]],
     sids: Sequence[str],
 ) -> dict:
-    """Counts-only diagnostic of self-built vs author homework variant overlap.
+    """Counts-only 3-way diagnostic of self-built vs author variant overlap.
 
-    Never emits any problem text; returns counts and reason breakdown only.
+    Checks exact whitespace-normalized equality, T-023 NFKC equality, and
+    character 5-gram Jaccard >= 0.8 on normalized text, plus layout checks.
     """
     n_problems = 0
     n_self_variants = 0
@@ -331,9 +415,14 @@ def inspect_two_line_variants(
     exact_overlap_vars = 0
     nfkc_overlap_probs = 0
     nfkc_overlap_vars = 0
+    jac5_overlap_probs = 0
+    jac5_overlap_vars = 0
+    any_overlap_probs = 0
+    any_overlap_vars = 0
     overlap_paper_transfer_id = 0
     nonoverlap_self_vars_total = 0
     probs_with_nonoverlap_self = 0
+    by_origin: dict = {}
 
     for sid in sids:
         n_problems += 1
@@ -345,57 +434,57 @@ def inspect_two_line_variants(
         seen_ids: set = set()
         has_dup = False
         auth = author_lookup.get(str(sid)) or {}
-        auth_exact = _norm_text(auth.get("transfer_problem"))
-        auth_nfkc = _norm_t023(auth.get("transfer_problem"))
-        if auth_exact:
+        auth_raw = auth.get("transfer_problem")
+        if _norm_text(auth_raw):
             n_author_variants += 1
 
-        prob_exact_hit = False
-        prob_nfkc_hit = False
+        p_exact = p_nfkc = p_jac5 = p_any = False
         prob_nonoverlap = 0
 
         for idx, v in enumerate(self_vars):
             n_self_variants += 1
+            orig = classify_variant_origin(v)
+            by_origin[orig] = by_origin.get(orig, 0) + 1
             vid = str(v.get("variant_id") or f"v{idx}")
             if vid in seen_ids:
                 has_dup = True
             seen_ids.add(vid)
 
-            v_exact = _norm_text(v.get("problem"))
-            v_nfkc = _norm_t023(v.get("problem"))
-            is_exact = bool(auth_exact and v_exact and v_exact == auth_exact)
-            is_nfkc = bool(auth_nfkc and v_nfkc and v_nfkc == auth_nfkc)
+            is_exact, is_nfkc, is_jac5 = _variant_overlap_flags(v.get("problem"), auth_raw)
             if is_exact:
                 exact_overlap_vars += 1
-                prob_exact_hit = True
+                p_exact = True
             if is_nfkc:
                 nfkc_overlap_vars += 1
-                prob_nfkc_hit = True
-            if is_exact or is_nfkc:
-                meta_id = f"{vid}|{v.get('source', '')}|{v.get('origin', '')}".lower()
-                if "paper" in meta_id or "transfer" in meta_id:
+                p_nfkc = True
+            if is_jac5:
+                jac5_overlap_vars += 1
+                p_jac5 = True
+            if is_exact or is_nfkc or is_jac5:
+                any_overlap_vars += 1
+                p_any = True
+                if orig == "paper_transfer":
                     overlap_paper_transfer_id += 1
             else:
                 prob_nonoverlap += 1
 
         if has_dup:
             dup_id_probs += 1
-        if auth_exact and "author_transfer" in seen_ids:
+        if _norm_text(auth_raw) and "author_transfer" in seen_ids:
             auth_id_coll_probs += 1
-        if prob_exact_hit:
+        if p_exact:
             exact_overlap_probs += 1
-        if prob_nfkc_hit:
+        if p_nfkc:
             nfkc_overlap_probs += 1
+        if p_jac5:
+            jac5_overlap_probs += 1
+        if p_any:
+            any_overlap_probs += 1
         nonoverlap_self_vars_total += prob_nonoverlap
         if prob_nonoverlap > 0:
             probs_with_nonoverlap_self += 1
 
-    overlaps = (
-        empty_self
-        + dup_id_probs
-        + auth_id_coll_probs
-        + max(exact_overlap_vars, nfkc_overlap_vars)
-    )
+    overlaps = empty_self + dup_id_probs + auth_id_coll_probs + any_overlap_vars
     return {
         "problems_checked": n_problems,
         "self_variants_checked": n_self_variants,
@@ -407,11 +496,119 @@ def inspect_two_line_variants(
         "exact_text_overlap_variants": exact_overlap_vars,
         "nfkc_overlap_problems": nfkc_overlap_probs,
         "nfkc_overlap_variants": nfkc_overlap_vars,
+        "jaccard5_overlap_problems": jac5_overlap_probs,
+        "jaccard5_overlap_variants": jac5_overlap_vars,
+        "any_overlap_problems": any_overlap_probs,
+        "any_overlap_variants": any_overlap_vars,
         "overlap_with_paper_transfer_id": overlap_paper_transfer_id,
         "nonoverlap_self_variants_total": nonoverlap_self_vars_total,
         "problems_with_nonoverlap_self_variant": probs_with_nonoverlap_self,
+        "by_origin": dict(sorted(by_origin.items())),
         "overlaps": overlaps,
         "has_overlap": bool(overlaps > 0),
+    }
+
+
+def filter_self_built_variants(
+    problems: Mapping[str, Mapping[str, Any]],
+    author_lookup: Mapping[str, Mapping[str, Any]],
+    sids: Sequence[str],
+) -> dict:
+    """Card v3 pre-run filter: drop self-built variants matching the problem's
+    author transfer problem under exact, NFKC, OR 5-gram Jaccard >= 0.8.
+
+    Re-runs all three overlap assertions on the filtered retained set (must be 0).
+    Returns counts and origin breakdown only in ``summary`` (zero prose).
+    """
+    ordered_sids = [str(s) for s in sids]
+    before_by_origin: dict = {}
+    after_by_origin: dict = {}
+    dropped_by_origin: dict = {}
+    before_total = 0
+    after_total = 0
+    dropped_total = 0
+    dropped_exact = 0
+    dropped_nfkc = 0
+    dropped_jac5 = 0
+    dropped_jac5_only = 0
+    dropped_nfkc_only = 0
+
+    filtered_problems: dict = {}
+    kept_variant_ids_per_problem: dict = {}
+    retained_sids: list = []
+    empty_after_filter_sids: list = []
+
+    for sid in ordered_sids:
+        prob = dict(problems[sid])
+        auth_raw = (author_lookup.get(sid) or {}).get("transfer_problem")
+        kept: list = []
+        for idx, v in enumerate(prob.get("variants") or []):
+            before_total += 1
+            orig = classify_variant_origin(v)
+            before_by_origin[orig] = before_by_origin.get(orig, 0) + 1
+            is_exact, is_nfkc, is_jac5 = _variant_overlap_flags(v.get("problem"), auth_raw)
+            if is_exact or is_nfkc or is_jac5:
+                dropped_total += 1
+                dropped_by_origin[orig] = dropped_by_origin.get(orig, 0) + 1
+                if is_exact:
+                    dropped_exact += 1
+                if is_nfkc:
+                    dropped_nfkc += 1
+                if is_jac5:
+                    dropped_jac5 += 1
+                if is_nfkc and not is_exact:
+                    dropped_nfkc_only += 1
+                if is_jac5 and not is_exact and not is_nfkc:
+                    dropped_jac5_only += 1
+            else:
+                kept.append(dict(v))
+                after_total += 1
+                after_by_origin[orig] = after_by_origin.get(orig, 0) + 1
+        prob["variants"] = kept
+        filtered_problems[sid] = prob
+        kept_variant_ids_per_problem[sid] = [
+            str(v.get("variant_id") or f"v{i}") for i, v in enumerate(kept)
+        ]
+        if kept:
+            retained_sids.append(sid)
+        else:
+            empty_after_filter_sids.append(sid)
+
+    post_check = inspect_two_line_variants(filtered_problems, author_lookup, retained_sids)
+    if post_check["has_overlap"]:
+        raise VariantOverlapError(
+            f"post-filter overlap remained: {post_check['overlaps']}"
+        )
+
+    summary = {
+        "problems_input": len(ordered_sids),
+        "problems_retained": len(retained_sids),
+        "problems_empty_after_filter": len(empty_after_filter_sids),
+        "empty_after_filter_sids": list(empty_after_filter_sids),
+        "variants_before": before_total,
+        "variants_dropped": dropped_total,
+        "variants_after": after_total,
+        "dropped_exact": dropped_exact,
+        "dropped_nfkc": dropped_nfkc,
+        "dropped_jaccard5": dropped_jac5,
+        "dropped_nfkc_not_exact": dropped_nfkc_only,
+        "dropped_jaccard5_only": dropped_jac5_only,
+        "before_by_origin": dict(sorted(before_by_origin.items())),
+        "dropped_by_origin": dict(sorted(dropped_by_origin.items())),
+        "after_by_origin": dict(sorted(after_by_origin.items())),
+        "post_filter_exact_overlaps": post_check["exact_text_overlap_variants"],
+        "post_filter_nfkc_overlaps": post_check["nfkc_overlap_variants"],
+        "post_filter_jaccard5_overlaps": post_check["jaccard5_overlap_variants"],
+        "post_filter_total_overlaps": post_check["overlaps"],
+    }
+    assert_no_text_leak(summary)
+    return {
+        "filtered_problems": filtered_problems,
+        "retained_sids": retained_sids,
+        "empty_after_filter_sids": empty_after_filter_sids,
+        "kept_variant_ids_per_problem": kept_variant_ids_per_problem,
+        "summary": summary,
+        "post_check": post_check,
     }
 
 
@@ -420,15 +617,15 @@ def assert_two_line_variants_disjoint(
     author_lookup: Mapping[str, Mapping[str, Any]],
     sids: Sequence[str],
 ) -> dict:
-    """Assert self-built homework variants never overlap with the author transfer
-    problem (by normalized text or variant_id), and self-built variant_ids are
-    unique within each problem.
+    """Assert self-built variants have 0 exact, NFKC, and 5-gram Jaccard >= 0.8
+    overlaps with the author transfer problem, and valid unique variant_ids.
     """
     info = inspect_two_line_variants(problems, author_lookup, sids)
     if info["has_overlap"]:
         raise VariantOverlapError(
-            f"variant overlap detected: exact_probs={info['exact_text_overlap_problems']} "
-            f"nfkc_probs={info['nfkc_overlap_problems']} dup_id={info['duplicate_self_variant_id_problems']} "
+            f"variant overlap detected: exact={info['exact_text_overlap_variants']} "
+            f"nfkc={info['nfkc_overlap_variants']} jac5={info['jaccard5_overlap_variants']} "
+            f"dup_id={info['duplicate_self_variant_id_problems']} "
             f"auth_id={info['author_id_collision_problems']} empty={info['empty_self_variants_problems']}"
         )
     return info

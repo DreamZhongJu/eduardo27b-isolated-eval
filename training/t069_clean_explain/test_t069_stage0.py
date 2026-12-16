@@ -596,7 +596,7 @@ class TestSeedsVariantsAndBudgets(unittest.TestCase):
             "p1": {
                 "variants": [
                     {"variant_id": "self_gen_1", "problem": "Solve y = 3."},
-                    {"variant_id": "paper_transfer_1", "problem": "Find\,x + 1."},
+                    {"variant_id": "paper_transfer_1", "problem": r"Find\,x + 1."},
                 ]
             }
         }
@@ -854,6 +854,190 @@ class TestHandCalculatedStatistics(unittest.TestCase):
         records[0]["author"]["p_pre"] = 0.99
         with self.assertRaises(AssertionError):
             core.assert_shared_author_p_pre(records)
+
+
+
+
+class TestCardV3VariantFilterAndOldBatchRecompute(unittest.TestCase):
+    def test_char_5gram_jaccard_boundary_0_8(self):
+        # Identical normalized strings -> Jaccard 1.0 >= 0.8
+        a = core._norm_t023("Find the sum of all positive integers n such that n^2 + 3n + 2 is prime.")
+        self.assertTrue(core.jaccard_5gram_ge(a, a))
+        # Change 1 character in the middle of a long string -> Jaccard > 0.8
+        b_close = core._norm_t023("Find the sum of all positive integers m such that n^2 + 3n + 2 is prime.")
+        self.assertGreaterEqual(core.jaccard_5gram_score(a, b_close), 0.8)
+        self.assertTrue(core.jaccard_5gram_ge(a, b_close))
+        # Clearly different problem -> Jaccard < 0.8
+        c_diff = core._norm_t023("Compute the area of a triangle with side lengths 3, 4, and 5.")
+        self.assertLess(core.jaccard_5gram_score(a, c_diff), 0.8)
+        self.assertFalse(core.jaccard_5gram_ge(a, c_diff))
+
+        # Exact rational boundary: 4/5 = 0.8 -> True; 3/4 = 0.75 -> False
+        # Strings "abcdefghi" (5-grams: abcde, bcdef, cdefg, defgh, efghi -> 5)
+        # Wait: exact 4 shared out of 5 union -> e.g. 4 shared, 1 only in A (none in B):
+        # a="abcdefgh" (4 5-grams: abcde,bcdef,cdefg,defgh) vs b="abcdefghi" (5 5-grams) -> inter=4, union=5 -> 4/5 == 0.8!
+        self.assertTrue(core.jaccard_5gram_ge("abcdefgh", "abcdefghi"))
+        # "abcdefg" (3 5-grams) vs "abcdefgh" (4 5-grams) -> inter=3, union=4 -> 0.75 < 0.8!
+        self.assertFalse(core.jaccard_5gram_ge("abcdefg", "abcdefgh"))
+
+    def test_filter_self_built_variants_3way_and_origin_counts(self):
+        auth_text = "Find the sum of all positive integers n such that n^2 + 3n + 2 is prime."
+        problems = {
+            "p1": {
+                "problem": "orig1",
+                "variants": [
+                    {"variant_id": "self_generated_1", "problem": "Solve 2x + 3 = 11 for x."},
+                    {"variant_id": "paper_transfer_1", "problem": auth_text},  # exact hit
+                ],
+            },
+            "p2": {
+                "problem": "orig2",
+                "variants": [
+                    {"variant_id": "self_generated_2", "problem": "Evaluate sin(pi/6) + cos(pi/3)."},
+                    # Near-duplicate (5-gram Jaccard >= 0.8, NOT exact/NFKC equal!)
+                    {"variant_id": "paper_transfer_2", "problem": "Find the sum of all positive integers m such that n^2 + 3n + 2 is prime."},
+                ],
+            },
+            "p3": {
+                "problem": "orig3",
+                "variants": [
+                    # Only variant overlaps -> p3 becomes empty after filter!
+                    {"variant_id": "paper_transfer_3", "problem": auth_text},
+                ],
+            },
+        }
+        auth = {sid: {"transfer_problem": auth_text} for sid in ("p1", "p2", "p3")}
+        res = core.filter_self_built_variants(problems, auth, ["p1", "p2", "p3"])
+        s = res["summary"]
+        self.assertEqual(s["variants_before"], 5)
+        self.assertEqual(s["variants_dropped"], 3)
+        self.assertEqual(s["variants_after"], 2)
+        self.assertEqual(s["dropped_exact"], 2)
+        self.assertEqual(s["dropped_jaccard5_only"], 1)
+        self.assertEqual(s["before_by_origin"], {"paper_transfer": 3, "self_generated": 2})
+        self.assertEqual(s["dropped_by_origin"], {"paper_transfer": 3})
+        self.assertEqual(s["after_by_origin"], {"self_generated": 2})
+        self.assertEqual(s["post_filter_total_overlaps"], 0)
+        self.assertEqual(res["retained_sids"], ["p1", "p2"])
+        self.assertEqual(res["empty_after_filter_sids"], ["p3"])
+
+    def test_old_batch_recompute_hand_calculated_t063_and_t064(self):
+        from training.t069_clean_explain import t069_old_batch as ob
+
+        # Synthetic 2-problem records where each record carries 2 self variants:
+        # idx 0 = self_gen (KEPT), idx 1 = paper_transfer (DROPPED).
+        # Stub scorer averages outcomes of kept self indices (no W-norm needed in pure test).
+        def _rec(sid, arm, d_idx, v0_score, v1_score, auth_score, picked_arm=None):
+            return {
+                "sid": sid,
+                "arm": arm,
+                "dialogue_idx": d_idx,
+                "picked_arm": picked_arm,
+                "self_variants": [
+                    {"variant_id": f"{sid}_self_gen"},
+                    {"variant_id": f"{sid}_paper_transfer"},
+                ],
+                "self_outcomes": [[1] * 8, [0] * 8],
+                "_v_scores": [float(v0_score), float(v1_score)],
+                "_auth_score": float(auth_score),
+            }
+
+        def _stub_keep_score(rec, keep_self_idx=None, wnorm_fn=None):
+            vs = rec["_v_scores"]
+            idxs = list(range(len(vs))) if keep_self_idx is None else list(keep_self_idx)
+            s_val = sum(vs[i] for i in idxs) / len(idxs) if idxs else None
+            return [
+                {"line": "self_built", "arm": rec["arm"], "sid": rec["sid"], "full": s_val},
+                {"line": "author", "arm": rec["arm"], "sid": rec["sid"], "full": rec["_auth_score"]},
+            ]
+
+        kept_vids = {"p1": ["p1_self_gen"], "p2": ["p2_self_gen"]}
+
+        # T-063 records (EX-1, EX-2, EX-3 for p1 and p2):
+        # p1:
+        #   EX-1: self=(v0=0.20, v1=0.20 -> avg 0.20), auth=0.10
+        #   EX-2: self=(v0=0.30, v1=0.90 -> avg 0.60), auth=0.80  <- unfiltered self_pick=EX-2 (0.60), author_pick=EX-2 (0.80)
+        #   EX-3: self=(v0=0.50, v1=0.10 -> avg 0.30), auth=0.40  <- FILTERED self_pick CHANGES to EX-3 (v0=0.50)!
+        # p2:
+        #   EX-1: self=(v0=0.10, v1=0.10 -> avg 0.10), auth=0.20
+        #   EX-2: self=(v0=0.70, v1=0.70 -> avg 0.70), auth=0.60  <- BOTH unfiltered & filtered pick EX-2!
+        #   EX-3: self=(v0=0.20, v1=0.20 -> avg 0.20), auth=0.30
+        t063_recs = [
+            _rec("p1", "EX-1", 0, 0.20, 0.20, 0.10),
+            _rec("p1", "EX-2", 0, 0.30, 0.90, 0.80),
+            _rec("p1", "EX-3", 0, 0.50, 0.10, 0.40),
+            _rec("p2", "EX-1", 0, 0.10, 0.10, 0.20),
+            _rec("p2", "EX-2", 0, 0.70, 0.70, 0.60),
+            _rec("p2", "EX-3", 0, 0.20, 0.20, 0.30),
+        ]
+
+        # T-064 records: ran EX-pickA (EX-2), EX-pickS (EX-2), EX-1, SFT (4 dlgs), PA-0, PA-3.
+        # Note: for p1, EX-3 was NEVER run in T-064! So repick missing_in_t064 MUST be 1!
+        t064_recs = [
+            _rec("p1", "EX-pickA", 0, 0.30, 0.90, 0.80, picked_arm="EX-2"),
+            _rec("p1", "EX-pickS", 0, 0.30, 0.90, 0.80, picked_arm="EX-2"),
+            _rec("p1", "EX-1", 0, 0.20, 0.20, 0.10),
+            _rec("p1", "PA-0", 0, 0.00, 0.00, 0.00),
+            _rec("p1", "PA-3", 0, 0.50, 0.50, 0.50),
+            *[_rec("p1", "CS-BSP-27B-SFT", d, 0.20, 0.20, 0.20) for d in range(4)],
+            _rec("p2", "EX-pickA", 0, 0.70, 0.70, 0.60, picked_arm="EX-2"),
+            _rec("p2", "EX-pickS", 0, 0.70, 0.70, 0.60, picked_arm="EX-2"),
+            _rec("p2", "EX-1", 0, 0.10, 0.10, 0.20),
+            _rec("p2", "PA-0", 0, 0.00, 0.00, 0.00),
+            _rec("p2", "PA-3", 0, 0.50, 0.50, 0.50),
+            *[_rec("p2", "CS-BSP-27B-SFT", d, 0.30, 0.30, 0.20) for d in range(4)],
+        ]
+
+        res = ob.recompute_old_batches(
+            t063_records=t063_recs,
+            t064_records=t064_recs,
+            kept_vids_by_sid=kept_vids,
+            sids=["p1", "p2"],
+            seed=42,
+            draws=200,
+            score_fn=_stub_keep_score,
+        )
+        # T-063 checks:
+        # Unfiltered: p1 EX-pickA(EX-2)=0.60 - EX-1(0.20)=+0.40; EX-pickS(EX-2)=0.80 - EX-1(0.10)=+0.70
+        #             p2 EX-pickA(EX-2)=0.70 - EX-1(0.10)=+0.60; EX-pickS(EX-2)=0.60 - EX-1(0.20)=+0.40
+        #             means: self=+0.50, auth=+0.55, avg=+0.525
+        self.assertTrue(res["t063"]["computable"])
+        self.assertEqual(res["t063"]["author_pick_changed_problems"], 0)
+        self.assertEqual(res["t063"]["self_pick_changed_problems"], 1)  # p1 changed EX-2 -> EX-3!
+        self.assertAlmostEqual(res["t063"]["unfiltered_ex_pick_minus_ex1"]["two_line_mean"]["mean"], 0.525, places=12)
+
+        # Filtered + repicked T-063:
+        # p1: EX-pickA(EX-2, v0)=0.30 - EX-1(0.20)=+0.10; EX-pickS(NEW EX-3!)=0.40 - EX-1(0.10)=+0.30
+        # p2: EX-pickA(EX-2, v0)=0.70 - EX-1(0.10)=+0.60; EX-pickS(EX-2)=0.60 - EX-1(0.20)=+0.40
+        # means: self=+0.35, auth=+0.35, avg=+0.35
+        fl = res["t063"]["filtered_repicked_ex_pick_minus_ex1"]
+        self.assertAlmostEqual(fl["per_line"]["self_built"]["mean"], 0.35, places=12)
+        self.assertAlmostEqual(fl["per_line"]["author"]["mean"], 0.35, places=12)
+        self.assertAlmostEqual(fl["two_line_mean"]["mean"], 0.35, places=12)
+
+        # T-064 unfiltered:
+        # p1: self=0.60-0.20=0.40, auth=0.80-0.20=0.60 -> 0.50
+        # p2: self=0.70-0.30=0.40, auth=0.60-0.20=0.40 -> 0.40 -> mean=0.45
+        self.assertAlmostEqual(res["t064_unfiltered_check"]["delta_sft"]["mean"], 0.45, places=12)
+
+        # T-064 keep original pick, filter scoring only:
+        # p1: self=0.30-0.20=0.10, auth=0.80-0.20=0.60 -> 0.35
+        # p2: self=0.70-0.30=0.40, auth=0.60-0.20=0.40 -> 0.40 -> mean=0.375
+        kp = res["t064_keep_pick_filter_scoring"]
+        self.assertTrue(kp["computable"])
+        self.assertAlmostEqual(kp["delta_sft"]["mean"], 0.375, places=12)
+
+        # T-064 repick + filter: p1 new self_pick=EX-3 missing in T-064! p2=EX-2 present!
+        rp = res["t064_repick_and_filter_scoring"]
+        self.assertFalse(rp["full_same_batch_computable"])
+        self.assertEqual(rp["n_self_pick_changed"], 1)
+        self.assertEqual(rp["n_new_self_pick_available_in_t064"], 1)
+        self.assertEqual(rp["n_new_self_pick_missing_in_t064"], 1)
+        # Self-built full 2/2: (0.10 + 0.40)/2 = 0.25
+        self.assertAlmostEqual(rp["self_built_full94"]["mean"], 0.25, places=12)
+        # Hybrid full 2/2 (uses T-063 EX-3 author=0.40 for p1 -> 0.40-0.20=0.20):
+        # p1: 0.5*(0.10+0.20)=0.15; p2: 0.5*(0.40+0.40)=0.40 -> mean=0.275
+        self.assertAlmostEqual(rp["cross_batch_t063_author_fallback_full94"]["delta_sft"]["mean"], 0.275, places=12)
 
 
 if __name__ == "__main__":

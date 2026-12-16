@@ -31,6 +31,7 @@ VAL_PARQUET="${T069_VAL_PARQUET:-${BASE}/data/routeA_t026/val.parquet}"
 REF_SOLUTIONS="${T069_REF_SOLUTIONS:-${BASE}/runs/t042_smoke_run2/selfsolve/ref_solutions.jsonl}"
 AUTHOR_LOOKUP="${T069_AUTHOR_LOOKUP:-${BASE}/runs/t042_method_split_dev94/author_transfer_lookup.json}"
 SFT_TRANSCRIPT="${T069_SFT_TRANSCRIPT:-${T053_RUN_DIR}/stage3_eval/transcripts/dev100_27b_eval.jsonl}"
+T064_POSTTEST="${T069_T064_POSTTEST:-${BASE}/runs/t064_same_batch_sft_v1/posttest/records.jsonl}"
 
 POSTTEST_CONCURRENCY="${T069_POSTTEST_CONCURRENCY:-24}"
 
@@ -200,6 +201,7 @@ run_phase() {
     --ref-solutions-jsonl "${REF_SOLUTIONS}" \
     --author-lookup-json "${AUTHOR_LOOKUP}" \
     --t053-sft-transcript "${SFT_TRANSCRIPT}" \
+    --t064-posttest-records "${T064_POSTTEST}" \
     --t053-code-root "${T053_CODE_ROOT}" \
     --teacher-model-dir "${TEACHER_DIR}" \
     --student-model-dir "${STUDENT_DIR}" \
@@ -237,6 +239,8 @@ cpu_checks() {
     || { FINAL_STATUS="T069_STAGE1_STOP_PREFLIGHT"; FINAL_RC=2; return 2; }
   CUDA_VISIBLE_DEVICES="" run_phase checks \
     || { FINAL_STATUS="T069_STAGE1_STOP_CHECKS"; FINAL_RC=2; return 2; }
+  CUDA_VISIBLE_DEVICES="" run_phase old_batch \
+    || { FINAL_STATUS="T069_STAGE1_STOP_OLD_BATCH"; FINAL_RC=2; return 2; }
   return 0
 }
 
@@ -267,7 +271,7 @@ on_exit() {
   exit "${FINAL_RC:-$rc}"
 }
 
-echo "restate: T-069 card v2 + inbox #2: clean vs raw retest of T-063 rejudge.jsonl vs CS-BSP-27B-SFT, bf16, Agnes 0, Qwen4 judge, math-verify==0.8.0 / latex2sympy2_extended==1.10.2, seed prefix t069|, 16 attempts/context/line, no training"
+echo "restate: T-069 card v3 + inbox #3: clean vs raw retest of T-063 rejudge.jsonl vs CS-BSP-27B-SFT, bf16, Agnes 0, Qwen4 judge, math-verify==0.8.0 / latex2sympy2_extended==1.10.2, seed prefix t069|, 16 attempts/context/line, no training"
 echo "code_root: ${CODE_ROOT}"
 echo "t053_code_root: ${T053_CODE_ROOT}"
 echo "run_dir: ${RUN_DIR}"

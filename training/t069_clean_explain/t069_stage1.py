@@ -1,5 +1,6 @@
-"""T-069 stage-1 driver: inputs, clean-explanation audit, CPU checks, preflight,
-3-problem smoke, full post-test, and statistics.
+"""T-069 stage-1 driver (card v3): inputs, clean-explanation audit, 3-way
+self-built variant filtering, CPU checks, old-batch 0-GPU recomputation,
+preflight, 3-problem smoke, full post-test, and statistics.
 
 ``run_t069_stage1.sh`` owns waiting, vLLM servers, and GPU bookkeeping; this
 module only reads pinned inputs, runs CPU audits/checks, calls the given base
@@ -20,6 +21,7 @@ from training.t069_clean_explain import t069_checks as checks
 from training.t069_clean_explain import t069_clean as clean_mod
 from training.t069_clean_explain import t069_core as core
 from training.t069_clean_explain import t069_dialogue as dialogue_mod
+from training.t069_clean_explain import t069_old_batch as old_batch_mod
 from training.t069_clean_explain import t069_posttest as posttest
 from training.t069_clean_explain import t069_stats as stats
 
@@ -60,6 +62,8 @@ def phase_paths(run_dir: Path, *, smoke_tag: str = "") -> dict:
     smoke_dir = run_dir / "smoke" / smoke_tag if smoke_tag else run_dir / "smoke"
     return {
         "clean_audit": run_dir / "clean_audit.json",
+        "variant_filter": run_dir / "variant_filter.json",
+        "old_batch": run_dir / "old_batch_recompute.json",
         "smoke_posttest": smoke_dir / "posttest_records.jsonl",
         "posttest": run_dir / "posttest" / "records.jsonl",
         "summary": run_dir / "summary.json",
@@ -117,7 +121,10 @@ def input_paths(args: argparse.Namespace) -> dict:
 
 def load_inputs(args: argparse.Namespace) -> dict:
     paths = input_paths(args)
-    core.assert_paths_safe([*paths.values(), args.run_dir])
+    extra_check = [Path(args.run_dir)]
+    if getattr(args, "t064_posttest_records", ""):
+        extra_check.append(Path(args.t064_posttest_records))
+    core.assert_paths_safe([*paths.values(), *extra_check])
     from training.t063_example_homework.t063_stage1 import _load_inputs as t063_load_inputs
 
     ns = SimpleNamespace(
@@ -170,15 +177,24 @@ def run_clean_pairing(
     )
 
 
-def _check_clean_stops(clean_res: Mapping[str, Any]) -> None:
+def _check_clean_stops(
+    clean_res: Mapping[str, Any],
+    *,
+    excluded_combined_count: Optional[int] = None,
+) -> None:
     s = clean_res["summary"]
     stops = s["stops"]
+    excl = (
+        int(excluded_combined_count)
+        if excluded_combined_count is not None
+        else int(s["excluded_problems"])
+    )
     extra = {
         "slots_complete": s["slots_complete"],
         "raw_valid_slots": s["raw_valid_slots"],
         "raw_valid_missing_close_think": s["raw_valid_missing_close_think"],
         "clean_residual_think_tags": s["clean_residual_think_tags"],
-        "excluded_problems": s["excluded_problems"],
+        "excluded_problems": excl,
     }
     if stops["slots_incomplete"]:
         raise StageStop("T069_STOP_SLOTS_INCOMPLETE", **extra)
@@ -186,8 +202,79 @@ def _check_clean_stops(clean_res: Mapping[str, Any]) -> None:
         raise StageStop("T069_STOP_MISSING_CLOSE_THINK", **extra)
     if stops["residual_think_tag"]:
         raise StageStop("T069_STOP_RESIDUAL_THINK_TAG", **extra)
-    if stops["too_many_excluded"]:
+    if stops["too_many_excluded"] or excl > core.MAX_EXCLUDED_PROBLEMS:
         raise StageStop("T069_STOP_TOO_MANY_EXCLUDED", **extra)
+
+
+def combine_unified_exclusions(
+    *,
+    all_sids: Sequence[str],
+    excluded_by_pairing: Sequence[str],
+    excluded_by_empty_variants: Sequence[str],
+    max_excluded: int = core.MAX_EXCLUDED_PROBLEMS,
+) -> dict:
+    """Card v3 unified problem set: drop problems failing pairing (< 6) OR
+    having 0 remaining self-built variants after overlap filtering; stop if
+    combined count > 10.
+    """
+    ep = sorted(set(str(s) for s in excluded_by_pairing))
+    ev = sorted(set(str(s) for s in excluded_by_empty_variants))
+    comb_set = set(ep) | set(ev)
+    comb = sorted(comb_set)
+    inc = [str(s) for s in all_sids if str(s) not in comb_set]
+    return {
+        "included_sids": inc,
+        "excluded_by_pairing": ep,
+        "excluded_by_empty_variants": ev,
+        "excluded_combined": comb,
+        "too_many_excluded": len(comb) > int(max_excluded),
+    }
+
+
+def prepare_unified_context(
+    ctx: Mapping[str, Any],
+    *,
+    count_tokens: Any,
+    boxed_extract: Any = None,
+    verify_fn: Any = None,
+    answer_check: Any = None,
+) -> dict:
+    """Run clean-explanation pairing + card v3 3-way variant filter and enforce
+    combined unified problem-set stop lines.
+    """
+    clean_res = run_clean_pairing(
+        ctx,
+        count_tokens=count_tokens,
+        boxed_extract=boxed_extract,
+        verify_fn=verify_fn,
+        answer_check=answer_check,
+    )
+    var_filter = core.filter_self_built_variants(
+        ctx["problems"], ctx.get("author_lookup") or {}, ctx["sids"]
+    )
+    unified = combine_unified_exclusions(
+        all_sids=ctx["sids"],
+        excluded_by_pairing=clean_res["excluded_sids"],
+        excluded_by_empty_variants=var_filter["empty_after_filter_sids"],
+    )
+    _check_clean_stops(
+        clean_res, excluded_combined_count=len(unified["excluded_combined"])
+    )
+    inc = unified["included_sids"]
+    filtered_ctx = dict(ctx)
+    filtered_ctx["problems"] = var_filter["filtered_problems"]
+    clean_unified = dict(clean_res)
+    clean_unified["included_sids"] = inc
+    clean_unified["excluded_sids"] = unified["excluded_combined"]
+    clean_unified["paired_by_sid"] = {
+        sid: clean_res["paired_by_sid"][sid] for sid in inc
+    }
+    return {
+        "ctx": filtered_ctx,
+        "clean_res": clean_unified,
+        "var_filter": var_filter,
+        "unified": unified,
+    }
 
 
 def build_context_plan(
@@ -197,7 +284,9 @@ def build_context_plan(
     smoke: bool = False,
 ) -> dict:
     """Build per-problem student context list over the UNIFIED problem set."""
-    _check_clean_stops(clean_res)
+    _check_clean_stops(
+        clean_res, excluded_combined_count=len(clean_res.get("excluded_sids") or ())
+    )
     included_sids = list(clean_res["included_sids"])
     paired_by_sid = clean_res["paired_by_sid"]
     sft_by_sid = (ctx["dialogues"] or {}).get(core.SFT_ARM) or {}
@@ -337,57 +426,100 @@ def _phase_clean_audit(args: argparse.Namespace, paths: Mapping[str, Path]) -> i
     return 0
 
 
+def _phase_preflight(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
+    ctx = load_inputs(args)
+    from training.t063_example_homework.t063_core import assert_grader_packages
+
+    try:
+        dialogue_mod.assert_t053_builder_locked(args.t053_code_root)
+    except Exception as exc:  # noqa: BLE001
+        raise StageStop("T069_STOP_T053_BUILDER_HASH") from exc
+    try:
+        packages = assert_grader_packages()
+    except Exception as exc:  # noqa: BLE001
+        raise StageStop("T069_STOP_GRADER_PACKAGES") from exc
+    if not args.teacher_model_dir:
+        raise StageStop("T069_STOP_NO_TEACHER_TOKENIZER")
+    _, count_tokens = _tokenizer(Path(args.teacher_model_dir))
+    prep = prepare_unified_context(ctx, count_tokens=count_tokens)
+    vf = prep["var_filter"]["summary"]
+    write_json_0600(paths["variant_filter"], vf)
+    plan = build_context_plan(prep["ctx"], prep["clean_res"], smoke=False)
+    n_contexts = sum(len(v) for v in plan.values())
+
+    lines = _input_receipt(ctx)
+    lines["included_problems"] = len(prep["unified"]["included_sids"])
+    lines["excluded_problems"] = len(prep["unified"]["excluded_combined"])
+    lines["excluded_by_pairing"] = len(prep["unified"]["excluded_by_pairing"])
+    lines["excluded_by_empty_variants"] = len(prep["unified"]["excluded_by_empty_variants"])
+    lines["variants_before"] = vf["variants_before"]
+    lines["variants_dropped"] = vf["variants_dropped"]
+    lines["variants_after"] = vf["variants_after"]
+    lines["post_filter_total_overlaps"] = vf["post_filter_total_overlaps"]
+    lines["contexts_total"] = n_contexts
+    lines["grader_math_verify"] = packages.get("math-verify")
+    lines["grader_latex2sympy2_extended"] = packages.get("latex2sympy2-extended")
+    core.assert_no_text_leak(lines)
+    receipt("T069_PREFLIGHT_OK", 0, calls=0, failures=0, **lines)
+    return 0
+
+
 def _phase_checks(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
-    """CPU checks: RAW/CLEAN/SFT context consistency, fallback scan, variant
-    non-overlap, seed uniqueness/disjointness, and attempt budget verification.
+    """CPU checks on the filtered unified problem set: 3-way variant non-overlap
+    assertion, RAW/CLEAN/SFT byte-identity & fallback scan, seed & 16-attempt budget.
     """
     ctx = load_inputs(args)
     if not args.teacher_model_dir:
         raise StageStop("T069_STOP_NO_TEACHER_TOKENIZER")
     _, count_tokens = _tokenizer(Path(args.teacher_model_dir))
-    clean_res = run_clean_pairing(ctx, count_tokens=count_tokens)
-    _check_clean_stops(clean_res)
-    included_sids = list(clean_res["included_sids"])
+    prep = prepare_unified_context(ctx, count_tokens=count_tokens)
+    fctx = prep["ctx"]
+    vf = prep["var_filter"]["summary"]
+    write_json_0600(paths["variant_filter"], vf)
+    included_sids = list(prep["unified"]["included_sids"])
 
-    var_chk = core.inspect_two_line_variants(
-        ctx["problems"], ctx.get("author_lookup") or {}, included_sids
+    # Re-run 3-way overlap assertion on the filtered unified set (must be 0!)
+    post_chk = core.inspect_two_line_variants(
+        fctx["problems"], fctx.get("author_lookup") or {}, included_sids
     )
     note_chk = checks.check_note_contexts_vs_t064(
-        problems=ctx["problems"],
+        problems=fctx["problems"],
         sids=included_sids,
-        paired_by_sid=clean_res["paired_by_sid"],
-        ref_solutions=ctx["ref_solutions"],
-        author_lookup=ctx.get("author_lookup") or {},
+        paired_by_sid=prep["clean_res"]["paired_by_sid"],
+        ref_solutions=fctx["ref_solutions"],
+        author_lookup=fctx.get("author_lookup") or {},
     )
     dlg_chk = checks.scan_dialogue_consistency_and_fallback(
-        problems=ctx["problems"],
+        problems=fctx["problems"],
         sids=included_sids,
-        dialogues=ctx["dialogues"],
-        author_lookup=ctx.get("author_lookup") or {},
+        dialogues=fctx["dialogues"],
+        author_lookup=fctx.get("author_lookup") or {},
     )
-    plan = build_context_plan(ctx, clean_res, smoke=False)
+    plan = build_context_plan(fctx, prep["clean_res"], smoke=False)
     seed_chk = checks.check_plan_seeds_and_budgets(
-        problems=ctx["problems"],
-        author_lookup=ctx.get("author_lookup") or {},
+        problems=fctx["problems"],
+        author_lookup=fctx.get("author_lookup") or {},
         plan=plan,
         sids=included_sids,
     )
 
     lines = {
         "included_problems": len(included_sids),
-        "variants_checked_self": var_chk["self_variants_checked"],
-        "variants_checked_author": var_chk["author_variants_checked"],
-        "variant_empty_self_problems": var_chk["empty_self_variants_problems"],
-        "variant_dup_id_problems": var_chk["duplicate_self_variant_id_problems"],
-        "variant_auth_id_coll_problems": var_chk["author_id_collision_problems"],
-        "variant_exact_overlap_problems": var_chk["exact_text_overlap_problems"],
-        "variant_exact_overlap_variants": var_chk["exact_text_overlap_variants"],
-        "variant_nfkc_overlap_problems": var_chk["nfkc_overlap_problems"],
-        "variant_nfkc_overlap_variants": var_chk["nfkc_overlap_variants"],
-        "variant_overlap_paper_transfer_id": var_chk["overlap_with_paper_transfer_id"],
-        "variant_nonoverlap_self_total": var_chk["nonoverlap_self_variants_total"],
-        "variant_problems_with_nonoverlap_self": var_chk["problems_with_nonoverlap_self_variant"],
-        "variant_overlaps": var_chk["overlaps"],
+        "excluded_problems": len(prep["unified"]["excluded_combined"]),
+        "excluded_by_pairing": len(prep["unified"]["excluded_by_pairing"]),
+        "excluded_by_empty_variants": len(prep["unified"]["excluded_by_empty_variants"]),
+        "variants_before": vf["variants_before"],
+        "variants_dropped": vf["variants_dropped"],
+        "variants_after": vf["variants_after"],
+        "dropped_exact": vf["dropped_exact"],
+        "dropped_nfkc": vf["dropped_nfkc"],
+        "dropped_jaccard5": vf["dropped_jaccard5"],
+        "dropped_nfkc_not_exact": vf["dropped_nfkc_not_exact"],
+        "dropped_jaccard5_only": vf["dropped_jaccard5_only"],
+        "post_filter_exact_overlaps": post_chk["exact_text_overlap_variants"],
+        "post_filter_nfkc_overlaps": post_chk["nfkc_overlap_variants"],
+        "post_filter_jaccard5_overlaps": post_chk["jaccard5_overlap_variants"],
+        "post_filter_total_overlaps": post_chk["overlaps"],
         "raw_contexts_checked": note_chk["raw_checked"],
         "raw_contexts_mismatches": note_chk["raw_mismatches"],
         "clean_contexts_checked": note_chk["clean_checked"],
@@ -405,9 +537,16 @@ def _phase_checks(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
         "seed_duplicates": seed_chk["seed_duplicates"],
         "two_line_seed_overlap": seed_chk["two_line_seed_overlap"],
     }
+    for k, v in (vf.get("before_by_origin") or {}).items():
+        lines[f"before_origin_{k}"] = v
+    for k, v in (vf.get("dropped_by_origin") or {}).items():
+        lines[f"dropped_origin_{k}"] = v
+    for k, v in (vf.get("after_by_origin") or {}).items():
+        lines[f"after_origin_{k}"] = v
+
     core.assert_no_text_leak(lines)
-    if var_chk["has_overlap"]:
-        receipt("T069_STOP_VARIANT_OVERLAP", 2, calls=dlg_chk["calls"], failures=var_chk["overlaps"], **lines)
+    if post_chk["has_overlap"]:
+        receipt("T069_STOP_VARIANT_OVERLAP", 2, calls=dlg_chk["calls"], failures=post_chk["overlaps"], **lines)
         return 2
     if note_chk["stop_mismatch"]:
         receipt("T069_STOP_RAW_CONTEXT_MISMATCH", 2, calls=dlg_chk["calls"], failures=note_chk["raw_mismatches"], **lines)
@@ -422,32 +561,139 @@ def _phase_checks(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
     return 0
 
 
-def _phase_preflight(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
+def _phase_old_batch(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
+    """Card v3 0-GPU old-batch recomputation on T-063 and T-064 posttest records."""
     ctx = load_inputs(args)
-    from training.t063_example_homework.t063_core import assert_grader_packages
+    var_filter = core.filter_self_built_variants(
+        ctx["problems"], ctx.get("author_lookup") or {}, ctx["sids"]
+    )
+    excluded_by_pairing: list = []
+    if paths["clean_audit"].is_file():
+        ca = json.loads(paths["clean_audit"].read_text(encoding="utf-8"))
+        excluded_by_pairing = list(ca.get("excluded_sids") or [])
+    unified = combine_unified_exclusions(
+        all_sids=ctx["sids"],
+        excluded_by_pairing=excluded_by_pairing,
+        excluded_by_empty_variants=var_filter["empty_after_filter_sids"],
+    )
+    included_sids = unified["included_sids"]
 
-    try:
-        dialogue_mod.assert_t053_builder_locked(args.t053_code_root)
-    except Exception as exc:  # noqa: BLE001
-        raise StageStop("T069_STOP_T053_BUILDER_HASH") from exc
-    try:
-        packages = assert_grader_packages()
-    except Exception as exc:  # noqa: BLE001
-        raise StageStop("T069_STOP_GRADER_PACKAGES") from exc
-    if not args.teacher_model_dir:
-        raise StageStop("T069_STOP_NO_TEACHER_TOKENIZER")
-    _, count_tokens = _tokenizer(Path(args.teacher_model_dir))
-    clean_res = run_clean_pairing(ctx, count_tokens=count_tokens)
-    plan = build_context_plan(ctx, clean_res, smoke=False)
-    n_contexts = sum(len(v) for v in plan.values())
-    lines = _input_receipt(ctx)
-    lines["included_problems"] = len(clean_res["included_sids"])
-    lines["excluded_problems"] = len(clean_res["excluded_sids"])
-    lines["contexts_total"] = n_contexts
-    lines["grader_math_verify"] = packages.get("math-verify")
-    lines["grader_latex2sympy2_extended"] = packages.get("latex2sympy2-extended")
+    t063_post_path = Path(args.t063_run_dir) / "posttest" / "records.jsonl"
+    t064_post_path = Path(args.t064_posttest_records) if args.t064_posttest_records else None
+    check_paths = [t063_post_path]
+    if t064_post_path is not None:
+        check_paths.append(t064_post_path)
+    core.assert_paths_safe(check_paths)
+
+    t063_recs = None
+    t063_sha = None
+    if t063_post_path.is_file():
+        t063_sha = core.file_sha256(t063_post_path)
+        if t063_sha != core.EXPECTED_T063_POSTTEST_SHA256:
+            raise core.InputHashMismatch("t063_posttest sha256 mismatch")
+        t063_recs = core.read_jsonl(t063_post_path)
+
+    t064_recs = None
+    t064_sha = None
+    if t064_post_path is not None and t064_post_path.is_file():
+        t064_sha = core.file_sha256(t064_post_path)
+        t064_recs = core.read_jsonl(t064_post_path)
+
+    res = old_batch_mod.recompute_old_batches(
+        t063_records=t063_recs,
+        t064_records=t064_recs,
+        kept_vids_by_sid=var_filter["kept_variant_ids_per_problem"],
+        sids=included_sids,
+        seed=int(args.seed),
+        draws=int(args.bootstrap_draws),
+    )
+    res["t063_posttest_sha256"] = t063_sha
+    res["t064_posttest_sha256"] = t064_sha
+    core.assert_no_text_leak(res)
+    write_json_0600(paths["old_batch"], res)
+
+    t63 = res["t063"]
+    t64_un = res.get("t064_unfiltered_check") or {}
+    t64_keep = res["t064_keep_pick_filter_scoring"]
+    t64_rep = res["t064_repick_and_filter_scoring"]
+
+    lines: dict = {
+        "n_problems": res["n_problems"],
+        "t063_posttest_sha256": t063_sha,
+        "t064_posttest_sha256": t064_sha,
+        "t063_computable": t63.get("computable"),
+        "t064_keep_pick_computable": t64_keep.get("computable"),
+        "t064_repick_full_same_batch_computable": t64_rep.get("full_same_batch_computable"),
+    }
+    if t63.get("computable"):
+        ac = t63["attempt_counts"]
+        uf = t63["unfiltered_ex_pick_minus_ex1"]
+        fl = t63["filtered_repicked_ex_pick_minus_ex1"]
+        flm = t63["filtered_repicked_ex_pick_minus_ex_mean"]
+        lines.update(
+            {
+                "t063_self_attempts_before_mean": ac["self_attempts_before_mean"],
+                "t063_self_attempts_after_mean": ac["self_attempts_after_mean"],
+                "t063_author_pick_changed": t63["author_pick_changed_problems"],
+                "t063_self_pick_changed": t63["self_pick_changed_problems"],
+                "t063_unfiltered_pick_minus_ex1_self": uf["per_line"]["self_built"]["mean"],
+                "t063_unfiltered_pick_minus_ex1_author": uf["per_line"]["author"]["mean"],
+                "t063_unfiltered_pick_minus_ex1_avg": uf["two_line_mean"]["mean"],
+                "t063_filtered_pick_minus_ex1_self": fl["per_line"]["self_built"]["mean"],
+                "t063_filtered_pick_minus_ex1_self_ci_lo": fl["per_line"]["self_built"]["ci_lo"],
+                "t063_filtered_pick_minus_ex1_self_ci_hi": fl["per_line"]["self_built"]["ci_hi"],
+                "t063_filtered_pick_minus_ex1_author": fl["per_line"]["author"]["mean"],
+                "t063_filtered_pick_minus_ex1_author_ci_lo": fl["per_line"]["author"]["ci_lo"],
+                "t063_filtered_pick_minus_ex1_author_ci_hi": fl["per_line"]["author"]["ci_hi"],
+                "t063_filtered_pick_minus_ex1_avg": fl["two_line_mean"]["mean"],
+                "t063_filtered_pick_minus_ex1_avg_ci_lo": fl["two_line_mean"]["ci_lo"],
+                "t063_filtered_pick_minus_ex1_avg_ci_hi": fl["two_line_mean"]["ci_hi"],
+                "t063_filtered_pick_minus_exmean_self": flm["per_line"]["self_built"]["mean"],
+                "t063_filtered_pick_minus_exmean_author": flm["per_line"]["author"]["mean"],
+                "t063_filtered_pick_minus_exmean_avg": flm["two_line_mean"]["mean"],
+            }
+        )
+    if t64_keep.get("computable"):
+        lines.update(
+            {
+                "t064_unfiltered_delta_sft_mean": (t64_un.get("delta_sft") or {}).get("mean"),
+                "t064_keep_self_attempts_after_mean": t64_keep["attempt_counts"]["self_attempts_after_mean"],
+                "t064_keep_delta_sft_mean": t64_keep["delta_sft"]["mean"],
+                "t064_keep_delta_sft_ci_lo": t64_keep["delta_sft"]["ci_lo"],
+                "t064_keep_delta_sft_ci_hi": t64_keep["delta_sft"]["ci_hi"],
+                "t064_keep_self_mean": t64_keep["per_line"]["self_built"]["mean"],
+                "t064_keep_author_mean": t64_keep["per_line"]["author"]["mean"],
+                "t064_keep_pa3_self": t64_keep["levels"]["self_built"]["PA-3"],
+                "t064_keep_sft_self": t64_keep["levels"]["self_built"]["SFT_mean"],
+                "t064_keep_pa3_author": t64_keep["levels"]["author"]["PA-3"],
+                "t064_keep_sft_author": t64_keep["levels"]["author"]["SFT_mean"],
+            }
+        )
+    if "n_problems_total" in t64_rep:
+        sub = t64_rep["same_batch_available_subset"]
+        hyb = t64_rep["cross_batch_t063_author_fallback_full94"]
+        sf = t64_rep["self_built_full94"]
+        lines.update(
+            {
+                "t064_repick_self_pick_changed": t64_rep["n_self_pick_changed"],
+                "t064_repick_avail_in_t064": t64_rep["n_new_self_pick_available_in_t064"],
+                "t064_repick_missing_in_t064": t64_rep["n_new_self_pick_missing_in_t064"],
+                "t064_repick_self_full94_mean": sf["mean"],
+                "t064_repick_self_full94_ci_lo": sf["ci_lo"],
+                "t064_repick_self_full94_ci_hi": sf["ci_hi"],
+                "t064_repick_same_batch_subset_n": sub["n_problems"],
+                "t064_repick_same_batch_subset_mean": sub["delta_sft"]["mean"],
+                "t064_repick_same_batch_subset_ci_lo": sub["delta_sft"]["ci_lo"],
+                "t064_repick_same_batch_subset_ci_hi": sub["delta_sft"]["ci_hi"],
+                "t064_repick_hybrid_full94_mean": hyb["delta_sft"]["mean"],
+                "t064_repick_hybrid_full94_ci_lo": hyb["delta_sft"]["ci_lo"],
+                "t064_repick_hybrid_full94_ci_hi": hyb["delta_sft"]["ci_hi"],
+                "t064_repick_hybrid_author_mean": hyb["per_line"]["author"]["mean"],
+            }
+        )
+    lines["old_batch_written"] = paths["old_batch"].name
     core.assert_no_text_leak(lines)
-    receipt("T069_PREFLIGHT_OK", 0, calls=0, failures=0, **lines)
+    receipt("T069_OLD_BATCH_OK", 0, calls=0, failures=0, **lines)
     return 0
 
 
@@ -580,15 +826,16 @@ def _phase_pipeline(
         raise StageStop("T069_STOP_NO_STUDENT_OR_JUDGE")
     ctx = load_inputs(args)
     _, count_tokens = _tokenizer(Path(args.teacher_model_dir))
-    clean_res = run_clean_pairing(ctx, count_tokens=count_tokens)
-    write_json_0600(paths["clean_audit"], clean_res["summary"])
-    plan = build_context_plan(ctx, clean_res, smoke=smoke)
-    sids = select_smoke_sids(clean_res["included_sids"]) if smoke else list(clean_res["included_sids"])
+    prep = prepare_unified_context(ctx, count_tokens=count_tokens)
+    write_json_0600(paths["clean_audit"], prep["clean_res"]["summary"])
+    write_json_0600(paths["variant_filter"], prep["var_filter"]["summary"])
+    plan = build_context_plan(prep["ctx"], prep["clean_res"], smoke=smoke)
+    sids = select_smoke_sids(prep["unified"]["included_sids"]) if smoke else list(prep["unified"]["included_sids"])
     out_path = paths["smoke_posttest"] if smoke else paths["posttest"]
     asyncio.run(
         _run_plan(
             args=args,
-            ctx=ctx,
+            ctx=prep["ctx"],
             plan=plan,
             sids=sids,
             student_urls=student_urls,
@@ -652,7 +899,6 @@ def _phase_stats(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
     if paths["clean_audit"].is_file():
         clean_audit = json.loads(paths["clean_audit"].read_text(encoding="utf-8"))
         paired_slot_ids = clean_audit.get("paired_slot_ids_per_problem") or {}
-        included_sids = sorted(paired_slot_ids.keys())
     else:
         _, count_tokens = _tokenizer(Path(args.teacher_model_dir))
         clean_res = run_clean_pairing(ctx, count_tokens=count_tokens)
@@ -660,9 +906,31 @@ def _phase_stats(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
         clean_audit = clean_res["summary"]
         write_json_0600(paths["clean_audit"], clean_audit)
         paired_slot_ids = clean_audit["paired_slot_ids_per_problem"]
-        included_sids = list(clean_res["included_sids"])
 
-    clean_stop = bool((clean_audit.get("stops") or {}).get("any_stop"))
+    if paths["variant_filter"].is_file():
+        vf_summary = json.loads(paths["variant_filter"].read_text(encoding="utf-8"))
+    else:
+        vf_summary = core.filter_self_built_variants(
+            ctx["problems"], ctx.get("author_lookup") or {}, ctx["sids"]
+        )["summary"]
+        write_json_0600(paths["variant_filter"], vf_summary)
+
+    unified = combine_unified_exclusions(
+        all_sids=ctx["sids"],
+        excluded_by_pairing=clean_audit.get("excluded_sids") or [],
+        excluded_by_empty_variants=vf_summary.get("empty_after_filter_sids") or [],
+    )
+    included_sids = unified["included_sids"]
+
+    old_batch_payload = None
+    if paths["old_batch"].is_file():
+        old_batch_payload = json.loads(paths["old_batch"].read_text(encoding="utf-8"))
+
+    clean_stop = bool(
+        (clean_audit.get("stops") or {}).get("any_stop")
+        or unified["too_many_excluded"]
+        or int(vf_summary.get("post_filter_total_overlaps") or 0) > 0
+    )
     summary = stats.build_summary(
         records=records,
         included_sids=included_sids,
@@ -673,6 +941,9 @@ def _phase_stats(args: argparse.Namespace, paths: Mapping[str, Path]) -> int:
         seed=int(args.seed),
         draws=int(args.bootstrap_draws),
     )
+    summary["variant_filter"] = vf_summary
+    summary["old_batch_recompute"] = old_batch_payload
+    core.assert_no_text_leak(summary)
     write_json_0600(paths["summary"], summary)
 
     control_ok = bool(summary["positive_control"]["passed"])
@@ -728,10 +999,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _phase_inputs(args)
     if args.phase == "clean_audit":
         return _phase_clean_audit(args, paths)
-    if args.phase == "checks":
-        return _phase_checks(args, paths)
     if args.phase == "preflight":
         return _phase_preflight(args, paths)
+    if args.phase == "checks":
+        return _phase_checks(args, paths)
+    if args.phase == "old_batch":
+        return _phase_old_batch(args, paths)
     if args.phase == "smoke":
         return _phase_pipeline(args, paths, smoke=True)
     if args.phase == "posttest":
@@ -742,11 +1015,20 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="T-069 stage-1 driver")
+    ap = argparse.ArgumentParser(description="T-069 stage-1 driver (card v3)")
     ap.add_argument(
         "--phase",
         required=True,
-        choices=("inputs", "clean_audit", "checks", "preflight", "smoke", "posttest", "stats"),
+        choices=(
+            "inputs",
+            "clean_audit",
+            "preflight",
+            "checks",
+            "old_batch",
+            "smoke",
+            "posttest",
+            "stats",
+        ),
     )
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--t063-run-dir", required=True)
@@ -754,6 +1036,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ref-solutions-jsonl", required=True)
     ap.add_argument("--author-lookup-json", required=True)
     ap.add_argument("--t053-sft-transcript", required=True)
+    ap.add_argument("--t064-posttest-records", default="")
     ap.add_argument("--t053-code-root", default="")
     ap.add_argument("--teacher-model-dir", default="")
     ap.add_argument("--student-model-dir", default="")
