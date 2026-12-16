@@ -92,7 +92,7 @@ wait_url() {
       tail -n 30 "${RUN_DIR}/logs/vllm_${name}.log" >&2 || true
       return 1
     fi
-    if curl -fsS "${url}" >/dev/null 2>&1; then
+    if "${PY_EXE}" -B -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5).read()" "${url}" >/dev/null 2>&1; then
       echo "[t070_stage1] ready: ${name} (${url})"
       return 0
     fi
