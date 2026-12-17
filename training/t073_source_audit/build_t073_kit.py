@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t073-stage0-kit-v1.zip"
+DEFAULT_KIT = "t073-stage0-kit-v2.zip"
 
 FILES = (
     "training/t073_source_audit/__init__.py",

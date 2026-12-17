@@ -136,8 +136,8 @@ def _build_synthetic_dataset(
                         "dialogue_idx": idx,
                         "messages": msgs,
                         "gates": {
-                            "no_leak": "REJECT" if leak_rej else "ACCEPT",
-                            "teaching": "REJECT" if teach_rej else "ACCEPT",
+                            "no_leak": "REJECT" if leak_rej else "OK",
+                            "teaching": "REJECT" if teach_rej else "OK",
                             "leak_rej": leak_rej,
                             "teach_rej": teach_rej,
                         },
@@ -259,7 +259,7 @@ class TestT073Stage0Synthetic(unittest.TestCase):
         bad_rows = _build_synthetic_dataset()
         for r in bad_rows:
             if r["arm"] == "B40":
-                r["gates"]["no_leak"] = "REJECT" if r["gates"]["leak_rej"] == 0 else "ACCEPT"
+                r["gates"]["no_leak"] = "REJECT" if r["gates"]["leak_rej"] == 0 else "OK"
                 break
         with self.assertRaises(ValidationError):
             extract_sampling_rows_and_verify_gates(bad_rows)

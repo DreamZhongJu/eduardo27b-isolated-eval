@@ -80,7 +80,7 @@ def extract_sampling_rows_and_verify_gates(
         if arm in EVAL_ARMS:
             no_leak = str(gates.get("no_leak", "")).upper()
             teaching = str(gates.get("teaching", "")).upper()
-            if no_leak not in ("ACCEPT", "REJECT") or teaching not in ("ACCEPT", "REJECT"):
+            if no_leak not in ("OK", "REJECT") or teaching not in ("OK", "REJECT"):
                 raise ValidationError(f"row {row_num} has invalid gate verdict string")
             if int(no_leak == "REJECT") != leak_rej:
                 raise ValidationError(f"row {row_num} gates.no_leak disagrees with leak_rej")
