@@ -39,11 +39,10 @@ T061_POOL_TRAIN_PARQUET = BASE / "runs" / "t061_graph_rl_v1" / "data" / "train.p
 DEV100_VAL_PARQUET = BASE / "data" / "routeA2_t035" / "val.parquet"
 DEV500_IDS_JSONL = BASE / "runs" / "t054_w2_inventory_v1" / "dev500_ids.jsonl"
 
-# Expected grader versions (worker rule 10)
+# Expected grader versions (worker rule 10, matching pro5000-fast & T-061)
 EXPECTED_GRADER_VERSIONS = {
     "math-verify": "0.8.0",
     "latex2sympy2-extended": "1.10.2",
-    "latex2sympy2": "1.5.4",
 }
 
 # ---------------------------------------------------------------- Locked recipe
@@ -300,7 +299,7 @@ def build_t074_overrides(
         "data.trust_remote_code=true",
         "data.return_raw_chat=true",
         f"data.apply_chat_template_kwargs.enable_thinking={str(bool(hp['enable_thinking'])).lower()}",
-        f"+data.apply_chat_template_kwargs.preserve_thinking={str(bool(hp['preserve_thinking'])).lower()}",
+        f"++data.apply_chat_template_kwargs.preserve_thinking={str(bool(hp['preserve_thinking'])).lower()}",
         # Model & LoRA (read-only SFT merged + language-only LoRA)
         f"actor_rollout_ref.model.path={model_path}",
         "actor_rollout_ref.model.trust_remote_code=true",
@@ -309,7 +308,7 @@ def build_t074_overrides(
         f"actor_rollout_ref.model.lora_alpha={int(hp['lora_alpha'])}",
         f"actor_rollout_ref.model.target_modules={target_mods}",
         f"actor_rollout_ref.model.exclude_modules='{hp['lora_exclude_modules']}'",
-        f"+actor_rollout_ref.actor.freeze_vision_tower={str(bool(hp['freeze_vision_tower'])).lower()}",
+        f"actor_rollout_ref.actor.freeze_vision_tower={str(bool(hp['freeze_vision_tower'])).lower()}",
         # Algorithm: GRPO with group std norm, no reward KL
         f"algorithm.adv_estimator={hp['adv_estimator']}",
         f"algorithm.norm_adv_by_std_in_grpo={str(bool(hp['norm_adv_by_std_in_grpo'])).lower()}",
@@ -377,25 +376,25 @@ def build_t074_overrides(
         f"custom_reward_function.reward_kwargs.num_student_attempts={int(hp['posttest_total_attempts'])}",
         f"custom_reward_function.reward_kwargs.student_concurrency={int(layout['student_concurrency'])}",
         f"custom_reward_function.reward_kwargs.judge_concurrency={int(layout['judge_concurrency'])}",
-        f"+custom_reward_function.reward_kwargs.grader_max_concurrency={int(layout['grader_max_concurrency'])}",
-        f"+custom_reward_function.reward_kwargs.per_turn_max_tokens={int(hp['per_turn_max_tokens'])}",
+        f"++custom_reward_function.reward_kwargs.grader_max_concurrency={int(layout['grader_max_concurrency'])}",
+        f"++custom_reward_function.reward_kwargs.per_turn_max_tokens={int(hp['per_turn_max_tokens'])}",
         f"custom_reward_function.reward_kwargs.max_tokens_per_turn={int(hp['per_turn_max_tokens'])}",
         "custom_reward_function.reward_kwargs.max_thinking_tokens_per_turn=0",
         "custom_reward_function.reward_kwargs.omit_teacher_turns=true",
         "custom_reward_function.reward_kwargs.eval_judge_model=''",
-        f"+custom_reward_function.reward_kwargs.judge_batch_n={str(bool(layout['judge_batch_n'])).lower()}",
-        f"+custom_reward_function.reward_kwargs.student_batch_n={str(bool(layout['student_batch_n'])).lower()}",
-        f"+custom_reward_function.reward_kwargs.judge_timeout_s={float(hp['judge_timeout_s'])}",
-        "+custom_reward_function.reward_kwargs.graph_module_enabled=false",
-        "+custom_reward_function.reward_kwargs.spine_enabled=false",
-        "+custom_reward_function.reward_kwargs.writeup_bonus_enabled=false",
-        "+custom_reward_function.reward_kwargs.length_reward_enabled=false",
-        "+custom_reward_function.reward_kwargs.online_progress_label_enabled=false",
+        f"++custom_reward_function.reward_kwargs.judge_batch_n={str(bool(layout['judge_batch_n'])).lower()}",
+        f"++custom_reward_function.reward_kwargs.student_batch_n={str(bool(layout['student_batch_n'])).lower()}",
+        f"++custom_reward_function.reward_kwargs.judge_timeout_s={float(hp['judge_timeout_s'])}",
+        "++custom_reward_function.reward_kwargs.graph_module_enabled=false",
+        "++custom_reward_function.reward_kwargs.spine_enabled=false",
+        "++custom_reward_function.reward_kwargs.writeup_bonus_enabled=false",
+        "++custom_reward_function.reward_kwargs.length_reward_enabled=false",
+        "++custom_reward_function.reward_kwargs.online_progress_label_enabled=false",
         # Ray & transcript persistence (worker rule 20)
-        "+ray_kwargs.ray_init.address=local",
-        f"+ray_kwargs.ray_init._temp_dir={raytmp}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={conv_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_WORK_DIR={work_dir}",
+        "++ray_kwargs.ray_init.address=local",
+        f"++ray_kwargs.ray_init._temp_dir={raytmp}",
+        f"++ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={conv_dir}",
+        f"++ray_kwargs.ray_init.runtime_env.env_vars.T074_WORK_DIR={work_dir}",
     ]
 
 
