@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t071-dual-solution-kit-v4.zip"
+DEFAULT_KIT = "t071-dual-solution-kit-v5.zip"
 
 MODULE_DIR = "training/t071_dual_solution"
 CODE_SUFFIXES = (".py", ".sh")

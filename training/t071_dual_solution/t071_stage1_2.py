@@ -196,6 +196,22 @@ def _verify_smoke_templates(
     }
 
 
+async def _close_clients(student_clients: Sequence[Any], grader: Any = None, extra: Sequence[Any] = ()) -> None:
+    targets: list[Any] = list(student_clients) + list(extra)
+    g_client = getattr(grader, "_client", None) if grader is not None else None
+    if g_client is not None:
+        targets.append(g_client)
+    for c in targets:
+        close_fn = getattr(c, "close", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _phase_smoke(args: argparse.Namespace) -> int:
     student_urls = _split_urls(args.student_urls)
     if not student_urls or not args.judge_url:
@@ -209,73 +225,96 @@ def _phase_smoke(args: argparse.Namespace) -> int:
     if out_path.exists():
         out_path.unlink()
 
-    clients = [_client(u, args.api_key) for u in student_urls]
-    sems = [asyncio.Semaphore(max(1, int(args.concurrency))) for _ in student_urls]
-    grader = eval_mod.build_grader(
-        judge_api_base=args.judge_url,
-        api_key=args.api_key,
-        judge_model=args.judge_model_name,
-        max_window=int(args.grader_window),
-    )
+    async def _run_smoke_batch(
+        *, existing_records: Sequence[Mapping[str, Any]], max_new_draws: Optional[int] = None
+    ) -> list[dict[str, Any]]:
+        clients = [_client(u, args.api_key) for u in student_urls]
+        sems = [asyncio.Semaphore(max(1, int(args.concurrency))) for _ in student_urls]
+        grader = eval_mod.build_grader(
+            judge_api_base=args.judge_url,
+            api_key=args.api_key,
+            judge_model=args.judge_model_name,
+            max_window=int(args.grader_window),
+        )
+        try:
+            return await eval_mod.run_calibration_draws(
+                student_inputs=smoke_in,
+                private_key=smoke_key,
+                student_clients=clients,
+                student_model=args.student_model_name,
+                grader=grader,
+                namespace=core.SMOKE_SEED_NAMESPACE,
+                attempts_per_row=1,
+                existing_records=existing_records,
+                max_new_draws=max_new_draws,
+                student_semaphores=sems,
+                on_record=lambda rec: append_jsonl_0600(out_path, rec),
+            )
+        finally:
+            await _close_clients(clients, grader)
 
-    t0 = time.monotonic()
-    # Live resume verification: run 10 first, resume remaining 2, then verify 0 extra on rerun.
-    first_batch = asyncio.run(
-        eval_mod.run_calibration_draws(
-            student_inputs=smoke_in,
-            private_key=smoke_key,
-            student_clients=clients,
-            student_model=args.student_model_name,
-            grader=grader,
-            namespace=core.SMOKE_SEED_NAMESPACE,
-            attempts_per_row=1,
-            existing_records=(),
-            max_new_draws=10,
-            student_semaphores=sems,
-            on_record=lambda rec: append_jsonl_0600(out_path, rec),
-        )
-    )
-    existing_10 = core.read_jsonl(out_path)
-    resumed_batch = asyncio.run(
-        eval_mod.run_calibration_draws(
-            student_inputs=smoke_in,
-            private_key=smoke_key,
-            student_clients=clients,
-            student_model=args.student_model_name,
-            grader=grader,
-            namespace=core.SMOKE_SEED_NAMESPACE,
-            attempts_per_row=1,
-            existing_records=existing_10,
-            student_semaphores=sems,
-            on_record=lambda rec: append_jsonl_0600(out_path, rec),
-        )
-    )
-    existing_12 = core.read_jsonl(out_path)
-    idempotent_batch = asyncio.run(
-        eval_mod.run_calibration_draws(
-            student_inputs=smoke_in,
-            private_key=smoke_key,
-            student_clients=clients,
-            student_model=args.student_model_name,
-            grader=grader,
-            namespace=core.SMOKE_SEED_NAMESPACE,
-            attempts_per_row=1,
-            existing_records=existing_12,
-            student_semaphores=sems,
-            on_record=lambda rec: append_jsonl_0600(out_path, rec),
-        )
-    )
-    infer_sec = time.monotonic() - t0
+    async def _smoke_all() -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        float,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        float,
+        list[dict[str, Any]],
+    ]:
+        t0 = time.monotonic()
+        # Live resume verification: run 10 first, resume remaining 2, then verify 0 extra on rerun.
+        # Create fresh AsyncClients inside each async batch on the active event loop.
+        first_batch = await _run_smoke_batch(existing_records=(), max_new_draws=10)
+        existing_10 = core.read_jsonl(out_path)
+        resumed_batch = await _run_smoke_batch(existing_records=existing_10)
+        existing_12 = core.read_jsonl(out_path)
+        idempotent_batch = await _run_smoke_batch(existing_records=existing_12)
+        infer_sec = time.monotonic() - t0
 
-    all_records = core.read_jsonl(out_path)
-    if len(first_batch) != 10 or len(resumed_batch) != 2 or len(idempotent_batch) != 0 or len(all_records) != 12:
-        raise StageStop(
-            "T071_STAGE1_STOP_RESUME_COUNT",
-            first=len(first_batch),
-            resumed=len(resumed_batch),
-            idempotent=len(idempotent_batch),
-            total=len(all_records),
+        all_records = core.read_jsonl(out_path)
+        if len(first_batch) != 10 or len(resumed_batch) != 2 or len(idempotent_batch) != 0 or len(all_records) != 12:
+            raise StageStop(
+                "T071_STAGE1_STOP_RESUME_COUNT",
+                first=len(first_batch),
+                resumed=len(resumed_batch),
+                idempotent=len(idempotent_batch),
+                total=len(all_records),
+            )
+
+        packets, unblind = eval_mod.build_blind_method_packets(
+            records=all_records,
+            student_inputs=smoke_in,
+            private_key=smoke_key,
+            candidates=_smoke_candidates(),
+            attempt_idx=0,
         )
+        judge_client = _client(args.judge_url, args.api_key)
+        t_q0 = time.monotonic()
+        try:
+            anns = await eval_mod.annotate_method_usage_qwen4(
+                packets=packets,
+                unblind_key=unblind,
+                judge_client=judge_client,
+                judge_model=args.judge_model_name,
+                concurrency=12,
+            )
+        finally:
+            await _close_clients((), extra=[judge_client])
+        qwen4_method_sec = time.monotonic() - t_q0
+        return first_batch, resumed_batch, idempotent_batch, infer_sec, all_records, anns, qwen4_method_sec, unblind
+
+    (
+        first_batch,
+        resumed_batch,
+        idempotent_batch,
+        infer_sec,
+        all_records,
+        anns,
+        qwen4_method_sec,
+        _,
+    ) = asyncio.run(_smoke_all())
 
     file_mode = oct(os.stat(out_path).st_mode & 0o777)
     unique_seeds = len({int(r["seed"]) for r in all_records})
@@ -290,28 +329,9 @@ def _phase_smoke(args: argparse.Namespace) -> int:
         smoke_in, smoke_key, all_records, args.student_model_dir or None
     )
 
-    # Run blind Qwen4 descriptive method-usage classification on the 12 smoke responses
-    packets, unblind = eval_mod.build_blind_method_packets(
-        records=all_records,
-        student_inputs=smoke_in,
-        private_key=smoke_key,
-        candidates=_smoke_candidates(),
-        attempt_idx=0,
-    )
-    judge_client = _client(args.judge_url, args.api_key)
-    t_q0 = time.monotonic()
-    anns = asyncio.run(
-        eval_mod.annotate_method_usage_qwen4(
-            packets=packets,
-            unblind_key=unblind,
-            judge_client=judge_client,
-            judge_model=args.judge_model_name,
-            concurrency=12,
-        )
-    )
-    qwen4_method_sec = time.monotonic() - t_q0
     method_cells = stats.summarize_blind_method_usage(anns, smoke_key)
     method_total = sum(sum(v.values()) for v in method_cells.values())
+    qwen4_method_errors = sum(1 for a in anns if bool(a.get("method_api_error")))
 
     # Extrapolate Stage 2 pure inference+grading time from smoke rate (with 1.5x-2.5x safety margin)
     per_draw_sec = infer_sec / 12.0
@@ -333,6 +353,7 @@ def _phase_smoke(args: argparse.Namespace) -> int:
         "qwen4_fallback_graded": qwen4_graded,
         "qwen4_method_calls": len(anns),
         "qwen4_method_mapped_total": method_total,
+        "qwen4_method_errors": qwen4_method_errors,
         "smoke_infer_sec": round(infer_sec, 2),
         "qwen4_method_sec": round(qwen4_method_sec, 2),
         "stage2_infer_est_min_lo": stage2_infer_min_lo,
@@ -346,7 +367,7 @@ def _phase_smoke(args: argparse.Namespace) -> int:
     sum_path.write_text(json.dumps(eng_summary, ensure_ascii=False, indent=1), encoding="utf-8")
     os.chmod(sum_path, 0o600)
 
-    if tech["failures"] > 0 or unique_seeds != 12 or not has_retry_field or not has_raw_text or method_total != 12:
+    if tech["failures"] > 0 or unique_seeds != 12 or not has_retry_field or not has_raw_text or method_total != 12 or qwen4_method_errors > 0:
         receipt(
             "T071_STAGE1_STOP_TECH",
             2,
@@ -378,29 +399,32 @@ def _phase_formal(args: argparse.Namespace) -> int:
     ctx = _load_formal_inputs(args)
     out_path = run_dir / "formal" / "responses.jsonl"
     existing = core.read_jsonl(out_path) if out_path.is_file() else []
-    clients = [_client(u, args.api_key) for u in student_urls]
-    sems = [asyncio.Semaphore(max(1, int(args.concurrency))) for _ in student_urls]
-    grader = eval_mod.build_grader(
-        judge_api_base=args.judge_url,
-        api_key=args.api_key,
-        judge_model=args.judge_model_name,
-        max_window=int(args.grader_window),
-    )
-
-    asyncio.run(
-        eval_mod.run_calibration_draws(
-            student_inputs=ctx["student_inputs"],
-            private_key=ctx["private_key"],
-            student_clients=clients,
-            student_model=args.student_model_name,
-            grader=grader,
-            namespace=core.FORMAL_SEED_NAMESPACE,
-            attempts_per_row=core.ATTEMPTS_PER_ROW,
-            existing_records=existing,
-            student_semaphores=sems,
-            on_record=lambda rec: append_jsonl_0600(out_path, rec),
+    async def _formal_async() -> None:
+        clients = [_client(u, args.api_key) for u in student_urls]
+        sems = [asyncio.Semaphore(max(1, int(args.concurrency))) for _ in student_urls]
+        grader = eval_mod.build_grader(
+            judge_api_base=args.judge_url,
+            api_key=args.api_key,
+            judge_model=args.judge_model_name,
+            max_window=int(args.grader_window),
         )
-    )
+        try:
+            await eval_mod.run_calibration_draws(
+                student_inputs=ctx["student_inputs"],
+                private_key=ctx["private_key"],
+                student_clients=clients,
+                student_model=args.student_model_name,
+                grader=grader,
+                namespace=core.FORMAL_SEED_NAMESPACE,
+                attempts_per_row=core.ATTEMPTS_PER_ROW,
+                existing_records=existing,
+                student_semaphores=sems,
+                on_record=lambda rec: append_jsonl_0600(out_path, rec),
+            )
+        finally:
+            await _close_clients(clients, grader)
+
+    asyncio.run(_formal_async())
     all_records = core.read_jsonl(out_path) if out_path.is_file() else []
     tech = eval_mod.tech_failure_metrics(all_records)
     lines = {

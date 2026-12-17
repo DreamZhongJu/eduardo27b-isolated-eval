@@ -554,6 +554,115 @@ class TestT071EndToEndResume(unittest.TestCase):
 
         self.assertTrue(callable(t063_posttest.build_grader))
 
+    def test_phase_smoke_fresh_clients_per_resume_batch_and_closed(self) -> None:
+        from training.t071_dual_solution import t071_stage1_2 as drv
+
+        edu = types.ModuleType("eduardo")
+        utils = types.ModuleType("eduardo.utils")
+
+        async def call_openai_with_retries(fn, *a, **kw):
+            return await fn(*a, seed=kw["seed"])
+
+        utils.call_openai_with_retries = call_openai_with_retries
+        edu.utils = utils
+        old_edu = sys.modules.get("eduardo")
+        old_utils = sys.modules.get("eduardo.utils")
+        sys.modules["eduardo"] = edu
+        sys.modules["eduardo.utils"] = utils
+
+        created_clients: list[Any] = []
+        created_loops: set[int] = set()
+
+        class _FakeClient:
+            def __init__(self, url: str):
+                self.url = url
+                self.loop_id = id(asyncio.get_running_loop())
+                created_loops.add(self.loop_id)
+                self.closed = False
+                self.chat = SimpleNamespace(completions=self)
+                created_clients.append(self)
+
+            async def create(self, **kw):
+                # Enforce that client is only used on the loop where it was constructed and before close()
+                assert not self.closed
+                assert id(asyncio.get_running_loop()) == self.loop_id
+                msgs = kw["messages"]
+                if len(msgs) > 1 and "Method X:" in msgs[1]["content"]:
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content='{"method": "X"}'))]
+                    )
+                txt = msgs[0]["content"]
+                ans = "700" if "25 \\times 28" in txt else (
+                    "1751" if "17 \\times 103" in txt else (
+                    "44" if "area $121$" in txt else "81"))
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=f"\\boxed{{{ans}}}"), finish_reason="stop")],
+                    usage=SimpleNamespace(prompt_tokens=60, completion_tokens=10),
+                )
+
+            async def close(self):
+                self.closed = True
+
+        class _FakeGrader:
+            def __init__(self):
+                self._client = _FakeClient("http://judge")
+
+            async def grade(self, q, gold, raw):
+                assert not self._client.closed
+                return SimpleNamespace(
+                    correct=(f"\\boxed{{{gold}}}" in raw),
+                    llm_called=False,
+                    is_unknown=False,
+                    technical_failure=False,
+                )
+
+        orig_client = drv._client
+        orig_grader = eval_mod.build_grader
+        orig_pkg_check = core.assert_grader_packages
+        try:
+            drv._client = lambda url, key, timeout=600.0: _FakeClient(url)
+            eval_mod.build_grader = lambda **kw: _FakeGrader()
+            core.assert_grader_packages = lambda: {}
+            with tempfile.TemporaryDirectory() as td:
+                rc = drv.main(
+                    [
+                        "--phase",
+                        "smoke",
+                        "--data-dir",
+                        td,
+                        "--run-dir",
+                        td,
+                        "--student-urls",
+                        "http://127.0.0.1:9991/v1",
+                        "--judge-url",
+                        "http://127.0.0.1:9992/v1",
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                sum_obj = json.loads(
+                    (Path(td) / "smoke" / "smoke_engineering_summary.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(sum_obj["resume_first_batch"], 10)
+                self.assertEqual(sum_obj["resume_second_batch"], 2)
+                self.assertEqual(sum_obj["resume_idempotent_extra"], 0)
+                self.assertEqual(sum_obj["qwen4_method_errors"], 0)
+                # 3 student + 3 grader + 1 method judge = 7 clients, all closed and created inside one loop
+                self.assertEqual(len(created_clients), 7)
+                self.assertTrue(all(c.closed for c in created_clients))
+                self.assertEqual(len(created_loops), 1)
+        finally:
+            drv._client = orig_client
+            eval_mod.build_grader = orig_grader
+            core.assert_grader_packages = orig_pkg_check
+            if old_edu is None:
+                sys.modules.pop("eduardo", None)
+            else:
+                sys.modules["eduardo"] = old_edu
+            if old_utils is None:
+                sys.modules.pop("eduardo.utils", None)
+            else:
+                sys.modules["eduardo.utils"] = old_utils
+
 
 if __name__ == "__main__":
     unittest.main()

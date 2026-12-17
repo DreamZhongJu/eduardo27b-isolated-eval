@@ -368,6 +368,8 @@ async def annotate_method_usage_qwen4(
             f"Method Y:\n{pkt['method_Y_desc']}\n\n"
             f"Student Response:\n{pkt['response']}"
         )
+        lbl = "unclear"
+        method_err = False
         async with sem:
             try:
                 resp = await judge_client.chat.completions.create(
@@ -384,12 +386,14 @@ async def annotate_method_usage_qwen4(
                 lbl = _parse_method_json(raw)
             except Exception:  # noqa: BLE001
                 lbl = "unclear"
+                method_err = True
         u = key_map[bid]
         return {
             "blind_id": bid,
             "row_id": u["row_id"],
             "X_is": u["X_is"],
             "blind_label": lbl,
+            "method_api_error": method_err,
         }
 
     return list(await asyncio.gather(*[_one(p) for p in packets]))

@@ -40,19 +40,50 @@ export VLLM_CACHE_ROOT="${BASE}/cache/vllm" XDG_CACHE_HOME="${BASE}/cache/xdg"
 mkdir -p "${TMPDIR}"
 
 PIDS=()
+ACTIVE_PORTS=()
+SELECTED_GPUS=""
 FINAL_STATUS="T071_ABORTED"
 FINAL_RC=1
+
+selected_gpus_idle() {
+  local target="${SELECTED_GPUS}"
+  [[ -z "${target}" ]] && return 0
+  "${PY_EXE}" -B - "${target}" <<'PY'
+import subprocess, sys
+target = {x.strip() for x in sys.argv[1].split(",") if x.strip()}
+g_out = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits"],
+    text=True,
+)
+a_out = subprocess.check_output(
+    ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
+    text=True,
+)
+busy_uuids = {line.split(",")[0].strip() for line in a_out.splitlines() if line.strip()}
+for line in g_out.splitlines():
+    if not line.strip():
+        continue
+    idx, uuid, mem = [x.strip() for x in line.split(",")]
+    if idx in target and (int(mem) >= 500 or uuid in busy_uuids):
+        sys.exit(1)
+sys.exit(0)
+PY
+}
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
-  local pid
+  local pid p had_servers=0
+  [[ ${#PIDS[@]} -gt 0 || ${#ACTIVE_PORTS[@]} -gt 0 ]] && had_servers=1
+  for p in ${ACTIVE_PORTS[@]+"${ACTIVE_PORTS[@]}"}; do
+    pkill -f -- "--port ${p}( |$)" 2>/dev/null || true
+  done
   for pid in ${PIDS[@]+"${PIDS[@]}"}; do
     if kill -0 "${pid}" 2>/dev/null; then
       kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
     fi
   done
-  for _ in $(seq 1 20); do
+  for _ in $(seq 1 30); do
     local alive=0
     for pid in ${PIDS[@]+"${PIDS[@]}"}; do
       if kill -0 "${pid}" 2>/dev/null; then alive=1; fi
@@ -63,8 +94,13 @@ cleanup() {
   for pid in ${PIDS[@]+"${PIDS[@]}"}; do
     kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
   done
-  if [[ ${#PIDS[@]} -gt 0 ]]; then
-    sleep 2
+  if [[ "${had_servers}" -eq 1 ]]; then
+    local rel="timeout"
+    for _ in $(seq 1 90); do
+      if selected_gpus_idle; then rel="ok"; break; fi
+      sleep 2
+    done
+    echo "selected_gpus_release: ${rel}"
     echo -n "gpus_after_release: "
     nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | tr '\n' '|' | sed 's/|$//'
     echo ""
@@ -173,6 +209,7 @@ if ! FREE_3="$(find_3_free_gpus)"; then
   exit 3
 fi
 IFS=',' read -r -a G <<< "${FREE_3}"
+SELECTED_GPUS="${FREE_3}"
 echo "selected_free_gpus: ${G[0]},${G[1]},${G[2]}"
 
 read -r P_Q4 P_ST <<< "$(pick_ports 2)"
@@ -200,7 +237,7 @@ setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" "${SERVER_ENV[@]}" VLLM_USE_FL
   --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
   --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4[@]}" \
   > "${RUN_DIR}/logs/vllm_judge.log" 2>&1 < /dev/null &
-PID_Q4=$!; PIDS+=("${PID_Q4}")
+PID_Q4=$!; PIDS+=("${PID_Q4}"); ACTIVE_PORTS+=("${P_Q4}")
 
 setsid env CUDA_VISIBLE_DEVICES="${G[2]}" "${SERVER_ENV[@]}" \
   LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
@@ -209,7 +246,7 @@ setsid env CUDA_VISIBLE_DEVICES="${G[2]}" "${SERVER_ENV[@]}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
   --tensor-parallel-size 1 --enable-chunked-prefill --enable-prefix-caching \
   > "${RUN_DIR}/logs/vllm_student.log" 2>&1 < /dev/null &
-PID_ST=$!; PIDS+=("${PID_ST}")
+PID_ST=$!; PIDS+=("${PID_ST}"); ACTIVE_PORTS+=("${P_ST}")
 
 wait_url "http://127.0.0.1:${P_Q4}/v1/models" 900 "${PID_Q4}" judge || { FINAL_STATUS="T071_STAGE1_STOP_SERVER"; FINAL_RC=2; exit 2; }
 wait_url "http://127.0.0.1:${P_ST}/v1/models" 900 "${PID_ST}" student || { FINAL_STATUS="T071_STAGE1_STOP_SERVER"; FINAL_RC=2; exit 2; }
