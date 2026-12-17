@@ -59,7 +59,12 @@ from training.t075_student_family.specs import (
     build_teacher_arm_specs,
     select_deterministic_smoke_problem_ids,
 )
-from training.t075_student_family.stats import check_tech_failure_guardrail
+from training.t075_student_family.stats import (
+    check_tech_failure_guardrail,
+    is_grader_unparseable_answer,
+    is_missing_boxed_format,
+    record_posttest_overflow_failure,
+)
 from training.t075_student_family.templates import (
     MISTRAL_V03_CHAT_TEMPLATE,
     QWEN25_CHAT_TEMPLATE,
@@ -125,10 +130,6 @@ def _verify_student_endpoint_and_tokenizer(
             expected_template_sha256=sha256_text(expected_tmpl),
         )
     return tok
-
-
-def _has_parseable_boxed_answer(text: str) -> bool:
-    return "\\boxed{" in (text or "")
 
 
 async def _run_student_smoke_batch_async(args: argparse.Namespace) -> dict[str, Any]:
@@ -251,7 +252,16 @@ async def _run_student_smoke_batch_async(args: argparse.Namespace) -> dict[str, 
 
             graded = await asyncio.gather(*[grader.grade(item["problem"], item["answer"], t) for t in texts])
             n_corr = sum(1 for g in graded if g.correct)
-            n_unp = sum(1 for t in texts if not _has_parseable_boxed_answer(t))
+            n_grader_unp = sum(
+                1
+                for g in graded
+                if is_grader_unparseable_answer(
+                    math_verify_incorrect_format=g.incorrect_format,
+                    qwen4_is_unknown=g.is_unknown,
+                    technical_failure=g.technical_failure,
+                )
+            )
+            n_no_boxed = sum(1 for t in texts if is_missing_boxed_format(t))
             pk = PretestCacheKey(
                 student_id=student_spec.hf_repo_id,
                 student_revision=student_spec.hf_revision,
@@ -273,7 +283,8 @@ async def _run_student_smoke_batch_async(args: argparse.Namespace) -> dict[str, 
                 "line": item["line"],
                 "n_scored": len(texts),
                 "n_correct_hybrid": n_corr,
-                "n_unparseable": n_unp,
+                "n_grader_unparseable": n_grader_unp,
+                "n_missing_boxed": n_no_boxed,
             })
         with pretest_path.open("w", encoding="utf-8") as f:
             for r in pretest_rows:
@@ -319,7 +330,11 @@ async def _run_student_smoke_batch_async(args: argparse.Namespace) -> dict[str, 
     os.chmod(transcripts_dir, 0o700)
 
     dialogue_records: list[dict[str, Any]] = []
-    unparseable_by_teacher: dict[str, dict[str, int]] = {tid: {"total": 0, "unparseable": 0} for tid in teacher_ids}
+    posttest_format_by_teacher: dict[str, dict[str, int]] = {
+        tid: {"total_attempts": 0, "grader_unparseable_attempts": 0, "missing_boxed_attempts": 0}
+        for tid in teacher_ids
+    }
+    posttest_overflow_failures_by_teacher: dict[str, int] = {tid: 0 for tid in teacher_ids}
     leak_checks_passed = 0
     join_checks_passed = 0
 
@@ -470,7 +485,16 @@ async def _run_student_smoke_batch_async(args: argparse.Namespace) -> dict[str, 
 
                 _, pt_overflow = _measure_student_prompt(norm_pt_msgs, STUDENT_POSTTEST_MAX_TOKENS, tid)
                 if pt_overflow:
-                    posttest_counts[vid] = 0
+                    # Review #5 Fix 1: never silently drop denominator (0 attempts); record all
+                    # POSTTEST_K_SAMPLES attempts as technical failures counted toward 1% abort line.
+                    add_c, add_f = record_posttest_overflow_failure(
+                        teacher_id=tid,
+                        k_attempts=POSTTEST_K_SAMPLES,
+                        overflow_failures_by_teacher=posttest_overflow_failures_by_teacher,
+                    )
+                    total_calls += add_c
+                    total_failures += add_f
+                    posttest_counts[vid] = POSTTEST_K_SAMPLES
                     continue
 
                 async def _sample_pt(m=norm_pt_msgs) -> list[str]:
@@ -490,10 +514,23 @@ async def _run_student_smoke_batch_async(args: argparse.Namespace) -> dict[str, 
                 if len(pt_texts) < POSTTEST_K_SAMPLES:
                     total_failures += POSTTEST_K_SAMPLES - len(pt_texts)
                 posttest_counts[vid] = len(pt_texts)
-                unparseable_by_teacher[tid]["total"] += len(pt_texts)
-                unparseable_by_teacher[tid]["unparseable"] += sum(1 for t in pt_texts if not _has_parseable_boxed_answer(t))
-                # Grade to verify hybrid pipeline end-to-end (do NOT print G/W for smoke)
-                await asyncio.gather(*[grader.grade(v_prob, v_ans, t) for t in pt_texts])
+                # Grade to verify hybrid pipeline end-to-end & record both grader-unparseable and missing-boxed rates
+                # (do NOT print G/W for smoke)
+                pt_graded = await asyncio.gather(*[grader.grade(v_prob, v_ans, t) for t in pt_texts])
+                posttest_format_by_teacher[tid]["total_attempts"] += len(pt_texts)
+                posttest_format_by_teacher[tid]["grader_unparseable_attempts"] += sum(
+                    1
+                    for g in pt_graded
+                    if is_grader_unparseable_answer(
+                        math_verify_incorrect_format=g.incorrect_format,
+                        qwen4_is_unknown=g.is_unknown,
+                        technical_failure=g.technical_failure,
+                    )
+                )
+                posttest_format_by_teacher[tid]["missing_boxed_attempts"] += sum(
+                    1 for t in pt_texts if is_missing_boxed_format(t)
+                )
+                total_failures += sum(1 for g in pt_graded if g.technical_failure)
 
             rec = {
                 "student_slug": slug,
@@ -535,9 +572,21 @@ async def _run_student_smoke_batch_async(args: argparse.Namespace) -> dict[str, 
         "over_12288_count": over_12288_count,
         "over_16384_count": over_16384_count,
         "overflow_by_teacher": overflow_by_teacher,
+        "posttest_overflow_failures_by_teacher": posttest_overflow_failures_by_teacher,
         "leak_checks_passed": leak_checks_passed,
         "join_checks_passed": join_checks_passed,
-        "unparseable_posttest_by_teacher": unparseable_by_teacher,
+        "posttest_format_by_teacher": {
+            tid: {
+                **st,
+                "grader_unparseable_rate": round(st["grader_unparseable_attempts"] / st["total_attempts"], 6)
+                if st["total_attempts"] > 0
+                else 0.0,
+                "missing_boxed_rate": round(st["missing_boxed_attempts"] / st["total_attempts"], 6)
+                if st["total_attempts"] > 0
+                else 0.0,
+            }
+            for tid, st in posttest_format_by_teacher.items()
+        },
         "weight_verify_ok": weight_receipt["all_ok"],
         "vram_snapshot": _gpu_vram_snapshot(),
         "shm_free_gib": round(df_shm.free / (1024**3), 2),

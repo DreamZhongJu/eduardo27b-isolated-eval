@@ -42,7 +42,10 @@ from training.t075_student_family.stats import (
     compute_dialogue_line_metrics,
     compute_unparseable_posttest_rate,
     cross_student_difference_in_differences,
+    is_grader_unparseable_answer,
+    is_missing_boxed_format,
     paired_problem_bootstrap,
+    record_posttest_overflow_failure,
     summarize_student_pretest_distribution,
     wnorm_weight,
 )
@@ -441,18 +444,45 @@ class TestT075StatsCardV2(unittest.TestCase):
         self.assertEqual(dist["effective_problems_selfbuilt_non_ceiling"], 1)
         self.assertEqual(dist["effective_problems_author_non_ceiling"], 1)
 
-        # Per-teacher unparseable posttest rate
+        # Per-teacher grader-unparseable vs missing-boxed two-column metrics (Review #5 Fix 2)
         unp = compute_unparseable_posttest_rate([
-            {"teacher_id": "A7", "has_parseable_answer": True},
-            {"teacher_id": "A7", "has_parseable_answer": False},
-            {"teacher_id": "A4", "has_parseable_answer": False},
-            {"teacher_id": "A4", "has_parseable_answer": False},
+            # A7 attempt 1: boxed & math-verify parsed
+            {"teacher_id": "A7", "incorrect_format": 0, "is_unknown": False, "response_text": "So \\boxed{42}"},
+            # A7 attempt 2: missing boxed, but Qwen4 extracted & judged answer (NOT grader_unparseable, IS missing_boxed)
+            {"teacher_id": "A7", "incorrect_format": 1, "is_unknown": False, "response_text": "The answer is 42."},
+            # A4 attempt 1: missing boxed AND Qwen4 judged no final answer (BOTH grader_unparseable and missing_boxed)
+            {"teacher_id": "A4", "incorrect_format": 1, "is_unknown": True, "response_text": "I am stuck..."},
+            # A4 attempt 2: transport technical failure (NOT grader_unparseable)
+            {"teacher_id": "A4", "incorrect_format": 1, "is_unknown": True, "technical_failure": True, "response_text": ""},
         ])
-        self.assertAlmostEqual(unp["A7"]["unparseable_rate"], 0.5, places=6)
-        self.assertAlmostEqual(unp["A4"]["unparseable_rate"], 1.0, places=6)
+        self.assertAlmostEqual(unp["A7"]["grader_unparseable_rate"], 0.0, places=6)
+        self.assertAlmostEqual(unp["A7"]["missing_boxed_rate"], 0.5, places=6)
+        self.assertAlmostEqual(unp["A4"]["grader_unparseable_rate"], 0.5, places=6)
+        self.assertAlmostEqual(unp["A4"]["missing_boxed_rate"], 1.0, places=6)
+
+        self.assertFalse(is_grader_unparseable_answer(math_verify_incorrect_format=1, qwen4_is_unknown=False))
+        self.assertTrue(is_grader_unparseable_answer(math_verify_incorrect_format=1, qwen4_is_unknown=True))
+        self.assertFalse(is_grader_unparseable_answer(math_verify_incorrect_format=1, qwen4_is_unknown=True, technical_failure=True))
+        self.assertTrue(is_missing_boxed_format("The answer is 42"))
+        self.assertFalse(is_missing_boxed_format("The answer is \\boxed{42}"))
 
         self.assertEqual(LLAMA_REFERENCE_SPEC["source_report"], "组织/结果/T-053_阶段3.md")
         self.assertEqual(LLAMA_REFERENCE_SPEC["segments_per_problem"], 4)
+
+    def test_posttest_overflow_counts_as_tech_failure_toward_1pct_abort(self) -> None:
+        # Review #5 Fix 1: posttest overflow must count all k=16 attempts as tech failures per teacher
+        by_t: dict[str, int] = {"A1": 0, "A4": 0, "A7": 0}
+        add_c, add_f = record_posttest_overflow_failure(
+            teacher_id="A4", k_attempts=16, overflow_failures_by_teacher=by_t
+        )
+        self.assertEqual((add_c, add_f), (16, 16))
+        self.assertEqual(by_t["A4"], 16)
+        self.assertEqual(by_t["A7"], 0)
+        # 16 failures out of 1000 attempts = 1.6% > 1% -> MUST trigger abort guardrail
+        with self.assertRaises(RuntimeError):
+            check_tech_failure_guardrail(984 + add_c, add_f)
+        # 16 failures out of 2000 attempts = 0.8% <= 1% -> stays below abort threshold
+        self.assertAlmostEqual(check_tech_failure_guardrail(1984 + add_c, add_f), 0.008, places=6)
 
     def test_own_pretest_weight_recomputation_and_did(self) -> None:
         pre_s1 = {

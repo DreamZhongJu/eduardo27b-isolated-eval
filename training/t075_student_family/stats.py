@@ -124,26 +124,88 @@ def summarize_student_pretest_distribution(
     }
 
 
+def is_grader_unparseable_answer(
+    *,
+    math_verify_incorrect_format: int | bool,
+    qwen4_is_unknown: bool,
+    technical_failure: bool = False,
+) -> bool:
+    """Card v2 / Review #5 definition of unparseable posttest answer:
+    math-verify failed to parse (incorrect_format != 0) AND Qwen4 judged no final answer (is_unknown=True),
+    excluding transport technical failures.
+    """
+    if technical_failure:
+        return False
+    return bool(math_verify_incorrect_format) and bool(qwen4_is_unknown)
+
+
+def is_missing_boxed_format(response_text: Optional[str]) -> bool:
+    """Format-only descriptive indicator: student posttest response did not contain '\\boxed{'."""
+    return "\\boxed{" not in (response_text or "")
+
+
+def record_posttest_overflow_failure(
+    *,
+    teacher_id: str,
+    k_attempts: int,
+    overflow_failures_by_teacher: dict[str, int],
+) -> tuple[int, int]:
+    """Handle posttest prompt overflow as technical failure (never silently drop denominator).
+
+    Returns (added_calls, added_failures) both equal to k_attempts so the 1% tech-failure
+    guardrail counts every missed attempt, and records the count under overflow_failures_by_teacher.
+    """
+    k = int(k_attempts)
+    if k <= 0:
+        raise ValueError(f"k_attempts must be positive, got {k}")
+    overflow_failures_by_teacher[teacher_id] = overflow_failures_by_teacher.get(teacher_id, 0) + k
+    return k, k
+
+
 def compute_unparseable_posttest_rate(
     attempt_records: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Compute per-teacher rate of posttest attempts with no parseable answer (side-by-side with G/W, no gate)."""
+    """Compute per-teacher posttest rates (side-by-side with G/W, no thresholds):
+      1. grader_unparseable_rate: math-verify parse failed AND Qwen4 judged no final answer
+         (the Card v2 '无可解析答案' metric).
+      2. missing_boxed_rate: text lacked '\\boxed{' (format description only).
+    """
     by_teacher: dict[str, dict[str, int]] = {}
     for rec in attempt_records:
         tid = str(rec["teacher_id"])
-        st = by_teacher.setdefault(tid, {"total_attempts": 0, "unparseable_attempts": 0})
+        st = by_teacher.setdefault(
+            tid,
+            {"total_attempts": 0, "grader_unparseable_attempts": 0, "missing_boxed_attempts": 0},
+        )
         st["total_attempts"] += 1
-        if not bool(rec.get("has_parseable_answer", False)):
-            st["unparseable_attempts"] += 1
+        if "grader_unparseable" in rec:
+            is_unp = bool(rec["grader_unparseable"])
+        else:
+            is_unp = is_grader_unparseable_answer(
+                math_verify_incorrect_format=rec.get("incorrect_format", 0),
+                qwen4_is_unknown=bool(rec.get("is_unknown", False)),
+                technical_failure=bool(rec.get("technical_failure", False)),
+            )
+        if is_unp:
+            st["grader_unparseable_attempts"] += 1
+        if "missing_boxed" in rec:
+            is_no_box = bool(rec["missing_boxed"])
+        else:
+            is_no_box = is_missing_boxed_format(rec.get("response_text"))
+        if is_no_box:
+            st["missing_boxed_attempts"] += 1
 
     out: dict[str, Any] = {}
     for tid, st in sorted(by_teacher.items()):
         tot = st["total_attempts"]
-        unp = st["unparseable_attempts"]
+        unp = st["grader_unparseable_attempts"]
+        nob = st["missing_boxed_attempts"]
         out[tid] = {
             "total_attempts": tot,
-            "unparseable_attempts": unp,
-            "unparseable_rate": round(float(unp) / float(tot), 6) if tot > 0 else 0.0,
+            "grader_unparseable_attempts": unp,
+            "grader_unparseable_rate": round(float(unp) / float(tot), 6) if tot > 0 else 0.0,
+            "missing_boxed_attempts": nob,
+            "missing_boxed_rate": round(float(nob) / float(tot), 6) if tot > 0 else 0.0,
         }
     return out
 
