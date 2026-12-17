@@ -34,7 +34,6 @@ SEED_MASK = (1 << 63) - 1
 EXPECTED_GRADER_PACKAGES = {
     "math-verify": "0.8.0",
     "latex2sympy2-extended": "1.10.2",
-    "latex2sympy2": "1.5.4",
 }
 
 EXPECTED_PILOT_V0_SHA256 = {
