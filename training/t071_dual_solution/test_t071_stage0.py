@@ -549,6 +549,32 @@ class TestT071EndToEndResume(unittest.TestCase):
         self.assertTrue(info["example_rendered_once"])
         self.assertEqual(len(drv._smoke_candidates()), 2)
 
+        # Verify BatchEncoding-like Mapping return from apply_chat_template is unwrapped
+        tf_mod = types.ModuleType("transformers")
+
+        class _FakeTok:
+            @classmethod
+            def from_pretrained(cls, *a, **kw):
+                return cls()
+
+            def apply_chat_template(self, msgs, **kw):
+                return {"input_ids": [1, 2, 3, 4, 5], "attention_mask": [1, 1, 1, 1, 1]}
+
+        tf_mod.AutoTokenizer = _FakeTok
+        old_tf = sys.modules.get("transformers")
+        sys.modules["transformers"] = tf_mod
+        try:
+            recs_tok = [dict(r, prompt_tokens=5) for r in recs]
+            info_tok = drv._verify_smoke_templates(smoke_in, smoke_key, recs_tok, "/fake/tok")
+            self.assertEqual(info_tok["prompt_tok_checked"], 12)
+            self.assertEqual(info_tok["prompt_tok_exact_matches"], 12)
+            self.assertEqual(info_tok["prompt_tok_max_delta"], 0)
+        finally:
+            if old_tf is None:
+                sys.modules.pop("transformers", None)
+            else:
+                sys.modules["transformers"] = old_tf
+
     def test_build_grader_import_target_exists(self) -> None:
         from training.t063_example_homework import t063_posttest
 

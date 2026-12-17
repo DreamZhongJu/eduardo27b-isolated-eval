@@ -163,12 +163,14 @@ def _verify_smoke_templates(
                 examples_once = False
 
     if student_model_dir:
+        from collections.abc import Mapping as _Mapping
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(str(student_model_dir), local_files_only=True)
         for row in smoke_in:
             msgs = core.render_student_messages(row)
-            ids = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+            enc = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+            ids = enc["input_ids"] if isinstance(enc, _Mapping) else enc
             cpu_tok_counts[str(row["row_id"])] = int(len(ids))
 
     tok_exact = 0
