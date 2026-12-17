@@ -370,7 +370,7 @@ class TestT071EndToEndResume(unittest.TestCase):
                 self.calls += 1
                 txt = messages[0]["content"]
                 self.seen_prompts.append(txt)
-                if self.fail_once_rid in txt and not getattr(self, "_did_fail", False):
+                if all(k in txt for k in self.fail_once_rid) and not getattr(self, "_did_fail", False):
                     self._did_fail = True
                     raise RuntimeError("transient error")
                 # Answer matches smoke S01/S02 right on A, wrong on 0
@@ -397,7 +397,7 @@ class TestT071EndToEndResume(unittest.TestCase):
                 {"row_id": "smoke_S01_A_A", "attempt_idx": 0, "technical_failure": True, "student_failed": True, "grader_tech_failed": False, "correct": None},
                 {"row_id": "smoke_S01_B_A", "attempt_idx": 0, "technical_failure": False, "student_failed": False, "grader_tech_failed": False, "correct": 0, "raw_response": "\\boxed{0}"},
             ]
-            fake_comp = _FakeCompletions(fail_once_rid="area $121$")
+            fake_comp = _FakeCompletions(fail_once_rid=("area $121$", r"\sqrt{49} = 7"))
             fake_client = SimpleNamespace(chat=SimpleNamespace(completions=fake_comp))
             with tempfile.TemporaryDirectory() as td:
                 out_p = Path(td) / "responses.jsonl"
