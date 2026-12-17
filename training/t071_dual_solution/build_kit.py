@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t071-dual-solution-kit-v3.zip"
+DEFAULT_KIT = "t071-dual-solution-kit-v4.zip"
 
 MODULE_DIR = "training/t071_dual_solution"
 CODE_SUFFIXES = (".py", ".sh")
@@ -22,6 +22,7 @@ EXTRA_FILES = (
     "training/t064_same_batch_sft/t064_wait.py",
     "training/t063_example_homework/__init__.py",
     "training/t063_example_homework/t063_core.py",
+    "training/t063_example_homework/t063_posttest.py",
     "training/t063_example_homework/t063_stats.py",
     "training/routeA_reward/__init__.py",
     "training/routeA_reward/hybrid_grader.py",

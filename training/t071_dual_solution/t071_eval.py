@@ -60,9 +60,9 @@ def build_grader(
     max_window: int = 64,
     semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Any:
-    from training.t064_same_batch_sft.t064_posttest import build_grader as t064_build_grader
+    from training.t063_example_homework.t063_posttest import build_grader as t063_build_grader
 
-    return t064_build_grader(
+    return t063_build_grader(
         judge_api_base=judge_api_base,
         api_key=api_key,
         judge_model=judge_model,

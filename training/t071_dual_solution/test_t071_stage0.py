@@ -549,6 +549,11 @@ class TestT071EndToEndResume(unittest.TestCase):
         self.assertTrue(info["example_rendered_once"])
         self.assertEqual(len(drv._smoke_candidates()), 2)
 
+    def test_build_grader_import_target_exists(self) -> None:
+        from training.t063_example_homework import t063_posttest
+
+        self.assertTrue(callable(t063_posttest.build_grader))
+
 
 if __name__ == "__main__":
     unittest.main()
