@@ -128,6 +128,7 @@ async def run_calibration_draws(
     namespace: str,
     attempts_per_row: int = ATTEMPTS_PER_ROW,
     existing_records: Sequence[Mapping[str, Any]] = (),
+    max_new_draws: Optional[int] = None,
     student_semaphores: Optional[Sequence[asyncio.Semaphore]] = None,
     on_record: Optional[Any] = None,
     model_version: str = f"{STUDENT_MODEL_NAME}|{DTYPE}",
@@ -150,6 +151,8 @@ async def run_calibration_draws(
     pending = [
         item for item in schedule if (item["row_id"], item["attempt_idx"]) not in valid_done
     ]
+    if max_new_draws is not None:
+        pending = pending[: max(0, int(max_new_draws))]
 
     async def _one(item: Mapping[str, Any], worker_idx: int) -> dict[str, Any]:
         rid = str(item["row_id"])

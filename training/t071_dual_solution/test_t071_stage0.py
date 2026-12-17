@@ -531,6 +531,24 @@ class TestT071EndToEndResume(unittest.TestCase):
         cells = stats.summarize_blind_method_usage(anns, smoke_key)
         self.assertEqual(sum(sum(v.values()) for v in cells.values()), 12)
 
+    def test_smoke_max_new_draws_and_template_verifier(self) -> None:
+        from training.t071_dual_solution import t071_stage1_2 as drv
+
+        smoke_in, smoke_key = core.build_smoke_fixtures()
+        recs = [
+            {
+                "row_id": r["row_id"],
+                "attempt_idx": 0,
+                "technical_failure": False,
+                "prompt_tokens": None,
+            }
+            for r in smoke_in
+        ]
+        info = drv._verify_smoke_templates(smoke_in, smoke_key, recs, None)
+        self.assertTrue(info["baseline_no_material"])
+        self.assertTrue(info["example_rendered_once"])
+        self.assertEqual(len(drv._smoke_candidates()), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
