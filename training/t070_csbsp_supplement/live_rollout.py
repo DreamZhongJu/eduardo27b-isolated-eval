@@ -200,6 +200,69 @@ def verify_weights_and_a7_lock(
     }
 
 
+def verify_qwen4_weight_lock(
+    *,
+    qwen4_dir: Path = Path(DEFAULT_MODEL_PATHS["qwen4_judge"]),
+) -> dict[str, Any]:
+    """Pre-flight existence & hash check for Qwen4-35B-A3B (Inbox #9 #5).
+
+    Hard-stops if directory, config.json, index, or any referenced safetensors shard
+    is missing or empty (e.g. after /dev/shm reboot); NEVER auto-copies from elsewhere.
+    """
+    is_symlink = qwen4_dir.is_symlink()
+    if not qwen4_dir.exists():
+        raise FileNotFoundError(
+            f"HARD STOP: Qwen4 weight dir missing: {qwen4_dir} (symlink={is_symlink}). "
+            "Do NOT auto-copy; stop and report to user."
+        )
+    realpath = str(Path(os.path.realpath(str(qwen4_dir))))
+    cfg_path = qwen4_dir / "config.json"
+    if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
+        raise FileNotFoundError(f"HARD STOP: Qwen4 config.json missing/empty under {realpath}")
+    config_sha256 = sha256_file(cfg_path)
+
+    idx_path = qwen4_dir / "model.safetensors.index.json"
+    single_path = qwen4_dir / "model.safetensors"
+    shard_names: list[str] = []
+    index_sha256: Optional[str] = None
+    if idx_path.is_file() and idx_path.stat().st_size > 0:
+        index_sha256 = sha256_file(idx_path)
+        idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
+        weight_map = idx_obj.get("weight_map") or {}
+        shard_names = sorted(set(str(v) for v in weight_map.values()))
+    elif single_path.is_file() and single_path.stat().st_size > 0:
+        shard_names = ["model.safetensors"]
+    else:
+        raise FileNotFoundError(
+            f"HARD STOP: Qwen4 missing both model.safetensors.index.json and model.safetensors under {realpath}"
+        )
+
+    missing_shards: list[str] = []
+    total_shard_bytes = 0
+    for sname in shard_names:
+        sp = qwen4_dir / sname
+        if not sp.is_file() or sp.stat().st_size == 0:
+            missing_shards.append(sname)
+        else:
+            total_shard_bytes += sp.stat().st_size
+
+    if missing_shards:
+        raise FileNotFoundError(
+            f"HARD STOP: Qwen4 missing/empty safetensors shards under {realpath}: {missing_shards[:5]}"
+        )
+
+    return {
+        "qwen4_ok": True,
+        "configured_path": str(qwen4_dir),
+        "is_symlink": is_symlink,
+        "realpath": realpath,
+        "config_sha256": config_sha256,
+        "index_sha256": index_sha256,
+        "n_shards_verified": len(shard_names),
+        "total_shard_bytes": total_shard_bytes,
+    }
+
+
 async def _rollout_a6_matched_raw_loop(
     *,
     spec: T070ArmSpec,
@@ -412,13 +475,36 @@ async def _rollout_a6_matched_raw_loop(
     }
 
 
-async def _rollout_a2_nothink_chat_loop(
+class _RecordingChatCompletionsProxy:
+    """Transparent proxy around AsyncOpenAI client that records per-turn len(messages)."""
+
+    def __init__(self, inner: Any, msg_counts: list[int]) -> None:
+        self._inner = inner
+        self._msg_counts = msg_counts
+
+    async def create(self, **kwargs: Any) -> Any:
+        msgs = kwargs.get("messages")
+        if msgs is not None:
+            self._msg_counts.append(len(msgs))
+        return await self._inner.chat.completions.create(**kwargs)
+
+
+class _RecordingTutorClient:
+    """Minimal wrapper exposing `.chat.completions.create` while delegating all else."""
+
+    def __init__(self, inner: Any, msg_counts: list[int]) -> None:
+        self._inner = inner
+        self.chat = type(
+            "_ChatNS", (), {"completions": _RecordingChatCompletionsProxy(inner, msg_counts)}
+        )()
+
+
+async def _rollout_a2_via_t051(
     *,
     spec: T070ArmSpec,
     problem: str,
     tokenizer: Any,
     student_sys: str,
-    student_opening: str,
     tutor_client: Any,
     tutor_model: str,
     student_client: Any,
@@ -426,161 +512,52 @@ async def _rollout_a2_nothink_chat_loop(
     tutor_semaphore: Optional[asyncio.Semaphore] = None,
     student_semaphore: Optional[asyncio.Semaphore] = None,
 ) -> dict[str, Any]:
-    """A2 (T-051 C3' verbatim) rollout: chat_completions, enable_thinking=False, max_tokens=150,
-    max_response_length=8192, passing the COMPLETE visible dialogue history on every turn.
+    """A2 (T-051 C3' verbatim) rollout: calls T-051 ``rollout_t051_dialogue`` directly
+    with ``T051_SPEC_BY_ID['C3p']`` (Inbox #9 #2).
+
+    Supplements ``assume_thinking`` on the T-070 side from ``C3p`` config (never edits T-051),
+    and records per-turn teacher message counts via a transparent client proxy.
     """
-    from eduardo.utils import call_openai_with_retries
-    from training.cs_bsp_t053.author_render import count_conversation_tokens
-    from training.routeA_reward.stage2_dev_sim import (
-        STUDENT_INTERACTION_MAX_TOKENS,
-        STUDENT_INTERACTION_TEMP,
+    from training.cs_bsp_t051.prompts_and_protocol import T051_SPEC_BY_ID
+    from training.cs_bsp_t051.runner import rollout_t051_dialogue
+
+    t051_c3p = T051_SPEC_BY_ID["C3p"]
+    teacher_sys = render_system_prompt(spec, problem)
+    msg_counts: list[int] = []
+    rec_client = _RecordingTutorClient(tutor_client, msg_counts)
+
+    roll = await rollout_t051_dialogue(
+        spec=t051_c3p,
+        problem=problem,
+        teacher_sys=teacher_sys,
+        student_sys=student_sys,
+        tutor_client=rec_client,
+        tutor_model=tutor_model,
+        student_client=student_client,
+        student_model=student_model,
+        tutor_semaphore=tutor_semaphore,
+        student_semaphore=student_semaphore,
+        strip_teacher_controls_fn=strip_teacher_controls_local,
+        tokenizer=tokenizer,
     )
 
-    teacher_sys = render_system_prompt(spec, problem)
-    transcript: list[dict[str, str]] = [{"role": "user", "content": str(student_opening)}]
-    max_teacher_turns = int(spec.max_user_turns) + 1
-    teacher_turns = 0
-    student_turns = 0
-    hit_turn_cap_turns = 0
-    eoc_used = False
-    truncated_seq = False
-    student_failed = False
-    tutor_failed = False
-    finish_reason = "running"
-    conv_tokens = 0
-
-    async def _call_tutor_chat(msgs: list[dict[str, str]]) -> tuple[Optional[str], bool]:
-        kwargs: dict[str, Any] = {
-            "model": tutor_model,
-            "messages": msgs,
-            "temperature": spec.temperature,
-            "top_p": spec.top_p,
-            "max_tokens": int(spec.max_tokens_per_turn),
-            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-        }
-        try:
-            resp = await tutor_client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            msg = str(exc).lower()
-            if getattr(exc, "status_code", None) == 400 and (
-                "maximum context length" in msg or "context_length_exceeded" in msg
-            ):
-                return None, False
-            raise
-        choice = resp.choices[0]
-        text = (choice.message.content or "").strip()
-        fin = getattr(choice, "finish_reason", None)
-        return text, (fin == "length")
-
-    async def _call_student(msgs: list[dict[str, str]]) -> str:
-        resp = await student_client.chat.completions.create(
-            model=student_model,
-            messages=msgs,
-            temperature=STUDENT_INTERACTION_TEMP,
-            max_tokens=STUDENT_INTERACTION_MAX_TOKENS,
-        )
-        return (resp.choices[0].message.content or "").strip()
-
-    for _turn_idx in range(max_teacher_turns):
-        # Full visible dialogue history preserved verbatim (strip_history_think=False)
-        tutor_msgs: list[dict[str, str]] = [{"role": "system", "content": teacher_sys}]
-        tutor_msgs.extend({"role": m["role"], "content": m["content"]} for m in transcript)
-        try:
-            reply_text, hit_len = await call_openai_with_retries(
-                _call_tutor_chat,
-                tutor_msgs,
-                label="tutor_rollout_a2",
-                num_retries=3,
-                backoff_base=2.0,
-                backoff_cap=30.0,
-                jitter=True,
-                use_fallback=False,
-                semaphore=tutor_semaphore,
-            )
-        except Exception:
-            tutor_failed = True
-            finish_reason = "tutor_failed"
-            break
-
-        if reply_text is None:
-            truncated_seq = True
-            finish_reason = "context_length"
-            break
-        if hit_len:
-            hit_turn_cap_turns += 1
-
-        transcript.append({"role": "assistant", "content": reply_text})
-        teacher_turns += 1
-        conv_tokens = count_conversation_tokens(tokenizer, transcript)
-
-        if not reply_text.strip():
-            tutor_failed = True
-            finish_reason = "teacher_empty"
-            break
-        n_prior = teacher_turns - 1
-        if END_OF_CONVERSATION in reply_text and n_prior >= int(spec.min_teacher_turns_before_eoc):
-            eoc_used = True
-            finish_reason = "end_of_conversation"
-            break
-        if teacher_turns >= max_teacher_turns:
-            finish_reason = "max_teacher_turns"
-            break
-        if conv_tokens > int(spec.max_response_length):
-            truncated_seq = True
-            finish_reason = "token_budget"
-            break
-
-        student_msgs: list[dict[str, str]] = [{"role": "system", "content": student_sys}]
-        for m in transcript:
-            if m["role"] == "assistant":
-                student_msgs.append(
-                    {
-                        "role": "user",
-                        "content": strip_teacher_controls_local(m["content"], assume_thinking=False),
-                    }
-                )
-            else:
-                student_msgs.append({"role": "assistant", "content": m["content"]})
-        try:
-            student_reply = await call_openai_with_retries(
-                _call_student,
-                student_msgs,
-                label="student_interaction_a2",
-                num_retries=3,
-                backoff_base=2.0,
-                backoff_cap=30.0,
-                jitter=True,
-                use_fallback=False,
-                semaphore=student_semaphore,
-            )
-        except Exception:
-            student_failed = True
-            finish_reason = "student_failed"
-            break
-
-        transcript.append({"role": "user", "content": student_reply})
-        student_turns += 1
-        conv_tokens = count_conversation_tokens(tokenizer, transcript)
-        if conv_tokens > int(spec.max_response_length):
-            truncated_seq = True
-            finish_reason = "token_budget"
-            break
+    if roll.get("tutor_failed"):
+        finish_reason = "tutor_failed"
+    elif roll.get("student_interaction_failed"):
+        finish_reason = "student_failed"
+    elif roll.get("eoc_used"):
+        finish_reason = "end_of_conversation"
+    else:
+        finish_reason = "max_teacher_turns"
 
     return {
-        "transcript": transcript,
-        "teacher_turns": teacher_turns,
-        "student_turns": student_turns,
-        "eoc_used": eoc_used,
-        "truncated_seq": truncated_seq,
-        "hit_turn_cap_turns": hit_turn_cap_turns,
-        "tutor_failed": tutor_failed,
-        "student_interaction_failed": student_failed,
+        **roll,
+        "assume_thinking": bool(t051_c3p.assume_thinking),
+        "truncated_seq": False,
         "finish_reason": finish_reason,
-        "assume_thinking": False,
-        "conversation_tokens_final": conv_tokens,
-        "clamped_turns": 0,
+        "a2_teacher_msg_counts": msg_counts,
         "a6_memory_parse_turns": 0,
-        "a6_student_tag_leak_count": 0,
+        "a6_student_tag_leak_count": int(roll.get("student_think_leak_count", 0)),
         "template_fallback_count": 0,
     }
 
@@ -609,12 +586,11 @@ async def rollout_t070_dialogue(
     student_opening = STUDENT_OPENING_TEMPLATE.format(problem=problem)
 
     if spec.backend_mode == "chat_completions" and not spec.enable_thinking:
-        roll = await _rollout_a2_nothink_chat_loop(
+        roll = await _rollout_a2_via_t051(
             spec=spec,
             problem=problem,
             tokenizer=tokenizer,
             student_sys=student_sys,
-            student_opening=student_opening,
             tutor_client=tutor_client,
             tutor_model=tutor_model,
             student_client=student_client,
@@ -713,6 +689,8 @@ async def rollout_t070_dialogue(
     return {
         "arm_id": spec.arm_id,
         "messages": transcript,
+        "assume_thinking": resolved_assume,
+        "a2_teacher_msg_counts": list(roll.get("a2_teacher_msg_counts", [])),
         "tutor_turns": tutor_turns,
         "student_turns": student_turns,
         "blanked_turns": blanked_turns,

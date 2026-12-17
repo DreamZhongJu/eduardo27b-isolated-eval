@@ -42,6 +42,7 @@ from training.t070_csbsp_supplement.arm_configs import (
     PRO5000_BASE,
     STAGE2_ARMS,
     assert_locked_manifest_unchanged,
+    assert_no_forbidden_stage01_path,
     build_all_t070_arm_specs,
     export_locked_config_manifest,
     sha256_canonical_json,
@@ -159,10 +160,38 @@ def _append_jsonl_0600(path: Path, payload: Mapping[str, Any]) -> None:
         f.write(line)
 
 
+SOURCE_MASK_DISABLED_NOTE = "未做（阶段 1 Echo 未过筛）"
+
+
+def assert_source_mask_allowed(
+    enable_source_mask: bool,
+    stage1_summary_json: Optional[str | Path],
+) -> None:
+    """Inbox #9 #1: Refuse Test-500 source-masking unless Stage 1 summary has echo_screen_passed == True."""
+    if not enable_source_mask:
+        return
+    if not stage1_summary_json:
+        raise PermissionError(
+            "HARD STOP: --enable-source-mask requires --stage1-summary-json with echo_screen_passed == True."
+        )
+    p = Path(stage1_summary_json)
+    if not p.is_file():
+        raise PermissionError(
+            f"HARD STOP: --enable-source-mask refused; missing Stage 1 summary: {p}"
+        )
+    obj = json.loads(p.read_text(encoding="utf-8"))
+    passed = bool(((obj.get("echo_screening") or {}).get("screen_passed")) is True)
+    if not passed:
+        raise PermissionError(
+            f"HARD STOP: --enable-source-mask refused; Stage 1 echo_screen_passed is not True in {p} "
+            f"(来源遮蔽：{SOURCE_MASK_DISABLED_NOTE})."
+        )
+
+
 def build_stage2_plan(
     *,
     run_dir: str,
-    enable_source_mask: bool = True,
+    enable_source_mask: bool = False,
     mask_arms: Sequence[str] = DEFAULT_STAGE2_MASK_ARMS,
 ) -> dict[str, Any]:
     """Return the frozen Stage 2 execution plan (zero test-set files read)."""
@@ -172,6 +201,7 @@ def build_stage2_plan(
         if a not in STAGE2_ARMS:
             raise ValueError(f"Invalid Stage 2 mask arm: {a!r}")
 
+    budget = estimate_t070_gpu_hours()
     return {
         "stage": "stage2_test500",
         "run_dir": str(run_dir),
@@ -183,6 +213,10 @@ def build_stage2_plan(
             "adapter_sha256": LOCKED_ADAPTER_SHA256,
             "merged_shards_sha256": dict(LOCKED_MERGED_SHARDS),
             "on_reboot_missing": "cpu_remerge_from_data_adapter_and_reverify_shards",
+        },
+        "qwen4_weight_policy": {
+            "configured_path": DEFAULT_MODEL_PATHS["qwen4_judge"],
+            "preflight": "verify_exists_config_index_and_shards_hard_stop_no_autocopy",
         },
         "interleave_groups": {
             "group1_base_sft": {
@@ -205,6 +239,7 @@ def build_stage2_plan(
             },
         },
         "source_mask_enabled": bool(enable_source_mask),
+        "source_mask_status": "开启（Stage 1 Echo 过筛）" if enable_source_mask else SOURCE_MASK_DISABLED_NOTE,
         "source_mask_arms": list(mask_arms) if enable_source_mask else [],
         "expected_locks": {
             "weight_manifests": EXPECTED_WEIGHT_MANIFEST_COUNT,
@@ -216,26 +251,32 @@ def build_stage2_plan(
             "posttest_k": EXPECTED_POSTTEST_K,
         },
         "arm_config_hashes": {a: specs[a].config_hash() for a in STAGE2_ARMS},
-        "gpu_budget": estimate_t070_gpu_hours()["stage2_test500_7arms_plus_2mask"],
+        "gpu_budget": budget["stage2_test500_7arms_no_mask_by_group"],
     }
 
 
 async def _run_stage2_group_async(args: argparse.Namespace) -> int:
     """Execute one Stage 2 interleave group (base_sft_group or eduardo_group) or summarize.
 
-    Uses dialogue-level ``slot_sem = asyncio.Semaphore(concurrency)`` for high vLLM prefix-cache
-    hit rate and JSONL checkpoint resume by ``(arm_id, source_id, dialogue_idx)``.
+    Supports ``--dataset test500`` (full Test-500, requires ``--confirm-stage2-approved``)
+    and ``--dataset dev_smoke`` (Dev 3 problems x 7 arms x 1 seg = 21 segs, standard post-test
+    ONLY, ZERO test-set reads; Inbox #9 #3) using the EXACT same ``_run_one`` loop.
     """
     from openai import AsyncOpenAI
     from transformers import AutoTokenizer
 
     from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
     from training.t049_test_sw.pretest import load_pretest_ckpt
-    from training.t056_test500.dataset_500 import load_t056_test500_dataset
     from training.t070_csbsp_supplement.live_rollout import (
         evaluate_dialogue_posttest_mode,
         rollout_t070_dialogue,
+        verify_qwen4_weight_lock,
     )
+
+    is_dev_smoke = str(getattr(args, "dataset", "test500")) == "dev_smoke"
+    if is_dev_smoke and args.enable_source_mask:
+        raise ValueError("Dev smoke runs standard post-test ONLY (source-masking forbidden).")
+    assert_source_mask_allowed(bool(args.enable_source_mask), getattr(args, "stage1_summary_json", None))
 
     base_path = Path(args.base)
     run_dir = Path(args.run_dir)
@@ -247,31 +288,64 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
     manifest_info = assert_locked_manifest_unchanged(run_dir / "locked_manifest.json", specs)
     manifest_sha = manifest_info["manifest_sha256"]
 
-    # Pre-flight T-056 pretest & dataset locks
-    pretest_path = Path(args.t056_pretest_ckpt)
-    pretest_sha = sha256_file(pretest_path)
-    pretest_map = load_pretest_ckpt(pretest_path)
-    ds = load_t056_test500_dataset(base=base_path, pretest_map=pretest_map)
-    problems = ds["problems"]
-    assert_t056_preflight_locks(
-        weight_manifests=args.verified_weight_manifests.split(",") if args.verified_weight_manifests else [],
-        pretest_sha256=pretest_sha,
-        n_selfbuilt_problems=int(ds["stats"]["n_selfbuilt_problems"]),
-        n_author_problems=int(ds["stats"]["n_author_unique_problems"]),
-        n_posttest_items=int(ds["stats"]["n_posttest_items"]),
-        segs_per_arm=len(problems) * int(args.dialogues_per_problem),
-        posttest_k=EXPECTED_POSTTEST_K,
-    )
+    if args.group == "summarize":
+        if is_dev_smoke:
+            raise ValueError("summarize is not used for dev_smoke")
+        return _summarize_stage2(run_dir, manifest_sha=manifest_sha, enable_source_mask=args.enable_source_mask)
 
+    # Pre-flight Qwen4 weight existence & hash check (Inbox #9 #5; hard-stop if missing, no auto-copy)
+    qwen4_info = verify_qwen4_weight_lock(qwen4_dir=base_path / "weights" / "Qwen4-35B-A3B")
+
+    a7_info: Optional[dict[str, Any]] = None
     if args.group == "base_sft_group":
-        ensure_a7_merged_ready(base_dir=base_path, allow_cpu_remerge=True)
+        a7_info = ensure_a7_merged_ready(base_dir=base_path, allow_cpu_remerge=True)
         group_arms = GROUP1_BASE_SFT_ARMS
     elif args.group == "eduardo_group":
         group_arms = GROUP2_EDUARDO_ARMS
-    elif args.group == "summarize":
-        return _summarize_stage2(run_dir, manifest_sha=manifest_sha, enable_source_mask=args.enable_source_mask)
     else:
         raise ValueError(f"Unknown Stage 2 group: {args.group!r}")
+
+    if is_dev_smoke:
+        # Strict anti-test-set guard: Dev-100 ONLY (never imports or touches Test-500!)
+        from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+        from training.cs_bsp_t052.eval_dev100_4b import (
+            _seed_t051_author_lookup_cache,
+            attach_t051_pretest_strict,
+        )
+        from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
+
+        dev_pretest_path = Path(args.dev_pretest_path)
+        for p in (base_path, run_dir, dev_pretest_path, DEFAULT_T026_VAL_PARQUET):
+            assert_no_forbidden_stage01_path(p)
+        pretest_map = load_pretest_ckpt(dev_pretest_path)
+        if len(pretest_map) != 278:
+            raise AssertionError(f"Expected 278 Dev pretest keys, got {len(pretest_map)}")
+        _seed_t051_author_lookup_cache(base_path, run_dir)
+        ds = load_t051_dev100_dataset(
+            base=base_path,
+            run_dir=run_dir,
+            val_parquet=DEFAULT_T026_VAL_PARQUET,
+            verify_sha256=True,
+        )
+        all_dev_problems, _ = attach_t051_pretest_strict(ds["problems"], pretest_map)
+        problems = all_dev_problems[: int(args.smoke_problems)]
+    else:
+        from training.t056_test500.dataset_500 import load_t056_test500_dataset
+
+        pretest_path = Path(args.t056_pretest_ckpt)
+        pretest_sha = sha256_file(pretest_path)
+        pretest_map = load_pretest_ckpt(pretest_path)
+        ds = load_t056_test500_dataset(base=base_path, pretest_map=pretest_map)
+        problems = ds["problems"]
+        assert_t056_preflight_locks(
+            weight_manifests=args.verified_weight_manifests.split(",") if args.verified_weight_manifests else [],
+            pretest_sha256=pretest_sha,
+            n_selfbuilt_problems=int(ds["stats"]["n_selfbuilt_problems"]),
+            n_author_problems=int(ds["stats"]["n_author_unique_problems"]),
+            n_posttest_items=int(ds["stats"]["n_posttest_items"]),
+            segs_per_arm=len(problems) * int(args.dialogues_per_problem),
+            posttest_k=EXPECTED_POSTTEST_K,
+        )
 
     prob_by_id = {str(p["source_id"]): p for p in problems}
     pids = [str(p["source_id"]) for p in problems]
@@ -320,6 +394,7 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
     total_calls = 0
     total_failures = 0
     mask_checks = 0
+    a2_smoke_telemetry: list[dict[str, Any]] = []
     t0 = time.monotonic()
 
     def _tr(arm: str, mode: str) -> ArmModeFailureTracker:
@@ -412,6 +487,16 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
                 total_calls += c_acc
                 total_failures += f_acc
                 mask_checks += m_ok
+                if arm_id == "A2":
+                    a2_smoke_telemetry.append(
+                        {
+                            "source_id": pid,
+                            "dialogue_idx": d_idx,
+                            "assume_thinking": bool(roll.get("assume_thinking")),
+                            "teacher_turns": int(roll.get("teacher_turns", 0)),
+                            "teacher_msg_counts": list(roll.get("a2_teacher_msg_counts", [])),
+                        }
+                    )
                 _append_jsonl_0600(transcripts_dir / f"{arm_id}.jsonl", rec)
 
     await asyncio.gather(
@@ -421,12 +506,37 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
         tr.check_abort()
 
     wall_s = round(time.monotonic() - t0, 2)
-    print(f"status: T070_STAGE2_{args.group.upper()}_DONE")
+    segs_done = len(schedule)
+    segs_per_hour = round((segs_done / wall_s) * 3600.0, 2) if wall_s > 0 else 0.0
+    prefix = "T070_STAGE2_DEV_SMOKE" if is_dev_smoke else "T070_STAGE2"
+    print(f"status: {prefix}_{args.group.upper()}_DONE")
     print("rc: 0")
+    print(f"dataset: {'dev_smoke' if is_dev_smoke else 'test500'}")
+    print(f"group: {args.group}")
+    print(f"segments_completed: {segs_done}")
     print(f"calls: {total_calls}")
     print(f"failures: {total_failures}")
     print(f"wall_seconds: {wall_s}")
+    print(f"throughput_segs_per_hour: {segs_per_hour}")
+    print(f"source_mask_status: {'开启（Stage 1 Echo 过筛）' if args.enable_source_mask else SOURCE_MASK_DISABLED_NOTE}")
     print(f"locked_manifest_sha256: {manifest_sha}")
+    for a in group_arms:
+        print(f"arm_hash_{a}: {specs[a].config_hash()}")
+    print(
+        f"qwen4_weight_check: ok={qwen4_info['qwen4_ok']} symlink={qwen4_info['is_symlink']} "
+        f"realpath={qwen4_info['realpath']} shards={qwen4_info['n_shards_verified']} "
+        f"config_sha256={qwen4_info['config_sha256'][:16]} index_sha256={(qwen4_info['index_sha256'] or '')[:16]}"
+    )
+    if a7_info is not None:
+        print(f"a7_merged_check: {json.dumps({k: v for k, v in a7_info.items() if k != 'shards'}, sort_keys=True, ensure_ascii=False)}")
+        print(f"a7_locked_shards_sha256: {json.dumps(LOCKED_MERGED_SHARDS, sort_keys=True)}")
+    if a2_smoke_telemetry:
+        for item in sorted(a2_smoke_telemetry, key=lambda x: (x["source_id"], x["dialogue_idx"])):
+            print(
+                f"a2_check_{item['source_id']}_d{item['dialogue_idx']}: "
+                f"assume_thinking={item['assume_thinking']} turns={item['teacher_turns']} "
+                f"teacher_msg_counts={item['teacher_msg_counts']}"
+            )
     print(f"mask_integrity_checks_passed: {mask_checks}")
 
     for clis in tutor_clients.values():
@@ -478,6 +588,8 @@ def _summarize_stage2(run_dir: Path, *, manifest_sha: str, enable_source_mask: b
     summary: dict[str, Any] = {
         "stage": "stage2_test500",
         "locked_manifest_sha256": manifest_sha,
+        "source_mask_enabled": bool(enable_source_mask),
+        "source_mask_status": "开启（Stage 1 Echo 过筛）" if enable_source_mask else SOURCE_MASK_DISABLED_NOTE,
         "primary_grid": grid,
         "phase2_five_rates": p2_by_arm,
     }
@@ -506,14 +618,16 @@ def _summarize_stage2(run_dir: Path, *, manifest_sha: str, enable_source_mask: b
     print("calls: 0")
     print("failures: 0")
     print(f"locked_manifest_sha256: {manifest_sha}")
+    print(f"source_mask_status: {summary['source_mask_status']}")
     print(f"contribution_framing: {grid['contribution_framing']}")
     return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="T-070 Stage 2 Test-500 runner")
+    parser = argparse.ArgumentParser(description="T-070 Stage 2 runner (Test-500 or Dev smoke)")
     parser.add_argument("--base", default=PRO5000_BASE)
     parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--dataset", choices=("test500", "dev_smoke"), default="test500")
     parser.add_argument("--group", choices=("base_sft_group", "eduardo_group", "summarize"), default="base_sft_group")
     parser.add_argument("--arm-endpoints-json", default="")
     parser.add_argument("--student-api-bases", default="")
@@ -521,19 +635,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--qwen4-api-base", default="")
     parser.add_argument("--qwen4-model-name", default="qwen4-35b-a3b")
     parser.add_argument("--t056-pretest-ckpt", default=f"{PRO5000_BASE}/runs/t056_test500_cs_bsp_27b_v1/pretest/pretest_ckpt.jsonl")
+    parser.add_argument("--dev-pretest-path", default=f"{PRO5000_BASE}/runs/t051_cs_bsp_dev100_v1/pretest/pretest_ckpt.jsonl")
+    parser.add_argument("--smoke-problems", type=int, default=3)
     parser.add_argument("--verified-weight-manifests", default="")
     parser.add_argument("--api-key", default="EMPTY")
     parser.add_argument("--dialogues-per-problem", type=int, default=4)
-    parser.add_argument("--concurrency", type=int, default=32)
-    parser.add_argument("--enable-source-mask", action="store_true", default=True)
+    parser.add_argument("--concurrency", type=int, default=24)
+    parser.add_argument("--enable-source-mask", action="store_true", default=False)
     parser.add_argument("--no-source-mask", dest="enable_source_mask", action="store_false")
+    parser.add_argument(
+        "--stage1-summary-json",
+        default=f"{PRO5000_BASE}/runs/t070_csbsp_supplement_v1/stage1/full/stage1_full_summary.json",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate plan without GPU or test data")
     parser.add_argument(
         "--confirm-stage2-approved",
         action="store_true",
-        help="Required safety flag confirming Stage 1 dual review & user release of Stage 2",
+        help="Required safety flag confirming Stage 1 dual review & user release of Stage 2 Test-500",
     )
     args = parser.parse_args(argv)
+
+    assert_source_mask_allowed(bool(args.enable_source_mask), args.stage1_summary_json)
 
     plan = build_stage2_plan(
         run_dir=args.run_dir,
@@ -556,10 +678,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("calls: 0")
         print("failures: 0")
         print(f"locked_manifest_sha256: {sha256_canonical_json(manifest)}")
+        print(f"source_mask_status: {plan['source_mask_status']}")
         print(f"planned_standard_dialogues: {len(STAGE2_ARMS) * EXPECTED_SEGS_PER_ARM}")
         return 0
 
-    if not args.confirm_stage2_approved:
+    if args.dataset == "test500" and not args.confirm_stage2_approved:
         raise PermissionError(
             "HARD STOP: Stage 2 touches the red-zone Test-500 set and requires "
             "--confirm-stage2-approved after Stage 1 dual review and explicit user release."

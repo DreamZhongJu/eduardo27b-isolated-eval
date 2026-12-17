@@ -845,6 +845,98 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             self.assertEqual(len(loaded), 2)
             self.assertEqual(loaded[("p1", 0)]["failures"], 0)
 
+    def test_inbox9_stage2_defaults_qwen4_lock_a2_t051_and_a7_a4_randmask(self) -> None:
+        from training.t070_csbsp_supplement import live_rollout
+        from training.t070_csbsp_supplement.dev100_a7_a4_randmask import (
+            compute_a7_a4_rand_minus_src_summary,
+        )
+        from training.t070_csbsp_supplement.gpu_budget import estimate_t070_gpu_hours
+        from training.t070_csbsp_supplement.stage2_runner import (
+            SOURCE_MASK_DISABLED_NOTE,
+            assert_source_mask_allowed,
+            build_stage2_plan,
+        )
+
+        # 1. Stage 2 source-mask default False & Echo gate refusal
+        plan = build_stage2_plan(run_dir="/tmp/t070_test_s2")
+        self.assertFalse(plan["source_mask_enabled"])
+        self.assertEqual(plan["source_mask_status"], SOURCE_MASK_DISABLED_NOTE)
+        self.assertEqual(plan["source_mask_arms"], [])
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            s_false = td_p / "s1_false.json"
+            s_false.write_text(json.dumps({"echo_screening": {"screen_passed": False}}), encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                assert_source_mask_allowed(True, s_false)
+            assert_source_mask_allowed(False, s_false)
+
+            s_true = td_p / "s1_true.json"
+            s_true.write_text(json.dumps({"echo_screening": {"screen_passed": True}}), encoding="utf-8")
+            assert_source_mask_allowed(True, s_true)
+
+            # 2. Qwen4 preflight weight lock
+            qdir = td_p / "Qwen4-35B-A3B"
+            qdir.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                live_rollout.verify_qwen4_weight_lock(qwen4_dir=qdir)
+            (qdir / "config.json").write_text('{"model_type":"qwen"}', encoding="utf-8")
+            (qdir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w": "model-00001.safetensors"}}), encoding="utf-8"
+            )
+            with self.assertRaises(FileNotFoundError):
+                live_rollout.verify_qwen4_weight_lock(qwen4_dir=qdir)
+            (qdir / "model-00001.safetensors").write_bytes(b"weights")
+            qok = live_rollout.verify_qwen4_weight_lock(qwen4_dir=qdir)
+            self.assertTrue(qok["qwen4_ok"])
+            self.assertEqual(qok["n_shards_verified"], 1)
+
+        # 3. A2 rewritten loop removed; delegates to T-051 rollout_t051_dialogue
+        self.assertFalse(hasattr(live_rollout, "_rollout_a2_nothink_chat_loop"))
+        self.assertTrue(hasattr(live_rollout, "_rollout_a2_via_t051"))
+
+        # 4. Group-wise Stage 2 no-mask budget
+        bud = estimate_t070_gpu_hours()["stage2_test500_7arms_no_mask_by_group"]
+        self.assertEqual(bud["group1_base_sft"]["dialogues"], 5 * 1996)
+        self.assertEqual(bud["group2_eduardo"]["dialogues"], 2 * 1996)
+        self.assertEqual(bud["total_dialogues"], 7 * 1996)
+
+        # 5. A7/A4 random-minus-source summary math
+        src_by_arm = {"CS-BSP-27B-SFT": {}, "C7_edu27b": {}}
+        rnd_by_arm = {"CS-BSP-27B-SFT": {}, "C7_edu27b": {}}
+        for i in range(10):
+            pid = f"p{i}"
+            src_by_arm["CS-BSP-27B-SFT"][(pid, 0)] = {
+                "posttest_source_masked": {
+                    "tech_failed": False, "wnorm_g_over_w": 0.20, "author_transfer_g": 0.25,
+                    "mask_meta": {"masked_token_ratio": 0.10},
+                }
+            }
+            rnd_by_arm["CS-BSP-27B-SFT"][(pid, 0)] = {
+                "posttest_random_masked": {
+                    "tech_failed": False, "wnorm_g_over_w": 0.26, "author_transfer_g": 0.30,
+                    "mask_meta": {"masked_token_ratio": 0.09, "target_eq_spans": 2, "chosen_eq_spans": 2, "target_num_spans": 3, "chosen_num_spans": 3},
+                }
+            }
+            src_by_arm["C7_edu27b"][(pid, 0)] = {
+                "posttest_source_masked": {
+                    "tech_failed": False, "wnorm_g_over_w": 0.20, "author_transfer_g": 0.20,
+                    "mask_meta": {"masked_token_ratio": 0.03},
+                }
+            }
+            rnd_by_arm["C7_edu27b"][(pid, 0)] = {
+                "posttest_random_masked": {
+                    "tech_failed": False, "wnorm_g_over_w": 0.21, "author_transfer_g": 0.21,
+                    "mask_meta": {"masked_token_ratio": 0.03, "target_eq_spans": 1, "chosen_eq_spans": 1, "target_num_spans": 2, "chosen_num_spans": 1},
+                }
+            }
+        out = compute_a7_a4_rand_minus_src_summary(src_by_arm=src_by_arm, rnd_by_arm=rnd_by_arm, n_boot=100, seed=42)
+        self.assertEqual(out["mask_stats"]["CS-BSP-27B-SFT"]["match_fail_any_slots"], 0)
+        self.assertEqual(out["mask_stats"]["C7_edu27b"]["match_fail_num_slots"], 10)
+        self.assertAlmostEqual(out["lines"]["tiered_hw"]["a7_rnd_minus_src"]["mean"], 0.06, places=5)
+        self.assertAlmostEqual(out["lines"]["tiered_hw"]["a4_rnd_minus_src"]["mean"], 0.01, places=5)
+        self.assertAlmostEqual(out["lines"]["tiered_hw"]["a7_minus_a4_of_rnd_minus_src"]["mean"], 0.05, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()
