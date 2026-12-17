@@ -30,6 +30,7 @@ PROMPT_DIR = "evaluation/official/eduardo/configs/prompts"
 PROMPT_SUFFIXES: tuple[str, ...] = (".txt",)
 EXTRA_FILES: tuple[str, ...] = (
     "training/t075_student_family/run_stage0_precheck.sh",
+    "training/t075_student_family/run_stage1_smoke.sh",
 )
 
 
@@ -60,7 +61,7 @@ def _collect(root: Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build T-075 release kit zip")
-    parser.add_argument("--version", default="v1", help="Kit version suffix (e.g. v1)")
+    parser.add_argument("--version", default="v3", help="Kit version suffix (e.g. v3)")
     args = parser.parse_args()
 
     rels = _collect(REPO_ROOT)

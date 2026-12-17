@@ -18,7 +18,134 @@ from typing import Any, Mapping, Optional, Sequence
 
 BOOTSTRAP_RESAMPLES = 10000
 BOOTSTRAP_SEED = 42
+STAGE2_SEGMENTS_PER_PROBLEM = 4
 TECH_FAILURE_ABORT_THRESHOLD = 0.01
+
+LLAMA_REFERENCE_SPEC: dict[str, Any] = {
+    "source_report": "组织/结果/T-053_阶段3.md",
+    "dataset": "Dev-100",
+    "segments_per_problem": 4,
+    "same_batch_arms": {
+        "A7": {"label": "CS-BSP-27B-SFT", "dialogues": 400, "selfbuilt_gw": 0.2748, "author_g": 0.2762},
+        "A4": {"label": "C7_edu27b", "dialogues": 400, "selfbuilt_gw": 0.2388, "author_g": 0.1933},
+    },
+    "cross_batch_descriptive_arms": {
+        "A1": {"label": "C3_think (T-053 stage1)", "dialogues": 400, "selfbuilt_gw": 0.2005, "author_g": 0.1870},
+    },
+    "comparison_policy": "Descriptive reference on common Dev-100 problems only; never subtract T-056 test scores.",
+}
+
+
+def classify_stage2_reading(
+    *,
+    selfbuilt_diff: float,
+    selfbuilt_ci_low: float,
+    selfbuilt_ci_high: float,
+    author_diff: float,
+) -> str:
+    """Locked Card v2 Stage 2 reading rule for SFT - Eduardo (never modified after seeing scores).
+
+    Table (T-075 Card v2):
+      - selfbuilt G/W CI lower bound > 0                      -> "保持"
+      - selfbuilt point >= +0.02 & author G > 0 & CI covers 0 -> "方向保持、区间未定"
+      - selfbuilt point <= 0                                  -> "未保持"
+      - otherwise                                             -> "只作描述"
+    """
+    if selfbuilt_ci_low > 0.0:
+        return "保持"
+    if selfbuilt_diff <= 0.0:
+        return "未保持"
+    if selfbuilt_diff >= 0.02 and author_diff > 0.0 and selfbuilt_ci_low <= 0.0 <= selfbuilt_ci_high:
+        return "方向保持、区间未定"
+    return "只作描述"
+
+
+def summarize_student_pretest_distribution(
+    pretest_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize per-student pretest distribution, difficulty tier counts, and effective problem count.
+
+    Reported BEFORE Stage 2 classroom rollout; descriptive only (never used to swap students or filter items).
+    """
+    if not pretest_records:
+        raise ValueError("Empty pretest_records")
+    sb_accs: list[float] = []
+    au_accs: list[float] = []
+    tier_counts: dict[str, int] = {"easy": 0, "moderate": 0, "hard": 0}
+    by_problem_sb: dict[str, list[float]] = {}
+    by_problem_au: dict[str, float] = {}
+
+    for rec in pretest_records:
+        n_scored = int(rec.get("n_scored", 16))
+        if n_scored <= 0:
+            raise ValueError(f"Invalid n_scored={n_scored}")
+        acc = float(rec["n_correct_hybrid"]) / float(n_scored)
+        sid = str(rec["source_id"])
+        line = str(rec.get("line", "author" if rec.get("variant_id") == "author_transfer" else "selfbuilt"))
+        if line == "author":
+            au_accs.append(acc)
+            by_problem_au[sid] = acc
+        else:
+            sb_accs.append(acc)
+            by_problem_sb.setdefault(sid, []).append(acc)
+            if acc >= 0.75:
+                tier_counts["easy"] += 1
+            elif acc >= 0.25:
+                tier_counts["moderate"] += 1
+            else:
+                tier_counts["hard"] += 1
+
+    def _dist(vals: list[float]) -> dict[str, Any]:
+        if not vals:
+            return {"count": 0}
+        s = sorted(vals)
+        return {
+            "count": len(s),
+            "mean": round(sum(s) / len(s), 6),
+            "min": round(s[0], 6),
+            "q25": round(_percentile(s, 0.25), 6),
+            "median": round(_percentile(s, 0.50), 6),
+            "q75": round(_percentile(s, 0.75), 6),
+            "max": round(s[-1], 6),
+            "zero_count": sum(1 for x in s if x == 0.0),
+            "ceiling_count": sum(1 for x in s if x == 1.0),
+        }
+
+    sb_effective_problems = sum(1 for vs in by_problem_sb.values() if any(v < 1.0 for v in vs))
+    au_effective_problems = sum(1 for v in by_problem_au.values() if v < 1.0)
+    return {
+        "selfbuilt_distribution": _dist(sb_accs),
+        "author_distribution": _dist(au_accs),
+        "selfbuilt_tier_item_counts": tier_counts,
+        "n_problems_selfbuilt": len(by_problem_sb),
+        "effective_problems_selfbuilt_non_ceiling": sb_effective_problems,
+        "n_problems_author": len(by_problem_au),
+        "effective_problems_author_non_ceiling": au_effective_problems,
+    }
+
+
+def compute_unparseable_posttest_rate(
+    attempt_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute per-teacher rate of posttest attempts with no parseable answer (side-by-side with G/W, no gate)."""
+    by_teacher: dict[str, dict[str, int]] = {}
+    for rec in attempt_records:
+        tid = str(rec["teacher_id"])
+        st = by_teacher.setdefault(tid, {"total_attempts": 0, "unparseable_attempts": 0})
+        st["total_attempts"] += 1
+        if not bool(rec.get("has_parseable_answer", False)):
+            st["unparseable_attempts"] += 1
+
+    out: dict[str, Any] = {}
+    for tid, st in sorted(by_teacher.items()):
+        tot = st["total_attempts"]
+        unp = st["unparseable_attempts"]
+        out[tid] = {
+            "total_attempts": tot,
+            "unparseable_attempts": unp,
+            "unparseable_rate": round(float(unp) / float(tot), 6) if tot > 0 else 0.0,
+        }
+    return out
 
 
 def wnorm_weight(n_correct_pretest: int, n_total: int = 16) -> float:
@@ -109,7 +236,7 @@ def paired_problem_bootstrap(
     arm_a_by_problem: Mapping[str, Sequence[float]],
     arm_b_by_problem: Mapping[str, Sequence[float]],
     *,
-    expected_slots_per_problem: Optional[int] = 2,
+    expected_slots_per_problem: Optional[int] = STAGE2_SEGMENTS_PER_PROBLEM,
     n_resamples: int = BOOTSTRAP_RESAMPLES,
     seed: int = BOOTSTRAP_SEED,
 ) -> dict[str, Any]:

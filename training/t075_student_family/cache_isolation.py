@@ -112,7 +112,7 @@ def validate_record_join(
     actual_posttest_key: PosttestCacheKey,
     expected_transcript_sha256: str,
     expected_posttest_sampling_hash: str,
-    allowed_slots: tuple[int, ...] = (0, 1),
+    allowed_slots: tuple[int, ...] = (0, 1, 2, 3),
 ) -> None:
     """Strictly validate pretest -> lesson -> posttest join with zero cross-contamination."""
     if actual_pretest_key != expected_pretest_key:

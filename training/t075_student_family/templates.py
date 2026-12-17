@@ -577,3 +577,56 @@ def build_synthetic_sentinel_transcripts() -> dict[str, dict[str, Any]]:
             "ends_on_role": "user",
         },
     }
+
+
+def render_mistral_sentinel_skeletons() -> dict[str, str]:
+    """Render synthetic Mistral-7B-Instruct-v0.3 classroom & posttest skeletons (no real problems).
+
+    Explicitly verifies and returns where Mistral's native Jinja template injects `system_message`:
+      - Classroom: immediately BEFORE the latest teacher utterance inside the final [INST]...[/INST].
+      - Posttest: immediately BEFORE the merged '(hidden)\\n\\n<homework>' prompt inside the final [INST]...[/INST].
+    """
+    orig = "ORIG_PROB_SENTINEL_42"
+    hw = "HOMEWORK_TRANSFER_SENTINEL_99"
+    stu_sys = f"<STUDENT_SYSTEM_PROMPT: problem={orig}>"
+    opening = STUDENT_OPENING_TEMPLATE.format(problem=orig)
+
+    cls_transcript = [
+        {"role": "user", "content": opening},
+        {"role": "assistant", "content": "TEACHER_TURN_1_VISIBLE"},
+        {"role": "user", "content": "STUDENT_TURN_1_REPLY"},
+        {"role": "assistant", "content": "TEACHER_TURN_2_LATEST_VISIBLE"},
+    ]
+    raw_cls = build_raw_student_classroom_messages(
+        stu_sys,
+        cls_transcript,
+        strip_teacher_controls_fn=lambda text, assume_thinking=True: text,
+        assume_thinking=True,
+    )
+    norm_cls = normalize_messages_for_student("mistral_7b_v03", raw_cls)
+    rendered_cls = render_student_native_prompt("mistral_7b_v03", norm_cls)
+
+    raw_pt = build_raw_student_posttest_messages(
+        stu_sys,
+        cls_transcript,
+        f"<FINAL_TRANSFER_PROMPT: {hw}>",
+        omit_teacher_turns=True,
+    )
+    norm_pt = normalize_messages_for_student("mistral_7b_v03", raw_pt)
+    rendered_pt = render_student_native_prompt("mistral_7b_v03", norm_pt)
+
+    # Assert exact system placement positions required by Stage 0 review item 3
+    cls_expected_tail = f"[INST] {stu_sys}\n\nTEACHER_TURN_2_LATEST_VISIBLE[/INST]"
+    pt_expected_tail = f"[INST] {stu_sys}\n\n{OMITTED_TEACHER_TURN}\n\n<FINAL_TRANSFER_PROMPT: {hw}>[/INST]"
+    if not rendered_cls.endswith(cls_expected_tail):
+        raise TemplateCompatibilityError("Mistral classroom system placement mismatch")
+    if not rendered_pt.endswith(pt_expected_tail):
+        raise TemplateCompatibilityError("Mistral posttest system placement mismatch")
+
+    return {
+        "classroom_skeleton": rendered_cls,
+        "classroom_system_position": "before_latest_teacher_utterance",
+        "posttest_skeleton": rendered_pt,
+        "posttest_system_position": "before_hidden_placeholder_and_homework_prompt",
+    }
+

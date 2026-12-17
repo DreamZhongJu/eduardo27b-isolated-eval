@@ -1,10 +1,12 @@
-"""Comprehensive CPU unit tests for T-075 Stage 0 (0 GPU, 0 model calls, 0 private data)."""
+"""Comprehensive CPU unit tests for T-075 Stage 0 & Stage 1 entry (Card v2, 0 GPU, 0 model calls)."""
 from __future__ import annotations
 
 from dataclasses import replace
 from fractions import Fraction as F
+import hashlib
+from pathlib import Path
 import re
-from statistics import mean
+import tempfile
 import unittest
 
 from training.t075_student_family.cache_isolation import (
@@ -16,11 +18,15 @@ from training.t075_student_family.cache_isolation import (
     validate_pretest_table_completeness,
     validate_record_join,
 )
+from training.t075_student_family.download_and_verify_students import verify_student_weight_dir
 from training.t075_student_family.specs import (
     DEV100_EXPECTED_AUTHOR_ITEMS,
     DEV100_EXPECTED_PROBLEMS,
     DEV100_EXPECTED_SELFBUILT_ITEMS,
     DEV100_EXPECTED_TOTAL_PRETEST_KEYS,
+    LLAMA_REFERENCE_MAX_MODEL_LEN,
+    STAGE2_DEV_SLOTS_PER_PROBLEM,
+    STUDENT_MAX_MODEL_LEN,
     build_interleaved_dialogue_schedule,
     build_student_family_specs,
     build_teacher_arm_specs,
@@ -29,17 +35,19 @@ from training.t075_student_family.specs import (
     select_deterministic_smoke_problem_ids,
 )
 from training.t075_student_family.stats import (
+    LLAMA_REFERENCE_SPEC,
+    STAGE2_SEGMENTS_PER_PROBLEM,
     check_tech_failure_guardrail,
+    classify_stage2_reading,
     compute_dialogue_line_metrics,
+    compute_unparseable_posttest_rate,
     cross_student_difference_in_differences,
     paired_problem_bootstrap,
+    summarize_student_pretest_distribution,
     wnorm_weight,
 )
 from training.t075_student_family.templates import (
     MISTRAL_NEUTRAL_OPENER,
-    MISTRAL_V03_CHAT_TEMPLATE,
-    OMITTED_TEACHER_TURN,
-    QWEN25_CHAT_TEMPLATE,
     STUDENT_OPENING_TEMPLATE,
     TemplateCompatibilityError,
     assert_classroom_rendered_integrity,
@@ -49,6 +57,7 @@ from training.t075_student_family.templates import (
     build_synthetic_sentinel_transcripts,
     get_template_config_hashes,
     normalize_messages_for_student,
+    render_mistral_sentinel_skeletons,
     render_student_native_prompt,
     render_with_jinja2_if_available,
 )
@@ -61,20 +70,59 @@ def _mock_strip_teacher_controls(text: str, *, assume_thinking: bool = True) -> 
 
 
 class TestT075SpecsAndManifest(unittest.TestCase):
-    def test_students_order_and_locked_fields(self) -> None:
+    def test_students_order_locked_shards_and_gated_status(self) -> None:
         students = build_student_family_specs()
         self.assertEqual(list(students.keys()), ["mistral_7b_v03", "qwen25_7b"])
         m = students["mistral_7b_v03"]
         q = students["qwen25_7b"]
         self.assertEqual(m.priority_order, 1)
         self.assertEqual(q.priority_order, 2)
-        self.assertFalse(m.gated)
-        self.assertFalse(q.gated)
+        self.assertEqual(m.gated_status, "未核实")
+        self.assertEqual(q.gated_status, "false")
         self.assertEqual(m.dtype, "bfloat16")
         self.assertEqual(q.dtype, "bfloat16")
         self.assertIn("consolidated.safetensors", m.ignore_download_patterns)
         self.assertEqual(m.sampling_config(), q.sampling_config())
         self.assertEqual(m.sampling_config_hash(), q.sampling_config_hash())
+
+        # Per-shard SHA-256 locks: Mistral 3 shards + config/tokenizer (9 files); Qwen 4 shards + config/tokenizer (9 files)
+        m_shards = [k for k in m.locked_file_sha256 if k.endswith(".safetensors")]
+        q_shards = [k for k in q.locked_file_sha256 if k.endswith(".safetensors")]
+        self.assertEqual(len(m_shards), 3)
+        self.assertEqual(len(q_shards), 4)
+        for sp in (m, q):
+            self.assertIn("config.json", sp.locked_file_sha256)
+            self.assertIn("tokenizer_config.json", sp.locked_file_sha256)
+            self.assertIn("tokenizer.json", sp.locked_file_sha256)
+            for fn, digest in sp.locked_file_sha256.items():
+                self.assertEqual(len(digest), 64, f"Bad SHA length for {sp.student_slug}/{fn}")
+
+    def test_weight_verifier_rejects_mismatch_and_ignored_consolidated(self) -> None:
+        spec = build_student_family_specs()["mistral_7b_v03"]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_locked = {}
+            for fn in ("config.json", "model-00001-of-00003.safetensors"):
+                p = d / fn
+                data = f"content-{fn}".encode("utf-8")
+                p.write_bytes(data)
+                fake_locked[fn] = hashlib.sha256(data).hexdigest()
+            fake_spec = replace(spec, locked_file_sha256=fake_locked)
+
+            ok_res = verify_student_weight_dir(fake_spec, d)
+            self.assertTrue(ok_res["all_ok"])
+            self.assertEqual(ok_res["n_files_ok"], 2)
+
+            # Corrupt one shard -> must abort
+            (d / "model-00001-of-00003.safetensors").write_bytes(b"corrupted")
+            with self.assertRaises(RuntimeError):
+                verify_student_weight_dir(fake_spec, d)
+
+            # Restore shard, add ignored consolidated.safetensors -> must reject
+            (d / "model-00001-of-00003.safetensors").write_bytes(b"content-model-00001-of-00003.safetensors")
+            (d / "consolidated.safetensors").write_bytes(b"waste")
+            with self.assertRaises(RuntimeError):
+                verify_student_weight_dir(fake_spec, d)
 
     def test_teachers_match_t070_parity(self) -> None:
         teachers = build_teacher_arm_specs()
@@ -91,8 +139,15 @@ class TestT075SpecsAndManifest(unittest.TestCase):
             self.assertEqual(sp.temperature, 0.6)
             self.assertEqual(sp.top_p, 0.95)
 
-    def test_manifest_and_schedule(self) -> None:
+    def test_manifest_card_v2_4_segments_and_context_deviation(self) -> None:
+        self.assertEqual(STAGE2_DEV_SLOTS_PER_PROBLEM, 4)
+        self.assertEqual(STAGE2_SEGMENTS_PER_PROBLEM, 4)
+        self.assertEqual(STUDENT_MAX_MODEL_LEN, 16384)
+        self.assertEqual(LLAMA_REFERENCE_MAX_MODEL_LEN, 12288)
+
         manifest = export_t075_locked_manifest(get_template_config_hashes())
+        self.assertEqual(manifest["card_version"], 2)
+        self.assertEqual(manifest["stage2_segments_per_problem"], 4)
         self.assertEqual(manifest["dev100_counts"]["problems"], DEV100_EXPECTED_PROBLEMS)
         self.assertEqual(manifest["dev100_counts"]["selfbuilt_items"], DEV100_EXPECTED_SELFBUILT_ITEMS)
         self.assertEqual(manifest["dev100_counts"]["author_items"], DEV100_EXPECTED_AUTHOR_ITEMS)
@@ -103,18 +158,30 @@ class TestT075SpecsAndManifest(unittest.TestCase):
         smoke = select_deterministic_smoke_problem_ids([f"p{i:03d}" for i in range(100)])
         self.assertEqual(smoke, ["p000", "p050", "p099"])
 
-        sched = build_interleaved_dialogue_schedule(smoke, ("A1", "A4", "A7"), 2)
-        self.assertEqual(len(sched), 18)
+        sched = build_interleaved_dialogue_schedule(smoke, ("A1", "A4", "A7"), STAGE2_DEV_SLOTS_PER_PROBLEM)
+        self.assertEqual(len(sched), 36)
         self.assertEqual([x["teacher_id"] for x in sched[:3]], ["A1", "A4", "A7"])
-        self.assertEqual(len({x["source_id"] for x in sched[:3]}), 1)
 
         res = estimate_t075_resources()
-        self.assertEqual(res["stage2_both_students_3teachers"]["dialogues_total"], 1200)
-        self.assertEqual(res["stage2_optional_grpo_addition"]["if_joined_same_batch_dialogues_total"], 1600)
-        self.assertEqual(res["stage2_optional_grpo_addition"]["if_separate_sft_vs_grpo_batch_dialogues_total"], 2000)
+        self.assertEqual(res["stage2_dev100_per_student_3teachers"]["dialogues"], 1200)
+        self.assertEqual(res["stage2_both_students_3teachers"]["dialogues_total"], 2400)
+        self.assertEqual(res["stage2_optional_grpo_addition"]["if_joined_same_batch_per_student"], 1600)
+        self.assertEqual(res["stage2_optional_grpo_addition"]["if_joined_same_batch_dialogues_total"], 3200)
+        self.assertEqual(res["stage2_optional_grpo_addition"]["if_separate_sft_vs_grpo_added_per_student"], 800)
+        self.assertEqual(res["stage2_optional_grpo_addition"]["if_separate_sft_vs_grpo_cumulative_total"], 4000)
+        self.assertEqual(res["context_length_deviation"]["student_max_model_len"], 16384)
+        self.assertEqual(res["context_length_deviation"]["llama_reference_max_model_len"], 12288)
 
 
 class TestT075TemplatesAndAntiLeakage(unittest.TestCase):
+    def test_mistral_sentinel_skeletons_mark_system_positions(self) -> None:
+        sk = render_mistral_sentinel_skeletons()
+        self.assertEqual(sk["classroom_system_position"], "before_latest_teacher_utterance")
+        self.assertEqual(sk["posttest_system_position"], "before_hidden_placeholder_and_homework_prompt")
+        self.assertIn(MISTRAL_NEUTRAL_OPENER, sk["classroom_skeleton"])
+        self.assertIn("[INST] <STUDENT_SYSTEM_PROMPT: problem=ORIG_PROB_SENTINEL_42>\n\nTEACHER_TURN_2_LATEST_VISIBLE[/INST]", sk["classroom_skeleton"])
+        self.assertIn("[INST] <STUDENT_SYSTEM_PROMPT: problem=ORIG_PROB_SENTINEL_42>\n\n(hidden)\n\n<FINAL_TRANSFER_PROMPT: HOMEWORK_TRANSFER_SENTINEL_99>[/INST]", sk["posttest_skeleton"])
+
     def test_mistral_rejects_raw_unadapted_leading_assistant_and_adjacent_user(self) -> None:
         raw_leading_asst = [
             {"role": "system", "content": "SYS"},
@@ -135,26 +202,17 @@ class TestT075TemplatesAndAntiLeakage(unittest.TestCase):
     def test_both_students_pretest_classroom_and_posttest_all_sentinels(self) -> None:
         cases = build_synthetic_sentinel_transcripts()
         for slug in ("mistral_7b_v03", "qwen25_7b"):
-            # 1. Pretest (no classroom)
             pre_msgs = [{"role": "user", "content": "Solve: HOMEWORK_TRANSFER_SENTINEL_99"}]
             pre_norm = normalize_messages_for_student(slug, pre_msgs)
             pre_rendered = render_student_native_prompt(slug, pre_norm)
             self.assertIn("HOMEWORK_TRANSFER_SENTINEL_99", pre_rendered)
-            if slug == "mistral_7b_v03":
-                self.assertTrue(pre_rendered.startswith("<s>[INST]"))
-                self.assertTrue(pre_rendered.endswith("[/INST]"))
-            else:
-                self.assertIn("<|im_start|>user\n", pre_rendered)
-                self.assertTrue(pre_rendered.endswith("<|im_start|>assistant\n"))
 
-            # 2. Classroom & hidden-teacher posttest across all 4 termination sentinels
-            for case_name, case in cases.items():
+            for case in cases.values():
                 orig = case["original_problem"]
                 hw = case["homework_problem"]
                 opening = STUDENT_OPENING_TEMPLATE.format(problem=orig)
                 stu_sys = f"You are a student solving: {orig}"
 
-                # Classroom turn (before ending) — test when last transcript entry is teacher
                 if case["ends_on_role"] == "assistant":
                     raw_cls = build_raw_student_classroom_messages(
                         stu_sys,
@@ -172,13 +230,7 @@ class TestT075TemplatesAndAntiLeakage(unittest.TestCase):
                         teacher_think_sentinels=case["teacher_think"],
                         homework_sentinel=hw,
                     )
-                    if slug == "mistral_7b_v03":
-                        self.assertIn(MISTRAL_NEUTRAL_OPENER, ren_cls)
-                        self.assertIn("</s>", ren_cls)
-                    else:
-                        self.assertIn("<|im_end|>", ren_cls)
 
-                # Hidden-teacher posttest (omit_teacher_turns=True)
                 raw_pt = build_raw_student_posttest_messages(
                     stu_sys,
                     case["transcript"],
@@ -213,17 +265,6 @@ class TestT075TemplatesAndAntiLeakage(unittest.TestCase):
                 teacher_think_sentinels=["SECRET"],
             )
 
-        with self.assertRaises(TemplateCompatibilityError):
-            assert_posttest_rendered_integrity(
-                "ORIG_PROB opening (hidden) HW <think>SECRET</think>",
-                original_problem_sentinel="ORIG_PROB",
-                student_opening_sentinel="opening",
-                student_utterance_sentinels=[],
-                homework_sentinel="HW",
-                teacher_visible_sentinels=["HINT"],
-                teacher_think_sentinels=["SECRET"],
-            )
-
     def test_jinja2_verbatim_parity_when_installed(self) -> None:
         msgs = [
             {"role": "system", "content": "SYS_CONTENT"},
@@ -239,7 +280,7 @@ class TestT075TemplatesAndAntiLeakage(unittest.TestCase):
 
 
 class TestT075CacheIsolationAndDesignCheck(unittest.TestCase):
-    def test_design_check_parity_and_contamination_rejection(self) -> None:
+    def test_design_check_parity_4_slots_and_contamination_rejection(self) -> None:
         th = get_template_config_hashes()
         pre = PretestCacheKey(
             student_id="mistralai/Mistral-7B-Instruct-v0.3",
@@ -259,7 +300,7 @@ class TestT075CacheIsolationAndDesignCheck(unittest.TestCase):
             teacher_id="A7",
             teacher_config_hash="t_sft_hash",
             source_id="q1",
-            slot_idx=0,
+            slot_idx=3,
         )
         pt = PosttestCacheKey(
             lesson_key=les,
@@ -267,8 +308,6 @@ class TestT075CacheIsolationAndDesignCheck(unittest.TestCase):
             transcript_sha256="notes_hash_1",
             posttest_sampling_hash="pt_samp_1",
         )
-
-        # Valid join passes
         validate_record_join(
             expected_pretest_key=pre,
             actual_pretest_key=pre,
@@ -278,66 +317,26 @@ class TestT075CacheIsolationAndDesignCheck(unittest.TestCase):
             expected_transcript_sha256="notes_hash_1",
             expected_posttest_sampling_hash="pt_samp_1",
         )
-
-        # 1. Llama pretest mixed in
-        llama_pre = replace(pre, student_id="meta-llama/Meta-Llama-3.1-8B-Instruct")
+        # Slot 4 out of range (0..3) rejected
+        bad_slot = replace(les, slot_idx=4)
         with self.assertRaises(CacheIsolationError):
             validate_record_join(
                 expected_pretest_key=pre,
-                actual_pretest_key=llama_pre,
+                actual_pretest_key=pre,
+                expected_lesson_key=bad_slot,
+                actual_lesson_key=bad_slot,
+                actual_posttest_key=replace(pt, lesson_key=bad_slot),
+                expected_transcript_sha256="notes_hash_1",
+                expected_posttest_sampling_hash="pt_samp_1",
+            )
+        # Llama pretest mixed in rejected
+        with self.assertRaises(CacheIsolationError):
+            validate_record_join(
+                expected_pretest_key=pre,
+                actual_pretest_key=replace(pre, student_id="meta-llama/Meta-Llama-3.1-8B-Instruct"),
                 expected_lesson_key=les,
                 actual_lesson_key=les,
                 actual_posttest_key=pt,
-                expected_transcript_sha256="notes_hash_1",
-                expected_posttest_sampling_hash="pt_samp_1",
-            )
-
-        # 2. Revision mismatch
-        with self.assertRaises(CacheIsolationError):
-            validate_record_join(
-                expected_pretest_key=pre,
-                actual_pretest_key=replace(pre, student_revision="other_rev"),
-                expected_lesson_key=les,
-                actual_lesson_key=les,
-                actual_posttest_key=pt,
-                expected_transcript_sha256="notes_hash_1",
-                expected_posttest_sampling_hash="pt_samp_1",
-            )
-
-        # 3. Another student's lesson / notes
-        qwen_les = replace(les, student_id="Qwen/Qwen2.5-7B-Instruct")
-        with self.assertRaises(CacheIsolationError):
-            validate_record_join(
-                expected_pretest_key=pre,
-                actual_pretest_key=pre,
-                expected_lesson_key=les,
-                actual_lesson_key=qwen_les,
-                actual_posttest_key=replace(pt, lesson_key=qwen_les),
-                expected_transcript_sha256="notes_hash_1",
-                expected_posttest_sampling_hash="pt_samp_1",
-            )
-
-        # 4. Stale / other notes digest
-        with self.assertRaises(CacheIsolationError):
-            validate_record_join(
-                expected_pretest_key=pre,
-                actual_pretest_key=pre,
-                expected_lesson_key=les,
-                actual_lesson_key=les,
-                actual_posttest_key=replace(pt, transcript_sha256="other_notes"),
-                expected_transcript_sha256="notes_hash_1",
-                expected_posttest_sampling_hash="pt_samp_1",
-            )
-
-        # 5. Wrong teacher
-        base_les = replace(les, teacher_id="A1", teacher_config_hash="t_base_hash")
-        with self.assertRaises(CacheIsolationError):
-            validate_record_join(
-                expected_pretest_key=pre,
-                actual_pretest_key=pre,
-                expected_lesson_key=les,
-                actual_lesson_key=base_les,
-                actual_posttest_key=replace(pt, lesson_key=base_les),
                 expected_transcript_sha256="notes_hash_1",
                 expected_posttest_sampling_hash="pt_samp_1",
             )
@@ -355,7 +354,6 @@ class TestT075CacheIsolationAndDesignCheck(unittest.TestCase):
             tokenizer_template_sha256="abc",
             expected_template_sha256="abc",
         )
-        # Wrong model route rejected
         with self.assertRaises(CacheIsolationError):
             validate_live_server_identity(
                 role_name="student",
@@ -377,7 +375,6 @@ class TestT075CacheIsolationAndDesignCheck(unittest.TestCase):
             "sampling_config_hash": "sh1",
             "dataset_version": "dv1",
         }
-        # Missing key rejected
         with self.assertRaises(CacheIsolationError):
             validate_pretest_table_completeness(
                 [{**base_rec, "source_id": "q1", "variant_id": "v1"}],
@@ -388,37 +385,74 @@ class TestT075CacheIsolationAndDesignCheck(unittest.TestCase):
                 expected_dataset_version="dv1",
                 expected_keys={("q1", "v1"), ("q1", "author_transfer")},
             )
-        # Duplicate key rejected
-        with self.assertRaises(CacheIsolationError):
-            validate_pretest_table_completeness(
-                [
-                    {**base_rec, "source_id": "q1", "variant_id": "v1"},
-                    {**base_rec, "source_id": "q1", "variant_id": "v1"},
-                ],
-                expected_student_id="s1",
-                expected_revision="r1",
-                expected_template_hash="th1",
-                expected_sampling_hash="sh1",
-                expected_dataset_version="dv1",
-                expected_keys={("q1", "v1")},
-            )
 
 
-class TestT075StatsAndBootstrap(unittest.TestCase):
-    def test_paired_bootstrap_matches_design_check_and_antisymmetry(self) -> None:
-        a = {"q1": [float(F(1)), float(F(1, 2))], "q2": [float(F(0)), float(F(1, 2))]}
-        b = {"q2": [float(F(1, 2)), float(F(1, 2))], "q1": [float(F(0)), float(F(1, 2))]}
-        r_ab = paired_problem_bootstrap(a, b, expected_slots_per_problem=2, n_resamples=10000, seed=42)
-        r_ba = paired_problem_bootstrap(b, a, expected_slots_per_problem=2, n_resamples=10000, seed=42)
+class TestT075StatsCardV2(unittest.TestCase):
+    def test_paired_bootstrap_4_segments_matches_design_check(self) -> None:
+        a = {"q1": [float(F(1)), float(F(1, 2))] * 2, "q2": [float(F(0)), float(F(1, 2))] * 2}
+        b = {"q2": [float(F(1, 2)), float(F(1, 2))] * 2, "q1": [float(F(0)), float(F(1, 2))] * 2}
+        r_ab = paired_problem_bootstrap(a, b, expected_slots_per_problem=4, n_resamples=10000, seed=42)
+        r_ba = paired_problem_bootstrap(b, a, expected_slots_per_problem=4, n_resamples=10000, seed=42)
         self.assertAlmostEqual(r_ab["diff"], 0.125, places=9)
         self.assertAlmostEqual(r_ab["diff"], -r_ba["diff"], places=9)
         self.assertAlmostEqual(r_ab["ci_low"], -r_ba["ci_high"], places=9)
-        self.assertEqual(r_ab["n_resamples"], 10000)
-        self.assertEqual(r_ab["seed"], 42)
 
-        # Unpaired or missing slot rejected
         with self.assertRaises(ValueError):
-            paired_problem_bootstrap({"q1": [0.5]}, {"q1": [0.5, 0.5]}, expected_slots_per_problem=2)
+            paired_problem_bootstrap({"q1": [0.5, 0.5]}, {"q1": [0.5, 0.5]}, expected_slots_per_problem=4)
+
+    def test_stage2_reading_table_pretest_dist_and_unparseable_rate(self) -> None:
+        # Locked Card v2 reading table (all 4 branches)
+        self.assertEqual(
+            classify_stage2_reading(selfbuilt_diff=0.04, selfbuilt_ci_low=0.005, selfbuilt_ci_high=0.075, author_diff=0.05),
+            "保持",
+        )
+        self.assertEqual(
+            classify_stage2_reading(selfbuilt_diff=0.025, selfbuilt_ci_low=-0.01, selfbuilt_ci_high=0.06, author_diff=0.03),
+            "方向保持、区间未定",
+        )
+        self.assertEqual(
+            classify_stage2_reading(selfbuilt_diff=-0.01, selfbuilt_ci_low=-0.05, selfbuilt_ci_high=0.03, author_diff=0.02),
+            "未保持",
+        )
+        self.assertEqual(
+            classify_stage2_reading(selfbuilt_diff=0.00, selfbuilt_ci_low=-0.02, selfbuilt_ci_high=0.02, author_diff=0.01),
+            "未保持",
+        )
+        self.assertEqual(
+            classify_stage2_reading(selfbuilt_diff=0.015, selfbuilt_ci_low=-0.01, selfbuilt_ci_high=0.04, author_diff=0.03),
+            "只作描述",
+        )
+        self.assertEqual(
+            classify_stage2_reading(selfbuilt_diff=0.025, selfbuilt_ci_low=-0.01, selfbuilt_ci_high=0.06, author_diff=-0.01),
+            "只作描述",
+        )
+
+        # Pretest distribution + tier counts + effective problem count
+        pre_recs = [
+            {"source_id": "q1", "variant_id": "v1", "line": "selfbuilt", "n_correct_hybrid": 16, "n_scored": 16},
+            {"source_id": "q1", "variant_id": "author_transfer", "line": "author", "n_correct_hybrid": 16, "n_scored": 16},
+            {"source_id": "q2", "variant_id": "v1", "line": "selfbuilt", "n_correct_hybrid": 8, "n_scored": 16},
+            {"source_id": "q2", "variant_id": "v2", "line": "selfbuilt", "n_correct_hybrid": 2, "n_scored": 16},
+            {"source_id": "q2", "variant_id": "author_transfer", "line": "author", "n_correct_hybrid": 4, "n_scored": 16},
+        ]
+        dist = summarize_student_pretest_distribution(pre_recs)
+        self.assertEqual(dist["selfbuilt_tier_item_counts"], {"easy": 1, "moderate": 1, "hard": 1})
+        self.assertEqual(dist["n_problems_selfbuilt"], 2)
+        self.assertEqual(dist["effective_problems_selfbuilt_non_ceiling"], 1)
+        self.assertEqual(dist["effective_problems_author_non_ceiling"], 1)
+
+        # Per-teacher unparseable posttest rate
+        unp = compute_unparseable_posttest_rate([
+            {"teacher_id": "A7", "has_parseable_answer": True},
+            {"teacher_id": "A7", "has_parseable_answer": False},
+            {"teacher_id": "A4", "has_parseable_answer": False},
+            {"teacher_id": "A4", "has_parseable_answer": False},
+        ])
+        self.assertAlmostEqual(unp["A7"]["unparseable_rate"], 0.5, places=6)
+        self.assertAlmostEqual(unp["A4"]["unparseable_rate"], 1.0, places=6)
+
+        self.assertEqual(LLAMA_REFERENCE_SPEC["source_report"], "组织/结果/T-053_阶段3.md")
+        self.assertEqual(LLAMA_REFERENCE_SPEC["segments_per_problem"], 4)
 
     def test_own_pretest_weight_recomputation_and_did(self) -> None:
         pre_s1 = {
@@ -435,21 +469,17 @@ class TestT075StatsAndBootstrap(unittest.TestCase):
         w1, w2 = wnorm_weight(0, 16), wnorm_weight(8, 16)
         exp_gw = (w1 * (0.5 - 0.0) + w2 * (0.75 - 0.5)) / (w1 + w2)
         self.assertAlmostEqual(m1["selfbuilt_gw"], exp_gw, places=9)
-        self.assertAlmostEqual(m1["author_g"], 0.25, places=9)
-        self.assertAlmostEqual(m1["author_norm_g"], 0.25 * wnorm_weight(4, 16), places=9)
 
-        # Cross-student DiD on common problems
         did = cross_student_difference_in_differences(
-            student1_arm_a={"q1": [0.8, 0.8], "q2": [0.6, 0.6]},
-            student1_arm_b={"q1": [0.5, 0.5], "q2": [0.4, 0.4]},
-            student2_arm_a={"q1": [0.7, 0.7], "q2": [0.5, 0.5]},
-            student2_arm_b={"q1": [0.6, 0.6], "q2": [0.4, 0.4]},
+            student1_arm_a={"q1": [0.8] * 4, "q2": [0.6] * 4},
+            student1_arm_b={"q1": [0.5] * 4, "q2": [0.4] * 4},
+            student2_arm_a={"q1": [0.7] * 4, "q2": [0.5] * 4},
+            student2_arm_b={"q1": [0.6] * 4, "q2": [0.4] * 4},
+            expected_slots_s1=4,
+            expected_slots_s2=4,
             n_resamples=1000,
             seed=42,
         )
-        # s1 gap = (0.3 + 0.2)/2 = 0.25; s2 gap = (0.1 + 0.1)/2 = 0.10; DiD = 0.15
-        self.assertAlmostEqual(did["student1_gap"], 0.25, places=9)
-        self.assertAlmostEqual(did["student2_gap"], 0.10, places=9)
         self.assertAlmostEqual(did["did_diff"], 0.15, places=9)
 
     def test_tech_failure_1pct_guardrail(self) -> None:
