@@ -412,6 +412,179 @@ async def _rollout_a6_matched_raw_loop(
     }
 
 
+async def _rollout_a2_nothink_chat_loop(
+    *,
+    spec: T070ArmSpec,
+    problem: str,
+    tokenizer: Any,
+    student_sys: str,
+    student_opening: str,
+    tutor_client: Any,
+    tutor_model: str,
+    student_client: Any,
+    student_model: str,
+    tutor_semaphore: Optional[asyncio.Semaphore] = None,
+    student_semaphore: Optional[asyncio.Semaphore] = None,
+) -> dict[str, Any]:
+    """A2 (T-051 C3' verbatim) rollout: chat_completions, enable_thinking=False, max_tokens=150,
+    max_response_length=8192, passing the COMPLETE visible dialogue history on every turn.
+    """
+    from eduardo.utils import call_openai_with_retries
+    from training.cs_bsp_t053.author_render import count_conversation_tokens
+    from training.routeA_reward.stage2_dev_sim import (
+        STUDENT_INTERACTION_MAX_TOKENS,
+        STUDENT_INTERACTION_TEMP,
+    )
+
+    teacher_sys = render_system_prompt(spec, problem)
+    transcript: list[dict[str, str]] = [{"role": "user", "content": str(student_opening)}]
+    max_teacher_turns = int(spec.max_user_turns) + 1
+    teacher_turns = 0
+    student_turns = 0
+    hit_turn_cap_turns = 0
+    eoc_used = False
+    truncated_seq = False
+    student_failed = False
+    tutor_failed = False
+    finish_reason = "running"
+    conv_tokens = 0
+
+    async def _call_tutor_chat(msgs: list[dict[str, str]]) -> tuple[Optional[str], bool]:
+        kwargs: dict[str, Any] = {
+            "model": tutor_model,
+            "messages": msgs,
+            "temperature": spec.temperature,
+            "top_p": spec.top_p,
+            "max_tokens": int(spec.max_tokens_per_turn),
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+        }
+        try:
+            resp = await tutor_client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if getattr(exc, "status_code", None) == 400 and (
+                "maximum context length" in msg or "context_length_exceeded" in msg
+            ):
+                return None, False
+            raise
+        choice = resp.choices[0]
+        text = (choice.message.content or "").strip()
+        fin = getattr(choice, "finish_reason", None)
+        return text, (fin == "length")
+
+    async def _call_student(msgs: list[dict[str, str]]) -> str:
+        resp = await student_client.chat.completions.create(
+            model=student_model,
+            messages=msgs,
+            temperature=STUDENT_INTERACTION_TEMP,
+            max_tokens=STUDENT_INTERACTION_MAX_TOKENS,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    for _turn_idx in range(max_teacher_turns):
+        # Full visible dialogue history preserved verbatim (strip_history_think=False)
+        tutor_msgs: list[dict[str, str]] = [{"role": "system", "content": teacher_sys}]
+        tutor_msgs.extend({"role": m["role"], "content": m["content"]} for m in transcript)
+        try:
+            reply_text, hit_len = await call_openai_with_retries(
+                _call_tutor_chat,
+                tutor_msgs,
+                label="tutor_rollout_a2",
+                num_retries=3,
+                backoff_base=2.0,
+                backoff_cap=30.0,
+                jitter=True,
+                use_fallback=False,
+                semaphore=tutor_semaphore,
+            )
+        except Exception:
+            tutor_failed = True
+            finish_reason = "tutor_failed"
+            break
+
+        if reply_text is None:
+            truncated_seq = True
+            finish_reason = "context_length"
+            break
+        if hit_len:
+            hit_turn_cap_turns += 1
+
+        transcript.append({"role": "assistant", "content": reply_text})
+        teacher_turns += 1
+        conv_tokens = count_conversation_tokens(tokenizer, transcript)
+
+        if not reply_text.strip():
+            tutor_failed = True
+            finish_reason = "teacher_empty"
+            break
+        n_prior = teacher_turns - 1
+        if END_OF_CONVERSATION in reply_text and n_prior >= int(spec.min_teacher_turns_before_eoc):
+            eoc_used = True
+            finish_reason = "end_of_conversation"
+            break
+        if teacher_turns >= max_teacher_turns:
+            finish_reason = "max_teacher_turns"
+            break
+        if conv_tokens > int(spec.max_response_length):
+            truncated_seq = True
+            finish_reason = "token_budget"
+            break
+
+        student_msgs: list[dict[str, str]] = [{"role": "system", "content": student_sys}]
+        for m in transcript:
+            if m["role"] == "assistant":
+                student_msgs.append(
+                    {
+                        "role": "user",
+                        "content": strip_teacher_controls_local(m["content"], assume_thinking=False),
+                    }
+                )
+            else:
+                student_msgs.append({"role": "assistant", "content": m["content"]})
+        try:
+            student_reply = await call_openai_with_retries(
+                _call_student,
+                student_msgs,
+                label="student_interaction_a2",
+                num_retries=3,
+                backoff_base=2.0,
+                backoff_cap=30.0,
+                jitter=True,
+                use_fallback=False,
+                semaphore=student_semaphore,
+            )
+        except Exception:
+            student_failed = True
+            finish_reason = "student_failed"
+            break
+
+        transcript.append({"role": "user", "content": student_reply})
+        student_turns += 1
+        conv_tokens = count_conversation_tokens(tokenizer, transcript)
+        if conv_tokens > int(spec.max_response_length):
+            truncated_seq = True
+            finish_reason = "token_budget"
+            break
+
+    return {
+        "transcript": transcript,
+        "teacher_turns": teacher_turns,
+        "student_turns": student_turns,
+        "eoc_used": eoc_used,
+        "truncated_seq": truncated_seq,
+        "hit_turn_cap_turns": hit_turn_cap_turns,
+        "tutor_failed": tutor_failed,
+        "student_interaction_failed": student_failed,
+        "finish_reason": finish_reason,
+        "assume_thinking": False,
+        "conversation_tokens_final": conv_tokens,
+        "clamped_turns": 0,
+        "a6_memory_parse_turns": 0,
+        "a6_student_tag_leak_count": 0,
+        "template_fallback_count": 0,
+    }
+
+
 async def rollout_t070_dialogue(
     *,
     spec: T070ArmSpec,
@@ -435,7 +608,21 @@ async def rollout_t070_dialogue(
     student_sys = stu_tmpl.replace("{problem}", problem)
     student_opening = STUDENT_OPENING_TEMPLATE.format(problem=problem)
 
-    if spec.use_cs_bsp_memory:
+    if spec.backend_mode == "chat_completions" and not spec.enable_thinking:
+        roll = await _rollout_a2_nothink_chat_loop(
+            spec=spec,
+            problem=problem,
+            tokenizer=tokenizer,
+            student_sys=student_sys,
+            student_opening=student_opening,
+            tutor_client=tutor_client,
+            tutor_model=tutor_model,
+            student_client=student_client,
+            student_model=student_model,
+            tutor_semaphore=tutor_semaphore,
+            student_semaphore=student_semaphore,
+        )
+    elif spec.use_cs_bsp_memory:
         roll = await _rollout_a6_matched_raw_loop(
             spec=spec,
             problem=problem,

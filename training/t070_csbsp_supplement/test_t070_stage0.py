@@ -57,6 +57,7 @@ from training.t070_csbsp_supplement.arm_configs import (
     build_all_t070_arm_specs,
     export_locked_config_manifest,
     render_system_prompt,
+    sha256_canonical_json,
     sha256_text,
 )
 from training.t070_csbsp_supplement.dev100_provenance_audit import aggregate_provenance_records
@@ -80,10 +81,12 @@ from training.t070_csbsp_supplement.stage1_runner import (
     build_stage1_interleaved_schedule,
     build_stage1_plan,
 )
+from training.t070_csbsp_supplement.rq3b_stage1_supplement import compute_rq3b_supplement
 from training.t070_csbsp_supplement.stage2_runner import (
     assert_t056_preflight_locks,
     build_stage2_interleaved_schedules,
     build_stage2_plan,
+    load_completed_slots_jsonl,
     main as stage2_main,
 )
 from training.t070_csbsp_supplement.stats import (
@@ -725,6 +728,85 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             jl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             par = verify_t053_stage3_posttest_parity(jl, dev100_source_ids=["p1"], expected_per_arm=1)
             self.assertTrue(par["parity_ok"])
+
+    def test_rq3b_cpu_supplement_additivity_and_echo_stop(self) -> None:
+        manifest_sha = sha256_canonical_json(export_locked_config_manifest())
+        with tempfile.TemporaryDirectory() as td:
+            fdir = Path(td)
+            tdir = fdir / "transcripts"
+            tdir.mkdir(parents=True, exist_ok=True)
+            (fdir / "stage1_full_summary.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "full",
+                        "locked_manifest_sha256": manifest_sha,
+                        "tech_fail_rate": 0.0,
+                        "wall_seconds": 25000.0,
+                        "echo_establishment": {"established": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            arm_vals = {"T5_WORKED": (0.35, 0.30), "ECHO": (0.28, 0.24), "T5_NONE": (0.20, 0.18)}
+            for arm, (v_t, v_e) in arm_vals.items():
+                lines = []
+                for p in range(10):
+                    for d in range(2):
+                        # Drop 1 slot in ECHO to verify 3-way common-slot additivity
+                        tf = bool(arm == "ECHO" and p == 0 and d == 0)
+                        lines.append(
+                            json.dumps(
+                                {
+                                    "arm_id": arm,
+                                    "source_id": f"p{p}",
+                                    "dialogue_idx": d,
+                                    "tech_failed": tf,
+                                    "posttest_modes": {
+                                        "standard": {
+                                            "tech_failed": False,
+                                            "wnorm_g_over_w": v_t + 0.01 * (p % 3),
+                                            "author_transfer_g": v_e + 0.01 * (p % 2),
+                                        }
+                                    },
+                                }
+                            )
+                        )
+                (tdir / f"{arm}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            res = compute_rq3b_supplement(
+                fdir, expected_problems=10, expected_dlgs_per_problem=2, n_boot=200, seed=42
+            )
+            self.assertEqual(res["verification_status"], "VERIFIED_OK")
+            for ln in ("tiered_hw", "eduardo_hw"):
+                self.assertTrue(res["comparisons"][ln]["additivity_check"]["passed"])
+                self.assertEqual(res["comparisons"][ln]["additivity_check"]["common_3way_slots"], 19)
+                self.assertFalse(res["comparisons"][ln]["additivity_check"]["pairwise_slots_equal_3way"])
+            self.assertAlmostEqual(
+                res["comparisons"]["tiered_hw"]["T5_WORKED_minus_ECHO"]["diff"]["mean"], 0.07, places=5
+            )
+
+            # Echo not established -> STOP_ECHO_NOT_ESTABLISHED
+            (fdir / "stage1_full_summary.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "full",
+                        "locked_manifest_sha256": manifest_sha,
+                        "tech_fail_rate": 0.0,
+                        "echo_establishment": {"established": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_stop = compute_rq3b_supplement(
+                fdir, expected_problems=10, expected_dlgs_per_problem=2, n_boot=50, seed=42
+            )
+            self.assertEqual(res_stop["verification_status"], "STOP_ECHO_NOT_ESTABLISHED")
+
+            # Stage 2 checkpoint loader test
+            loaded = load_completed_slots_jsonl(tdir / "T5_WORKED.jsonl")
+            self.assertEqual(len(loaded), 20)
+            plan2 = build_stage2_plan(run_dir=td)
+            self.assertEqual(plan2["a7_weight_policy"]["on_reboot_missing"], "cpu_remerge_from_data_adapter_and_reverify_shards")
 
 
 if __name__ == "__main__":
