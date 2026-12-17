@@ -27,13 +27,17 @@ TEMPLATE_GROUPS = {
 }
 
 RISK_FLAG_SUBSETS = {
-    "exclude_weak_separation": ("P14", "P15", "P21"),
-    "exclude_ceiling_or_cue": ("P05", "P08", "P09", "P13", "P17", "P23", "P24"),
+    "exclude_weak_separation": ("P14", "P21"),
+    "exclude_ceiling_or_cue": ("P05", "P09", "P13", "P17", "P23"),
     "clean_core_only": (
-        "P01", "P02", "P03", "P04", "P06", "P07", "P10", "P11", "P12",
-        "P16", "P18", "P19", "P20", "P22",
+        "P01", "P02", "P03", "P04", "P06", "P07", "P08", "P10", "P11", "P12",
+        "P15", "P16", "P18", "P19", "P20", "P22", "P24",
     ),
 }
+
+REGISTERED_M_REPLICATION_THRESHOLD = 0.02
+CEILING_FLOOR_LO = 0.10
+CEILING_FLOOR_HI = 0.90
 
 BLIND_METHOD_LABELS = ("X", "Y", "both", "other", "unclear")
 MAPPED_METHOD_LABELS = ("A", "B", "mixed", "other", "unclear")
@@ -288,6 +292,96 @@ def classify_calibration_outcome(
     }
 
 
+def evaluate_registered_verdict(
+    *,
+    M_mean: float,
+    d_A_mean: float,
+    d_B_mean: float,
+    threshold: float = REGISTERED_M_REPLICATION_THRESHOLD,
+) -> dict[str, Any]:
+    """Pre-registered v2 card readout rule (all 24 families, primary verdict).
+
+    - M >= +0.02 (+2 pp) and both d_A > 0 and d_B > 0 -> open_independent_replication
+    - M <= 0 -> negative_stop_line (stop static-direction prediction line)
+    - otherwise -> descriptive_user_decision
+    """
+    tol = 1e-12
+    both_positive = (float(d_A_mean) > tol) and (float(d_B_mean) > tol)
+    if float(M_mean) >= float(threshold) - tol and both_positive:
+        verdict = "open_independent_replication"
+    elif float(M_mean) <= tol:
+        verdict = "negative_stop_line"
+    else:
+        verdict = "descriptive_user_decision"
+    return {
+        "verdict": verdict,
+        "threshold": float(threshold),
+        "both_directions_positive": bool(both_positive),
+    }
+
+
+def ceiling_floor_subset(
+    family_metrics: Mapping[str, Mapping[str, Any]],
+    *,
+    lo: float = CEILING_FLOOR_LO,
+    hi: float = CEILING_FLOOR_HI,
+    seed: int = DEFAULT_SEED,
+    draws: int = DEFAULT_DRAWS,
+) -> dict[str, Any]:
+    """Secondary pre-registered subset: families with 0.1 <= (p_0_A + p_0_B)/2 <= 0.9.
+
+    Uses only no-teaching baseline scores, independent of A/B lesson outcomes.
+    """
+    tol = 1e-12
+    kept = [
+        f
+        for f in sorted(family_metrics)
+        if (float(lo) - tol) <= 0.5 * (float(family_metrics[f]["p_0_A"]) + float(family_metrics[f]["p_0_B"])) <= (float(hi) + tol)
+    ]
+    if not kept:
+        return {
+            "n_families": 0,
+            "families": [],
+            "lo": float(lo),
+            "hi": float(hi),
+            "metrics": {},
+            "direction_counts": {},
+            "classification": None,
+        }
+    scalar_names = (
+        "M", "d_A", "d_B", "G_plus", "G_minus",
+        "p_A_A", "p_B_A", "p_A_B", "p_B_B", "p_0_A", "p_0_B",
+        "gain_AA", "gain_BA", "gain_BB", "gain_AB",
+    )
+    boot = {
+        name: bootstrap_mean(
+            {f: float(family_metrics[f][name]) for f in kept},
+            seed=seed,
+            draws=draws,
+        )
+        for name in scalar_names
+    }
+    sub_metrics = {f: family_metrics[f] for f in kept}
+    cls = classify_calibration_outcome(
+        M_mean=float(boot["M"]["mean"]),
+        d_A_mean=float(boot["d_A"]["mean"]),
+        d_B_mean=float(boot["d_B"]["mean"]),
+        G_plus_mean=float(boot["G_plus"]["mean"]),
+        G_minus_mean=float(boot["G_minus"]["mean"]),
+        gain_AA_mean=float(boot["gain_AA"]["mean"]),
+        gain_BB_mean=float(boot["gain_BB"]["mean"]),
+    )
+    return {
+        "n_families": len(kept),
+        "families": kept,
+        "lo": float(lo),
+        "hi": float(hi),
+        "metrics": boot,
+        "direction_counts": family_direction_counts(sub_metrics),
+        "classification": cls,
+    }
+
+
 def summarize_from_family_metrics(
     family_metrics: Mapping[str, Mapping[str, Any]],
     *,
@@ -357,6 +451,12 @@ def summarize_from_family_metrics(
         gain_AA_mean=float(boot_stats["gain_AA"]["mean"]),
         gain_BB_mean=float(boot_stats["gain_BB"]["mean"]),
     )
+    reg = evaluate_registered_verdict(
+        M_mean=float(boot_stats["M"]["mean"]),
+        d_A_mean=float(boot_stats["d_A"]["mean"]),
+        d_B_mean=float(boot_stats["d_B"]["mean"]),
+    )
+    cf_sub = ceiling_floor_subset(family_metrics, seed=seed, draws=draws)
 
     return {
         "n_families": len(fams),
@@ -367,7 +467,9 @@ def summarize_from_family_metrics(
         "leave_one_out": leave_one_out_sensitivity(family_metrics),
         "template_group_means": template_sensitivity,
         "risk_subset_sensitivity": risk_sensitivity,
+        "ceiling_floor_subset": cf_sub,
         "classification": cls,
+        "registered_verdict": reg,
         "per_family": {
             f: {
                 "p_A_A": family_metrics[f]["p_A_A"],

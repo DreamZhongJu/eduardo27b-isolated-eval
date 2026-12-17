@@ -102,8 +102,10 @@ def _phase_preflight(args: argparse.Namespace) -> int:
         "rows": ctx["info"]["rows"],
         "formal_draws": len(formal_sched),
         "smoke_draws": len(smoke_sched),
+        "gpu_budget_cards": core.GPU_BUDGET_CARDS,
         "sha_student_inputs": ctx["hashes"].get("student_inputs"),
         "sha_private_key": ctx["hashes"].get("private_key"),
+        "sha_candidates": ctx["hashes"].get("candidates"),
         **{f"pkg_{k}": v for k, v in pkg_vers.items()},
     }
     core.assert_no_text_leak(out)
@@ -220,7 +222,9 @@ def _phase_stats(args: argparse.Namespace) -> int:
         "d_B_mean": db["mean"],
         "G_plus_mean": gp["mean"],
         "G_minus_mean": gm["mean"],
+        "cf_subset_n": summary["ceiling_floor_subset"]["n_families"],
         "pattern": summary["classification"]["pattern"],
+        "verdict": summary["registered_verdict"]["verdict"],
     }
     core.assert_no_text_leak(lines)
     receipt(

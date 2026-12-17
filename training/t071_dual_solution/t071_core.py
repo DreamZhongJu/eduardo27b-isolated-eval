@@ -16,13 +16,14 @@ JUDGE_MODEL_NAME = "Qwen4-35B-A3B"
 DTYPE = "bfloat16"
 STUDENT_TEMP = 0.6
 STUDENT_MAX_TOKENS = 800
+GPU_BUDGET_CARDS = 3
 
 LESSONS = ("A", "B", "0")
 HOMEWORKS = ("A", "B")
 EXPECTED_FAMILIES = 24
 EXPECTED_INPUT_ROWS = 144
-ATTEMPTS_PER_ROW = 8
-EXPECTED_FORMAL_DRAWS = EXPECTED_INPUT_ROWS * ATTEMPTS_PER_ROW  # 1152
+ATTEMPTS_PER_ROW = 32
+EXPECTED_FORMAL_DRAWS = EXPECTED_INPUT_ROWS * ATTEMPTS_PER_ROW  # 4608
 
 DEFAULT_SEED = 42
 DEFAULT_DRAWS = 10000
@@ -40,6 +41,12 @@ EXPECTED_PILOT_V0_SHA256 = {
     "candidates": "31f7780ae343a0a52d75e49a0f7ffd5dd75b93b248928f443a5a7c79ba7e5b71",
     "student_inputs": "9932f370b87f8e183af1e0814f9095093e61dde74d3f1dba4990efa0a1f515ed",
     "private_key": "cdbe7055a58da133982bb887c24e41f56a666aa16c34ee87a77a9bfa3245e981",
+}
+
+EXPECTED_PILOT_V1_SHA256 = {
+    "candidates": "ba6a5fca92f812da2ca83c99cf394f8acb43f297c56886e1835d17b8809148f5",
+    "student_inputs": "8d54a4af30dca77395f55597b2076b233e7a9af47c32ea1f514e840581731840",
+    "private_key": "c13ce32da1a06afa6fab8a1b4aff9ae0f966010af6d42e40ef17953b367bc13f",
 }
 
 FORBIDDEN_PATH_TOKENS = (
@@ -96,7 +103,7 @@ def read_jsonl(path: Any) -> list[dict[str, Any]]:
 
 def verify_input_hashes(
     paths: Mapping[str, Any],
-    expected: Mapping[str, str] = EXPECTED_PILOT_V0_SHA256,
+    expected: Mapping[str, str] = EXPECTED_PILOT_V1_SHA256,
 ) -> dict[str, str]:
     actual: dict[str, str] = {}
     for key, want in expected.items():

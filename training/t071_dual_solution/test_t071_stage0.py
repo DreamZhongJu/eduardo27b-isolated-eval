@@ -148,11 +148,11 @@ class TestT071CoreIsolation(unittest.TestCase):
         self.assertEqual(info["unique_materials"], 49)
 
         formal_sched = core.build_draw_schedule(
-            inputs, attempts_per_row=8, namespace=core.FORMAL_SEED_NAMESPACE
+            inputs, attempts_per_row=32, namespace=core.FORMAL_SEED_NAMESPACE
         )
-        self.assertEqual(len(formal_sched), 1152)
+        self.assertEqual(len(formal_sched), 4608)
         formal_seeds = [x["seed"] for x in formal_sched]
-        self.assertEqual(len(set(formal_seeds)), 1152)
+        self.assertEqual(len(set(formal_seeds)), 4608)
 
         smoke_in, smoke_key = core.build_smoke_fixtures()
         smoke_info = core.validate_inputs_and_keys(smoke_in, smoke_key, expected_families=2)
@@ -305,6 +305,36 @@ class TestT071StatsSynthetic(unittest.TestCase):
         self.assertEqual(cells["B_A"]["B"], 1)
         self.assertEqual(cells["0_A"]["mixed"], 1)
 
+    def test_registered_verdict_and_ceiling_floor_subset(self) -> None:
+        # 1) M >= +2pp and both d_A, d_B > 0 -> open_independent_replication
+        v_go = stats.evaluate_registered_verdict(M_mean=0.02, d_A_mean=0.01, d_B_mean=0.03)
+        self.assertEqual(v_go["verdict"], "open_independent_replication")
+        # 2) M <= 0 -> negative_stop_line
+        v_neg = stats.evaluate_registered_verdict(M_mean=0.0, d_A_mean=0.05, d_B_mean=-0.05)
+        self.assertEqual(v_neg["verdict"], "negative_stop_line")
+        v_neg2 = stats.evaluate_registered_verdict(M_mean=-0.01, d_A_mean=-0.01, d_B_mean=-0.01)
+        self.assertEqual(v_neg2["verdict"], "negative_stop_line")
+        # 3) Between 0 and +2pp, or M >= +2pp with one direction <= 0 -> descriptive_user_decision
+        v_mid = stats.evaluate_registered_verdict(M_mean=0.015, d_A_mean=0.01, d_B_mean=0.02)
+        self.assertEqual(v_mid["verdict"], "descriptive_user_decision")
+        v_uni = stats.evaluate_registered_verdict(M_mean=0.05, d_A_mean=0.10, d_B_mean=0.0)
+        self.assertEqual(v_uni["verdict"], "descriptive_user_decision")
+
+        # Ceiling/floor subset: only checks (p_0_A + p_0_B)/2 in [0.1, 0.9]
+        p_keep_lo = {("A", "A"): 0.2, ("B", "A"): 0.1, ("0", "A"): 0.1, ("B", "B"): 0.2, ("A", "B"): 0.1, ("0", "B"): 0.1}
+        p_keep_hi = {("A", "A"): 0.9, ("B", "A"): 0.8, ("0", "A"): 0.9, ("B", "B"): 0.9, ("A", "B"): 0.8, ("0", "B"): 0.9}
+        p_floor = {("A", "A"): 0.9, ("B", "A"): 0.0, ("0", "A"): 0.0, ("B", "B"): 0.9, ("A", "B"): 0.0, ("0", "B"): 0.0}
+        p_ceil = {("A", "A"): 1.0, ("B", "A"): 1.0, ("0", "A"): 1.0, ("B", "B"): 1.0, ("A", "B"): 1.0, ("0", "B"): 0.9}
+        recs, pkey = _records_from_table(
+            [("P01", p_keep_lo), ("P02", p_keep_hi), ("P03", p_floor), ("P04", p_ceil)]
+        )
+        s = stats.compute_summary(recs, pkey, expected_attempts_per_row=10, draws=100)
+        cf = s["ceiling_floor_subset"]
+        self.assertEqual(cf["n_families"], 2)
+        self.assertEqual(cf["families"], ["P01", "P02"])
+        self.assertAlmostEqual(cf["metrics"]["M"]["mean"], 0.10)
+        self.assertEqual(s["registered_verdict"]["verdict"], "open_independent_replication")
+
 
 class TestT071EndToEndResume(unittest.TestCase):
     def test_synthetic_eval_resume_and_stats_recompute(self) -> None:
@@ -313,7 +343,15 @@ class TestT071EndToEndResume(unittest.TestCase):
         utils = types.ModuleType("eduardo.utils")
 
         async def call_openai_with_retries(fn, *a, **kw):
-            return await fn(*a, seed=kw["seed"])
+            last_exc = None
+            for _ in range(int(kw.get("num_retries", 1))):
+                try:
+                    return await fn(*a, seed=kw["seed"])
+                except Exception as exc:
+                    last_exc = exc
+            if kw.get("use_fallback"):
+                return kw.get("fallback")
+            raise last_exc
 
         utils.call_openai_with_retries = call_openai_with_retries
         edu.utils = utils
@@ -332,7 +370,8 @@ class TestT071EndToEndResume(unittest.TestCase):
                 self.calls += 1
                 txt = messages[0]["content"]
                 self.seen_prompts.append(txt)
-                if self.fail_once_rid in txt and self.calls == 1:
+                if self.fail_once_rid in txt and not getattr(self, "_did_fail", False):
+                    self._did_fail = True
                     raise RuntimeError("transient error")
                 # Answer matches smoke S01/S02 right on A, wrong on 0
                 ans = "700" if "25 \\times 28" in txt else (
@@ -358,7 +397,7 @@ class TestT071EndToEndResume(unittest.TestCase):
                 {"row_id": "smoke_S01_A_A", "attempt_idx": 0, "technical_failure": True, "student_failed": True, "grader_tech_failed": False, "correct": None},
                 {"row_id": "smoke_S01_B_A", "attempt_idx": 0, "technical_failure": False, "student_failed": False, "grader_tech_failed": False, "correct": 0, "raw_response": "\\boxed{0}"},
             ]
-            fake_comp = _FakeCompletions(fail_once_rid="IMPOSSIBLE_NEVER_TRIGGER")
+            fake_comp = _FakeCompletions(fail_once_rid="area $121$")
             fake_client = SimpleNamespace(chat=SimpleNamespace(completions=fake_comp))
             with tempfile.TemporaryDirectory() as td:
                 out_p = Path(td) / "responses.jsonl"
@@ -384,7 +423,11 @@ class TestT071EndToEndResume(unittest.TestCase):
                 self.assertEqual(len(new_recs), 11)
                 retried = [r for r in new_recs if r["row_id"] == "smoke_S01_A_A"][0]
                 self.assertEqual(retried["retry_count"], 1)
+                self.assertEqual(retried["internal_retry_count"], 0)
                 self.assertEqual(retried["correct"], 1)
+                internal_retried = [r for r in new_recs if r["row_id"] == "smoke_S02_A_A"][0]
+                self.assertEqual(internal_retried["internal_retry_count"], 1)
+                self.assertEqual(internal_retried["correct"], 1)
                 all_recs = prior + new_recs
                 tech = eval_mod.tech_failure_metrics(all_recs)
                 self.assertEqual(tech["draws_total"], 12)
@@ -441,6 +484,50 @@ class TestT071EndToEndResume(unittest.TestCase):
         ]
         m_stop_g = eval_mod.tech_failure_metrics(recs_g)
         self.assertTrue(m_stop_g["stop_tech_failure"])
+
+    def test_qwen4_blind_method_annotation_isolation(self) -> None:
+        seen_user_msgs: list[str] = []
+
+        class _FakeJudgeComp:
+            async def create(self, *, model, messages, temperature, max_tokens, extra_body):
+                seen_user_msgs.append(messages[1]["content"])
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content='{"method": "X"}'))]
+                )
+
+        judge = SimpleNamespace(chat=SimpleNamespace(completions=_FakeJudgeComp()))
+        smoke_in, smoke_key = core.build_smoke_fixtures()
+        recs = [
+            {
+                "row_id": r["row_id"],
+                "attempt_idx": 0,
+                "technical_failure": False,
+                "raw_response": "Some derivation \\boxed{42}",
+            }
+            for r in smoke_in
+        ]
+        cands = [
+            {"id": "S01", "markers": {"A": "Method_A_S01", "B": "Method_B_S01"}},
+            {"id": "S02", "markers": {"A": "Method_A_S02", "B": "Method_B_S02"}},
+        ]
+        packets, unblind = eval_mod.build_blind_method_packets(
+            records=recs,
+            student_inputs=smoke_in,
+            private_key=smoke_key,
+            candidates=cands,
+            attempt_idx=0,
+        )
+        anns = asyncio.run(
+            eval_mod.annotate_method_usage_qwen4(
+                packets=packets, unblind_key=unblind, judge_client=judge
+            )
+        )
+        self.assertEqual(len(anns), 12)
+        for msg in seen_user_msgs:
+            self.assertNotIn("smoke_S01", msg)
+            self.assertNotIn("1751", msg)
+        cells = stats.summarize_blind_method_usage(anns, smoke_key)
+        self.assertEqual(sum(sum(v.values()) for v in cells.values()), 12)
 
 
 if __name__ == "__main__":

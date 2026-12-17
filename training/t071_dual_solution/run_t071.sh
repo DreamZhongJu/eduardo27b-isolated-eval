@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# T-071 runner (Pro 5000):
+# T-071 runner (Pro 5000, max 3 GPUs: Qwen4 TP=2 + 1 Llama-3.1-8B student):
 #   --phase preflight : CPU-only input/package/unit-test verification (CUDA_VISIBLE_DEVICES="")
 #   --phase smoke     : Stage 1 external synthetic smoke (2 families x 6 cells x 1 = 12 draws), STOP after
-#   --phase formal    : Stage 2 formal static calibration (24 x 6 x 8 = 1,152 draws) + stats, STOP after
+#   --phase formal    : Stage 2 formal static calibration (24 x 6 x 32 = 4,608 draws) + stats, STOP after
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +14,7 @@ QWEN4_ENV_DIR="${T071_QWEN4_ENV_DIR:-${BASE}/envs/vllm-qwen4}"
 QWEN4_PY="${QWEN4_ENV_DIR}/bin/python"
 STUDENT_DIR="${T071_STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
 QWEN4_DIR="${T071_QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
-DATA_DIR="${T071_DATA_DIR:-${BASE}/data/t071_pilot_v0}"
+DATA_DIR="${T071_DATA_DIR:-${CODE_ROOT}/data/t071_pilot_v1}"
 RUN_DIR="${T071_RUN_DIR:-${BASE}/runs/t071_dual_solution_v1}"
 CONCURRENCY="${T071_CONCURRENCY:-24}"
 
@@ -45,6 +45,6 @@ if [[ "${PHASE}" == "preflight" ]]; then
   exit 0
 fi
 
-echo "GPU phases (smoke/formal) require explicit Stage 1/2 release and Pro 5000 slot confirmation."
-echo "Run preflight verified; launch vLLM Qwen4 (GPU 0-1) + Llama-3.1-8B (GPU 2-7) only after Stage approval."
+echo "GPU phases (smoke/formal) require explicit Stage 1/2 release and Pro 5000 3-GPU slot confirmation."
+echo "Preflight verified; launch vLLM Qwen4 (GPU 0-1) + Llama-3.1-8B (GPU 2) only after Stage approval."
 exit 64
