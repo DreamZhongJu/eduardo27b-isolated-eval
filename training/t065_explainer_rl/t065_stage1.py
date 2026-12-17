@@ -5,6 +5,8 @@ import argparse
 import asyncio
 import json
 import os
+import random
+import re
 import statistics
 import subprocess
 import time
@@ -23,7 +25,11 @@ from training.t063_example_homework.t063_posttest import (
     build_grader,
     build_simple_variants,
 )
-from training.t065_explainer_rl.t065_posttest import run_t065_posttest
+from training.t063_example_homework.t063_stats import bootstrap_mean
+from training.t065_explainer_rl.t065_posttest import (
+    compare_posttest_correct_counts,
+    run_t065_posttest,
+)
 from training.t065_explainer_rl.t065_core import (
     DEFAULT_SEED,
     MIN_VERIFIED_REF_SOLUTIONS,
@@ -185,6 +191,75 @@ def stage2_gpu_allocation_safe() -> dict[str, Any]:
     return stage2_gpu_allocation()
 
 
+def parse_quota_s_remaining_gb(quota_text: str) -> dict[str, Any]:
+    """Parse `quota -s` output and compute minimum remaining GB vs soft quota limit."""
+    unit_gb = {
+        "T": 1024.0,
+        "G": 1.0,
+        "M": 1.0 / 1024.0,
+        "K": 1.0 / (1024.0 * 1024.0),
+    }
+
+    def _to_gb(tok: str) -> Optional[float]:
+        s = str(tok or "").strip().rstrip("*")
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", s, re.IGNORECASE)
+        if not m:
+            return None
+        val = float(m.group(1))
+        suf = m.group(2).upper()
+        return val * unit_gb.get(suf, 1.0 / (1024.0 * 1024.0))
+
+    lines = [ln.strip() for ln in str(quota_text or "").splitlines() if ln.strip()]
+    entries: list[dict[str, Any]] = []
+    # Merge filesystem-only lines wrapped onto the following numbers line
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        low = ln.lower()
+        if low.startswith("disk quotas") or low.startswith("filesystem"):
+            i += 1
+            continue
+        toks = ln.split()
+        if len(toks) == 1 and i + 1 < len(lines):
+            toks = toks + lines[i + 1].split()
+            i += 2
+        else:
+            i += 1
+        # Expected: [fs, used, soft_quota, hard_limit, ...] or [used, soft_quota, hard_limit, ...]
+        offset = 1 if (toks and _to_gb(toks[0]) is None) else 0
+        if len(toks) >= offset + 3:
+            used_gb = _to_gb(toks[offset])
+            soft_gb = _to_gb(toks[offset + 1])
+            hard_gb = _to_gb(toks[offset + 2])
+            if used_gb is not None and soft_gb is not None and soft_gb > 0.0:
+                entries.append({
+                    "filesystem": toks[0] if offset == 1 else "unknown",
+                    "used_gb": round(used_gb, 3),
+                    "soft_quota_gb": round(soft_gb, 3),
+                    "hard_limit_gb": round(hard_gb, 3) if hard_gb is not None else None,
+                    "remaining_gb": round(soft_gb - used_gb, 3),
+                })
+    if not entries:
+        raise RuntimeError("unable to parse active soft quota limit from `quota -s` output")
+    min_rem = min(e["remaining_gb"] for e in entries)
+    return {
+        "entries": entries,
+        "min_remaining_gb": round(min_rem, 3),
+    }
+
+
+def _row_mean_variant_acc(row: Mapping[str, Any]) -> float:
+    rates: list[float] = []
+    for c, n in zip(row.get("self_correct_counts") or [], row.get("self_valid_counts") or []):
+        if int(n) > 0:
+            rates.append(float(c) / float(n))
+    ac = row.get("author_correct_count")
+    an = row.get("author_valid_count")
+    if ac is not None and an is not None and int(an) > 0:
+        rates.append(float(ac) / float(an))
+    return (sum(rates) / float(len(rates))) if rates else 0.0
+
+
 def stage1_explain_already_complete(run_dir: Path) -> bool:
     """Return True iff self-solve and all verified explanations already exist cleanly on disk."""
     ss_path = Path(run_dir) / "selfsolve" / "ref_solutions_300.jsonl"
@@ -226,6 +301,9 @@ def run_stage1_pipeline(
     explain_time_gate_hours: float = 12.0,
     posttest_concurrency: int = 24,
     student_concurrency: int = 384,
+    verify_concurrent_sample: int = 0,
+    verify_seed: int = DEFAULT_SEED,
+    verify_draws: int = 10000,
     server_startup_sec: float = 0.0,
     on_explain_done: Optional[Callable[[], Optional[tuple[Any, Any]]]] = None,
 ) -> dict[str, Any]:
@@ -251,9 +329,11 @@ def run_stage1_pipeline(
     t0 = time.time()
     exp_path = run_dir / "explanations" / "explanations_300.jsonl"
     existing_exp = {str(r["source_id"]): r for r in read_jsonl(exp_path)} if exp_path.is_file() else {}
-    raw_teachers = list(teacher_clients) if teacher_clients else [teacher_client]
-    cap_teachers = [ThinkingCapturingClient(c) for c in raw_teachers]
+    raw_teachers = [c for c in (list(teacher_clients) if teacher_clients else [teacher_client]) if c is not None]
     pending_items = [vr for vr in verified if str(vr["source_id"]) not in existing_exp]
+    if pending_items and not raw_teachers:
+        raise RuntimeError("teacher_client is required when explanations are pending")
+    cap_teachers = [ThinkingCapturingClient(c) for c in raw_teachers]
 
     async def _gen_all() -> None:
         if not pending_items:
@@ -343,16 +423,11 @@ def run_stage1_pipeline(
         for r in (read_jsonl(pt_path) if pt_path.is_file() else [])
     }
 
-    async def _posttest_all() -> None:
-        ctx_sem = asyncio.Semaphore(max(1, int(posttest_concurrency)))
-        student_sem = asyncio.Semaphore(max(1, int(student_concurrency)))
-        write_lock = asyncio.Lock()
-        pending_valid: list[tuple[str, Mapping[str, Any], int, Mapping[str, Any], list[Any], Any]] = []
+    prob_variants_cache: dict[str, tuple[list[Any], Any]] = {}
 
-        for vr in verified:
-            sid = str(vr["source_id"])
+    def _get_prob_variants(sid: str) -> tuple[list[Any], Any]:
+        if sid not in prob_variants_cache:
             p = prob_by_sid[sid]
-            exp_rec = existing_exp[sid]
             simple_vars = build_simple_variants(p)
             auth_entry = (
                 {
@@ -364,6 +439,142 @@ def run_stage1_pipeline(
                 else None
             )
             auth_var = build_author_variant(auth_entry) if auth_entry else None
+            prob_variants_cache[sid] = (simple_vars, auth_var)
+        return prob_variants_cache[sid]
+
+    async def _eval_valid_slot_row(
+        sid: str,
+        s_idx: int,
+        slot: Mapping[str, Any],
+        ctx_sem: asyncio.Semaphore,
+        student_sem: asyncio.Semaphore,
+    ) -> dict[str, Any]:
+        p = prob_by_sid[sid]
+        simple_vars, auth_var = _get_prob_variants(sid)
+        async with ctx_sem:
+            pt_res = await run_t065_posttest(
+                stage="stage1",
+                arm=f"RFT-slot-{s_idx}",
+                source_id=sid,
+                context_idx=s_idx,
+                source_problem=str(p["problem"]),
+                note=str(slot.get("visible") or ""),
+                simple_vars=simple_vars,
+                auth_var=auth_var,
+                student_client=student_client,
+                student_model=student_model_name,
+                grader=grader,
+                attempts_per_variant=STUDENT_K,
+                student_semaphore=student_sem,
+            )
+        r_val = compute_explanation_reward(
+            is_valid=True,
+            self_outcomes=pt_res["self_outcomes"],
+            author_outcomes=(pt_res["author"]["outcomes"] if pt_res.get("author") else None),
+        )
+        return {
+            "source_id": sid,
+            "slot_idx": s_idx,
+            "is_valid": True,
+            "reward": r_val,
+            "self_valid_counts": pt_res["self_valid_counts"],
+            "self_correct_counts": pt_res["self_correct_counts"],
+            "author_valid_count": (pt_res["author"]["valid_count"] if pt_res.get("author") else None),
+            "author_correct_count": (pt_res["author"]["correct_count"] if pt_res.get("author") else None),
+            "student_calls": int(pt_res.get("student_calls") or 0),
+            "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
+        }
+
+    # Optional kit-v21 live check: sample N already-completed valid explanations, re-run concurrently
+    # into a separate file (never modifying posttest_300.jsonl), and stop if paired diff CI excludes 0.
+    verify_summary: Optional[dict[str, Any]] = None
+    if int(verify_concurrent_sample) > 0:
+        valid_pool: list[tuple[str, int, Mapping[str, Any], Mapping[str, Any]]] = []
+        for (sid, s_idx), orig_row in sorted(existing_pt.items()):
+            if not bool(orig_row.get("is_valid")) or sid not in existing_exp or sid not in prob_by_sid:
+                continue
+            slots = existing_exp[sid].get("slots") or []
+            slot_obj = next(
+                (sl for idx, sl in enumerate(slots) if int(sl.get("slot_idx", sl.get("slot", idx))) == int(s_idx)),
+                None,
+            )
+            if slot_obj is not None:
+                valid_pool.append((sid, int(s_idx), slot_obj, orig_row))
+        if not valid_pool:
+            raise RuntimeError("T065_STAGE1_STOP_CONCURRENT_VERIFY_NO_ORIGINALS: 0 completed valid rows to sample")
+        rng_v = random.Random(int(verify_seed))
+        rng_v.shuffle(valid_pool)
+        sampled = valid_pool[: min(int(verify_concurrent_sample), len(valid_pool))]
+        verify_path = run_dir / "posttest" / f"concurrent_verify_{int(verify_concurrent_sample)}.jsonl"
+        existing_ver = {
+            (str(r["source_id"]), int(r["slot_idx"])): r
+            for r in (read_jsonl(verify_path) if verify_path.is_file() else [])
+        }
+
+        async def _verify_subset() -> None:
+            ctx_sem = asyncio.Semaphore(max(1, int(posttest_concurrency)))
+            student_sem = asyncio.Semaphore(max(1, int(student_concurrency)))
+            write_lock = asyncio.Lock()
+            todo = [item for item in sampled if (item[0], item[1]) not in existing_ver]
+
+            async def _run_ver(item: tuple[str, int, Mapping[str, Any], Mapping[str, Any]]) -> None:
+                sid, s_idx, slot_obj, _ = item
+                row = await _eval_valid_slot_row(sid, s_idx, slot_obj, ctx_sem, student_sem)
+                async with write_lock:
+                    _append_jsonl_0600(verify_path, row)
+                    existing_ver[(sid, s_idx)] = row
+
+            if todo:
+                await asyncio.gather(*[_run_ver(it) for it in todo])
+
+        asyncio.run(_verify_subset())
+        orig_rows = [it[3] for it in sampled]
+        new_rows = [existing_ver[(it[0], it[1])] for it in sampled]
+        cmp_v = compare_posttest_correct_counts(orig_rows, new_rows, stage="stage1")
+        orig_accs = [_row_mean_variant_acc(r) for r in orig_rows]
+        new_accs = [_row_mean_variant_acc(r) for r in new_rows]
+        paired_diffs = {
+            f"{it[0]}#s{it[1]}": new_a - orig_a
+            for it, orig_a, new_a in zip(sampled, orig_accs, new_accs)
+        }
+        diff_ci = bootstrap_mean(paired_diffs, draws=int(verify_draws), seed=int(verify_seed))
+        excludes_zero = (float(diff_ci["ci_lo"]) > 0.0) or (float(diff_ci["ci_hi"]) < 0.0)
+        verify_summary = {
+            "sample_n": len(sampled),
+            "seed": int(verify_seed),
+            "verify_file": verify_path.name,
+            "exact_match_count": int(cmp_v["exact_match_count"]),
+            "total_variant_pairs": int(cmp_v["total_variant_pairs"]),
+            "exact_match_ratio": (
+                cmp_v["exact_match_count"] / float(cmp_v["total_variant_pairs"])
+                if cmp_v["total_variant_pairs"] > 0
+                else 1.0
+            ),
+            "mismatch_count": int(cmp_v["mismatch_count"]),
+            "orig_mean_acc": sum(orig_accs) / float(len(orig_accs)),
+            "concurrent_mean_acc": sum(new_accs) / float(len(new_accs)),
+            "paired_diff_bootstrap": diff_ci,
+            "interval_excludes_zero": bool(excludes_zero),
+        }
+        assert_no_text_leak(verify_summary)
+        sum_path = run_dir / "posttest" / f"concurrent_verify_{int(verify_concurrent_sample)}_summary.json"
+        sum_path.write_text(json.dumps(verify_summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"concurrent_verify: {json.dumps(verify_summary, sort_keys=True)}", flush=True)
+        if excludes_zero:
+            raise RuntimeError(
+                "T065_STAGE1_STOP_CONCURRENT_VERIFY_SHIFT: "
+                f"ci=[{diff_ci['ci_lo']:.6f}, {diff_ci['ci_hi']:.6f}] excludes 0"
+            )
+
+    async def _posttest_all() -> None:
+        ctx_sem = asyncio.Semaphore(max(1, int(posttest_concurrency)))
+        student_sem = asyncio.Semaphore(max(1, int(student_concurrency)))
+        write_lock = asyncio.Lock()
+        pending_valid: list[tuple[str, int, Mapping[str, Any]]] = []
+
+        for vr in verified:
+            sid = str(vr["source_id"])
+            exp_rec = existing_exp[sid]
             for idx, slot in enumerate(exp_rec.get("slots") or []):
                 s_idx = int(slot.get("slot_idx", slot.get("slot", idx)))
                 if (sid, s_idx) in existing_pt:
@@ -382,43 +593,11 @@ def run_stage1_pipeline(
                     _append_jsonl_0600(pt_path, row)
                     existing_pt[(sid, s_idx)] = row
                 else:
-                    pending_valid.append((sid, p, s_idx, slot, simple_vars, auth_var))
+                    pending_valid.append((sid, s_idx, slot))
 
-        async def _run_one(item: tuple[str, Mapping[str, Any], int, Mapping[str, Any], list[Any], Any]) -> None:
-            sid, p, s_idx, slot, simple_vars, auth_var = item
-            async with ctx_sem:
-                pt_res = await run_t065_posttest(
-                    stage="stage1",
-                    arm=f"RFT-slot-{s_idx}",
-                    source_id=sid,
-                    context_idx=s_idx,
-                    source_problem=str(p["problem"]),
-                    note=str(slot.get("visible") or ""),
-                    simple_vars=simple_vars,
-                    auth_var=auth_var,
-                    student_client=student_client,
-                    student_model=student_model_name,
-                    grader=grader,
-                    attempts_per_variant=STUDENT_K,
-                    student_semaphore=student_sem,
-                )
-            r_val = compute_explanation_reward(
-                is_valid=True,
-                self_outcomes=pt_res["self_outcomes"],
-                author_outcomes=(pt_res["author"]["outcomes"] if pt_res.get("author") else None),
-            )
-            row = {
-                "source_id": sid,
-                "slot_idx": s_idx,
-                "is_valid": True,
-                "reward": r_val,
-                "self_valid_counts": pt_res["self_valid_counts"],
-                "self_correct_counts": pt_res["self_correct_counts"],
-                "author_valid_count": (pt_res["author"]["valid_count"] if pt_res.get("author") else None),
-                "author_correct_count": (pt_res["author"]["correct_count"] if pt_res.get("author") else None),
-                "student_calls": int(pt_res.get("student_calls") or 0),
-                "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
-            }
+        async def _run_one(item: tuple[str, int, Mapping[str, Any]]) -> None:
+            sid, s_idx, slot = item
+            row = await _eval_valid_slot_row(sid, s_idx, slot, ctx_sem, student_sem)
             async with write_lock:
                 _append_jsonl_0600(pt_path, row)
                 existing_pt[(sid, s_idx)] = row
@@ -537,6 +716,7 @@ def run_stage1_pipeline(
         "think_tokens_median": think_med,
         "rft_selection": sel["counts"],
         "guardrail_stage1_warning": stage1_warning,
+        "concurrent_verify": verify_summary,
         "rft_best_train": best_train,
         "rft_random_train": rand_train,
         "timings_sec": timings,
@@ -627,11 +807,11 @@ def parse_selfsolve_shard_rows(shard_rows: Sequence[Mapping[str, Any]]) -> list[
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="T-065 Stage 1 RFT driver")
-    ap.add_argument("--train-parquet", type=Path, required=True)
-    ap.add_argument("--val-parquet", type=Path, required=True)
-    ap.add_argument("--t041-matched", type=Path, required=True)
-    ap.add_argument("--dev500-ids", type=Path, required=True)
-    ap.add_argument("--run-dir", type=Path, required=True)
+    ap.add_argument("--train-parquet", type=Path)
+    ap.add_argument("--val-parquet", type=Path)
+    ap.add_argument("--t041-matched", type=Path)
+    ap.add_argument("--dev500-ids", type=Path)
+    ap.add_argument("--run-dir", type=Path)
     ap.add_argument("--base-dir", type=Path, default=Path("/data/users/zhujie/bzhang/a_group_pro5000"))
     ap.add_argument("--preflight-only", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -639,7 +819,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--smoke-problems", type=int, default=3)
     ap.add_argument("--posttest-concurrency", type=int, default=24)
     ap.add_argument("--student-concurrency", type=int, default=0)
+    ap.add_argument("--verify-concurrent-sample", type=int, default=0)
+    ap.add_argument("--verify-draws", type=int, default=10000)
+    ap.add_argument("--check-quota-min-gb", type=float, default=0.0)
     args = ap.parse_args(argv)
+
+    if float(args.check_quota_min_gb) > 0.0:
+        import sys
+
+        cp = subprocess.run(["quota", "-s"], capture_output=True, text=True)
+        q_txt = (cp.stdout or "") + (cp.stderr or "")
+        print(q_txt.rstrip(), flush=True)
+        try:
+            q_info = parse_quota_s_remaining_gb(q_txt) if cp.returncode == 0 or q_txt.strip() else None
+        except Exception as exc:
+            print(f"status: T065_STAGE1_STOP_QUOTA_PARSE ({exc})", file=sys.stderr, flush=True)
+            return 2
+        if q_info is None or float(q_info["min_remaining_gb"]) < float(args.check_quota_min_gb):
+            rem = q_info["min_remaining_gb"] if q_info else None
+            print(
+                f"status: T065_STAGE1_STOP_QUOTA_LOW remaining_gb={rem} < min_free_gb={args.check_quota_min_gb}",
+                flush=True,
+            )
+            return 2
+        print(
+            f"status: T065_QUOTA_OK remaining_gb={q_info['min_remaining_gb']} >= {args.check_quota_min_gb}",
+            flush=True,
+        )
+        if not args.train_parquet:
+            return 0
+
+    for req in ("train_parquet", "val_parquet", "t041_matched", "dev500_ids", "run_dir"):
+        if getattr(args, req) is None:
+            ap.error(f"--{req.replace('_', '-')} is required")
 
     paths = {
         "train_parquet": args.train_parquet,
@@ -867,6 +1079,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             explain_concurrency=(3 if smoke_mode else 16),
             posttest_concurrency=int(args.posttest_concurrency),
             student_concurrency=eff_stu_conc,
+            verify_concurrent_sample=int(args.verify_concurrent_sample),
+            verify_draws=int(args.verify_draws),
             server_startup_sec=server_startup_sec,
             on_explain_done=((None if (smoke_mode or skip_teachers) else _swap_to_posttest)),
         )

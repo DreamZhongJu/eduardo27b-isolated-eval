@@ -781,6 +781,226 @@ class TestEntryScriptsAndGuards(unittest.TestCase):
             s2_meta = json.loads((base / "s2_conc" / "run_meta.json").read_text(encoding="utf-8"))
             self.assertEqual(s2_meta["gpu_allocation"], stage2_gpu_allocation())
 
+    def test_concurrent_verify_switch_pass_and_stop(self):
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import patch
+
+        class _Student:
+            def __init__(self, all_right: bool):
+                self.all_right = all_right
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kw):
+                ok = True if self.all_right else (int(kw["seed"]) % 2 == 0)
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=("\\boxed{3}" if ok else "\\boxed{9}")))])
+
+        class _Grader:
+            async def grade(self, prob, ans, resp):
+                return SimpleNamespace(correct=("\\boxed{3}" in str(resp)), technical_failure=False)
+
+        probs = [
+            {
+                "source_id": f"p{i}",
+                "problem": "Solve x=3.",
+                "answer": "3",
+                "variants": [{"variant_id": f"p{i}_v0", "problem": "y=3?", "answer": "3", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 0.0}],
+                "transfer_problem": "z=3?",
+                "transfer_answer": "3",
+                "pre_solve_rate_transfer_problem": 0.0,
+            }
+            for i in range(4)
+        ]
+
+        fake_corr = SimpleNamespace(_build_final_attempt_messages=lambda ctx, tp, **kw: list(ctx) + [{"role": "user", "content": tp}])
+        fake_metrics = SimpleNamespace(correctness=fake_corr)
+        fake_utils = SimpleNamespace(grade_math_answer=lambda g, a: str(g) == str(a), call_openai_with_retries=None, strip_teacher_controls=lambda s: s)
+        fake_edu = ModuleType("eduardo")
+        fake_edu.metrics = fake_metrics
+        fake_edu.utils = fake_utils
+        fake_alloc = ModuleType("training.routeA_reward.simple_reward")
+        fake_alloc.allocate_simple_attempts = lambda variants, total_attempts: [total_attempts // len(variants)] * len(variants)
+        fake_hg = ModuleType("training.routeA_reward.hybrid_grader")
+        fake_ra = ModuleType("training.routeA_reward")
+        fake_ra.simple_reward = fake_alloc
+        fake_ra.hybrid_grader = fake_hg
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            sys.modules,
+            {
+                "eduardo": fake_edu,
+                "eduardo.utils": fake_utils,
+                "eduardo.metrics": fake_metrics,
+                "eduardo.metrics.correctness": fake_corr,
+                "training.routeA_reward": fake_ra,
+                "training.routeA_reward.simple_reward": fake_alloc,
+                "training.routeA_reward.hybrid_grader": fake_hg,
+            },
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.build_simple_variants",
+            side_effect=lambda p: [SimpleNamespace(**v) for v in p["variants"]],
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.build_author_variant",
+            side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=0.0, n_correct_hybrid=0, b=0.0),
+        ):
+            rd = Path(td) / "run"
+            # Pre-seed complete ref_solutions & explanations + partial v18 posttest (first 2 problems = 16 rows)
+            t065_stage1._write_jsonl_0600(
+                rd / "selfsolve" / "ref_solutions_300.jsonl",
+                [{"source_id": p["source_id"], "verified": True, "ref_solution": "sol"} for p in probs],
+            )
+            t065_stage1._write_jsonl_0600(
+                rd / "explanations" / "explanations_300.jsonl",
+                [
+                    {
+                        "source_id": p["source_id"],
+                        "problem": p["problem"],
+                        "ref_solution": "sol",
+                        "slots": [
+                            {"slot_idx": s, "summary": {"valid": True}, "visible": "exp \\boxed{3}", "visible_tokens": 5, "thinking": "t", "think_tokens": 1}
+                            for s in range(8)
+                        ],
+                    }
+                    for p in probs
+                ],
+            )
+            v18_rows = [
+                {
+                    "source_id": f"p{i}",
+                    "slot_idx": s,
+                    "is_valid": True,
+                    "reward": 0.5,
+                    "self_valid_counts": [8],
+                    "self_correct_counts": [4],
+                    "author_valid_count": 8,
+                    "author_correct_count": 4,
+                    "student_calls": 16,
+                    "failures": 0,
+                }
+                for i in range(2)
+                for s in range(8)
+            ]
+            t065_stage1._write_jsonl_0600(rd / "posttest" / "posttest_300.jsonl", v18_rows)
+            v18_snapshot = (rd / "posttest" / "posttest_300.jsonl").read_text(encoding="utf-8").splitlines()
+
+            # Case 1: Shifted concurrent client -> CI excludes 0 -> MUST STOP before completing pending or training
+            trained_arms = []
+            with self.assertRaises(RuntimeError) as ctx:
+                t065_stage1.run_stage1_pipeline(
+                    problems=probs,
+                    run_dir=rd,
+                    selfsolve_fn=lambda ps, path: t065_core.read_jsonl(path),
+                    teacher_client=None,
+                    student_client=_Student(all_right=True),
+                    grader=_Grader(),
+                    token_counter=lambda s: len(s.split()),
+                    boxed_extract=lambda s: "3",
+                    answer_check=lambda g, a: (g == a, []),
+                    train_fn=lambda arm, j, o, hp: trained_arms.append(arm) or {"arm": arm},
+                    smoke_mode=True,
+                    verify_concurrent_sample=4,
+                    verify_draws=200,
+                )
+            self.assertIn("T065_STAGE1_STOP_CONCURRENT_VERIFY_SHIFT", str(ctx.exception))
+            self.assertEqual(trained_arms, [])
+            # posttest_300.jsonl NOT modified or overwritten when stopped
+            self.assertEqual((rd / "posttest" / "posttest_300.jsonl").read_text(encoding="utf-8").splitlines(), v18_snapshot)
+            stop_sum = json.loads((rd / "posttest" / "concurrent_verify_4_summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(stop_sum["interval_excludes_zero"])
+
+            # Case 2: Clear verify cache and run matching client (seed%2==0 -> ~0.5, wait depends on seeds -> match or CI includes 0)
+            for f in (rd / "posttest" / "concurrent_verify_4.jsonl", rd / "posttest" / "concurrent_verify_4_summary.json"):
+                if f.exists():
+                    f.unlink()
+            # Use v18_rows' exact outcome via monkeypatched _eval to have diff==0 on 4 sampled, then resume proceeds!
+            class _ExactZeroDiffStudent(_Student):
+                async def _create(self, **kw):
+                    ok = (int(kw["seed"]) % 2 == 0)
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=("\\boxed{3}" if ok else "\\boxed{9}")))])
+
+            # Run resume with verify_concurrent_sample=4 where seed%2==0 produces exact CI containing 0
+            # Re-seed v18_rows using exact seed%2==0 outputs first via verify file reuse test:
+            rd2 = Path(td) / "run_ok"
+            t065_stage1._write_jsonl_0600(
+                rd2 / "selfsolve" / "ref_solutions_300.jsonl",
+                [{"source_id": p["source_id"], "verified": True, "ref_solution": "sol"} for p in probs[:2]],
+            )
+            t065_stage1._write_jsonl_0600(
+                rd2 / "explanations" / "explanations_300.jsonl",
+                t065_core.read_jsonl(rd / "explanations" / "explanations_300.jsonl")[:2],
+            )
+            # First run on first 2 probs (v18 baseline), then seed remaining 2 probs and resume with verify=4!
+            trained_ok = []
+            t065_stage1.run_stage1_pipeline(
+                problems=probs[:2],
+                run_dir=rd2,
+                selfsolve_fn=lambda ps, path: t065_core.read_jsonl(path),
+                teacher_client=None,
+                student_client=_ExactZeroDiffStudent(all_right=False),
+                grader=_Grader(),
+                token_counter=lambda s: len(s.split()),
+                boxed_extract=lambda s: "3",
+                answer_check=lambda g, a: (g == a, []),
+                train_fn=lambda arm, j, o, hp: {"arm": arm, "merged_ready": True},
+                smoke_mode=True,
+            )
+            t065_stage1._write_jsonl_0600(
+                rd2 / "selfsolve" / "ref_solutions_300.jsonl",
+                [{"source_id": p["source_id"], "verified": True, "ref_solution": "sol"} for p in probs],
+            )
+            t065_stage1._write_jsonl_0600(
+                rd2 / "explanations" / "explanations_300.jsonl",
+                t065_core.read_jsonl(rd / "explanations" / "explanations_300.jsonl"),
+            )
+            # Force second-stage pending probs to re-verify on 4 sampled & resume remaining 2 probs
+            res_ok = t065_stage1.run_stage1_pipeline(
+                problems=probs,
+                run_dir=rd2,
+                selfsolve_fn=lambda ps, path: t065_core.read_jsonl(path),
+                teacher_client=None,
+                student_client=_ExactZeroDiffStudent(all_right=False),
+                grader=_Grader(),
+                token_counter=lambda s: len(s.split()),
+                boxed_extract=lambda s: "3",
+                answer_check=lambda g, a: (g == a, []),
+                train_fn=lambda arm, j, o, hp: trained_ok.append(arm) or {"arm": arm, "merged_ready": True},
+                smoke_mode=True,
+                verify_concurrent_sample=4,
+                verify_draws=200,
+            )
+            self.assertEqual(res_ok["concurrent_verify"]["exact_match_ratio"], 1.0)
+            self.assertFalse(res_ok["concurrent_verify"]["interval_excludes_zero"])
+            self.assertEqual(len(t065_core.read_jsonl(rd2 / "posttest" / "posttest_300.jsonl")), 32)
+            self.assertEqual(trained_ok, ["RFT-best", "RFT-random"])
+
+    def test_quota_s_parser_and_cli_gate(self):
+        from unittest.mock import patch
+
+        one_line = (
+            "Disk quotas for user zhujie (uid 1001):\n"
+            "     Filesystem   space   quota   limit   grace   files   quota   limit   grace\n"
+            "      /dev/sda1    268G*   300G    350G   none    120k       0       0\n"
+        )
+        p1 = t065_stage1.parse_quota_s_remaining_gb(one_line)
+        self.assertAlmostEqual(p1["min_remaining_gb"], 32.0, places=3)
+
+        wrapped = (
+            "Disk quotas for user zhujie (uid 1001):\n"
+            "     Filesystem   space   quota   limit   grace   files   quota   limit   grace\n"
+            "/dev/mapper/long-data-vol\n"
+            "                   290G    300G    350G            100k       0       0\n"
+        )
+        p2 = t065_stage1.parse_quota_s_remaining_gb(wrapped)
+        self.assertAlmostEqual(p2["min_remaining_gb"], 10.0, places=3)
+
+        # CLI gate blocks when < 15G and allows when >= 15G
+        cp_low = type("_CP", (), {"returncode": 0, "stdout": wrapped, "stderr": ""})()
+        cp_ok = type("_CP", (), {"returncode": 0, "stdout": one_line, "stderr": ""})()
+        with patch("training.t065_explainer_rl.t065_stage1.subprocess.run", return_value=cp_low):
+            self.assertEqual(t065_stage1.main(["--check-quota-min-gb", "15"]), 2)
+        with patch("training.t065_explainer_rl.t065_stage1.subprocess.run", return_value=cp_ok):
+            self.assertEqual(t065_stage1.main(["--check-quota-min-gb", "15"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
