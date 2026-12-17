@@ -46,14 +46,11 @@ STUDENT_POSTTEST_TEMP = 0.6
 STUDENT_POSTTEST_MAX_TOKENS = 800
 STUDENT_MAX_MODEL_LEN = 16384
 
-# Locked T-070/T-056 A7 artifact hashes for Stage 0 CPU verification
-LOCKED_A7_ADAPTER_SHA256 = (
-    "23b4df39e0a6eb85f10c3e7e9d8d313d4df0df98ef414f2664f6025f6d73c024"
+# Import locked T-056/T-070 A7 artifact hashes directly from weights_lock (never hand-copy)
+from training.t056_test500.weights_lock import (
+    LOCKED_ADAPTER_SHA256 as LOCKED_A7_ADAPTER_SHA256,
+    LOCKED_MERGED_SHARDS as LOCKED_A7_MERGED_SHARD_SHA256,
 )
-LOCKED_A7_MERGED_SHARD_SHA256: dict[str, str] = {
-    "model-00001-of-00002.safetensors": "4fc7b022",
-    "model-00002-of-00002.safetensors": "61818ebf",
-}
 
 LOCKED_GRADING_PACKAGES: dict[str, str] = {
     "math-verify": "0.8.0",
