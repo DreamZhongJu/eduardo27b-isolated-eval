@@ -334,6 +334,8 @@ class TestT071StatsSynthetic(unittest.TestCase):
         self.assertEqual(cf["families"], ["P01", "P02"])
         self.assertAlmostEqual(cf["metrics"]["M"]["mean"], 0.10)
         self.assertEqual(s["registered_verdict"]["verdict"], "open_independent_replication")
+        self.assertIn("blind_unanimous_22", stats.RISK_FLAG_SUBSETS)
+        self.assertEqual(len(stats.RISK_FLAG_SUBSETS["blind_unanimous_22"]), 22)
 
 
 class TestT071EndToEndResume(unittest.TestCase):

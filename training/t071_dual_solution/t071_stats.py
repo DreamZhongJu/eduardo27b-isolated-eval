@@ -27,6 +27,10 @@ TEMPLATE_GROUPS = {
 }
 
 RISK_FLAG_SUBSETS = {
+    "blind_unanimous_22": (
+        "P01", "P02", "P03", "P04", "P05", "P06", "P07", "P09", "P10", "P11", "P12",
+        "P13", "P15", "P16", "P17", "P18", "P19", "P20", "P21", "P22", "P23", "P24",
+    ),
     "exclude_weak_separation": ("P14", "P21"),
     "exclude_ceiling_or_cue": ("P05", "P09", "P13", "P17", "P23"),
     "clean_core_only": (
