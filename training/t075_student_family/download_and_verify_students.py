@@ -1,7 +1,10 @@
-"""Download Mistral-7B-Instruct-v0.3 & Qwen2.5-7B-Instruct from ModelScope and strictly verify HF SHA-256.
+"""Download Mistral-7B-Instruct-v0.3 & Qwen2.5-7B-Instruct directly via HTTP (ModelScope -> hf-mirror)
+and strictly verify every locked HF SHA-256.
 
-Aborts immediately on any missing file or SHA-256 mismatch (Card v2 / Review item 1).
-Mistral explicitly skips `consolidated.safetensors` to save 13.50 GiB.
+Zero `modelscope` Python SDK dependency: downloads only the exact locked shards + config/tokenizer files
+(automatically skipping `consolidated.safetensors` for Mistral to save 13.50 GiB).
+Uses `env -u LD_LIBRARY_PATH curl -fSL -C -` (avoiding conda libcurl conflicts) with Python urllib fallback.
+Aborts immediately on any missing file or SHA-256 mismatch.
 """
 from __future__ import annotations
 
@@ -11,7 +14,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sys
+import shutil
+import subprocess
+import urllib.request
 from typing import Any, Mapping
 
 from training.t075_student_family.specs import (
@@ -19,6 +24,12 @@ from training.t075_student_family.specs import (
     T075_RUN_ROOT,
     build_student_family_specs,
 )
+
+# Optional auxiliary tokenizer files (not hashed in locked_file_sha256, helpful for slow tokenizers)
+AUX_TOKENIZER_FILES: dict[str, tuple[str, ...]] = {
+    "mistral_7b_v03": ("special_tokens_map.json",),
+    "qwen25_7b": ("vocab.json", "merges.txt"),
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -43,7 +54,6 @@ def verify_student_weight_dir(
     if not weight_dir.is_dir():
         raise FileNotFoundError(f"Missing student weight dir for {spec.student_slug}: {weight_dir}")
 
-    # Ensure ignored duplicate consolidated.safetensors is NOT wasting /dev/shm
     for ig in spec.ignore_download_patterns:
         ig_p = weight_dir / ig
         if ig_p.exists():
@@ -91,10 +101,56 @@ def verify_student_weight_dir(
     return summary
 
 
+def _download_single_file(urls: list[str], dest: Path, expected_sha256: str | None = None) -> None:
+    """Download one file with resume; skip if dest already matches expected_sha256."""
+    if dest.is_file() and expected_sha256:
+        if sha256_file(dest) == expected_sha256:
+            print(f"[t075_weights] skip verified {dest.name}", flush=True)
+            return
+        dest.unlink()
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    clean_env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    curl_bin = shutil.which("curl")
+
+    last_err: Exception | None = None
+    for url in urls:
+        try:
+            print(f"[t075_weights] downloading {dest.name} from {url}", flush=True)
+            if curl_bin:
+                subprocess.run(
+                    [
+                        curl_bin, "-fSL", "-C", "-", "--retry", "5", "--retry-delay", "2",
+                        "--connect-timeout", "20", "-o", str(tmp), url,
+                    ],
+                    env=clean_env,
+                    check=True,
+                )
+            else:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=60) as r, tmp.open("wb") as f:
+                    shutil.copyfileobj(r, f, length=8 * 1024 * 1024)
+            if expected_sha256:
+                actual = sha256_file(tmp)
+                if actual != expected_sha256:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"SHA-256 mismatch on {dest.name} from {url}: got {actual}, expected {expected_sha256}"
+                    )
+            tmp.replace(dest)
+            return
+        except Exception as exc:
+            last_err = exc
+            if tmp.exists() and (expected_sha256 is None or tmp.stat().st_size < 1024 * 1024):
+                tmp.unlink(missing_ok=True)
+            print(f"[t075_weights] mirror attempt failed for {dest.name}: {exc}", flush=True)
+    raise RuntimeError(f"All mirrors failed for {dest.name}: {last_err}")
+
+
 def download_student_from_modelscope(spec: StudentFamilySpec, weight_dir: Path) -> None:
-    """Download student weights from ModelScope into weight_dir, skipping ignore_download_patterns."""
+    """Download locked student files from ModelScope (fallback: hf-mirror), skipping ignored files."""
     weight_dir.mkdir(parents=True, exist_ok=True)
-    # Fast-path: if all locked files already exist and match SHA-256, skip download!
     try:
         verify_student_weight_dir(spec, weight_dir)
         print(f"[t075_weights] {spec.student_slug}: already verified in {weight_dir}, skipping download", flush=True)
@@ -102,24 +158,22 @@ def download_student_from_modelscope(spec: StudentFamilySpec, weight_dir: Path) 
     except Exception:
         pass
 
-    try:
-        from modelscope.hub.snapshot_download import snapshot_download
-    except ImportError as exc:
-        raise RuntimeError(
-            "modelscope package not installed in current python environment; cannot download from ModelScope"
-        ) from exc
+    tasks: list[tuple[str, str | None]] = [(fn, sha) for fn, sha in sorted(spec.locked_file_sha256.items())]
+    for aux_fn in AUX_TOKENIZER_FILES.get(spec.student_slug, ()):
+        if aux_fn not in spec.locked_file_sha256:
+            tasks.append((aux_fn, None))
 
-    ignore_pats = list(spec.ignore_download_patterns) + ["*.msgpack", "*.h5", "*.ot", "original/*"]
-    print(
-        f"[t075_weights] downloading {spec.modelscope_repo_id} -> {weight_dir} (ignore={ignore_pats})",
-        flush=True,
-    )
-    snapshot_download(
-        model_id=spec.modelscope_repo_id,
-        local_dir=str(weight_dir),
-        ignore_patterns=ignore_pats,
-    )
-    # Remove any ignored pattern if ModelScope still fetched a stub
+    def _run_one(item: tuple[str, str | None]) -> None:
+        fn, exp_sha = item
+        urls = [
+            f"https://www.modelscope.cn/models/{spec.modelscope_repo_id}/resolve/master/{fn}",
+            f"https://hf-mirror.com/{spec.hf_repo_id}/resolve/{spec.hf_revision}/{fn}",
+        ]
+        _download_single_file(urls, weight_dir / fn, expected_sha256=exp_sha)
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        list(ex.map(_run_one, tasks))
+
     for ig in spec.ignore_download_patterns:
         ig_p = weight_dir / ig
         if ig_p.exists():
