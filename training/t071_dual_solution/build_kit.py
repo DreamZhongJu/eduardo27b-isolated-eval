@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Sequence
 
-DEFAULT_KIT = "t071-dual-solution-kit-v2.zip"
+DEFAULT_KIT = "t071-dual-solution-kit-v3.zip"
 
 MODULE_DIR = "training/t071_dual_solution"
 CODE_SUFFIXES = (".py", ".sh")
@@ -25,6 +25,10 @@ EXTRA_FILES = (
     "training/t063_example_homework/t063_stats.py",
     "training/routeA_reward/__init__.py",
     "training/routeA_reward/hybrid_grader.py",
+    "training/routeA_reward/ladder.py",
+    "training/routeA_reward/rasch.py",
+    "training/routeA_reward/reward_function.py",
+    "training/routeA_reward/simple_reward.py",
 )
 PILOT_FILES = (
     ("student_inputs", "student_inputs.jsonl"),
