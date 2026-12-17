@@ -1,10 +1,13 @@
-"""T-074 multi-turn AgentLoop with explicit 4,192 per-turn token cap.
+"""T-074 multi-turn AgentLoop with explicit 4,192 per-turn token cap and wall-clock timing.
 
 Never uses the 4B 150+512=662 cap.  Preserves historical ``<think>`` tokens
 in ``prompt_ids`` and masks only teacher-generated tokens (``response_mask=1``).
+Records per-lesson wall-clock duration in ``extra_fields["t074_lesson_wall_s"]``
+for Stage 1 empirical timing & long-tail reporting.
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 PER_TURN_MAX_TOKENS_REQUIRED = 4192
@@ -34,12 +37,21 @@ def build_agent_loop_class() -> type:
 
     @register("t074_agent")
     class T074AgentLoop(EduardoAgentLoop):
-        """EduardoAgentLoop locked to 4,192 tokens/turn (no 4B 662 cap)."""
+        """EduardoAgentLoop locked to 4,192 tokens/turn with per-lesson wall timing."""
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             cap = resolve_per_turn_max_tokens(self.config)
             self.max_tokens_per_turn = cap
             self.max_thinking_tokens_per_turn = 0
+
+        async def run(self, *args: Any, **kwargs: Any) -> Any:
+            t0 = time.monotonic()
+            out = await super().run(*args, **kwargs)
+            wall_s = round(time.monotonic() - t0, 4)
+            extra = getattr(out, "extra_fields", None)
+            if isinstance(extra, dict):
+                extra["t074_lesson_wall_s"] = wall_s
+            return out
 
     return T074AgentLoop

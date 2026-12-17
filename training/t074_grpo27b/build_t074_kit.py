@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 import zipfile
 
-DEFAULT_KIT = "t074-stage0-kit-v2.zip"
+DEFAULT_KIT = "t074-stage0-kit-v3.zip"
 
 FILES = (
     "training/t074_grpo27b/__init__.py",
@@ -18,10 +18,12 @@ FILES = (
     "training/t074_grpo27b/stats_bootstrap.py",
     "training/t074_grpo27b/trainer_entry.py",
     "training/t074_grpo27b/preflight_cpu.py",
+    "training/t074_grpo27b/smoke_report.py",
     "training/t074_grpo27b/stage1_smoke.py",
     "training/t074_grpo27b/run_preflight.sh",
     "training/t074_grpo27b/run_stage1_smoke.sh",
     "training/t074_grpo27b/test_t074_grpo27b.py",
+    "training/a_group_pro5000/serving_proxy.py",
     "training/routeA_reward/__init__.py",
     "training/routeA_reward/hybrid_grader.py",
     "training/routeA_reward/ladder.py",

@@ -29,6 +29,8 @@ from training.t074_grpo27b import agent_loop_t074 as al
 from training.t074_grpo27b import config as tcfg
 from training.t074_grpo27b import pool_sampler as ps
 from training.t074_grpo27b import reward_t074 as rw
+from training.t074_grpo27b import smoke_report as sr
+from training.t074_grpo27b import stage1_smoke as s1
 from training.t074_grpo27b import stats_bootstrap as sb
 from training.t074_grpo27b import trainer_entry as te
 
@@ -326,6 +328,132 @@ class TestT074PoolSamplerAndBootstrap(unittest.TestCase):
         self.assertTrue(isclose(summary["metrics"]["self_gw"]["diff"], 0.05, abs_tol=1e-9))
         self.assertEqual(summary["primary_direction"], "positive_ci_above_zero")
         self.assertTrue(summary["leak_guardrail_triggered"])
+
+
+class TestT074KitV3Fixes(unittest.TestCase):
+    """Verify the 3 dual-review kit-v3 fixes: trainer hooks, GPU-pinned launcher, smoke report."""
+
+    def test_bound_trainer_enforces_step0_and_step_update_audits(self) -> None:
+        import json
+
+        class FakeWG:
+            def __init__(self) -> None:
+                self.b_val = 0.0
+
+            def _t074_lora_snapshot(self):
+                return (
+                    {"layers.0.q_proj.lora_B.weight": self.b_val},
+                    {"layers.0.q_proj.lora_B.weight": self.b_val * self.b_val},
+                )
+
+        class FakeOutput:
+            def __init__(self, metrics: dict) -> None:
+                self.meta_info = {"metrics": metrics}
+
+        class FakeTrainer:
+            def __init__(self) -> None:
+                self.actor_rollout_wg = FakeWG()
+
+            def init_workers(self) -> None:
+                return None
+
+            def _update_actor(self, batch):
+                self.actor_rollout_wg.b_val += 0.05
+                return FakeOutput(
+                    {
+                        "training/rollout_probs_diff_mean": 0.002,
+                        "training/rollout_probs_diff_max": 0.015,
+                        "actor/kl_loss": 0.0004,
+                        "actor/pg_clipfrac": 0.01,
+                        "timing_s/step": 420.0,
+                        "timing_s/gen": 300.0,
+                        "timing_s/update_actor": 90.0,
+                    }
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            audit_path = Path(td) / "t074_step_audit.jsonl"
+            wrapped_cls = te.bound_t074_trainer(FakeTrainer, audit_jsonl=audit_path)
+            tr = wrapped_cls()
+            tr.init_workers()
+            tr._update_actor(object())
+
+            rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["event"], "step0_lora_init")
+            self.assertTrue(rows[0]["sft_identity_ok"])
+            self.assertEqual(rows[1]["event"], "step_update_audit")
+            self.assertEqual(rows[1]["step"], 1)
+            self.assertGreater(rows[1]["max_l2_delta"], 0.0)
+            self.assertTrue(isclose(rows[1]["rollout_probs_diff_mean"], 0.002, abs_tol=1e-9))
+            self.assertTrue(isclose(rows[1]["rollout_probs_diff_max"], 0.015, abs_tol=1e-9))
+            self.assertTrue(isclose(rows[1]["actor_kl_loss"], 0.0004, abs_tol=1e-9))
+
+    def test_service_plan_pins_gpus_and_script_does_not_unset_cuda_visible_devices(self) -> None:
+        plan = s1.build_service_plan(
+            py_exe=Path("/env/python"),
+            qwen4_py=Path("/env/qwen4/python"),
+            ports=[18961, 18971, 18972, 18981],
+        )
+        self.assertEqual(plan["trainer_cuda_visible_devices"], "0,1,2,3")
+        by_name = {s["name"]: s for s in plan["services"]}
+        self.assertEqual(by_name["student_0"]["cuda_visible_devices"], "6")
+        self.assertEqual(by_name["student_1"]["cuda_visible_devices"], "7")
+        self.assertEqual(by_name["qwen4_judge"]["cuda_visible_devices"], "4,5")
+        self.assertEqual(plan["student_api_base"], "http://127.0.0.1:18961/v1")
+        self.assertEqual(plan["judge_api_base"], "http://127.0.0.1:18981/v1")
+
+        sh_path = Path(__file__).resolve().parent / "run_stage1_smoke.sh"
+        sh_text = sh_path.read_text(encoding="utf-8")
+        self.assertNotIn("unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES", sh_text)
+
+    def test_smoke_report_timing_reject_stop_and_lr_rule(self) -> None:
+        audit_rows = [
+            {"event": "step0_lora_init", "step": 0, "sft_identity_ok": True},
+            {
+                "event": "step_update_audit",
+                "step": 1,
+                "lora_tensors_changed": 64,
+                "max_l2_delta": 0.01,
+                "rollout_probs_diff_mean": 0.001,
+                "rollout_probs_diff_max": 0.01,
+                "actor_kl_loss": 0.00002,
+                "actor_pg_clipfrac": 0.0,
+                "timing_step_s": 600.0,
+                "timing_gen_s": 450.0,
+                "timing_update_actor_s": 120.0,
+                "timing_reward_s": 30.0,
+            },
+            {
+                "event": "step_update_audit",
+                "step": 3,
+                "lora_tensors_changed": 64,
+                "max_l2_delta": 0.01,
+                "rollout_probs_diff_mean": 0.001,
+                "rollout_probs_diff_max": 0.01,
+                "actor_kl_loss": 0.00005,  # < 1e-4
+                "actor_pg_clipfrac": 0.0,  # ~ 0
+                "timing_step_s": 660.0,
+                "timing_gen_s": 500.0,
+                "timing_update_actor_s": 130.0,
+                "timing_reward_s": 30.0,
+            },
+        ]
+        # 4/10 rejected = 40% > 30% -> stop flag must trigger
+        lesson_rows = (
+            [{"reject_category": "ok", "raw_score": 0.5, "lesson_wall_s": 120.0} for _ in range(6)]
+            + [{"reject_category": "teaching_only", "raw_score": 0.25, "lesson_wall_s": 420.0} for _ in range(2)]
+            + [{"reject_category": "leak_only", "raw_score": 0.875, "lesson_wall_s": 610.0} for _ in range(2)]
+        )
+        rep = sr.summarize_smoke_run(step_audit_rows=audit_rows, lesson_rows=lesson_rows)
+        self.assertTrue(rep["step0_lora_identity_ok"])
+        self.assertEqual(rep["timing"]["lesson_wall_s"]["max"], 610.0)
+        self.assertIsNotNone(rep["timing"]["train_to_gen_ratio"])
+        self.assertIsNotNone(rep["timing"]["est_stage2_hours"])
+        self.assertIsNotNone(rep["timing"]["est_stage3_hours"])
+        self.assertTrue(rep["gating"]["reject_rate_stop_triggered"])
+        self.assertTrue(isclose(rep["gating"]["overall_reject_rate"], 0.4, abs_tol=1e-9))
+        self.assertEqual(rep["stage2_lr_recommendation"], "2e-5")
 
 
 if __name__ == "__main__":

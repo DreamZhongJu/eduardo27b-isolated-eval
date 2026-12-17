@@ -561,6 +561,11 @@ def _score_online_pro5000(
                 "reject_category": rec.reject_category,
                 "raw_score": rec.raw_score,
                 "train_score": rec.train_score,
+                "lesson_wall_s": extra_info.get("t074_lesson_wall_s"),
+                "student_calls": s_calls,
+                "student_failed": s_fail,
+                "judge_calls": j_calls,
+                "judge_failed": j_fail,
             },
         )
 
