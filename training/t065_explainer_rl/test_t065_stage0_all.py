@@ -603,6 +603,184 @@ class TestEntryScriptsAndGuards(unittest.TestCase):
             self.assertIn("T065_STAGE1_STOP_EXPLAIN_TIME_GATE", str(ctx.exception))
             self.assertTrue((Path(td) / "explain_time_gate_stop.json").is_file())
 
+    def test_concurrent_posttest_and_round_robin_equiv_stage1_and_stage2(self):
+        import asyncio
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import patch
+        from training.t065_explainer_rl.t065_posttest import compare_posttest_correct_counts
+        from training.t065_explainer_rl.t065_servers import (
+            RoundRobinChatClient,
+            stage1_gpu_allocation,
+            stage2_gpu_allocation,
+        )
+
+        # 1) RoundRobinChatClient distributes requests evenly across 6 replicas
+        replica_hits = [0] * 6
+
+        class _Replica:
+            def __init__(self, idx):
+                self.idx = idx
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kw):
+                replica_hits[self.idx] += 1
+                # Out-of-order async delays + seed-deterministic correctness
+                await asyncio.sleep(0.001 * (6 - self.idx))
+                ok = (int(kw["seed"]) % 3) != 0
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=("\\boxed{3}" if ok else "\\boxed{9}")))])
+
+        rr = RoundRobinChatClient([_Replica(i) for i in range(6)])
+        self.assertEqual(rr.replica_count, 6)
+
+        class _FakeTeacher:
+            def __init__(self):
+                self.n = 0
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kw):
+                await asyncio.sleep(0.001 * ((self.n % 3) + 1))
+                self.n += 1
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="<think>t</think>exp \\boxed{3}", reasoning_content=None))])
+
+        class _SeedGrader:
+            async def grade(self, prob, ans, resp):
+                return SimpleNamespace(correct=("\\boxed{3}" in str(resp)), technical_failure=False)
+
+        probs = [
+            {
+                "source_id": f"p{i}",
+                "problem": f"Solve x={3}.",
+                "answer": "3",
+                "variants": [{"variant_id": f"p{i}_v{j}", "problem": f"Solve y={j}?", "answer": "3", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 0.0} for j in range(1, i + 2)],
+                "transfer_problem": f"Solve z={i}?",
+                "transfer_answer": "3",
+                "pre_solve_rate_transfer_problem": 0.0,
+            }
+            for i in range(3)
+        ]
+
+        fake_corr = SimpleNamespace(_build_final_attempt_messages=lambda ctx, tp, **kw: list(ctx) + [{"role": "user", "content": tp}])
+        fake_metrics = SimpleNamespace(correctness=fake_corr)
+        fake_utils = SimpleNamespace(grade_math_answer=lambda g, a: str(g) == str(a), call_openai_with_retries=None, strip_teacher_controls=lambda s: s)
+        fake_edu = ModuleType("eduardo")
+        fake_edu.metrics = fake_metrics
+        fake_edu.utils = fake_utils
+        fake_alloc = ModuleType("training.routeA_reward.simple_reward")
+        fake_alloc.allocate_simple_attempts = lambda variants, total_attempts: [total_attempts // len(variants)] * len(variants)
+        fake_hg = ModuleType("training.routeA_reward.hybrid_grader")
+        fake_ra = ModuleType("training.routeA_reward")
+        fake_ra.simple_reward = fake_alloc
+        fake_ra.hybrid_grader = fake_hg
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            sys.modules,
+            {
+                "eduardo": fake_edu,
+                "eduardo.utils": fake_utils,
+                "eduardo.metrics": fake_metrics,
+                "eduardo.metrics.correctness": fake_corr,
+                "training.routeA_reward": fake_ra,
+                "training.routeA_reward.simple_reward": fake_alloc,
+                "training.routeA_reward.hybrid_grader": fake_hg,
+            },
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.build_simple_variants",
+            side_effect=lambda p: [SimpleNamespace(**v) for v in p["variants"]],
+        ), patch(
+            "training.t065_explainer_rl.t065_stage1.build_author_variant",
+            side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=a["pre_solve_rate_transfer_problem"], n_correct_hybrid=0, b=0.0),
+        ), patch(
+            "training.t065_explainer_rl.t065_stage2.build_simple_variants",
+            side_effect=lambda p: [SimpleNamespace(**v) for v in p["variants"]],
+        ), patch(
+            "training.t065_explainer_rl.t065_stage2.build_author_variant",
+            side_effect=lambda a: SimpleNamespace(variant_id="author_transfer", problem=a["transfer_problem"], answer=a["transfer_answer"], p_pre=a["pre_solve_rate_transfer_problem"], n_correct_hybrid=0, b=0.0),
+        ):
+            base = Path(td)
+            # Stage 1: serial (concurrency=1, single replica) vs concurrent (concurrency=12, 6 replicas RR)
+            for label, conc, cli in (("s1_ser", 1, _Replica(0)), ("s1_conc", 12, rr)):
+                def _fake_ss(ps, path):
+                    rows = [{"source_id": p["source_id"], "verified": True, "ref_solution": "x=3"} for p in ps]
+                    t065_stage1._write_jsonl_0600(path, rows)
+                    return rows
+
+                t065_stage1.run_stage1_pipeline(
+                    problems=probs,
+                    run_dir=base / label,
+                    selfsolve_fn=_fake_ss,
+                    teacher_client=_FakeTeacher(),
+                    student_client=cli,
+                    grader=_SeedGrader(),
+                    token_counter=lambda s: len(s.split()),
+                    boxed_extract=lambda s: "3" if "\\boxed{3}" in s else "",
+                    answer_check=lambda g, a: (g == a, []),
+                    train_fn=lambda arm, j, o, hp: {"arm": arm, "merged_ready": True},
+                    smoke_mode=True,
+                    posttest_concurrency=conc,
+                    student_concurrency=(1 if conc == 1 else 64),
+                )
+            s1_ser_rows = t065_core.read_jsonl(base / "s1_ser" / "posttest" / "posttest_300.jsonl")
+            s1_conc_rows = t065_core.read_jsonl(base / "s1_conc" / "posttest" / "posttest_300.jsonl")
+            cmp1 = compare_posttest_correct_counts(s1_ser_rows, s1_conc_rows, stage="stage1")
+            self.assertEqual(cmp1["mismatch_count"], 0)
+            self.assertEqual(cmp1["missing_keys_count"], 0)
+            self.assertTrue(t065_stage1.stage1_explain_already_complete(base / "s1_conc"))
+            # Round-robin exercised all 6 replicas
+            self.assertTrue(all(h > 0 for h in replica_hits))
+
+            # Backward-compatible resume when run_meta.json came from kit v18 (without gpu_allocation)
+            old_meta = {"schema_version": "t065_v2_per_variant_k8", "stage": "stage1", "budget_k": 8, "mode": "smoke"}
+            (base / "s1_conc" / "run_meta.json").write_text(json.dumps(old_meta), encoding="utf-8")
+            t065_stage1._assert_or_init_run_meta(base / "s1_conc", stage="stage1", budget_k=8, mode="smoke")
+            updated_meta = json.loads((base / "s1_conc" / "run_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(updated_meta["gpu_allocation"], stage1_gpu_allocation(True))
+
+            # Stage 2: serial vs concurrent (parallel arms + parallel posttest + 6 replicas RR)
+            ref_sols = {p["source_id"]: "x=3" for p in probs}
+            auth_lu = {p["source_id"]: {"transfer_problem": p["transfer_problem"], "transfer_answer": "3", "pre_solve_rate_transfer_problem": 0.0} for p in probs}
+            sft_d = {p["source_id"]: [{"dialogue_idx": k, "messages": [{"role": "user", "content": "q"}]} for k in range(4)] for p in probs}
+
+            def _dummy_wnorm(variants, p_posts):
+                g = sum(float(p) - float(v.p_pre) for v, p in zip(variants, p_posts)) / len(variants)
+                return {"valid": True, "g_over_w": g}
+
+            s2_results = {}
+            for label, exp_c, pt_c, cli in (("ser", 1, 1, _Replica(0)), ("conc", 2, 12, rr)):
+                s2_results[label] = t065_stage2.run_stage2_pipeline(
+                    problems=probs,
+                    ref_solutions=ref_sols,
+                    author_lookup=auth_lu,
+                    sft_dialogues=sft_d,
+                    teacher_clients={"RFT-best": _FakeTeacher(), "RFT-random": _FakeTeacher(), "BASE": _FakeTeacher()},
+                    student_client=cli,
+                    grader=_SeedGrader(),
+                    token_counter=lambda s: len(s.split()),
+                    boxed_extract=lambda s: "3" if "\\boxed{3}" in s else "",
+                    answer_check=lambda g, a: (g == a, []),
+                    run_dir=base / f"s2_{label}",
+                    dialogue_msg_fn=lambda msgs, tp: list(msgs) + [{"role": "user", "content": tp}],
+                    wnorm_fn=_dummy_wnorm,
+                    smoke_mode=True,
+                    draws=100,
+                    explain_concurrency_per_arm=exp_c,
+                    posttest_concurrency=pt_c,
+                    student_concurrency=(1 if pt_c == 1 else 64),
+                )
+            cmp2 = compare_posttest_correct_counts(
+                t065_core.read_jsonl(base / "s2_ser" / "eval" / "posttest_eval.jsonl"),
+                t065_core.read_jsonl(base / "s2_conc" / "eval" / "posttest_eval.jsonl"),
+                stage="stage2",
+            )
+            self.assertEqual(cmp2["mismatch_count"], 0)
+            self.assertEqual(cmp2["missing_keys_count"], 0)
+            self.assertEqual(s2_results["ser"]["delta_rft"], s2_results["conc"]["delta_rft"])
+            self.assertEqual(s2_results["ser"]["delta_learn"], s2_results["conc"]["delta_learn"])
+            self.assertEqual(s2_results["ser"]["verdict"], s2_results["conc"]["verdict"])
+            self.assertEqual(s2_results["ser"]["grpo_gate_passed"], s2_results["conc"]["grpo_gate_passed"])
+            s2_meta = json.loads((base / "s2_conc" / "run_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(s2_meta["gpu_allocation"], stage2_gpu_allocation())
+
 
 if __name__ == "__main__":
     unittest.main()

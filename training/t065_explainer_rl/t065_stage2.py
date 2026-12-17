@@ -48,7 +48,15 @@ from training.t065_explainer_rl.t065_core import (
 )
 from training.t065_explainer_rl.t065_eval import evaluate_stage2_summary
 from training.t065_explainer_rl.t065_servers import (
+    STAGE1_JUDGE_MAX_NUM_SEQS,
+    STAGE2_JUDGE_SPEC,
+    STAGE2_POSTTEST_STUDENT_SPECS,
+    STAGE2_TEACHER_SPECS,
+    STUDENT_MAX_NUM_SEQS,
+    RoundRobinChatClient,
     build_vllm_server_cmd,
+    make_async_openai_client,
+    stage2_gpu_allocation,
     start_vllm_server,
     stop_servers_and_wait_gpus,
     wait_for_health,
@@ -86,21 +94,25 @@ def build_dry_run_plan(
 ) -> dict[str, Any]:
     py_exe = base_dir / "envs" / "pro5000-fast" / "bin" / "python"
     qwen4_py = base_dir / "envs" / "vllm-qwen4" / "bin" / "python"
+    teacher_models = {
+        RFT_BEST_ARM: rft_best_model,
+        RFT_RANDOM_ARM: rft_random_model,
+        BASE_ARM: base_dir / "weights" / "Qwen3.6-27B",
+    }
+    servers = [
+        " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_models[arm], served_name=arm, port=port, tp=2))
+        for arm, (_, port, _) in zip((RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM), STAGE2_TEACHER_SPECS)
+    ] + [
+        " ".join(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=base_dir / "weights" / "Qwen4-35B-A3B", served_name="judge-local", port=STAGE2_JUDGE_SPEC[1], tp=2, max_num_seqs=STAGE1_JUDGE_MAX_NUM_SEQS, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only"))),
+    ] + [
+        " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Meta-Llama-3.1-8B-Instruct", served_name="student-local", port=port, tp=1, max_num_seqs=STUDENT_MAX_NUM_SEQS))
+        for _, port, _ in STAGE2_POSTTEST_STUDENT_SPECS
+    ]
     return {
         "mode": "smoke" if smoke_problems > 0 else "full",
         "smoke_problems": int(smoke_problems),
-        "gpu_allocation": {
-            "rft_best": "0,1 (TP=2)",
-            "rft_random": "2,3 (TP=2)",
-            "base": "4,5 (TP=2)",
-            "judge": "6,7 (TP=2, Qwen4-35B-A3B), then Student on 6,7 after explanation sampling",
-        },
-        "servers": [
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2)),
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2)),
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name=BASE_ARM, port=8023, tp=2)),
-            " ".join(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=base_dir / "weights" / "Qwen4-35B-A3B", served_name="judge-local", port=8024, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only"))),
-        ],
+        "gpu_allocation": stage2_gpu_allocation(),
+        "servers": servers,
     }
 
 
@@ -124,15 +136,22 @@ def run_stage2_pipeline(
     seed: int = DEFAULT_SEED,
     draws: int = DEFAULT_DRAWS,
     student_model_name: str = "student-local",
+    explain_concurrency_per_arm: int = 4,
+    posttest_concurrency: int = 24,
+    student_concurrency: int = 384,
 ) -> dict[str, Any]:
-    """Execute resumable Stage 2 Dev-94 same-batch eval; safe for fake clients."""
+    """Execute resumable Stage 2 Dev-94 same-batch eval (concurrent across arms & contexts)."""
     run_dir = Path(run_dir)
     assert_paths_safe([run_dir])
     _assert_or_init_run_meta(
-        run_dir, stage="stage2", budget_k=STUDENT_K, mode=("smoke" if smoke_mode else "full")
+        run_dir,
+        stage="stage2",
+        budget_k=STUDENT_K,
+        mode=("smoke" if smoke_mode else "full"),
+        gpu_allocation=stage2_gpu_allocation(),
     )
 
-    # Step 1: Sample 4 unpicked explanations per problem for RFT-best, RFT-random, BASE
+    # Step 1: Sample 4 unpicked explanations per problem across 3 teacher arms in parallel
     exp_path = run_dir / "eval" / "explanations_eval.jsonl"
     existing_exp = {
         (str(r["arm"]), str(r["source_id"])): r
@@ -140,39 +159,51 @@ def run_stage2_pipeline(
     }
 
     async def _gen_eval_explanations() -> None:
-        for arm in (RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM):
+        exp_write_lock = asyncio.Lock()
+
+        async def _run_arm(arm: str) -> None:
+            pending_ps = [p for p in problems if (arm, str(p["source_id"])) not in existing_exp]
+            if not pending_ps:
+                return
             cap_cli = ThinkingCapturingClient(teacher_clients[arm])
-            for p in problems:
+            arm_sem = asyncio.Semaphore(max(1, int(explain_concurrency_per_arm)))
+
+            async def _one_prob(p: Mapping[str, Any]) -> None:
                 sid = str(p["source_id"])
-                if (arm, sid) in existing_exp:
-                    continue
                 ref_sol = str(ref_solutions[sid])
                 forbidden = [str(v["problem"]) for v in (p.get("variants") or [])]
                 auth_entry = author_lookup.get(sid)
                 if auth_entry and str(auth_entry.get("transfer_problem") or "").strip():
                     forbidden.append(str(auth_entry["transfer_problem"]))
                 assert_no_variant_text(build_teacher_messages(str(p["problem"]), ref_sol), forbidden)
-                rec = await generate_explanations_for_problem(
-                    client=cap_cli,
-                    model=arm,
-                    source_id=sid,
-                    source_problem=str(p["problem"]),
-                    ref_solution=ref_sol,
-                    source_answer=str(p["answer"]),
-                    count_tokens=token_counter,
-                    boxed_extract=boxed_extract,
-                    answer_check=answer_check,
-                    forbidden_texts=forbidden,
-                    explanations_per_problem=TEACHER_SAMPLES_EVAL,
-                )
+                async with arm_sem:
+                    rec = await generate_explanations_for_problem(
+                        client=cap_cli,
+                        model=arm,
+                        source_id=sid,
+                        source_problem=str(p["problem"]),
+                        ref_solution=ref_sol,
+                        source_answer=str(p["answer"]),
+                        count_tokens=token_counter,
+                        boxed_extract=boxed_extract,
+                        answer_check=answer_check,
+                        forbidden_texts=forbidden,
+                        explanations_per_problem=TEACHER_SAMPLES_EVAL,
+                    )
                 for slot in rec.get("slots") or []:
                     if (slot.get("summary") or {}).get("valid") and slot.get("visible") is not None:
-                        thk = cap_cli.pop_thinking_for_visible(str(slot["visible"]))
+                        thk, clean_vis = cap_cli.pop_thinking_and_visible(str(slot["visible"]))
                         slot["thinking"] = thk
+                        slot["visible"] = clean_vis
                         slot["think_tokens"] = int(token_counter(thk)) if thk.strip() else 0
                 rec["arm"] = arm
-                _append_jsonl_0600(exp_path, rec)
-                existing_exp[(arm, sid)] = rec
+                async with exp_write_lock:
+                    _append_jsonl_0600(exp_path, rec)
+                    existing_exp[(arm, sid)] = rec
+
+            await asyncio.gather(*[_one_prob(p) for p in pending_ps])
+
+        await asyncio.gather(*[_run_arm(arm) for arm in (RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM)])
 
     asyncio.run(_gen_eval_explanations())
     if on_teachers_done is not None:
@@ -180,7 +211,7 @@ def run_stage2_pipeline(
         if new_student is not None:
             student_client = new_student
 
-    # Step 2: Posttest all 6 arms (resumable)
+    # Step 2: Posttest all 6 arms concurrently (resumable, keyed by (arm, sid, dialogue_idx))
     pt_path = run_dir / "eval" / "posttest_eval.jsonl"
     existing_pt = {
         (str(r["arm"]), str(r["sid"]), int(r.get("dialogue_idx") or 0)): r
@@ -188,6 +219,11 @@ def run_stage2_pipeline(
     }
 
     async def _posttest_eval() -> None:
+        ctx_sem = asyncio.Semaphore(max(1, int(posttest_concurrency)))
+        student_sem = asyncio.Semaphore(max(1, int(student_concurrency)))
+        write_lock = asyncio.Lock()
+        tasks: list[dict[str, Any]] = []
+
         for p in problems:
             sid = str(p["source_id"])
             simple_vars = build_simple_variants(p)
@@ -202,102 +238,96 @@ def run_stage2_pipeline(
                     chosen_idx = summary_slot.get("chosen_attempt_idx")
                     attempts = slot.get("attempts") or []
                     chosen = attempts[int(chosen_idx)] if (chosen_idx is not None and int(chosen_idx) < len(attempts)) else {}
-                    pt_res = await run_t065_posttest(
-                        stage="stage2",
-                        arm=arm,
-                        source_id=sid,
-                        context_idx=idx,
-                        source_problem=str(p["problem"]),
-                        note=str(slot.get("visible") or ""),
-                        simple_vars=simple_vars,
-                        auth_var=auth_var,
-                        student_client=student_client,
-                        student_model=student_model_name,
-                        grader=grader,
-                        attempts_per_variant=STUDENT_K,
-                    )
-                    row = {
+                    tasks.append({
                         "arm": arm,
                         "sid": sid,
-                        "dialogue_idx": idx,
-                        "visible_tokens": slot.get("visible_tokens"),
-                        "think_tokens": chosen.get("think_tokens") or slot.get("think_tokens"),
-                        "self_variants": [vars(v) for v in simple_vars],
-                        "self_outcomes": pt_res["self_outcomes"],
-                        "author": pt_res.get("author"),
-                        "student_calls": int(pt_res.get("student_calls") or 0),
-                        "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
-                    }
-                    _append_jsonl_0600(pt_path, row)
-                    existing_pt[(arm, sid, idx)] = row
+                        "idx": idx,
+                        "source_problem": str(p["problem"]),
+                        "note": str(slot.get("visible") or ""),
+                        "dialogue_messages": None,
+                        "simple_vars": simple_vars,
+                        "auth_var": auth_var,
+                        "extra": {
+                            "visible_tokens": slot.get("visible_tokens"),
+                            "think_tokens": chosen.get("think_tokens") or slot.get("think_tokens"),
+                        },
+                    })
 
             for d_rec in sft_dialogues.get(sid) or []:
                 d_idx = int(d_rec["dialogue_idx"])
                 if (SFT_ARM, sid, d_idx) in existing_pt:
                     continue
-                pt_res = await run_t065_posttest(
-                    stage="stage2",
-                    arm=SFT_ARM,
-                    source_id=sid,
-                    context_idx=d_idx,
-                    source_problem=str(p["problem"]),
-                    note=None,
-                    simple_vars=simple_vars,
-                    auth_var=auth_var,
-                    student_client=student_client,
-                    student_model=student_model_name,
-                    grader=grader,
-                    dialogue_messages=d_rec["messages"],
-                    dialogue_msg_fn=dialogue_msg_fn,
-                    attempts_per_variant=STUDENT_K,
-                )
-                row = {
+                tasks.append({
                     "arm": SFT_ARM,
                     "sid": sid,
-                    "dialogue_idx": d_idx,
-                    "self_variants": [vars(v) for v in simple_vars],
-                    "self_outcomes": pt_res["self_outcomes"],
-                    "author": pt_res.get("author"),
-                    "student_calls": int(pt_res.get("student_calls") or 0),
-                    "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
-                }
-                _append_jsonl_0600(pt_path, row)
-                existing_pt[(SFT_ARM, sid, d_idx)] = row
+                    "idx": d_idx,
+                    "source_problem": str(p["problem"]),
+                    "note": None,
+                    "dialogue_messages": d_rec["messages"],
+                    "simple_vars": simple_vars,
+                    "auth_var": auth_var,
+                    "extra": {},
+                })
 
             for pa_arm, note_txt in ((PA0_ARM, None), (PA3_ARM, str(ref_solutions[sid]))):
                 if (pa_arm, sid, 0) in existing_pt:
                     continue
+                tasks.append({
+                    "arm": pa_arm,
+                    "sid": sid,
+                    "idx": 0,
+                    "source_problem": str(p["problem"]),
+                    "note": note_txt,
+                    "dialogue_messages": None,
+                    "simple_vars": simple_vars,
+                    "auth_var": auth_var,
+                    "extra": {},
+                })
+
+        async def _run_ctx(t: Mapping[str, Any]) -> None:
+            async with ctx_sem:
                 pt_res = await run_t065_posttest(
                     stage="stage2",
-                    arm=pa_arm,
-                    source_id=sid,
-                    context_idx=0,
-                    source_problem=str(p["problem"]),
-                    note=note_txt,
-                    simple_vars=simple_vars,
-                    auth_var=auth_var,
+                    arm=t["arm"],
+                    source_id=t["sid"],
+                    context_idx=t["idx"],
+                    source_problem=t["source_problem"],
+                    note=t["note"],
+                    simple_vars=t["simple_vars"],
+                    auth_var=t["auth_var"],
                     student_client=student_client,
                     student_model=student_model_name,
                     grader=grader,
+                    dialogue_messages=t["dialogue_messages"],
+                    dialogue_msg_fn=dialogue_msg_fn,
                     attempts_per_variant=STUDENT_K,
+                    student_semaphore=student_sem,
                 )
-                row = {
-                    "arm": pa_arm,
-                    "sid": sid,
-                    "dialogue_idx": 0,
-                    "self_variants": [vars(v) for v in simple_vars],
-                    "self_outcomes": pt_res["self_outcomes"],
-                    "author": pt_res.get("author"),
-                    "student_calls": int(pt_res.get("student_calls") or 0),
-                    "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
-                }
+            row = {
+                "arm": t["arm"],
+                "sid": t["sid"],
+                "dialogue_idx": t["idx"],
+                **t["extra"],
+                "self_variants": [vars(v) for v in t["simple_vars"]],
+                "self_outcomes": pt_res["self_outcomes"],
+                "author": pt_res.get("author"),
+                "student_calls": int(pt_res.get("student_calls") or 0),
+                "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
+            }
+            async with write_lock:
                 _append_jsonl_0600(pt_path, row)
-                existing_pt[(pa_arm, sid, 0)] = row
+                existing_pt[(t["arm"], t["sid"], t["idx"])] = row
+
+        if tasks:
+            await asyncio.gather(*[_run_ctx(t) for t in tasks])
 
     asyncio.run(_posttest_eval())
 
-    # Step 3: Score & evaluate
-    all_rows = list(existing_pt.values())
+    # Step 3: Score & evaluate (sorted deterministically so write order does not matter)
+    all_rows = sorted(
+        existing_pt.values(),
+        key=lambda r: (str(r["arm"]), str(r["sid"]), int(r.get("dialogue_idx") or 0)),
+    )
     pt_calls = sum(int(r.get("student_calls") or 0) for r in all_rows)
     pt_failures = sum(int(r.get("failures") or 0) for r in all_rows)
     if pt_calls > 0 and (pt_failures / pt_calls) > 0.01:
@@ -367,6 +397,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip-package-check", action="store_true")
     ap.add_argument("--smoke-problems", type=int, default=3)
+    ap.add_argument("--explain-concurrency-per-arm", type=int, default=4)
+    ap.add_argument("--posttest-concurrency", type=int, default=24)
+    ap.add_argument("--student-concurrency", type=int, default=384)
     args = ap.parse_args(argv)
 
     paths = {
@@ -442,28 +475,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     tok_counter = make_token_counter(str(base_teacher_dir))
     logs_dir = args.run_dir / "logs"
-    teacher_procs = [
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_best_model, served_name=RFT_BEST_ARM, port=8021, tp=2), gpus="0,1", log_path=logs_dir / "rft_best.log"),
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=args.rft_random_model, served_name=RFT_RANDOM_ARM, port=8022, tp=2), gpus="2,3", log_path=logs_dir / "rft_random.log"),
-        start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_teacher_dir, served_name=BASE_ARM, port=8023, tp=2), gpus="4,5", log_path=logs_dir / "base.log"),
-    ]
-    judge_proc = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8024, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="6,7", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
-    procs = list(teacher_procs) + [judge_proc]
+
+    # Skip launching teacher servers if explanations_eval.jsonl already covers all arms x problems
+    exp_path = args.run_dir / "eval" / "explanations_eval.jsonl"
+    existing_exp_keys = {
+        (str(r["arm"]), str(r["source_id"]))
+        for r in (read_jsonl(exp_path) if exp_path.is_file() else [])
+    }
+    needed_exp_keys = {
+        (arm, str(p["source_id"]))
+        for arm in (RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM)
+        for p in problems
+    }
+    teachers_needed = not needed_exp_keys.issubset(existing_exp_keys)
+
+    def _build_student_pool(specs: Sequence[tuple[str, int, str]]) -> RoundRobinChatClient:
+        clis = [make_async_openai_client(f"http://127.0.0.1:{port}/v1", timeout=600.0, max_connections=128) for _, port, _ in specs]
+        return RoundRobinChatClient(clis)
+
+    jgpus, jport, jlog = STAGE2_JUDGE_SPEC
+    judge_proc = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=jport, tp=2, max_num_seqs=STAGE1_JUDGE_MAX_NUM_SEQS, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus=jgpus, log_path=logs_dir / jlog, env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
+    teacher_model_dirs = (args.rft_best_model, args.rft_random_model, base_teacher_dir)
+    if teachers_needed:
+        teacher_procs = [
+            start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=mdir, served_name=arm, port=port, tp=2), gpus=gpus, log_path=logs_dir / log_name)
+            for arm, mdir, (gpus, port, log_name) in zip((RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM), teacher_model_dirs, STAGE2_TEACHER_SPECS)
+        ]
+        student_procs_init: list[Any] = []
+        procs = list(teacher_procs) + [judge_proc]
+        wait_ports = [port for _, port, _ in STAGE2_TEACHER_SPECS] + [jport]
+    else:
+        teacher_procs = []
+        student_procs_init = [
+            start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=port, tp=1, max_num_seqs=STUDENT_MAX_NUM_SEQS), gpus=gpus, log_path=logs_dir / log_name)
+            for gpus, port, log_name in STAGE2_POSTTEST_STUDENT_SPECS
+        ]
+        procs = [judge_proc, *student_procs_init]
+        wait_ports = [jport, *[port for _, port, _ in STAGE2_POSTTEST_STUDENT_SPECS]]
     try:
-        wait_for_health([8021, 8022, 8023, 8024], procs=procs)
+        wait_for_health(wait_ports, procs=procs)
         teacher_clients = {
-            RFT_BEST_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8021/v1", timeout=1800.0, max_retries=0),
-            RFT_RANDOM_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8022/v1", timeout=1800.0, max_retries=0),
-            BASE_ARM: openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8023/v1", timeout=1800.0, max_retries=0),
-        }
-        grader = build_grader(judge_api_base="http://127.0.0.1:8024/v1", api_key="EMPTY")
+            arm: make_async_openai_client(f"http://127.0.0.1:{port}/v1", timeout=1800.0, max_connections=64)
+            for arm, (_, port, _) in zip((RFT_BEST_ARM, RFT_RANDOM_ARM, BASE_ARM), STAGE2_TEACHER_SPECS)
+        } if teachers_needed else {}
+        student_cli_init: Any = None if teachers_needed else _build_student_pool(STAGE2_POSTTEST_STUDENT_SPECS)
+        grader = build_grader(judge_api_base=f"http://127.0.0.1:{jport}/v1", api_key="EMPTY", max_window=256)
 
         def _swap_to_student() -> Any:
+            if not teachers_needed:
+                return None
             stop_servers_and_wait_gpus(teacher_procs)
-            sp = start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8025, tp=1), gpus="0", log_path=logs_dir / "student.log")
-            procs.append(sp)
-            wait_for_health([8025])
-            return openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8025/v1", timeout=600.0, max_retries=0)
+            stu_specs = list(STAGE2_POSTTEST_STUDENT_SPECS)
+            sps = [
+                start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=port, tp=1, max_num_seqs=STUDENT_MAX_NUM_SEQS), gpus=gpus, log_path=logs_dir / log_name)
+                for gpus, port, log_name in stu_specs
+            ]
+            procs.extend(sps)
+            wait_for_health([port for _, port, _ in stu_specs], procs=sps)
+            return _build_student_pool(stu_specs)
 
         summary = run_stage2_pipeline(
             problems=problems,
@@ -471,14 +540,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             author_lookup=author_lookup,
             sft_dialogues=sft_dialogues,
             teacher_clients=teacher_clients,
-            student_client=None,
+            student_client=student_cli_init,
             grader=grader,
             token_counter=tok_counter,
             boxed_extract=_default_boxed_extract,
             answer_check=lambda p, g: _default_answer_check(p, g, None),
             run_dir=args.run_dir,
-            on_teachers_done=_swap_to_student,
+            on_teachers_done=(_swap_to_student if teachers_needed else None),
             smoke_mode=smoke_mode,
+            explain_concurrency_per_arm=int(args.explain_concurrency_per_arm),
+            posttest_concurrency=int(args.posttest_concurrency),
+            student_concurrency=int(args.student_concurrency),
         )
         (args.run_dir / "stage2_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"status: {summary['status']}", flush=True)

@@ -247,3 +247,63 @@ async def run_t065_posttest(
         "student_failed": total_s_fail,
         "grader_tech_failed": total_g_fail,
     }
+
+
+def compare_posttest_correct_counts(
+    serial_rows: Sequence[Mapping[str, Any]],
+    concurrent_rows: Sequence[Mapping[str, Any]],
+    *,
+    stage: str = "stage1",
+) -> dict[str, Any]:
+    """Compare per-variant correct_count between serial and concurrent posttest outputs (0 text)."""
+
+    def _key(r: Mapping[str, Any]) -> tuple[Any, ...]:
+        if stage == "stage1":
+            return (str(r["source_id"]), int(r["slot_idx"]))
+        return (str(r["arm"]), str(r["sid"]), int(r.get("dialogue_idx") or 0))
+
+    def _var_counts(r: Mapping[str, Any]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        if stage == "stage1":
+            for i, c in enumerate(r.get("self_correct_counts") or []):
+                out[f"self_{i}"] = int(c)
+            if r.get("author_correct_count") is not None:
+                out["author"] = int(r["author_correct_count"])
+        else:
+            for sv, outs in zip(r.get("self_variants") or [], r.get("self_outcomes") or []):
+                vid = str(sv.get("variant_id") or "")
+                out[vid] = sum(1 for x in outs if x == 1)
+            auth = r.get("author")
+            if isinstance(auth, Mapping):
+                out["author_transfer"] = sum(1 for x in (auth.get("outcomes") or []) if x == 1)
+        return out
+
+    s_map = {_key(r): r for r in serial_rows}
+    c_map = {_key(r): r for r in concurrent_rows}
+    all_keys = sorted(set(s_map) | set(c_map))
+    missing = [k for k in all_keys if k not in s_map or k not in c_map]
+    total_variants = 0
+    exact_matches = 0
+    mismatches: list[dict[str, Any]] = []
+    for k in all_keys:
+        if k not in s_map or k not in c_map:
+            continue
+        vc_s = _var_counts(s_map[k])
+        vc_c = _var_counts(c_map[k])
+        for vid in sorted(set(vc_s) | set(vc_c)):
+            total_variants += 1
+            cs = vc_s.get(vid)
+            cc = vc_c.get(vid)
+            if cs == cc:
+                exact_matches += 1
+            else:
+                mismatches.append({"key": list(k), "variant_id": vid, "serial": cs, "concurrent": cc})
+    return {
+        "n_keys_serial": len(s_map),
+        "n_keys_concurrent": len(c_map),
+        "missing_keys_count": len(missing),
+        "total_variant_pairs": total_variants,
+        "exact_match_count": exact_matches,
+        "mismatch_count": len(mismatches),
+        "mismatches_ids_only": mismatches,
+    }

@@ -51,7 +51,18 @@ from training.t065_explainer_rl.t065_reward import (
     select_rft_datasets,
 )
 from training.t065_explainer_rl.t065_servers import (
+    STAGE1_FULL_TEACHER_SPECS,
+    STAGE1_JUDGE_MAX_NUM_SEQS,
+    STAGE1_POSTTEST_JUDGE_SPEC,
+    STAGE1_POSTTEST_STUDENT_SPECS,
+    STAGE1_SMOKE_JUDGE_SPEC,
+    STAGE1_SMOKE_STUDENT_SPECS,
+    STAGE1_SMOKE_TEACHER_SPECS,
+    STUDENT_MAX_NUM_SEQS,
+    RoundRobinChatClient,
     build_vllm_server_cmd,
+    make_async_openai_client,
+    stage1_gpu_allocation,
     start_vllm_server,
     stop_servers_and_wait_gpus,
     wait_for_health,
@@ -105,27 +116,28 @@ def build_dry_run_plan(
     smoke_problems: int,
 ) -> dict[str, Any]:
     """Return GPU allocation, servers, and T-053 training commands without starting anything."""
+    smoke = int(smoke_problems) > 0
     py_exe = base_dir / "envs" / "pro5000-fast" / "bin" / "python"
     qwen4_py = base_dir / "envs" / "vllm-qwen4" / "bin" / "python"
     t053_train = base_dir / "code" / "t053_code_v5" / "training" / "cs_bsp_t053" / "sft_train_27b.py"
     work_dir = Path("/dev/shm/zhujie_a_group/t053_work/t065_explainer_rl_v1")
+    judge_port = STAGE1_SMOKE_JUDGE_SPEC[1] if smoke else STAGE1_POSTTEST_JUDGE_SPEC[1]
+    stu_specs = STAGE1_SMOKE_STUDENT_SPECS if smoke else STAGE1_POSTTEST_STUDENT_SPECS
+    teacher_specs = STAGE1_SMOKE_TEACHER_SPECS if smoke else STAGE1_FULL_TEACHER_SPECS
+    servers = [
+        " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name="t065-teacher", port=port, tp=2))
+        for _, port, _ in teacher_specs
+    ] + [
+        " ".join(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=base_dir / "weights" / "Qwen4-35B-A3B", served_name="judge-local", port=judge_port, tp=2, max_num_seqs=STAGE1_JUDGE_MAX_NUM_SEQS, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only"))),
+    ] + [
+        " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Meta-Llama-3.1-8B-Instruct", served_name="student-local", port=port, tp=1, max_num_seqs=STUDENT_MAX_NUM_SEQS))
+        for _, port, _ in stu_specs
+    ]
     return {
-        "mode": "smoke" if smoke_problems > 0 else "full",
+        "mode": "smoke" if smoke else "full",
         "smoke_problems": int(smoke_problems),
-        "gpu_allocation": {
-            "sampling_phase": {
-                "teacher_0": "0,1 (TP=2, Qwen3.6-27B)",
-                "judge": "2,3 (TP=2, Qwen4-35B-A3B)" if smoke_problems > 0 else "4,5 (TP=2, Qwen4-35B-A3B)",
-                "student_0": "4 (Llama-3.1-8B-Instruct)" if smoke_problems > 0 else "6 (Llama-3.1-8B-Instruct)",
-                "student_1": "5 (Llama-3.1-8B-Instruct)" if smoke_problems > 0 else "7 (Llama-3.1-8B-Instruct)",
-            },
-            "training_phase": "0,1,2,3,4,5,6,7 (8-GPU FSDP after stopping all vLLM servers)",
-        },
-        "servers": [
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Qwen3.6-27B", served_name="t065-teacher", port=8001, tp=2)),
-            " ".join(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=base_dir / "weights" / "Qwen4-35B-A3B", served_name="judge-local", port=8002, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only"))),
-            " ".join(build_vllm_server_cmd(py_exe=py_exe, model_dir=base_dir / "weights" / "Meta-Llama-3.1-8B-Instruct", served_name="student-local", port=8003, tp=1)),
-        ],
+        "gpu_allocation": stage1_gpu_allocation(smoke),
+        "servers": servers,
         "train_commands": [
             f"{py_exe} -B -m torch.distributed.run --nproc_per_node=8 {t053_train} --base-model {base_dir / 'weights' / 'Qwen3.6-27B'} --train-jsonl {run_dir / 'sft_data' / 'rft_best_t053.jsonl'} --val-jsonl {run_dir / 'sft_data' / 'rft_best_t053_val.jsonl'} --best-adapter-dir {work_dir / 'rft_best_adapter'} --epochs {T065_HYPERPARAMS['epochs']} --lr {T065_HYPERPARAMS['lr']} --lora-r {T065_HYPERPARAMS['lora_r']} --lora-alpha {T065_HYPERPARAMS['lora_alpha']}",
             f"{py_exe} -B -m torch.distributed.run --nproc_per_node=8 {t053_train} --base-model {base_dir / 'weights' / 'Qwen3.6-27B'} --train-jsonl {run_dir / 'sft_data' / 'rft_random_t053.jsonl'} --val-jsonl {run_dir / 'sft_data' / 'rft_random_t053_val.jsonl'} --best-adapter-dir {work_dir / 'rft_random_adapter'} --epochs {T065_HYPERPARAMS['epochs']} --lr {T065_HYPERPARAMS['lr']} --lora-r {T065_HYPERPARAMS['lora_r']} --lora-alpha {T065_HYPERPARAMS['lora_alpha']}",
@@ -133,7 +145,14 @@ def build_dry_run_plan(
     }
 
 
-def _assert_or_init_run_meta(run_dir: Path, *, stage: str, budget_k: int, mode: str) -> None:
+def _assert_or_init_run_meta(
+    run_dir: Path,
+    *,
+    stage: str,
+    budget_k: int,
+    mode: str,
+    gpu_allocation: Optional[Mapping[str, Any]] = None,
+) -> None:
     meta_path = run_dir / "run_meta.json"
     expected = {
         "schema_version": "t065_v2_per_variant_k8",
@@ -141,6 +160,9 @@ def _assert_or_init_run_meta(run_dir: Path, *, stage: str, budget_k: int, mode: 
         "budget_k": int(budget_k),
         "mode": mode,
     }
+    alloc = dict(gpu_allocation) if gpu_allocation is not None else (
+        stage1_gpu_allocation(mode == "smoke") if stage == "stage1" else stage2_gpu_allocation_safe()
+    )
     if meta_path.is_file():
         got = json.loads(meta_path.read_text(encoding="utf-8"))
         for k, v in expected.items():
@@ -148,9 +170,38 @@ def _assert_or_init_run_meta(run_dir: Path, *, stage: str, budget_k: int, mode: 
                 raise RuntimeError(
                     f"incompatible checkpoint cache in {run_dir}: {k}={got.get(k)!r} != {v!r}"
                 )
+        if alloc and got.get("gpu_allocation") != alloc:
+            got["gpu_allocation"] = alloc
+            meta_path.write_text(json.dumps(got, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return
     meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    payload = {**expected, **({"gpu_allocation": alloc} if alloc else {})}
+    meta_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def stage2_gpu_allocation_safe() -> dict[str, Any]:
+    from training.t065_explainer_rl.t065_servers import stage2_gpu_allocation
+
+    return stage2_gpu_allocation()
+
+
+def stage1_explain_already_complete(run_dir: Path) -> bool:
+    """Return True iff self-solve and all verified explanations already exist cleanly on disk."""
+    ss_path = Path(run_dir) / "selfsolve" / "ref_solutions_300.jsonl"
+    exp_path = Path(run_dir) / "explanations" / "explanations_300.jsonl"
+    if not ss_path.is_file() or not exp_path.is_file():
+        return False
+    ss_rows = read_jsonl(ss_path)
+    verified_sids = {
+        str(r["source_id"])
+        for r in ss_rows
+        if bool(r.get("verified")) and str(r.get("ref_solution") or "").strip()
+    }
+    if not verified_sids:
+        return False
+    exp_rows = read_jsonl(exp_path)
+    exp_sids = {str(r["source_id"]) for r in exp_rows if (r.get("slots") or [])}
+    return verified_sids.issubset(exp_sids)
 
 
 def run_stage1_pipeline(
@@ -173,6 +224,8 @@ def run_stage1_pipeline(
     teacher_clients: Optional[Sequence[Any]] = None,
     explain_concurrency: int = 16,
     explain_time_gate_hours: float = 12.0,
+    posttest_concurrency: int = 24,
+    student_concurrency: int = 384,
     server_startup_sec: float = 0.0,
     on_explain_done: Optional[Callable[[], Optional[tuple[Any, Any]]]] = None,
 ) -> dict[str, Any]:
@@ -282,7 +335,7 @@ def run_stage1_pipeline(
         if swapped is not None:
             student_client, grader = swapped
 
-    # Step 3: k=8 posttest for each valid explanation & compute reward r (resumable)
+    # Step 3: k=8 posttest for each valid explanation & compute reward r (concurrent + resumable)
     t0 = time.time()
     pt_path = run_dir / "posttest" / "posttest_300.jsonl"
     existing_pt = {
@@ -291,6 +344,11 @@ def run_stage1_pipeline(
     }
 
     async def _posttest_all() -> None:
+        ctx_sem = asyncio.Semaphore(max(1, int(posttest_concurrency)))
+        student_sem = asyncio.Semaphore(max(1, int(student_concurrency)))
+        write_lock = asyncio.Lock()
+        pending_valid: list[tuple[str, Mapping[str, Any], int, Mapping[str, Any], list[Any], Any]] = []
+
         for vr in verified:
             sid = str(vr["source_id"])
             p = prob_by_sid[sid]
@@ -321,40 +379,52 @@ def run_stage1_pipeline(
                         "student_calls": 0,
                         "failures": 0,
                     }
+                    _append_jsonl_0600(pt_path, row)
+                    existing_pt[(sid, s_idx)] = row
                 else:
-                    pt_res = await run_t065_posttest(
-                        stage="stage1",
-                        arm=f"RFT-slot-{s_idx}",
-                        source_id=sid,
-                        context_idx=s_idx,
-                        source_problem=str(p["problem"]),
-                        note=str(slot.get("visible") or ""),
-                        simple_vars=simple_vars,
-                        auth_var=auth_var,
-                        student_client=student_client,
-                        student_model=student_model_name,
-                        grader=grader,
-                        attempts_per_variant=STUDENT_K,
-                    )
-                    r_val = compute_explanation_reward(
-                        is_valid=True,
-                        self_outcomes=pt_res["self_outcomes"],
-                        author_outcomes=(pt_res["author"]["outcomes"] if pt_res.get("author") else None),
-                    )
-                    row = {
-                        "source_id": sid,
-                        "slot_idx": s_idx,
-                        "is_valid": True,
-                        "reward": r_val,
-                        "self_valid_counts": pt_res["self_valid_counts"],
-                        "self_correct_counts": pt_res["self_correct_counts"],
-                        "author_valid_count": (pt_res["author"]["valid_count"] if pt_res.get("author") else None),
-                        "author_correct_count": (pt_res["author"]["correct_count"] if pt_res.get("author") else None),
-                        "student_calls": int(pt_res.get("student_calls") or 0),
-                        "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
-                    }
+                    pending_valid.append((sid, p, s_idx, slot, simple_vars, auth_var))
+
+        async def _run_one(item: tuple[str, Mapping[str, Any], int, Mapping[str, Any], list[Any], Any]) -> None:
+            sid, p, s_idx, slot, simple_vars, auth_var = item
+            async with ctx_sem:
+                pt_res = await run_t065_posttest(
+                    stage="stage1",
+                    arm=f"RFT-slot-{s_idx}",
+                    source_id=sid,
+                    context_idx=s_idx,
+                    source_problem=str(p["problem"]),
+                    note=str(slot.get("visible") or ""),
+                    simple_vars=simple_vars,
+                    auth_var=auth_var,
+                    student_client=student_client,
+                    student_model=student_model_name,
+                    grader=grader,
+                    attempts_per_variant=STUDENT_K,
+                    student_semaphore=student_sem,
+                )
+            r_val = compute_explanation_reward(
+                is_valid=True,
+                self_outcomes=pt_res["self_outcomes"],
+                author_outcomes=(pt_res["author"]["outcomes"] if pt_res.get("author") else None),
+            )
+            row = {
+                "source_id": sid,
+                "slot_idx": s_idx,
+                "is_valid": True,
+                "reward": r_val,
+                "self_valid_counts": pt_res["self_valid_counts"],
+                "self_correct_counts": pt_res["self_correct_counts"],
+                "author_valid_count": (pt_res["author"]["valid_count"] if pt_res.get("author") else None),
+                "author_correct_count": (pt_res["author"]["correct_count"] if pt_res.get("author") else None),
+                "student_calls": int(pt_res.get("student_calls") or 0),
+                "failures": int(pt_res.get("student_failed") or 0) + int(pt_res.get("grader_tech_failed") or 0),
+            }
+            async with write_lock:
                 _append_jsonl_0600(pt_path, row)
                 existing_pt[(sid, s_idx)] = row
+
+        if pending_valid:
+            await asyncio.gather(*[_run_one(it) for it in pending_valid])
 
     asyncio.run(_posttest_all())
     timings["posttest_sec"] = round(time.time() - t0, 3)
@@ -567,6 +637,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip-package-check", action="store_true")
     ap.add_argument("--smoke-problems", type=int, default=3)
+    ap.add_argument("--posttest-concurrency", type=int, default=24)
+    ap.add_argument("--student-concurrency", type=int, default=0)
     args = ap.parse_args(argv)
 
     paths = {
@@ -631,47 +703,86 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     smoke_mode = int(args.smoke_problems) > 0
     logs_dir = args.run_dir / "logs"
     startup_t0 = time.time()
+    skip_teachers = (not smoke_mode) and stage1_explain_already_complete(args.run_dir)
     if smoke_mode:
-        teacher_specs = [("0,1", 8001, "teacher_0.log")]
+        teacher_specs = list(STAGE1_SMOKE_TEACHER_SPECS)
         teacher_procs = [
             start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_dir, served_name="t065-teacher", port=port, tp=2), gpus=gpus, log_path=logs_dir / log_name)
             for gpus, port, log_name in teacher_specs
         ]
+        jgpus, jport, jlog = STAGE1_SMOKE_JUDGE_SPEC
+        stu_specs = list(STAGE1_SMOKE_STUDENT_SPECS)
         posttest_procs = [
-            start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8002, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="2,3", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"}),
-            start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8003, tp=1), gpus="4", log_path=logs_dir / "student_0.log"),
+            start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=jport, tp=2, max_num_seqs=STAGE1_JUDGE_MAX_NUM_SEQS, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus=jgpus, log_path=logs_dir / jlog, env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"}),
+            *[
+                start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=port, tp=1, max_num_seqs=STUDENT_MAX_NUM_SEQS), gpus=gpus, log_path=logs_dir / log_name)
+                for gpus, port, log_name in stu_specs
+            ],
         ]
         procs = teacher_procs + posttest_procs
+        wait_ports = [p for _, p, _ in teacher_specs] + [jport] + [p for _, p, _ in stu_specs]
+    elif skip_teachers:
+        teacher_specs = []
+        teacher_procs = []
+        jgpus, jport, jlog = STAGE1_POSTTEST_JUDGE_SPEC
+        stu_specs = list(STAGE1_POSTTEST_STUDENT_SPECS)
+        posttest_procs = [
+            start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=jport, tp=2, max_num_seqs=STAGE1_JUDGE_MAX_NUM_SEQS, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus=jgpus, log_path=logs_dir / jlog, env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"}),
+            *[
+                start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=port, tp=1, max_num_seqs=STUDENT_MAX_NUM_SEQS), gpus=gpus, log_path=logs_dir / log_name)
+                for gpus, port, log_name in stu_specs
+            ],
+        ]
+        procs = list(posttest_procs)
+        wait_ports = [jport] + [p for _, p, _ in stu_specs]
     else:
-        teacher_specs = [("0,1", 8001, "teacher_0.log"), ("2,3", 8002, "teacher_1.log"), ("4,5", 8003, "teacher_2.log"), ("6,7", 8004, "teacher_3.log")]
+        teacher_specs = list(STAGE1_FULL_TEACHER_SPECS)
         teacher_procs = [
             start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=teacher_dir, served_name="t065-teacher", port=port, tp=2), gpus=gpus, log_path=logs_dir / log_name)
             for gpus, port, log_name in teacher_specs
         ]
         posttest_procs = []
         procs = list(teacher_procs)
+        wait_ports = [p for _, p, _ in teacher_specs]
+
+    def _build_student_pool(specs: Sequence[tuple[str, int, str]]) -> RoundRobinChatClient:
+        clis = [make_async_openai_client(f"http://127.0.0.1:{port}/v1", timeout=600.0, max_connections=128) for _, port, _ in specs]
+        return RoundRobinChatClient(clis)
+
     try:
-        wait_for_health([p for _, p, _ in teacher_specs] + ([8002, 8003] if smoke_mode else []), procs=procs)
+        wait_for_health(wait_ports, procs=procs)
         server_startup_sec = time.time() - startup_t0
         teacher_clis = [
-            openai.AsyncClient(api_key="EMPTY", base_url=f"http://127.0.0.1:{port}/v1", timeout=1800.0, max_retries=0)
+            make_async_openai_client(f"http://127.0.0.1:{port}/v1", timeout=1800.0, max_connections=64)
             for _, port, _ in teacher_specs
         ]
-        student_cli = openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8003/v1", timeout=600.0, max_retries=0) if smoke_mode else None
-        grader = build_grader(judge_api_base="http://127.0.0.1:8002/v1", api_key="EMPTY") if smoke_mode else None
+        if smoke_mode:
+            student_cli: Any = _build_student_pool(STAGE1_SMOKE_STUDENT_SPECS)
+            grader: Any = build_grader(judge_api_base=f"http://127.0.0.1:{STAGE1_SMOKE_JUDGE_SPEC[1]}/v1", api_key="EMPTY", max_window=128)
+        elif skip_teachers:
+            student_cli = _build_student_pool(STAGE1_POSTTEST_STUDENT_SPECS)
+            grader = build_grader(judge_api_base=f"http://127.0.0.1:{STAGE1_POSTTEST_JUDGE_SPEC[1]}/v1", api_key="EMPTY", max_window=256)
+        else:
+            student_cli = None
+            grader = None
 
         def _swap_to_posttest() -> Optional[tuple[Any, Any]]:
-            if smoke_mode:
+            if smoke_mode or skip_teachers:
                 return None
             stop_servers_and_wait_gpus(teacher_procs)
-            jp = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=8012, tp=2, max_num_seqs=256, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus="4,5", log_path=logs_dir / "judge.log", env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
-            sp = start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=8013, tp=1), gpus="6", log_path=logs_dir / "student_0.log")
-            posttest_procs.extend([jp, sp])
-            procs.extend([jp, sp])
-            wait_for_health([8012, 8013], procs=posttest_procs)
+            jgpus, jport, jlog = STAGE1_POSTTEST_JUDGE_SPEC
+            stu_specs_full = list(STAGE1_POSTTEST_STUDENT_SPECS)
+            jp = start_vllm_server(build_vllm_server_cmd(py_exe=qwen4_py, model_dir=qwen4_dir, served_name="judge-local", port=jport, tp=2, max_num_seqs=STAGE1_JUDGE_MAX_NUM_SEQS, reasoning_parser="qwen4", extra_args=("--trust-remote-code", "--language-model-only")), gpus=jgpus, log_path=logs_dir / jlog, env_overrides={"VLLM_USE_FLASHINFER_SAMPLER": "0"})
+            sps = [
+                start_vllm_server(build_vllm_server_cmd(py_exe=py_exe, model_dir=student_dir, served_name="student-local", port=port, tp=1, max_num_seqs=STUDENT_MAX_NUM_SEQS), gpus=gpus, log_path=logs_dir / log_name)
+                for gpus, port, log_name in stu_specs_full
+            ]
+            posttest_procs.extend([jp, *sps])
+            procs.extend([jp, *sps])
+            wait_for_health([jport, *[p for _, p, _ in stu_specs_full]], procs=posttest_procs)
             return (
-                openai.AsyncClient(api_key="EMPTY", base_url="http://127.0.0.1:8013/v1", timeout=600.0, max_retries=0),
-                build_grader(judge_api_base="http://127.0.0.1:8012/v1", api_key="EMPTY"),
+                _build_student_pool(stu_specs_full),
+                build_grader(judge_api_base=f"http://127.0.0.1:{jport}/v1", api_key="EMPTY", max_window=256),
             )
 
         def _selfsolve(ps: Sequence[Mapping[str, Any]], out_path: Path) -> list[dict[str, Any]]:
@@ -738,11 +849,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ], check=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
             return {"arm": arm_name, "merged_ready": (merged_dir / "config.json").is_file(), "train_rows": len(rendered)}
 
+        eff_stu_conc = int(args.student_concurrency) if int(args.student_concurrency) > 0 else (128 if smoke_mode else 384)
         summary = run_stage1_pipeline(
             problems=problems,
             run_dir=args.run_dir,
             selfsolve_fn=_selfsolve,
-            teacher_client=teacher_clis[0],
+            teacher_client=(teacher_clis[0] if teacher_clis else None),
             teacher_clients=teacher_clis,
             student_client=student_cli,
             grader=grader,
@@ -753,8 +865,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             smoke_mode=smoke_mode,
             teacher_model_name="t065-teacher",
             explain_concurrency=(3 if smoke_mode else 16),
+            posttest_concurrency=int(args.posttest_concurrency),
+            student_concurrency=eff_stu_conc,
             server_startup_sec=server_startup_sec,
-            on_explain_done=(None if smoke_mode else _swap_to_posttest),
+            on_explain_done=((None if (smoke_mode or skip_teachers) else _swap_to_posttest)),
         )
         # Smoke: verify each merged LoRA can serve on vLLM and sample 1 explanation
         if smoke_mode and problems:
