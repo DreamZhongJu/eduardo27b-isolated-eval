@@ -45,6 +45,7 @@ from training.t070_csbsp_supplement.stats import (
     evaluate_echo_screening,
     evaluate_table5_dev100,
     evaluate_test_masking_retention,
+    should_retry_slot,
 )
 
 # Updated Stage 1 masking arms (T-070 v2 Inbox #4 item 4):
@@ -143,6 +144,46 @@ def _append_jsonl_0600(path: Path, payload: Mapping[str, Any]) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(line)
+
+
+def _write_jsonl_0600_atomic(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    os.replace(tmp_path, path)
+
+
+def load_existing_slots_jsonl(path: Path) -> dict[tuple[str, int], dict[str, Any]]:
+    """Load existing (source_id, dialogue_idx) records from JSONL; last entry wins."""
+    out: dict[tuple[str, int], dict[str, Any]] = {}
+    if not path.exists():
+        return out
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            key = (str(obj["source_id"]), int(obj["dialogue_idx"]))
+            out[key] = obj
+    return out
+
+
+def slot_needs_rollout_retry(rec: Optional[Mapping[str, Any]]) -> bool:
+    """True iff slot is missing or had a technical failure during dialogue rollout."""
+    if rec is None:
+        return True
+    return bool(rec.get("tech_failed") or int(rec.get("failures", 0)) > 0)
+
+
+def posttest_mode_needs_retry(pt: Optional[Mapping[str, Any]]) -> bool:
+    """True iff a post-test mode result is missing or had any technical failure."""
+    if not isinstance(pt, Mapping):
+        return True
+    return bool(pt.get("tech_failed") or int(pt.get("failures", 0)) > 0)
 
 
 async def _run_stage1_live_async(args: argparse.Namespace) -> int:
@@ -246,6 +287,26 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
 
     tutor_sem = asyncio.Semaphore(int(args.concurrency))
     student_sem = asyncio.Semaphore(int(args.concurrency))
+    slot_sem = asyncio.Semaphore(int(args.concurrency))
+    student_posttest_sem = asyncio.Semaphore(min(16, max(4, int(args.concurrency))))
+    retry_failed_only = bool(getattr(args, "retry_failed_only", False))
+
+    existing_by_arm: dict[str, dict[tuple[str, int], dict[str, Any]]] = (
+        {
+            a: load_existing_slots_jsonl(transcripts_dir / f"{a}.jsonl")
+            for a in STAGE1_ARMS
+        }
+        if retry_failed_only
+        else {a: {} for a in STAGE1_ARMS}
+    )
+    existing_t053_srcmask: dict[str, dict[tuple[str, int], dict[str, Any]]] = (
+        {
+            a: load_existing_slots_jsonl(transcripts_dir / f"t053_stage3_{a}_srcmask.jsonl")
+            for a in STAGE1_T053_REUSE_SRCMASK_ARMS
+        }
+        if retry_failed_only
+        else {a: {} for a in STAGE1_T053_REUSE_SRCMASK_ARMS}
+    )
 
     schedule = build_stage1_interleaved_schedule(
         sel_ids, arms=STAGE1_ARMS, dialogues_per_problem=dlgs_per_prob
@@ -262,34 +323,29 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
 
     records_by_arm_mode: dict[tuple[str, str], list[dict[str, Any]]] = {}
     rollout_records_by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in STAGE1_ARMS}
+    t053_srcmask_final_by_arm: dict[str, list[dict[str, Any]]] = {
+        a: [] for a in STAGE1_T053_REUSE_SRCMASK_ARMS
+    }
     mask_integrity_checks_passed = 0
     total_calls = 0
     total_failures = 0
+    retried_rollout_slots = 0
+    preserved_rollout_slots = 0
+    retried_posttest_slots = 0
+    preserved_posttest_slots = 0
+    retried_t053_srcmask_slots = 0
+    preserved_t053_srcmask_slots = 0
     t0 = time.monotonic()
     lock = asyncio.Lock()
 
     async def _run_slot(slot_idx: int, pid: str, arm_id: str, d_idx: int) -> None:
         nonlocal mask_integrity_checks_passed, total_calls, total_failures
+        nonlocal retried_rollout_slots, preserved_rollout_slots
+        nonlocal retried_posttest_slots, preserved_posttest_slots
         prob = prob_by_id[pid]
         spec = specs[arm_id]
         t_cli = tutor_clients[slot_idx % len(tutor_clients)]
         s_cli = student_clients[slot_idx % len(student_clients)]
-
-        roll = await rollout_t070_dialogue(
-            spec=spec,
-            problem=str(prob["problem"]),
-            gold_answer=str(prob["answer"]),
-            tutor_client=t_cli,
-            tutor_model=args.tutor_model_name,
-            student_client=s_cli,
-            student_model=args.student_model_name,
-            grader=grader,
-            tokenizer=tokenizer,
-            tutor_semaphore=tutor_sem,
-            student_semaphore=student_sem,
-        )
-        tr_roll = _get_tracker(arm_id, "rollout")
-        tr_roll.record_attempt(calls=roll["calls"], failures=roll["failures"])
 
         # Smoke runs all 3 post-test modes on all smoke segments (per Inbox #4 "冒烟");
         # Full runs all 3 modes on ECHO & T5_NONE, standard ONLY on A6/T5_SUMMARY/T5_METHOD_CARD/T5_WORKED.
@@ -298,52 +354,183 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
         else:
             modes = ("standard",)
 
-        mode_results: dict[str, Any] = {}
-        c_slot = int(roll["calls"])
-        f_slot = int(roll["failures"])
-        m_ok_inc = 0
-        for m in modes:
-            pt = await evaluate_dialogue_posttest_mode(
-                prob=prob,
-                dialogue_messages=roll["messages"],
-                mode=m,
-                dialogue_idx=d_idx,
-                student_clients=student_clients,
-                student_model=args.student_model_name,
-                grader=grader,
-                rr_offset=slot_idx,
-            )
-            tr_m = _get_tracker(arm_id, f"posttest_{m}")
-            tr_m.record_attempt(calls=pt["calls"], failures=pt["failures"])
-            c_slot += int(pt["calls"])
-            f_slot += int(pt["failures"])
-            if pt["mask_integrity_ok"]:
-                m_ok_inc += 1
-            mode_results[m] = pt
+        existing_rec = existing_by_arm[arm_id].get((pid, d_idx)) if retry_failed_only else None
+        need_roll = (not retry_failed_only) or slot_needs_rollout_retry(existing_rec)
+        existing_modes = (
+            dict(existing_rec.get("posttest_modes") or {})
+            if (existing_rec is not None and not need_roll)
+            else {}
+        )
+        modes_to_run = [
+            m for m in modes if need_roll or posttest_mode_needs_retry(existing_modes.get(m))
+        ]
 
-        rec = {
-            "arm_id": arm_id,
-            "source_id": pid,
-            "dialogue_idx": d_idx,
-            **{k: v for k, v in roll.items() if k != "token_metrics"},
-            "posttest_modes": mode_results,
-        }
-        async with lock:
-            total_calls += c_slot
-            total_failures += f_slot
-            mask_integrity_checks_passed += m_ok_inc
-            rollout_records_by_arm[arm_id].append(rec)
-            for m, pt in mode_results.items():
-                records_by_arm_mode.setdefault((arm_id, m), []).append(
-                    {
-                        "source_id": pid,
-                        "dialogue_idx": d_idx,
-                        "tech_failed": bool(roll["tech_failed"] or pt["tech_failed"]),
-                        "wnorm_g_over_w": pt.get("wnorm_g_over_w"),
-                        "author_transfer_g": pt.get("author_transfer_g"),
-                    }
+        # Fast path: completely healthy slot in --retry-failed-only mode (preserve verbatim, 0 GPU calls)
+        if not need_roll and not modes_to_run and existing_rec is not None:
+            tr_roll = _get_tracker(arm_id, "rollout")
+            tr_roll.record_attempt(
+                calls=int(existing_rec.get("calls", 0)),
+                failures=int(existing_rec.get("failures", 0)),
+            )
+            c_slot = int(existing_rec.get("calls", 0))
+            f_slot = int(existing_rec.get("failures", 0))
+            m_ok_inc = 0
+            for m in modes:
+                pt = existing_modes[m]
+                _get_tracker(arm_id, f"posttest_{m}").record_attempt(
+                    calls=int(pt.get("calls", 0)), failures=int(pt.get("failures", 0))
                 )
-            _append_jsonl_0600(transcripts_dir / f"{arm_id}.jsonl", rec)
+                c_slot += int(pt.get("calls", 0))
+                f_slot += int(pt.get("failures", 0))
+                if pt.get("mask_integrity_ok"):
+                    m_ok_inc += 1
+            async with lock:
+                total_calls += c_slot
+                total_failures += f_slot
+                mask_integrity_checks_passed += m_ok_inc
+                preserved_rollout_slots += 1
+                preserved_posttest_slots += len(modes)
+                rollout_records_by_arm[arm_id].append(existing_rec)
+                for m in modes:
+                    pt = existing_modes[m]
+                    records_by_arm_mode.setdefault((arm_id, m), []).append(
+                        {
+                            "source_id": pid,
+                            "dialogue_idx": d_idx,
+                            "tech_failed": bool(existing_rec.get("tech_failed") or pt.get("tech_failed")),
+                            "wnorm_g_over_w": pt.get("wnorm_g_over_w"),
+                            "author_transfer_g": pt.get("author_transfer_g"),
+                        }
+                    )
+            return
+
+        async with slot_sem:
+            c_slot = 0
+            f_slot = 0
+            tr_roll = _get_tracker(arm_id, "rollout")
+            if need_roll:
+                roll: dict[str, Any] = {}
+                for attempt in range(3):
+                    roll = await rollout_t070_dialogue(
+                        spec=spec,
+                        problem=str(prob["problem"]),
+                        gold_answer=str(prob["answer"]),
+                        tutor_client=t_cli,
+                        tutor_model=args.tutor_model_name,
+                        student_client=s_cli,
+                        student_model=args.student_model_name,
+                        grader=grader,
+                        tokenizer=tokenizer,
+                        tutor_semaphore=tutor_sem,
+                        student_semaphore=student_sem,
+                    )
+                    tr_roll.record_attempt(
+                        calls=roll["calls"], failures=roll["failures"], is_retry=(attempt > 0)
+                    )
+                    c_slot += int(roll["calls"])
+                    f_slot += int(roll["failures"])
+                    if not should_retry_slot(
+                        tech_failed=bool(roll["tech_failed"] or int(roll["failures"]) > 0),
+                        attempt_idx=attempt,
+                        normal_blank_or_hit_cap=bool(
+                            roll["blanked_turns"] > 0 or roll["hit_10"] or roll["truncated_seq"]
+                        ),
+                    ):
+                        break
+                if bool(roll.get("tech_failed") or int(roll.get("failures", 0)) > 0):
+                    tr_roll.record_permanent_slot_failure()
+                base_rec_fields = {k: v for k, v in roll.items() if k != "token_metrics"}
+                roll_messages = roll["messages"]
+                roll_tech_failed = bool(roll["tech_failed"])
+            else:
+                assert existing_rec is not None
+                tr_roll.record_attempt(
+                    calls=int(existing_rec.get("calls", 0)),
+                    failures=int(existing_rec.get("failures", 0)),
+                )
+                c_slot += int(existing_rec.get("calls", 0))
+                f_slot += int(existing_rec.get("failures", 0))
+                base_rec_fields = {
+                    k: v
+                    for k, v in existing_rec.items()
+                    if k not in ("arm_id", "source_id", "dialogue_idx", "posttest_modes")
+                }
+                roll_messages = existing_rec["messages"]
+                roll_tech_failed = bool(existing_rec.get("tech_failed", False))
+
+            mode_results: dict[str, Any] = {}
+            m_ok_inc = 0
+            n_retried_pt = 0
+            n_preserved_pt = 0
+            for m in modes:
+                tr_m = _get_tracker(arm_id, f"posttest_{m}")
+                if m in modes_to_run:
+                    pt: dict[str, Any] = {}
+                    for attempt in range(3):
+                        pt = await evaluate_dialogue_posttest_mode(
+                            prob=prob,
+                            dialogue_messages=roll_messages,
+                            mode=m,
+                            dialogue_idx=d_idx,
+                            student_clients=student_clients,
+                            student_model=args.student_model_name,
+                            grader=grader,
+                            student_semaphore=student_posttest_sem,
+                            rr_offset=slot_idx,
+                        )
+                        tr_m.record_attempt(
+                            calls=pt["calls"], failures=pt["failures"], is_retry=(attempt > 0)
+                        )
+                        c_slot += int(pt["calls"])
+                        f_slot += int(pt["failures"])
+                        if not should_retry_slot(
+                            tech_failed=bool(pt["tech_failed"]), attempt_idx=attempt
+                        ):
+                            break
+                    if bool(pt.get("tech_failed")):
+                        tr_m.record_permanent_slot_failure()
+                    n_retried_pt += 1
+                else:
+                    pt = existing_modes[m]
+                    tr_m.record_attempt(
+                        calls=int(pt.get("calls", 0)), failures=int(pt.get("failures", 0))
+                    )
+                    c_slot += int(pt.get("calls", 0))
+                    f_slot += int(pt.get("failures", 0))
+                    n_preserved_pt += 1
+                if pt.get("mask_integrity_ok"):
+                    m_ok_inc += 1
+                mode_results[m] = pt
+
+            rec = {
+                "arm_id": arm_id,
+                "source_id": pid,
+                "dialogue_idx": d_idx,
+                **base_rec_fields,
+                "posttest_modes": mode_results,
+            }
+            async with lock:
+                total_calls += c_slot
+                total_failures += f_slot
+                mask_integrity_checks_passed += m_ok_inc
+                if need_roll:
+                    retried_rollout_slots += 1
+                else:
+                    preserved_rollout_slots += 1
+                retried_posttest_slots += n_retried_pt
+                preserved_posttest_slots += n_preserved_pt
+                rollout_records_by_arm[arm_id].append(rec)
+                for m, pt in mode_results.items():
+                    records_by_arm_mode.setdefault((arm_id, m), []).append(
+                        {
+                            "source_id": pid,
+                            "dialogue_idx": d_idx,
+                            "tech_failed": bool(roll_tech_failed or pt["tech_failed"]),
+                            "wnorm_g_over_w": pt.get("wnorm_g_over_w"),
+                            "author_transfer_g": pt.get("author_transfer_g"),
+                        }
+                    )
+                _append_jsonl_0600(transcripts_dir / f"{arm_id}.jsonl", rec)
 
     await asyncio.gather(
         *[_run_slot(i, pid, arm, d_idx) for i, (pid, arm, d_idx) in enumerate(schedule)]
@@ -360,48 +547,114 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
 
     async def _run_t053_srcmask(idx: int, arm: str, orig_rec: Mapping[str, Any]) -> None:
         nonlocal mask_integrity_checks_passed, total_calls, total_failures
+        nonlocal retried_t053_srcmask_slots, preserved_t053_srcmask_slots
         sid = str(orig_rec["source_id"])
         didx = int(orig_rec["dialogue_idx"])
         prob = prob_by_id[sid]
-        pt = await evaluate_dialogue_posttest_mode(
-            prob=prob,
-            dialogue_messages=orig_rec["messages"],
-            mode="source_masked",
-            dialogue_idx=didx,
-            student_clients=student_clients,
-            student_model=args.student_model_name,
-            grader=grader,
-            rr_offset=idx,
-        )
         tr = _get_tracker(f"t053_stage3:{arm}", "posttest_source_masked")
-        tr.record_attempt(calls=pt["calls"], failures=pt["failures"])
-        async with lock:
-            total_calls += int(pt["calls"])
-            total_failures += int(pt["failures"])
-            if pt["mask_integrity_ok"]:
-                mask_integrity_checks_passed += 1
-            records_by_arm_mode.setdefault((f"t053_stage3:{arm}", "source_masked"), []).append(
-                {
-                    "source_id": sid,
-                    "dialogue_idx": didx,
-                    "tech_failed": bool(pt["tech_failed"]),
-                    "wnorm_g_over_w": pt.get("wnorm_g_over_w"),
-                    "author_transfer_g": pt.get("author_transfer_g"),
-                }
+
+        existing_item = existing_t053_srcmask[arm].get((sid, didx)) if retry_failed_only else None
+        existing_pt = (
+            existing_item.get("posttest_source_masked")
+            if isinstance(existing_item, Mapping)
+            else None
+        )
+        if retry_failed_only and not posttest_mode_needs_retry(existing_pt):
+            assert isinstance(existing_pt, Mapping)
+            tr.record_attempt(
+                calls=int(existing_pt.get("calls", 0)),
+                failures=int(existing_pt.get("failures", 0)),
             )
-            _append_jsonl_0600(
-                transcripts_dir / f"t053_stage3_{arm}_srcmask.jsonl",
-                {
-                    "arm_id": f"t053_stage3:{arm}",
-                    "source_id": sid,
-                    "dialogue_idx": didx,
-                    "posttest_source_masked": pt,
-                },
-            )
+            async with lock:
+                total_calls += int(existing_pt.get("calls", 0))
+                total_failures += int(existing_pt.get("failures", 0))
+                if existing_pt.get("mask_integrity_ok"):
+                    mask_integrity_checks_passed += 1
+                preserved_t053_srcmask_slots += 1
+                t053_srcmask_final_by_arm[arm].append(dict(existing_item))
+                records_by_arm_mode.setdefault((f"t053_stage3:{arm}", "source_masked"), []).append(
+                    {
+                        "source_id": sid,
+                        "dialogue_idx": didx,
+                        "tech_failed": bool(existing_pt.get("tech_failed")),
+                        "wnorm_g_over_w": existing_pt.get("wnorm_g_over_w"),
+                        "author_transfer_g": existing_pt.get("author_transfer_g"),
+                    }
+                )
+            return
+
+        async with slot_sem:
+            pt: dict[str, Any] = {}
+            c_acc = 0
+            f_acc = 0
+            for attempt in range(3):
+                pt = await evaluate_dialogue_posttest_mode(
+                    prob=prob,
+                    dialogue_messages=orig_rec["messages"],
+                    mode="source_masked",
+                    dialogue_idx=didx,
+                    student_clients=student_clients,
+                    student_model=args.student_model_name,
+                    grader=grader,
+                    student_semaphore=student_posttest_sem,
+                    rr_offset=idx,
+                )
+                tr.record_attempt(
+                    calls=pt["calls"], failures=pt["failures"], is_retry=(attempt > 0)
+                )
+                c_acc += int(pt["calls"])
+                f_acc += int(pt["failures"])
+                if not should_retry_slot(tech_failed=bool(pt["tech_failed"]), attempt_idx=attempt):
+                    break
+            if bool(pt.get("tech_failed")):
+                tr.record_permanent_slot_failure()
+            out_item = {
+                "arm_id": f"t053_stage3:{arm}",
+                "source_id": sid,
+                "dialogue_idx": didx,
+                "posttest_source_masked": pt,
+            }
+            async with lock:
+                total_calls += c_acc
+                total_failures += f_acc
+                if pt.get("mask_integrity_ok"):
+                    mask_integrity_checks_passed += 1
+                retried_t053_srcmask_slots += 1
+                t053_srcmask_final_by_arm[arm].append(out_item)
+                records_by_arm_mode.setdefault((f"t053_stage3:{arm}", "source_masked"), []).append(
+                    {
+                        "source_id": sid,
+                        "dialogue_idx": didx,
+                        "tech_failed": bool(pt["tech_failed"]),
+                        "wnorm_g_over_w": pt.get("wnorm_g_over_w"),
+                        "author_transfer_g": pt.get("author_transfer_g"),
+                    }
+                )
+                _append_jsonl_0600(
+                    transcripts_dir / f"t053_stage3_{arm}_srcmask.jsonl",
+                    out_item,
+                )
 
     await asyncio.gather(
         *[_run_t053_srcmask(i, arm, r) for i, (arm, r) in enumerate(t053_srcmask_tasks)]
     )
+
+    # Atomically write deduplicated clean JSONLs in deterministic order when retrying failed slots
+    if retry_failed_only:
+        for arm in STAGE1_ARMS:
+            sorted_recs = sorted(
+                rollout_records_by_arm[arm],
+                key=lambda r: (int(r["dialogue_idx"]), str(r["source_id"])),
+            )
+            _write_jsonl_0600_atomic(transcripts_dir / f"{arm}.jsonl", sorted_recs)
+        for arm in STAGE1_T053_REUSE_SRCMASK_ARMS:
+            sorted_t053 = sorted(
+                t053_srcmask_final_by_arm[arm],
+                key=lambda r: (int(r["dialogue_idx"]), str(r["source_id"])),
+            )
+            _write_jsonl_0600_atomic(
+                transcripts_dir / f"t053_stage3_{arm}_srcmask.jsonl", sorted_t053
+            )
 
     # Check 1% failure abort across all trackers
     for tr in trackers.values():
@@ -455,6 +708,15 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
         "tech_fail_rate": round((total_failures / total_calls) if total_calls else 0.0, 6),
         "n_new_dialogues": len(schedule),
         "n_t053_stage3_srcmask_dialogues": len(t053_srcmask_tasks),
+        "retry_failed_only": retry_failed_only,
+        "retry_telemetry": {
+            "retried_rollout_slots": retried_rollout_slots,
+            "preserved_rollout_slots": preserved_rollout_slots,
+            "retried_posttest_slots": retried_posttest_slots,
+            "preserved_posttest_slots": preserved_posttest_slots,
+            "retried_t053_srcmask_slots": retried_t053_srcmask_slots,
+            "preserved_t053_srcmask_slots": preserved_t053_srcmask_slots,
+        },
         "mask_integrity_checks_passed": mask_integrity_checks_passed,
         "t053_stage3_parity_ok": bool(t053_parity["parity_ok"]),
         "template_fallback_count": template_fallbacks,
@@ -509,6 +771,13 @@ async def _run_stage1_live_async(args: argparse.Namespace) -> int:
     print(f"failures: {total_failures}")
     print(f"tech_fail_rate: {summary['tech_fail_rate']:.6f}")
     print(f"wall_seconds: {wall_s}")
+    print(f"retry_failed_only: {retry_failed_only}")
+    print(f"retried_rollout_slots: {retried_rollout_slots}")
+    print(f"preserved_rollout_slots: {preserved_rollout_slots}")
+    print(f"retried_posttest_slots: {retried_posttest_slots}")
+    print(f"preserved_posttest_slots: {preserved_posttest_slots}")
+    print(f"retried_t053_srcmask_slots: {retried_t053_srcmask_slots}")
+    print(f"preserved_t053_srcmask_slots: {preserved_t053_srcmask_slots}")
     print(f"locked_manifest_sha256: {manifest_sha}")
     for a in STAGE1_ARMS:
         print(f"arm_hash_{a}: {specs[a].config_hash()}")
@@ -607,6 +876,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--confirm-smoke-passed",
         action="store_true",
         help="Required safety flag for --mode full after smoke review",
+    )
+    parser.add_argument(
+        "--retry-failed-only",
+        action="store_true",
+        help="Option A minimal remediation: preserve healthy dialogues/posttests verbatim and retry ONLY failed slots",
     )
     args = parser.parse_args(argv)
     if args.dry_run:

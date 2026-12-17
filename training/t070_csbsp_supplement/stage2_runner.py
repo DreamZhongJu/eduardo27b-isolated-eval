@@ -310,8 +310,11 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
         a: load_completed_slots_jsonl(transcripts_dir / f"{a}.jsonl") for a in group_arms
     }
 
-    # Dialogue-level semaphore (keeps active dialogues bounded so vLLM prefix cache stays hot)
+    # Dialogue-level & request-level semaphores (keeps vLLM prefix cache hot & prevents 8B post-test timeouts)
     slot_sem = asyncio.Semaphore(int(args.concurrency))
+    tutor_sem = asyncio.Semaphore(int(args.concurrency))
+    student_sem = asyncio.Semaphore(int(args.concurrency))
+    student_posttest_sem = asyncio.Semaphore(min(16, max(4, int(args.concurrency))))
     trackers: dict[tuple[str, str], ArmModeFailureTracker] = {}
     lock = asyncio.Lock()
     total_calls = 0
@@ -351,6 +354,8 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
                     student_model=args.student_model_name,
                     grader=grader,
                     tokenizer=tokenizers[arm_id],
+                    tutor_semaphore=tutor_sem,
+                    student_semaphore=student_sem,
                 )
                 c_acc += int(roll["calls"])
                 f_acc += int(roll["failures"])
@@ -382,6 +387,7 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
                         student_clients=student_clients,
                         student_model=args.student_model_name,
                         grader=grader,
+                        student_semaphore=student_posttest_sem,
                         rr_offset=idx,
                     )
                     c_acc += int(pt["calls"])

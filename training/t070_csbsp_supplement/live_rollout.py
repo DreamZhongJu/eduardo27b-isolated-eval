@@ -749,6 +749,7 @@ async def evaluate_dialogue_posttest_mode(
     grader: Any,
     student_posttest_k: int = 16,
     student_posttest_chunk_n: int = 8,
+    student_semaphore: Optional[asyncio.Semaphore] = None,
     rr_offset: int = 0,
     base_seed: int = 42,
 ) -> dict[str, Any]:
@@ -804,6 +805,7 @@ async def evaluate_dialogue_posttest_mode(
             original_problem=problem_text,
             total_k=student_posttest_k,
             chunk_n=student_posttest_chunk_n,
+            student_semaphore=student_semaphore,
             rr_offset=rr_offset,
         )
     ]
@@ -818,6 +820,7 @@ async def evaluate_dialogue_posttest_mode(
                 original_problem=problem_text,
                 total_k=student_posttest_k,
                 chunk_n=student_posttest_chunk_n,
+                student_semaphore=student_semaphore,
                 rr_offset=rr_offset + len(sb_vars),
             )
         )

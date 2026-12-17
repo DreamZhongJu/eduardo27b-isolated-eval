@@ -808,6 +808,43 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             plan2 = build_stage2_plan(run_dir=td)
             self.assertEqual(plan2["a7_weight_policy"]["on_reboot_missing"], "cpu_remerge_from_data_adapter_and_reverify_shards")
 
+    def test_option_a_retry_failed_only_helpers_and_semaphore(self) -> None:
+        import inspect
+        from training.t070_csbsp_supplement.live_rollout import evaluate_dialogue_posttest_mode
+        from training.t070_csbsp_supplement.stage1_runner import (
+            _write_jsonl_0600_atomic,
+            load_existing_slots_jsonl,
+            posttest_mode_needs_retry,
+            slot_needs_rollout_retry,
+        )
+
+        sig = inspect.signature(evaluate_dialogue_posttest_mode)
+        self.assertIn("student_semaphore", sig.parameters)
+
+        self.assertTrue(slot_needs_rollout_retry(None))
+        self.assertTrue(slot_needs_rollout_retry({"tech_failed": True, "failures": 0}))
+        self.assertTrue(slot_needs_rollout_retry({"tech_failed": False, "failures": 1}))
+        self.assertFalse(slot_needs_rollout_retry({"tech_failed": False, "failures": 0}))
+
+        self.assertTrue(posttest_mode_needs_retry(None))
+        self.assertTrue(posttest_mode_needs_retry({"tech_failed": True, "failures": 8}))
+        self.assertTrue(posttest_mode_needs_retry({"tech_failed": False, "failures": 8}))
+        self.assertFalse(posttest_mode_needs_retry({"tech_failed": False, "failures": 0}))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "arm.jsonl"
+            _write_jsonl_0600_atomic(
+                p,
+                [
+                    {"source_id": "p1", "dialogue_idx": 0, "failures": 1},
+                    {"source_id": "p1", "dialogue_idx": 0, "failures": 0},
+                    {"source_id": "p2", "dialogue_idx": 0, "failures": 0},
+                ],
+            )
+            loaded = load_existing_slots_jsonl(p)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[("p1", 0)]["failures"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
