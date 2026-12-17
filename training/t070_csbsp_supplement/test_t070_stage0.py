@@ -875,7 +875,7 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             s_true.write_text(json.dumps({"echo_screening": {"screen_passed": True}}), encoding="utf-8")
             assert_source_mask_allowed(True, s_true)
 
-            # 2. Qwen4 preflight weight lock
+            # 2. Qwen4 preflight weight lock (hardcoded config/index SHA-256, shard count, per-shard & total bytes)
             qdir = td_p / "Qwen4-35B-A3B"
             qdir.mkdir()
             with self.assertRaises(FileNotFoundError):
@@ -884,16 +884,41 @@ class EntrypointAndBudgetTests(unittest.TestCase):
             (qdir / "model.safetensors.index.json").write_text(
                 json.dumps({"weight_map": {"w": "model-00001.safetensors"}}), encoding="utf-8"
             )
-            with self.assertRaises(FileNotFoundError):
-                live_rollout.verify_qwen4_weight_lock(qwen4_dir=qdir)
             (qdir / "model-00001.safetensors").write_bytes(b"weights")
-            qok = live_rollout.verify_qwen4_weight_lock(qwen4_dir=qdir)
+            # Default hardcoded constants MUST reject mock dir
+            with self.assertRaises(AssertionError):
+                live_rollout.verify_qwen4_weight_lock(qwen4_dir=qdir)
+            cfg_sha = live_rollout.sha256_file(qdir / "config.json")
+            idx_sha = live_rollout.sha256_file(qdir / "model.safetensors.index.json")
+            # Per-shard byte mismatch MUST reject
+            with self.assertRaises(AssertionError):
+                live_rollout.verify_qwen4_weight_lock(
+                    qwen4_dir=qdir,
+                    expected_config_sha256=cfg_sha,
+                    expected_index_sha256=idx_sha,
+                    expected_shard_count=1,
+                    expected_total_shard_bytes=7,
+                    expected_shard_bytes={"model-00001.safetensors": 999},
+                )
+            # Exact match passes
+            qok = live_rollout.verify_qwen4_weight_lock(
+                qwen4_dir=qdir,
+                expected_config_sha256=cfg_sha,
+                expected_index_sha256=idx_sha,
+                expected_shard_count=1,
+                expected_total_shard_bytes=7,
+                expected_shard_bytes={"model-00001.safetensors": 7},
+            )
             self.assertTrue(qok["qwen4_ok"])
             self.assertEqual(qok["n_shards_verified"], 1)
+            self.assertEqual(qok["per_shard_bytes_checked"], 1)
 
-        # 3. A2 rewritten loop removed; delegates to T-051 rollout_t051_dialogue
+        # 3. A2 rewritten loop removed; delegates to T-051 rollout_t051_dialogue; receipt reads tutor_turns
         self.assertFalse(hasattr(live_rollout, "_rollout_a2_nothink_chat_loop"))
         self.assertTrue(hasattr(live_rollout, "_rollout_a2_via_t051"))
+        s2_src = Path(live_rollout.__file__).with_name("stage2_runner.py").read_text(encoding="utf-8")
+        self.assertIn('a2_turns = int(roll.get("tutor_turns", 0))', s2_src)
+        self.assertIn("assert a2_turns == len(a2_msg_counts)", s2_src)
 
         # 4. Group-wise Stage 2 no-mask budget
         bud = estimate_t070_gpu_hours()["stage2_test500_7arms_no_mask_by_group"]

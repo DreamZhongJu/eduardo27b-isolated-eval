@@ -200,14 +200,31 @@ def verify_weights_and_a7_lock(
     }
 
 
+# Locked Qwen4-35B-A3B preflight constants (verified in Stage 2 Dev smoke, Inbox #11 #1)
+LOCKED_QWEN4_CONFIG_SHA256 = (
+    "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+)
+LOCKED_QWEN4_INDEX_SHA256 = (
+    "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947"
+)
+LOCKED_QWEN4_SHARD_COUNT = 33
+LOCKED_QWEN4_TOTAL_SHARD_BYTES = 113646722552
+
+
 def verify_qwen4_weight_lock(
     *,
     qwen4_dir: Path = Path(DEFAULT_MODEL_PATHS["qwen4_judge"]),
+    expected_config_sha256: Optional[str] = LOCKED_QWEN4_CONFIG_SHA256,
+    expected_index_sha256: Optional[str] = LOCKED_QWEN4_INDEX_SHA256,
+    expected_shard_count: Optional[int] = LOCKED_QWEN4_SHARD_COUNT,
+    expected_total_shard_bytes: Optional[int] = LOCKED_QWEN4_TOTAL_SHARD_BYTES,
+    expected_shard_bytes: Optional[Mapping[str, int]] = None,
+    t056_weights_lock_json: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Pre-flight existence & hash check for Qwen4-35B-A3B (Inbox #9 #5).
+    """Pre-flight existence, hardcoded config/index SHA-256, shard count & byte-size check
+    for Qwen4-35B-A3B (Inbox #11 #1). Does NOT re-hash the 33 safetensors shards.
 
-    Hard-stops if directory, config.json, index, or any referenced safetensors shard
-    is missing or empty (e.g. after /dev/shm reboot); NEVER auto-copies from elsewhere.
+    Hard-stops on any missing file or mismatch (e.g. after /dev/shm reboot); NEVER auto-copies.
     """
     is_symlink = qwen4_dir.is_symlink()
     if not qwen4_dir.exists():
@@ -220,6 +237,11 @@ def verify_qwen4_weight_lock(
     if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
         raise FileNotFoundError(f"HARD STOP: Qwen4 config.json missing/empty under {realpath}")
     config_sha256 = sha256_file(cfg_path)
+    if expected_config_sha256 is not None and config_sha256 != expected_config_sha256:
+        raise AssertionError(
+            f"HARD STOP: Qwen4 config.json SHA-256 mismatch: got {config_sha256}, "
+            f"expected {expected_config_sha256}"
+        )
 
     idx_path = qwen4_dir / "model.safetensors.index.json"
     single_path = qwen4_dir / "model.safetensors"
@@ -237,18 +259,51 @@ def verify_qwen4_weight_lock(
             f"HARD STOP: Qwen4 missing both model.safetensors.index.json and model.safetensors under {realpath}"
         )
 
+    if expected_index_sha256 is not None and index_sha256 != expected_index_sha256:
+        raise AssertionError(
+            f"HARD STOP: Qwen4 model.safetensors.index.json SHA-256 mismatch: got {index_sha256}, "
+            f"expected {expected_index_sha256}"
+        )
+    if expected_shard_count is not None and len(shard_names) != int(expected_shard_count):
+        raise AssertionError(
+            f"HARD STOP: Qwen4 shard count mismatch: got {len(shard_names)}, "
+            f"expected {expected_shard_count}"
+        )
+
+    # Optional per-shard byte-size map from explicit argument or T-056 weights_lock.json
+    per_shard_exp: dict[str, int] = dict(expected_shard_bytes or {})
+    if not per_shard_exp and t056_weights_lock_json is not None and t056_weights_lock_json.is_file():
+        lock_doc = json.loads(t056_weights_lock_json.read_text(encoding="utf-8"))
+        q4_files = ((lock_doc.get("models") or {}).get("qwen4_35b") or {}).get("files") or {}
+        for fn, meta in q4_files.items():
+            if fn.endswith(".safetensors") and "bytes" in meta:
+                per_shard_exp[str(fn)] = int(meta["bytes"])
+
     missing_shards: list[str] = []
+    size_mismatches: list[str] = []
     total_shard_bytes = 0
     for sname in shard_names:
         sp = qwen4_dir / sname
         if not sp.is_file() or sp.stat().st_size == 0:
             missing_shards.append(sname)
         else:
-            total_shard_bytes += sp.stat().st_size
+            sz = int(sp.stat().st_size)
+            total_shard_bytes += sz
+            if sname in per_shard_exp and sz != per_shard_exp[sname]:
+                size_mismatches.append(f"{sname}:{sz}!={per_shard_exp[sname]}")
 
     if missing_shards:
         raise FileNotFoundError(
             f"HARD STOP: Qwen4 missing/empty safetensors shards under {realpath}: {missing_shards[:5]}"
+        )
+    if size_mismatches:
+        raise AssertionError(
+            f"HARD STOP: Qwen4 per-shard byte size mismatch under {realpath}: {size_mismatches[:5]}"
+        )
+    if expected_total_shard_bytes is not None and total_shard_bytes != int(expected_total_shard_bytes):
+        raise AssertionError(
+            f"HARD STOP: Qwen4 total shard bytes mismatch: got {total_shard_bytes}, "
+            f"expected {expected_total_shard_bytes}"
         )
 
     return {
@@ -259,6 +314,7 @@ def verify_qwen4_weight_lock(
         "config_sha256": config_sha256,
         "index_sha256": index_sha256,
         "n_shards_verified": len(shard_names),
+        "per_shard_bytes_checked": len(per_shard_exp),
         "total_shard_bytes": total_shard_bytes,
     }
 

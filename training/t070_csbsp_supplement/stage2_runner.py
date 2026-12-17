@@ -293,8 +293,12 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
             raise ValueError("summarize is not used for dev_smoke")
         return _summarize_stage2(run_dir, manifest_sha=manifest_sha, enable_source_mask=args.enable_source_mask)
 
-    # Pre-flight Qwen4 weight existence & hash check (Inbox #9 #5; hard-stop if missing, no auto-copy)
-    qwen4_info = verify_qwen4_weight_lock(qwen4_dir=base_path / "weights" / "Qwen4-35B-A3B")
+    # Pre-flight Qwen4 weight existence & hardcoded config/index SHA-256 + shard count/bytes check (Inbox #11 #1)
+    t056_lock_path = base_path / "runs" / "t056_test500_cs_bsp_27b_v1" / "locks" / "weights_lock.json"
+    qwen4_info = verify_qwen4_weight_lock(
+        qwen4_dir=base_path / "weights" / "Qwen4-35B-A3B",
+        t056_weights_lock_json=t056_lock_path if t056_lock_path.is_file() else None,
+    )
 
     a7_info: Optional[dict[str, Any]] = None
     if args.group == "base_sft_group":
@@ -330,19 +334,32 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
         all_dev_problems, _ = attach_t051_pretest_strict(ds["problems"], pretest_map)
         problems = all_dev_problems[: int(args.smoke_problems)]
     else:
-        from training.t056_test500.dataset_500 import load_t056_test500_dataset
+        from training.t056_test500.dataset_500 import apply_pretest_weights_500, build_test500_union
 
         pretest_path = Path(args.t056_pretest_ckpt)
         pretest_sha = sha256_file(pretest_path)
         pretest_map = load_pretest_ckpt(pretest_path)
-        ds = load_t056_test500_dataset(base=base_path, pretest_map=pretest_map)
-        problems = ds["problems"]
+        ds = build_test500_union(
+            base_path / "t021_bundle",
+            base_path / "data" / "author494_eval" / "test.parquet",
+            require_exact_totals=True,
+        )
+        problems = apply_pretest_weights_500(ds["problems"], pretest_map, strict_no_extra=True)
+        weight_manifests = (
+            [x.strip() for x in args.verified_weight_manifests.split(",") if x.strip()]
+            if args.verified_weight_manifests
+            else (
+                sorted((json.loads(t056_lock_path.read_text(encoding="utf-8")).get("models") or {}).keys())
+                if t056_lock_path.is_file()
+                else []
+            )
+        )
         assert_t056_preflight_locks(
-            weight_manifests=args.verified_weight_manifests.split(",") if args.verified_weight_manifests else [],
+            weight_manifests=weight_manifests,
             pretest_sha256=pretest_sha,
-            n_selfbuilt_problems=int(ds["stats"]["n_selfbuilt_problems"]),
-            n_author_problems=int(ds["stats"]["n_author_unique_problems"]),
-            n_posttest_items=int(ds["stats"]["n_posttest_items"]),
+            n_selfbuilt_problems=int(ds["stats"]["selfbuilt_count"]),
+            n_author_problems=int(ds["stats"]["author_dedup_count"]),
+            n_posttest_items=int(ds["stats"]["total_posttest_items"]),
             segs_per_arm=len(problems) * int(args.dialogues_per_problem),
             posttest_k=EXPECTED_POSTTEST_K,
         )
@@ -488,13 +505,19 @@ async def _run_stage2_group_async(args: argparse.Namespace) -> int:
                 total_failures += f_acc
                 mask_checks += m_ok
                 if arm_id == "A2":
+                    a2_turns = int(roll.get("tutor_turns", 0))
+                    a2_msg_counts = list(roll.get("a2_teacher_msg_counts", []))
+                    if not roll.get("tutor_failed"):
+                        assert a2_turns == len(a2_msg_counts), (
+                            f"A2 turn count mismatch: tutor_turns={a2_turns} != len(msg_counts)={len(a2_msg_counts)}"
+                        )
                     a2_smoke_telemetry.append(
                         {
                             "source_id": pid,
                             "dialogue_idx": d_idx,
                             "assume_thinking": bool(roll.get("assume_thinking")),
-                            "teacher_turns": int(roll.get("teacher_turns", 0)),
-                            "teacher_msg_counts": list(roll.get("a2_teacher_msg_counts", [])),
+                            "teacher_turns": a2_turns,
+                            "teacher_msg_counts": a2_msg_counts,
                         }
                     )
                 _append_jsonl_0600(transcripts_dir / f"{arm_id}.jsonl", rec)
