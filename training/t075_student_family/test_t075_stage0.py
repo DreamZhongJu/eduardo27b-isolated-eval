@@ -4,10 +4,18 @@ from __future__ import annotations
 from dataclasses import replace
 from fractions import Fraction as F
 import hashlib
+import json
 from pathlib import Path
 import re
 import tempfile
 import unittest
+
+from training.t075_student_family.stage2_runner import (
+    STAGE2_BATCH_PLAN,
+    build_stage2_student_summary,
+    load_resumable_dialogue_map,
+    load_resumable_pretest_map,
+)
 
 from training.t075_student_family.cache_isolation import (
     CacheIsolationError,
@@ -516,6 +524,153 @@ class TestT075StatsCardV2(unittest.TestCase):
         self.assertAlmostEqual(check_tech_failure_guardrail(1000, 10), 0.01, places=9)
         with self.assertRaises(RuntimeError):
             check_tech_failure_guardrail(1000, 11)
+
+    def test_stage2_batch_plan_resume_and_card_v2_summary(self) -> None:
+        # 1. Batch plan enforces A7+A4 same-batch, A1 cross-batch
+        self.assertEqual(STAGE2_BATCH_PLAN["batch1_a7_a4"]["teachers"], ("A7", "A4"))
+        self.assertEqual(STAGE2_BATCH_PLAN["batch1_a7_a4"]["batch_relation_within"], "same_batch")
+        self.assertEqual(STAGE2_BATCH_PLAN["batch2_a1"]["teachers"], ("A1",))
+        self.assertEqual(STAGE2_BATCH_PLAN["batch2_a1"]["batch_relation_vs_batch1"], "cross_batch")
+
+        # 2. Resume loaders reject duplicates (no double-counting) and cross-student contamination
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            pre_p = d / "pretest_ckpt.jsonl"
+            pre_rec = {
+                "student_id": "mistralai/Mistral-7B-Instruct-v0.3",
+                "student_revision": "rev1",
+                "template_config_hash": "th1",
+                "sampling_config_hash": "sh1",
+                "dataset_version": "dev100_t051_v1",
+                "source_id": "q1",
+                "variant_id": "v1",
+                "line": "selfbuilt",
+                "n_scored": 16,
+                "n_correct_hybrid": 4,
+            }
+            pre_p.write_text(json.dumps(pre_rec) + "\n", encoding="utf-8")
+            m = load_resumable_pretest_map(
+                pre_p,
+                expected_student_id="mistralai/Mistral-7B-Instruct-v0.3",
+                expected_revision="rev1",
+                expected_template_hash="th1",
+                expected_sampling_hash="sh1",
+            )
+            self.assertEqual(len(m), 1)
+
+            # Duplicate pretest key rejected
+            pre_p.write_text(json.dumps(pre_rec) + "\n" + json.dumps(pre_rec) + "\n", encoding="utf-8")
+            with self.assertRaises(CacheIsolationError):
+                load_resumable_pretest_map(
+                    pre_p,
+                    expected_student_id="mistralai/Mistral-7B-Instruct-v0.3",
+                    expected_revision="rev1",
+                    expected_template_hash="th1",
+                    expected_sampling_hash="sh1",
+                )
+
+            # Dialogue resume: valid vs duplicate slot
+            dlg_p = d / "dialogues_batch1_a7_a4.jsonl"
+            dlg_rec = {
+                "student_id": "mistralai/Mistral-7B-Instruct-v0.3",
+                "student_revision": "rev1",
+                "template_config_hash": "th1",
+                "sampling_config_hash": "sh1",
+                "dataset_version": "dev100_t051_v1",
+                "teacher_id": "A7",
+                "teacher_config_hash": "t7h",
+                "batch_tag": "batch1_a7_a4",
+                "source_id": "q1",
+                "slot_idx": 0,
+            }
+            dlg_p.write_text(json.dumps(dlg_rec) + "\n", encoding="utf-8")
+            dm = load_resumable_dialogue_map(
+                [dlg_p],
+                expected_student_id="mistralai/Mistral-7B-Instruct-v0.3",
+                expected_revision="rev1",
+                expected_template_hash="th1",
+                expected_sampling_hash="sh1",
+                expected_teacher_hashes={"A7": "t7h"},
+            )
+            self.assertEqual(len(dm), 1)
+            dlg_p.write_text(json.dumps(dlg_rec) + "\n" + json.dumps(dlg_rec) + "\n", encoding="utf-8")
+            with self.assertRaises(CacheIsolationError):
+                load_resumable_dialogue_map(
+                    [dlg_p],
+                    expected_student_id="mistralai/Mistral-7B-Instruct-v0.3",
+                    expected_revision="rev1",
+                    expected_template_hash="th1",
+                    expected_sampling_hash="sh1",
+                    expected_teacher_hashes={"A7": "t7h"},
+                )
+
+        # 3. Full Stage 2 aggregation (4 slots/problem, 3 teachers) + same-batch A7/A4 enforcement
+        pre_recs = []
+        dlg_recs = []
+        for pid in ("q1", "q2", "q3"):
+            pre_recs.append({"source_id": pid, "variant_id": "v1", "line": "selfbuilt", "n_correct_hybrid": 4, "n_scored": 16})
+            pre_recs.append({"source_id": pid, "variant_id": "author_transfer", "line": "author", "n_correct_hybrid": 4, "n_scored": 16})
+            for slot in range(4):
+                for tid, btag, gw, ag in (
+                    ("A7", "batch1_a7_a4", 0.30, 0.28),
+                    ("A4", "batch1_a7_a4", 0.20, 0.18),
+                    ("A1", "batch2_a1", 0.15, 0.14),
+                ):
+                    dlg_recs.append({
+                        "teacher_id": tid,
+                        "batch_tag": btag,
+                        "source_id": pid,
+                        "slot_idx": slot,
+                        "teacher_turns": 6,
+                        "blanked_turns": 0,
+                        "eoc_used": True,
+                        "orig_solved": True,
+                        "finish_reason": "end_of_conversation",
+                        "teaching_gate": "OK",
+                        "no_leak_gate": "OK",
+                        "posttest_total_attempts": 32,
+                        "posttest_grader_unparseable_attempts": 0,
+                        "posttest_missing_boxed_attempts": 2,
+                        "posttest_overflow_failures": 0,
+                        "calls": 40,
+                        "failures": 0,
+                        "max_prompt_tokens": 2000,
+                        "over_12288_count": 0,
+                        "over_16384_count": 0,
+                        "selfbuilt_gw": gw,
+                        "selfbuilt_pre_acc": 0.25,
+                        "selfbuilt_post_acc": 0.25 + gw,
+                        "selfbuilt_raw_gain": gw,
+                        "author_pre_acc": 0.25,
+                        "author_post_acc": 0.25 + ag,
+                        "author_g": ag,
+                        "author_norm_g": ag * wnorm_weight(4, 16),
+                    })
+        s2 = build_stage2_student_summary(
+            student_slug="mistral_7b_v03",
+            pretest_records=pre_recs,
+            dialogue_records=dlg_recs,
+            expected_n_problems=3,
+            expected_slots_per_problem=4,
+            n_resamples=500,
+            seed=42,
+        )
+        self.assertEqual(s2["primary_reading_card_v2"], "保持")
+        self.assertEqual(s2["paired_contrasts"]["A7_minus_A4_primary"]["batch_relation"], "same_batch")
+        self.assertEqual(s2["paired_contrasts"]["A7_minus_A1_secondary"]["batch_relation"], "cross_batch")
+
+        # Mismatched batch_tag between A7 and A4 must raise
+        bad_dlgs = [dict(r, batch_tag="other_batch") if r["teacher_id"] == "A4" else r for r in dlg_recs]
+        with self.assertRaises(ValueError):
+            build_stage2_student_summary(
+                student_slug="mistral_7b_v03",
+                pretest_records=pre_recs,
+                dialogue_records=bad_dlgs,
+                expected_n_problems=3,
+                expected_slots_per_problem=4,
+                n_resamples=100,
+                seed=42,
+            )
 
 
 if __name__ == "__main__":
