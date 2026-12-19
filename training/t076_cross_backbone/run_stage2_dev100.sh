@@ -112,7 +112,7 @@ echo "[t076_stage2_dev100] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t076_cross_backbone.test_t076_stage0
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
   --base "${BASE}" --qwen38-dir "${QWEN38_DIR}" --qwen36-dir "${QWEN36_DIR}" \
-  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" \
+  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" --verify-lfs-sha256 \
   --out-json "${RUN_DIR}/stage2_weight_locks.json"
 
 FREE_LINE="$("${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}")"

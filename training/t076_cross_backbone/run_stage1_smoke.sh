@@ -110,7 +110,7 @@ echo "[t076_stage1_smoke] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t076_cross_backbone.test_t076_stage0
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
   --base "${BASE}" --qwen38-dir "${QWEN38_DIR}" --qwen36-dir "${QWEN36_DIR}" \
-  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" \
+  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" --verify-lfs-sha256 \
   --out-json "${RUN_DIR}/stage1_weight_locks.json"
 
 # 2. Check 8 free GPUs (< 500 MiB, no processes)

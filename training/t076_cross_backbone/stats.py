@@ -1,14 +1,14 @@
-"""T-076 statistical analysis, key reconciliation, process metrics, and cost/latency tables.
+"""T-076 statistical analysis, strict raw-record reconciliation, process metrics, and cost/latency tables.
 
 Implements the exact T-076 v1 & Common Spec (2026-12-19) statistical protocol:
   - Primary metric: Tiered-HW weighted normalized gain (G/W) across all classrooms.
   - Secondary metrics: Eduardo-HW raw gain G, pre/post raw accuracies on both lines.
-  - Problem-level equal weighting after averaging 4 rollouts per problem.
+  - Problem-level equal weighting after averaging rollouts per problem.
   - Paired problem-level bootstrap: 10,000 resamples, seed=42, shared draw indices across all
     7 arms; DiD (C3 - C1) - (A6 - A1) computed within-problem on the same draws.
-  - Reports point estimates & 95% CIs in percentage points (pp).
-  - Reconciles all (problem_id, arm_id, rollout_idx) and (hw_key, sample_idx) keys;
-    hard-flags missing/duplicate keys and >1% per-arm technical failure rate.
+  - Strict raw-record reconciliation BEFORE deduplication/overwrite: catches duplicate slots,
+    missing slots, unexpected slots, missing whole posttest blocks, missing single attempts,
+    duplicate/unexpected hw keys or sample indices, and >1% per-arm technical failure rate.
 """
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ from training.t070_csbsp_supplement.stats import (
 )
 from training.t076_cross_backbone.arm_configs import T076_ALL_ARMS
 
-# Scheduled T-076 pairwise comparisons: (label, tier, arm_a, arm_b) computing (arm_a - arm_b)
 T076_SCHEDULED_COMPARISONS: tuple[tuple[str, str, str, str], ...] = (
     ("C3 - C1", "主对照", "C3", "C1"),
     ("C3 - A4", "同基座系统", "C3", "A4"),
@@ -42,12 +41,14 @@ T076_SCHEDULED_COMPARISONS: tuple[tuple[str, str, str, str], ...] = (
 T076_EXPLORATORY_DID = ("(C3 - C1) - (A6 - A1)", "探索", ("C3", "C1"), ("A6", "A1"))
 
 
-def _summary_stats(vals: Sequence[float]) -> dict[str, Any]:
+def _summary_stats(vals: Sequence[float], total_n: int = 0) -> dict[str, Any]:
     clean = sorted(float(v) for v in vals if v is not None and not math.isnan(float(v)))
+    missing_n = max(0, int(total_n) - len(clean)) if total_n > 0 else 0
     if not clean:
-        return {"valid_n": 0, "mean": None, "median": None, "p95": None}
+        return {"valid_n": 0, "missing_n": missing_n, "mean": None, "median": None, "p95": None}
     return {
         "valid_n": len(clean),
+        "missing_n": missing_n,
         "mean": round(sum(clean) / len(clean), 4),
         "median": round(_percentile(clean, 0.50), 4),
         "p95": round(_percentile(clean, 0.95), 4),
@@ -63,7 +64,7 @@ def reconcile_slots_and_posttest(
     expected_hw_keys_by_problem: Optional[Mapping[str, Sequence[str]]] = None,
     k_samples: int = 16,
 ) -> dict[str, Any]:
-    """Reconcile exact rollout slots and posttest sample keys; detect missing/dup/out-of-order/>1% fail."""
+    """Reconcile RAW records BEFORE dedup/overwrite; catch missing blocks/single attempts/dups/>1% fail."""
     expected_slots: set[tuple[str, str, int]] = set()
     for pid in expected_problem_ids:
         for arm in expected_arms:
@@ -76,8 +77,17 @@ def reconcile_slots_and_posttest(
     out_of_order_count = 0
     prev_sort_key: Optional[tuple[str, str, int]] = None
 
+    missing_posttest_blocks: list[str] = []
     missing_hw_samples: list[str] = []
     duplicate_hw_samples: list[str] = []
+    unexpected_hw_keys: list[str] = []
+    observed_posttest_attempts = 0
+    planned_posttest_attempts = 0
+    if expected_hw_keys_by_problem is not None:
+        for pid in expected_problem_ids:
+            n_hw = len(expected_hw_keys_by_problem.get(str(pid), ()))
+            planned_posttest_attempts += n_hw * len(expected_arms) * int(rollouts_per_problem) * int(k_samples)
+
     arm_calls: dict[str, int] = {a: 0 for a in expected_arms}
     arm_failures: dict[str, int] = {a: 0 for a in expected_arms}
     arm_retries: dict[str, int] = {a: 0 for a in expected_arms}
@@ -103,26 +113,48 @@ def reconcile_slots_and_posttest(
             arm_failures[arm] += int(rec.get("failures", 0))
             arm_retries[arm] += int(rec.get("retries", 0))
 
-        # Reconcile posttest hw_key x sample_idx if provided
+        # Strict posttest closure check: NEVER skip missing whole posttest blocks
         if expected_hw_keys_by_problem is not None and pid in expected_hw_keys_by_problem:
+            exp_hws = list(expected_hw_keys_by_problem[pid])
+            exp_hw_set = set(exp_hws)
             pt_samples = rec.get("posttest_samples")
-            if isinstance(pt_samples, Mapping):
-                for hw_key in expected_hw_keys_by_problem[pid]:
+            if not isinstance(pt_samples, Mapping):
+                missing_posttest_blocks.append(f"{pid}|{arm}|{ridx}")
+                for hw_key in exp_hws:
+                    for req_sidx in range(int(k_samples)):
+                        missing_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{req_sidx}")
+            else:
+                for actual_hw in pt_samples.keys():
+                    if str(actual_hw) not in exp_hw_set:
+                        unexpected_hw_keys.append(f"{pid}|{arm}|{ridx}|{actual_hw}")
+                for hw_key in exp_hws:
                     s_list = pt_samples.get(hw_key)
-                    if not isinstance(s_list, Sequence):
-                        missing_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|ALL")
+                    if not isinstance(s_list, Sequence) or isinstance(s_list, (str, bytes)):
+                        for req_sidx in range(int(k_samples)):
+                            missing_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{req_sidx}")
                         continue
                     seen_sidx: set[int] = set()
                     for item in s_list:
                         sidx = int(item.get("sample_idx", -1)) if isinstance(item, Mapping) else -1
                         if sidx in seen_sidx:
                             duplicate_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{sidx}")
-                        seen_sidx.add(sidx)
+                        elif 0 <= sidx < int(k_samples):
+                            seen_sidx.add(sidx)
+                            observed_posttest_attempts += 1
+                        else:
+                            unexpected_hw_keys.append(f"{pid}|{arm}|{ridx}|{hw_key}|bad_sidx:{sidx}")
                     for req_sidx in range(int(k_samples)):
                         if req_sidx not in seen_sidx:
                             missing_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{req_sidx}")
 
     missing_slots = sorted(expected_slots - set(seen_slots.keys()))
+    # Account for posttest attempts missing due to missing slots
+    if expected_hw_keys_by_problem is not None:
+        for pid, arm, ridx in missing_slots:
+            for hw_key in expected_hw_keys_by_problem.get(pid, ()):
+                for req_sidx in range(int(k_samples)):
+                    missing_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{req_sidx}")
+
     arm_fail_rates: dict[str, dict[str, Any]] = {}
     exceeded_fail_rate_arms: list[str] = []
     for arm in expected_arms:
@@ -144,22 +176,33 @@ def reconcile_slots_and_posttest(
         len(missing_slots) == 0
         and len(duplicate_slots) == 0
         and len(unexpected_slots) == 0
+        and len(missing_posttest_blocks) == 0
         and len(missing_hw_samples) == 0
         and len(duplicate_hw_samples) == 0
+        and len(unexpected_hw_keys) == 0
         and len(exceeded_fail_rate_arms) == 0
+        and (
+            expected_hw_keys_by_problem is None
+            or observed_posttest_attempts == planned_posttest_attempts
+        )
     )
     return {
         "closed_ok": closed_ok,
+        "raw_records_count": len(records),
         "expected_slots": len(expected_slots),
         "observed_unique_slots": len(seen_slots),
         "missing_slots_count": len(missing_slots),
-        "missing_slots_sample": missing_slots[:10],
+        "missing_slots_sample": [list(x) for x in missing_slots[:10]],
         "duplicate_slots_count": len(duplicate_slots),
-        "duplicate_slots_sample": duplicate_slots[:10],
+        "duplicate_slots_sample": [list(x) for x in duplicate_slots[:10]],
         "unexpected_slots_count": len(unexpected_slots),
         "out_of_order_transitions": out_of_order_count,
+        "missing_posttest_blocks_count": len(missing_posttest_blocks),
         "missing_hw_samples_count": len(missing_hw_samples),
         "duplicate_hw_samples_count": len(duplicate_hw_samples),
+        "unexpected_hw_keys_count": len(unexpected_hw_keys),
+        "planned_posttest_attempts": planned_posttest_attempts,
+        "observed_posttest_attempts": observed_posttest_attempts,
         "arm_tech_failure_summary": arm_fail_rates,
         "exceeded_fail_rate_arms": exceeded_fail_rate_arms,
     }
@@ -169,7 +212,6 @@ def _compute_problem_arm_means(
     records: Sequence[Mapping[str, Any]],
     metric_key: str,
 ) -> dict[str, dict[str, float]]:
-    """Average metric across rollouts within each (arm, problem_id) -> {arm: {pid: mean}}."""
     buckets: dict[str, dict[str, list[float]]] = {}
     for rec in records:
         val = rec.get(metric_key)
@@ -192,10 +234,7 @@ def compute_shared_paired_bootstrap(
     n_draws: int = BOOTSTRAP_DRAWS,
     seed: int = BOOTSTRAP_SEED,
 ) -> dict[str, Any]:
-    """Paired problem-level bootstrap sharing identical problem resample indices across ALL arms.
-
-    Reports point estimates and 95% CIs in percentage points (x 100.0).
-    """
+    """Paired problem-level bootstrap sharing identical problem resample indices across ALL arms."""
     pmap_by_arm = _compute_problem_arm_means(records, metric_key)
     present_arms = [a for a in arms if a in pmap_by_arm and pmap_by_arm[a]]
     if not present_arms:
@@ -206,10 +245,8 @@ def compute_shared_paired_bootstrap(
     if n == 0:
         return {"metric": metric_key, "common_problems": 0, "comparisons": [], "did": None}
 
-    # Pre-generate shared bootstrap resample indices across all arms (seed=42, 10,000 draws)
     rng = random.Random(int(seed))
     draws_idx: list[list[int]] = [[rng.randrange(n) for _ in range(n)] for _ in range(int(n_draws))]
-
     arm_vecs: dict[str, list[float]] = {
         a: [pmap_by_arm[a][pid] for pid in common_pids] for a in present_arms
     }
@@ -269,7 +306,7 @@ def compute_per_arm_process_and_cost(
     *,
     arms: Sequence[str] = T076_ALL_ARMS,
 ) -> dict[str, dict[str, Any]]:
-    """Compute per-arm outcome means, process metrics (with explicit denominators), and cost/latency."""
+    """Compute per-arm outcome means, process metrics (explicit denominators), and cost/latency."""
     by_arm: dict[str, list[Mapping[str, Any]]] = {a: [] for a in arms}
     for rec in records:
         a = str(rec.get("arm_id", ""))
@@ -280,7 +317,6 @@ def compute_per_arm_process_and_cost(
     for arm in arms:
         recs = by_arm[arm]
         n_cls = len(recs)
-        # Problem-level equal-weight means for outcomes
         outcomes: dict[str, Any] = {}
         for mk in (
             "tiered_gw",
@@ -294,30 +330,31 @@ def compute_per_arm_process_and_cost(
             outcomes[mk] = round(sum(pm.values()) / len(pm), 6) if pm else None
             outcomes[f"{mk}_n_problems"] = len(pm)
 
-        # Process metrics with explicit denominators
         p2 = compute_phase2_five_rates(recs) if recs else {}
         solved_cls = sum(1 for r in recs if bool(r.get("ever_solved")))
-        hit_10 = sum(1 for r in recs if bool(r.get("hit_10_turns") or r.get("finish_reason") == "max_teacher_turns"))
+        hit_10 = sum(1 for r in recs if bool(r.get("hit_10") or r.get("hit_10_turns") or r.get("finish_reason") == "max_teacher_turns"))
         budget_exh = sum(1 for r in recs if bool(r.get("truncated_seq") or r.get("finish_reason") == "context_length"))
         limit_union = sum(
             1
             for r in recs
-            if bool(r.get("hit_10_turns") or r.get("finish_reason") == "max_teacher_turns")
+            if bool(r.get("hit_10") or r.get("hit_10_turns") or r.get("finish_reason") == "max_teacher_turns")
             or bool(r.get("truncated_seq") or r.get("finish_reason") == "context_length")
         )
-        total_t_turns = sum(int(r.get("teacher_turns", 0)) for r in recs)
+        total_t_turns = sum(int(r.get("tutor_turns", r.get("teacher_turns", 0))) for r in recs)
         total_blank_turns = sum(int(r.get("blanked_turns", 0)) for r in recs)
         cls_with_blank = sum(1 for r in recs if int(r.get("blanked_turns", 0)) > 0)
         leak_cls = sum(1 for r in recs if bool(r.get("leak_gate_flagged")))
 
-        # Token & latency telemetry (per classroom)
         t_prompt, t_comp, t_vis, t_think, t_cached = [], [], [], [], []
-        t_lat, s_lat, j_lat = [], [], []
+        t_lat, s_lat, s_int_lat, s_pt_lat, j_lat = [], [], [], [], []
         t_sources = {"native": 0, "offline_estimate": 0, "missing": 0}
+        j_sources = {"native": 0, "offline_estimate": 0, "missing": 0}
         for r in recs:
             tel = r.get("telemetry") or {}
             tt = tel.get("teacher") or {}
             st = tel.get("student") or {}
+            si = tel.get("student_interaction") or {}
+            sp = tel.get("student_posttest") or {}
             jt = tel.get("judge") or {}
             if isinstance(tt.get("prompt_tokens_sum"), (int, float)):
                 t_prompt.append(float(tt["prompt_tokens_sum"]))
@@ -333,10 +370,16 @@ def compute_per_arm_process_and_cost(
                 t_lat.append(float(tt["latency_s_sum"]))
             if isinstance(st.get("latency_s_sum"), (int, float)):
                 s_lat.append(float(st["latency_s_sum"]))
+            if isinstance(si.get("latency_s_sum"), (int, float)):
+                s_int_lat.append(float(si["latency_s_sum"]))
+            if isinstance(sp.get("latency_s_sum"), (int, float)):
+                s_pt_lat.append(float(sp["latency_s_sum"]))
             if isinstance(jt.get("latency_s_sum"), (int, float)):
                 j_lat.append(float(jt["latency_s_sum"]))
             for sk, sv in (tt.get("count_sources") or {}).items():
                 t_sources[sk] = t_sources.get(sk, 0) + int(sv)
+            for sk, sv in (jt.get("count_sources") or {}).items():
+                j_sources[sk] = j_sources.get(sk, 0) + int(sv)
 
         out[arm] = {
             "n_classrooms": n_cls,
@@ -356,15 +399,18 @@ def compute_per_arm_process_and_cost(
                 "leak_gate_descriptive_den": n_cls,
             },
             "cost_and_latency": {
-                "teacher_prompt_tokens": _summary_stats(t_prompt),
-                "teacher_completion_tokens": _summary_stats(t_comp),
-                "teacher_visible_tokens": _summary_stats(t_vis),
-                "teacher_thinking_tokens": _summary_stats(t_think),
-                "teacher_cached_tokens": _summary_stats(t_cached),
+                "teacher_prompt_tokens": _summary_stats(t_prompt, n_cls),
+                "teacher_completion_tokens": _summary_stats(t_comp, n_cls),
+                "teacher_visible_tokens": _summary_stats(t_vis, n_cls),
+                "teacher_thinking_tokens": _summary_stats(t_think, n_cls),
+                "teacher_cached_tokens": _summary_stats(t_cached, n_cls),
                 "teacher_token_count_sources": t_sources,
-                "teacher_latency_s": _summary_stats(t_lat),
-                "student_latency_s": _summary_stats(s_lat),
-                "judge_latency_s": _summary_stats(j_lat),
+                "judge_token_count_sources": j_sources,
+                "teacher_latency_s": _summary_stats(t_lat, n_cls),
+                "student_latency_s": _summary_stats(s_lat, n_cls),
+                "student_interaction_latency_s": _summary_stats(s_int_lat, n_cls),
+                "student_posttest_latency_s": _summary_stats(s_pt_lat, n_cls),
+                "judge_latency_s": _summary_stats(j_lat, n_cls),
             },
         }
     return out
@@ -381,7 +427,7 @@ def compute_t076_full_report(
     bootstrap_draws: int = BOOTSTRAP_DRAWS,
     seed: int = BOOTSTRAP_SEED,
 ) -> dict[str, Any]:
-    """Build complete T-076 statistical & accounting summary."""
+    """Build complete T-076 statistical & raw-record reconciliation summary."""
     recon = reconcile_slots_and_posttest(
         records,
         expected_problem_ids=expected_problem_ids,

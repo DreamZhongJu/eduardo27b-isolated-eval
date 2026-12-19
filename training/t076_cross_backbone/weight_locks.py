@@ -1,7 +1,8 @@
 """T-076 pre-GPU weight, template, storage, and Dev-100 pretest manifest verification.
 
 CPU-only (GPU 0, Model calls 0, Agnes 0). Never hard-asserts /dev/shm realpath (Worker Rule #25).
-Hard-stops on quantized weights, missing shards, SHA-256 drift, or forbidden test-set paths.
+Hard-stops (non-zero exit) on quantized weights, missing/bad shards, SHA-256 drift, missing/corrupt
+frozen pretest (278 unique keys = 178 selfbuilt + 100 author, 16 attempts each), or forbidden paths.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 from typing import Any, Mapping, Optional, Sequence
 
 from training.t070_csbsp_supplement.arm_configs import (
@@ -30,9 +32,12 @@ from training.t076_cross_backbone.arm_configs import (
     T076_RUN_ROOT,
 )
 
-# Minimum /data free safety floor (GiB) per Resource Ledger / T-072
 MIN_DATA_FREE_GIB = 15.0
 QWEN38_REQUIRED_GIB = 51.77
+EXPECTED_DEV100_PRETEST_SB_KEYS = 178
+EXPECTED_DEV100_PRETEST_AUTH_KEYS = 100
+EXPECTED_DEV100_PRETEST_TOTAL_KEYS = 278
+EXPECTED_PRETEST_K_SAMPLES = 16
 
 
 def sha256_file(path: Path) -> str:
@@ -54,15 +59,7 @@ def verify_teacher_weight_lock(
     verify_shard_sizes: bool = True,
     verify_lfs_sha256: bool = False,
 ) -> dict[str, Any]:
-    """Verify a teacher model directory (Qwen3.8-27B, Qwen3.6-27B, or Eduardo-27B).
-
-    Hard-stops if:
-      - directory or config.json is missing
-      - quantization_config is present (never fall back to quantized weights)
-      - architecture / model_type / dtype != bfloat16 / max_position_embeddings mismatch
-      - config/tokenizer/generation/chat_template/index SHA-256 mismatches locked official revision
-      - safetensors shard count or total byte count mismatches (or per-shard LFS SHA-256 if enabled)
-    """
+    """Verify a teacher model directory (Qwen3.8-27B, Qwen3.6-27B, or Eduardo-27B)."""
     if model_key not in MODEL_LOCK_SPECS:
         raise ValueError(f"Unknown model_key: {model_key}")
     assert_no_forbidden_stage01_path(weight_dir)
@@ -99,9 +96,7 @@ def verify_teacher_weight_lock(
         )
     dtype = tc.get("dtype") or tc.get("torch_dtype") or cfg.get("dtype") or cfg.get("torch_dtype")
     if str(dtype).lower() not in ("bfloat16", "bf16"):
-        raise AssertionError(
-            f"HARD STOP: {model_key} dtype must be bfloat16, got {dtype!r}"
-        )
+        raise AssertionError(f"HARD STOP: {model_key} dtype must be bfloat16, got {dtype!r}")
     max_pos = tc.get("max_position_embeddings")
     if int(max_pos or 0) != int(lock["max_position_embeddings"]):
         raise AssertionError(
@@ -165,18 +160,14 @@ def verify_teacher_weight_lock(
             f"HARD STOP: {model_key} missing/empty shards under {realpath}: {missing_shards[:5]}"
         )
     if size_mismatches:
-        raise AssertionError(
-            f"HARD STOP: {model_key} per-shard size mismatch: {size_mismatches[:5]}"
-        )
+        raise AssertionError(f"HARD STOP: {model_key} per-shard size mismatch: {size_mismatches[:5]}")
     if verify_shard_sizes and total_shard_bytes != int(lock["total_shard_bytes"]):
         raise AssertionError(
             f"HARD STOP: {model_key} total shard bytes mismatch: got {total_shard_bytes}, "
             f"expected {lock['total_shard_bytes']}"
         )
     if lfs_mismatches:
-        raise AssertionError(
-            f"HARD STOP: {model_key} LFS SHA-256 mismatch: {lfs_mismatches[:5]}"
-        )
+        raise AssertionError(f"HARD STOP: {model_key} LFS SHA-256 mismatch: {lfs_mismatches[:5]}")
 
     return {
         "ok": True,
@@ -223,13 +214,13 @@ def verify_storage_budget(
 
     eff_data_free = data_quota_remaining_gib if data_quota_remaining_gib is not None else res["data_fs_free_gib"]
     res["data_quota_remaining_gib"] = data_quota_remaining_gib
-    res["fits_in_data_with_floor"] = (
-        bool(eff_data_free is not None and (eff_data_free - QWEN38_REQUIRED_GIB) >= MIN_DATA_FREE_GIB)
+    res["fits_in_data_with_floor"] = bool(
+        eff_data_free is not None and (eff_data_free - QWEN38_REQUIRED_GIB) >= MIN_DATA_FREE_GIB
     )
-    res["fits_in_shm_with_buffer"] = (
-        bool(res["shm_free_gib"] is not None and res["shm_free_gib"] >= (QWEN38_REQUIRED_GIB + 30.0))
+    res["fits_in_shm_with_buffer"] = bool(
+        res["shm_free_gib"] is not None and res["shm_free_gib"] >= (QWEN38_REQUIRED_GIB + 30.0)
     )
-    res["recommended_qwen38_location"] = (
+    res["candidate_qwen38_location"] = (
         f"{PRO5000_BASE}/weights/Qwen3.8-27B"
         if res["fits_in_data_with_floor"]
         else "/dev/shm/zhujie_a_group/weights/Qwen3.8-27B"
@@ -237,11 +228,134 @@ def verify_storage_budget(
     return res
 
 
+def verify_frozen_pretest_ckpt(
+    pretest_path: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+    expected_sb_keys: int = EXPECTED_DEV100_PRETEST_SB_KEYS,
+    expected_auth_keys: int = EXPECTED_DEV100_PRETEST_AUTH_KEYS,
+    expected_k_samples: int = EXPECTED_PRETEST_K_SAMPLES,
+) -> dict[str, Any]:
+    """Strictly verify frozen T-051 pretest checkpoint (`pretest/pretest_ckpt.jsonl`).
+
+    Checks:
+      - File exists & non-empty; matches `expected_sha256` if provided.
+      - Zero duplicate `(source_id, variant_id)` keys.
+      - Exact unique key counts: 178 selfbuilt + 100 author = 278 total.
+      - Every key has `n_scored == 16` (and if `student_attempts` present, `== 16`, `student_failed == 0`).
+      - Optional provenance metadata (student model, dtype, grading/judge) checked if present.
+    """
+    assert_no_forbidden_stage01_path(pretest_path)
+    errors: list[str] = []
+    if not pretest_path.is_file() or pretest_path.stat().st_size == 0:
+        return {
+            "ok": False,
+            "path": str(pretest_path),
+            "exists": False,
+            "errors": [f"pretest_ckpt missing or empty: {pretest_path}"],
+        }
+
+    actual_sha = sha256_file(pretest_path)
+    if expected_sha256 and actual_sha != expected_sha256.strip().lower():
+        errors.append(f"pretest_sha256_mismatch: got {actual_sha}, expected {expected_sha256}")
+
+    seen_keys: set[tuple[str, str]] = set()
+    dup_keys: list[list[str]] = []
+    sb_count = 0
+    auth_count = 0
+    other_line_count = 0
+    bad_k_keys: list[str] = []
+    failed_keys: list[str] = []
+    meta_values: dict[str, set[str]] = {
+        "student_model": set(),
+        "dtype": set(),
+        "judge_model": set(),
+        "tokenizer": set(),
+    }
+
+    with pretest_path.open("r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, 1):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception as exc:
+                errors.append(f"invalid_json_line_{line_no}: {exc}")
+                continue
+            sid = str(rec.get("source_id", ""))
+            vid = str(rec.get("variant_id", ""))
+            if not sid or not vid:
+                errors.append(f"missing_id_line_{line_no}")
+                continue
+            key = (sid, vid)
+            if key in seen_keys:
+                dup_keys.append([sid, vid])
+            seen_keys.add(key)
+
+            line = str(rec.get("line", "")).strip().lower()
+            if line == "selfbuilt":
+                sb_count += 1
+            elif line == "author":
+                auth_count += 1
+            else:
+                other_line_count += 1
+
+            n_scored = rec.get("n_scored")
+            if n_scored is None or int(n_scored) != int(expected_k_samples):
+                bad_k_keys.append(f"{sid}::{vid}:n_scored={n_scored}")
+            if rec.get("student_failed") is not None and int(rec["student_failed"]) > 0:
+                failed_keys.append(f"{sid}::{vid}:student_failed={rec['student_failed']}")
+            if rec.get("grader_failures") is not None and int(rec["grader_failures"]) > 0:
+                failed_keys.append(f"{sid}::{vid}:grader_failures={rec['grader_failures']}")
+
+            for mk in meta_values:
+                if rec.get(mk) is not None:
+                    meta_values[mk].add(str(rec[mk]))
+
+    if dup_keys:
+        errors.append(f"duplicate_pretest_keys: {len(dup_keys)} (sample={dup_keys[:5]})")
+    if sb_count != int(expected_sb_keys):
+        errors.append(f"selfbuilt_key_count_mismatch: got {sb_count}, expected {expected_sb_keys}")
+    if auth_count != int(expected_auth_keys):
+        errors.append(f"author_key_count_mismatch: got {auth_count}, expected {expected_auth_keys}")
+    if other_line_count > 0:
+        errors.append(f"unexpected_line_values: {other_line_count}")
+    if len(seen_keys) != int(expected_sb_keys) + int(expected_auth_keys):
+        errors.append(
+            f"total_unique_keys_mismatch: got {len(seen_keys)}, "
+            f"expected {int(expected_sb_keys) + int(expected_auth_keys)}"
+        )
+    if bad_k_keys:
+        errors.append(f"k_samples_mismatch: {len(bad_k_keys)} (sample={bad_k_keys[:5]})")
+    if failed_keys:
+        errors.append(f"pretest_tech_failures_present: {len(failed_keys)} (sample={failed_keys[:5]})")
+
+    return {
+        "ok": len(errors) == 0,
+        "path": str(pretest_path),
+        "exists": True,
+        "sha256": actual_sha,
+        "unique_keys": len(seen_keys),
+        "selfbuilt_keys": sb_count,
+        "author_keys": auth_count,
+        "duplicate_keys_count": len(dup_keys),
+        "bad_k_count": len(bad_k_keys),
+        "observed_metadata": {k: sorted(v) for k, v in meta_values.items() if v},
+        "errors": errors,
+    }
+
+
 def verify_dev100_pretest_manifest(
     *,
     base_dir: Path = Path(PRO5000_BASE),
+    pretest_ckpt_path: Optional[Path] = None,
+    expected_pretest_sha256: Optional[str] = None,
+    val_parquet_path: Optional[Path] = None,
+    t023_jsonl_path: Optional[Path] = None,
+    source_pretest_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Verify frozen Dev-100 dataset and T-051 bf16+Qwen4 pretest manifest hashes (read-only)."""
+    """Verify frozen Dev-100 dataset AND T-051 bf16+Qwen4 pretest_ckpt.jsonl (all must pass)."""
     from training.cs_bsp_t051.dataset_and_pretest import (
         DEFAULT_SOURCE_PRETEST_JSONL,
         EXPECTED_SOURCE_PRETEST_SHA256,
@@ -256,22 +370,23 @@ def verify_dev100_pretest_manifest(
     )
 
     checks = [
-        ("dev100_val_parquet", Path(DEFAULT_T026_VAL_PARQUET), EXPECTED_T026_VAL_PARQUET_SHA256),
-        ("t023_variant_meta", Path(DEFAULT_T023_JSONL), EXPECTED_T023_JSONL_SHA256),
-        ("t031_source_pretest", Path(DEFAULT_SOURCE_PRETEST_JSONL), EXPECTED_SOURCE_PRETEST_SHA256),
+        ("dev100_val_parquet", Path(val_parquet_path or DEFAULT_T026_VAL_PARQUET), EXPECTED_T026_VAL_PARQUET_SHA256),
+        ("t023_variant_meta", Path(t023_jsonl_path or DEFAULT_T023_JSONL), EXPECTED_T023_JSONL_SHA256),
+        ("t031_source_pretest", Path(source_pretest_path or DEFAULT_SOURCE_PRETEST_JSONL), EXPECTED_SOURCE_PRETEST_SHA256),
     ]
-    out: dict[str, Any] = {"ok": True, "files": {}}
+    errors: list[str] = []
+    files_out: dict[str, Any] = {}
     for name, path, exp_sha in checks:
         assert_no_forbidden_stage01_path(path)
         if not path.is_file():
-            out["ok"] = False
-            out["files"][name] = {"path": str(path), "exists": False}
+            errors.append(f"{name}_missing: {path}")
+            files_out[name] = {"path": str(path), "exists": False, "match": False}
             continue
         act = sha256_file(path)
-        match = (act == exp_sha.strip().lower())
+        match = act == exp_sha.strip().lower()
         if not match:
-            out["ok"] = False
-        out["files"][name] = {
+            errors.append(f"{name}_sha256_mismatch: got {act}, expected {exp_sha}")
+        files_out[name] = {
             "path": str(path),
             "exists": True,
             "sha256": act,
@@ -279,18 +394,18 @@ def verify_dev100_pretest_manifest(
             "match": match,
         }
 
-    t051_pretest_path = base_dir / "runs" / "t051_cs_bsp_dev100_v1" / "pretest_bf16_qwen4.jsonl"
-    if t051_pretest_path.is_file():
-        lines = [l for l in t051_pretest_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-        out["t051_pretest"] = {
-            "path": str(t051_pretest_path),
-            "exists": True,
-            "lines": len(lines),
-            "sha256": sha256_file(t051_pretest_path),
-        }
-    else:
-        out["t051_pretest"] = {"path": str(t051_pretest_path), "exists": False}
-    return out
+    # Same pretest path as T-070 stage1_runner.py:234-245,858
+    pt_path = Path(pretest_ckpt_path or (base_dir / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl"))
+    pt_check = verify_frozen_pretest_ckpt(pt_path, expected_sha256=expected_pretest_sha256)
+    if not pt_check["ok"]:
+        errors.extend(pt_check["errors"])
+
+    return {
+        "ok": len(errors) == 0,
+        "files": files_out,
+        "pretest_ckpt": pt_check,
+        "errors": errors,
+    }
 
 
 def probe_template_serialization(
@@ -298,10 +413,7 @@ def probe_template_serialization(
     *,
     model_key: str,
 ) -> dict[str, Any]:
-    """Deterministic 2-turn synthetic probe of native chat_template serialization & stop tokens.
-
-    Zero real problems; uses sentinel strings only.
-    """
+    """Deterministic 2-turn synthetic probe of native chat_template serialization & stop tokens."""
     from training.cs_bsp_t053.author_render import (
         SENTINEL_OPENING,
         SENTINEL_SYSTEM,
@@ -353,48 +465,88 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--qwen36-dir", default=T076_DEFAULT_MODEL_PATHS["qwen36_27b"])
     parser.add_argument("--eduardo-dir", default=T076_DEFAULT_MODEL_PATHS["eduardo_27b"])
     parser.add_argument("--qwen4-dir", default=T076_DEFAULT_MODEL_PATHS["qwen4_judge"])
+    parser.add_argument("--pretest-ckpt", default=None)
+    parser.add_argument("--expected-pretest-sha256", default=None)
     parser.add_argument("--allow-missing-qwen38", action="store_true")
     parser.add_argument("--verify-lfs-sha256", action="store_true")
     parser.add_argument("--out-json", default=f"{T076_RUN_ROOT}/stage0_precheck_receipt.json")
     args = parser.parse_args(argv)
 
     base = Path(args.base)
-    receipt: dict[str, Any] = {"status": "T076_PRECHECK_OK", "rc": 0, "calls": 0, "failures": 0}
+    hard_errors: list[str] = []
+    receipt: dict[str, Any] = {"calls": 0, "failures": 0}
     receipt["storage"] = verify_storage_budget(data_path=base)
-    receipt["dev100_manifest"] = verify_dev100_pretest_manifest(base_dir=base)
-    receipt["qwen4_lock"] = verify_qwen4_weight_lock(
-        qwen4_dir=Path(args.qwen4_dir),
-        expected_config_sha256=LOCKED_QWEN4_CONFIG_SHA256,
-        expected_index_sha256=LOCKED_QWEN4_INDEX_SHA256,
-        expected_shard_count=LOCKED_QWEN4_SHARD_COUNT,
-        expected_total_shard_bytes=LOCKED_QWEN4_TOTAL_SHARD_BYTES,
+    receipt["dev100_manifest"] = verify_dev100_pretest_manifest(
+        base_dir=base,
+        pretest_ckpt_path=(Path(args.pretest_ckpt) if args.pretest_ckpt else None),
+        expected_pretest_sha256=args.expected_pretest_sha256,
     )
-    receipt["qwen36_lock"] = verify_teacher_weight_lock("qwen36_27b", Path(args.qwen36_dir))
-    receipt["eduardo_lock"] = verify_teacher_weight_lock("eduardo_27b", Path(args.eduardo_dir))
+    if not receipt["dev100_manifest"]["ok"]:
+        hard_errors.extend(receipt["dev100_manifest"]["errors"])
+
+    try:
+        receipt["qwen4_lock"] = verify_qwen4_weight_lock(
+            qwen4_dir=Path(args.qwen4_dir),
+            expected_config_sha256=LOCKED_QWEN4_CONFIG_SHA256,
+            expected_index_sha256=LOCKED_QWEN4_INDEX_SHA256,
+            expected_shard_count=LOCKED_QWEN4_SHARD_COUNT,
+            expected_total_shard_bytes=LOCKED_QWEN4_TOTAL_SHARD_BYTES,
+        )
+    except Exception as exc:
+        receipt["qwen4_lock"] = {"qwen4_ok": False, "error": str(exc)}
+        hard_errors.append(f"qwen4_lock_failed: {exc}")
+
+    for mk, mdir, key in (
+        ("qwen36_27b", Path(args.qwen36_dir), "qwen36_lock"),
+        ("eduardo_27b", Path(args.eduardo_dir), "eduardo_lock"),
+    ):
+        try:
+            receipt[key] = verify_teacher_weight_lock(mk, mdir)
+        except Exception as exc:
+            receipt[key] = {"ok": False, "error": str(exc)}
+            hard_errors.append(f"{key}_failed: {exc}")
 
     q38_path = Path(args.qwen38_dir)
     if not q38_path.exists() and args.allow_missing_qwen38:
         receipt["qwen38_lock"] = {"ok": False, "status": "MISSING_NOT_DOWNLOADED", "path": str(q38_path)}
     else:
-        receipt["qwen38_lock"] = verify_teacher_weight_lock(
-            "qwen38_27b", q38_path, verify_lfs_sha256=args.verify_lfs_sha256
-        )
+        try:
+            receipt["qwen38_lock"] = verify_teacher_weight_lock(
+                "qwen38_27b", q38_path, verify_lfs_sha256=args.verify_lfs_sha256
+            )
+        except Exception as exc:
+            receipt["qwen38_lock"] = {"ok": False, "error": str(exc)}
+            hard_errors.append(f"qwen38_lock_failed: {exc}")
+
+    ok_all = len(hard_errors) == 0
+    rc = 0 if ok_all else 2
+    status = "T076_PRECHECK_OK" if ok_all else "T076_PRECHECK_FAILED"
+    receipt["status"] = status
+    receipt["rc"] = rc
+    receipt["hard_errors"] = hard_errors
 
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.chmod(out_p, 0o600)
 
-    print(f"status: {receipt['status']}")
-    print("rc: 0")
+    print(f"status: {status}")
+    print(f"rc: {rc}")
     print("calls: 0")
     print("failures: 0")
     print(f"qwen38_present: {receipt['qwen38_lock'].get('ok', False)}")
-    print(f"qwen36_ok: {receipt['qwen36_lock']['ok']}")
-    print(f"eduardo_ok: {receipt['eduardo_lock']['ok']}")
-    print(f"qwen4_ok: {receipt['qwen4_lock']['qwen4_ok']}")
+    print(f"qwen38_lfs_verified: {receipt['qwen38_lock'].get('lfs_sha256_verified', False)}")
+    print(f"qwen36_ok: {receipt['qwen36_lock'].get('ok', False)}")
+    print(f"eduardo_ok: {receipt['eduardo_lock'].get('ok', False)}")
+    print(f"qwen4_ok: {receipt['qwen4_lock'].get('qwen4_ok', False)}")
     print(f"dev100_manifest_ok: {receipt['dev100_manifest']['ok']}")
-    return 0
+    print(f"pretest_unique_keys: {receipt['dev100_manifest']['pretest_ckpt'].get('unique_keys', 0)}")
+    print(f"pretest_sha256: {receipt['dev100_manifest']['pretest_ckpt'].get('sha256', 'MISSING')}")
+    if hard_errors:
+        print(f"hard_errors_count: {len(hard_errors)}", file=sys.stderr)
+        for e in hard_errors[:10]:
+            print(f"  ERROR: {e}", file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":
