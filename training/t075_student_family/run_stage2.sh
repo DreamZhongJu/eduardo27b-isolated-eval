@@ -156,7 +156,10 @@ run_student_stage2() {
 
   echo "[t075_stage2] === Starting student: ${SLUG} ==="
 
-  # --- Phase 1: Pretest (4x Student GPU 0-3 + 2x Qwen4 GPU 4-7) ---
+  # --- Phase 1: Pretest (4x Student GPU 0-3 + 2x Qwen4 GPU 4-7); skip server launch if 278-key summary exists ---
+  if [[ -f "${STU_OUT}/pretest_distribution_summary.json" ]] && [[ -f "${STU_OUT}/pretest_ckpt.jsonl" ]] && [[ "$(wc -l < "${STU_OUT}/pretest_ckpt.jsonl")" -eq 278 ]]; then
+    echo "[t075_stage2] ${SLUG}: pretest already complete (278/278), skipping pretest server launch (rollout still validates all 278 keys)"
+  else
   read -r P_S0 P_S1 P_S2 P_S3 P_Q0 P_Q1 <<< "$(pick_ports 6)"
   local PRE_PIDS=()
   local PRE_SP=("${P_S0}" "${P_S1}" "${P_S2}" "${P_S3}")
@@ -206,6 +209,7 @@ run_student_stage2() {
 
   stop_pids "${PRE_PIDS[@]}"
   PIDS=()
+  fi
 
   # --- Phase 2 Batch 1 (SAME-BATCH PRIMARY): A7 (GPU 0-1) + A4 (GPU 2-3) + Qwen4 (GPU 4-5) + 2x Student (GPU 6-7) ---
   read -r P_A7 P_A4 P_A1_0 P_A1_1 P_Q4 P_RS0 P_RS1 <<< "$(pick_ports 7)"

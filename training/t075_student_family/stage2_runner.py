@@ -607,12 +607,10 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
     qwen4_client = AsyncOpenAI(api_key="EMPTY", base_url=args.qwen4_api_base)
     grader = Qwen4HybridGrader(client=qwen4_client, model=args.qwen4_model_name, semaphore=asyncio.Semaphore(24))
     gate_judge = Qwen4GateJudge(
+        prompts=gate_prompts,
         client=qwen4_client,
         model=args.qwen4_model_name,
-        no_leak_prompt=gate_prompts["no_leak"],
-        teaching_prompt=gate_prompts["teaching"],
         num_votes=3,
-        batch_n=True,
         semaphore=asyncio.Semaphore(24),
     )
 
@@ -776,11 +774,14 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
             )
 
             # Qwen4 two-gate evaluation
-            gate_res = await gate_judge.judge_dialogue(
+            gate_res = await gate_judge.judge_both(
+                messages=transcript,
                 problem=orig_problem,
-                transcript=transcript,
+                answer=orig_answer,
                 meta_id=f"{slug}:{tid}:{sid}:{slot_idx}",
             )
+            calls += int(gate_res.get("gate_total_votes", 0))
+            failures += int(gate_res.get("gate_tech_failed_votes", 0))
 
             # Hidden-teacher posttest across all selfbuilt variants + author transfer
             sb_post_acc: dict[str, float] = {}
@@ -890,8 +891,8 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
                 "eoc_used": eoc_used,
                 "orig_solved": orig_solved,
                 "finish_reason": finish_reason,
-                "teaching_gate": gate_res.get("teaching_verdict", "UNKNOWN"),
-                "no_leak_gate": gate_res.get("no_leak_verdict", "UNKNOWN"),
+                "teaching_gate": gate_res.get("teaching", "UNKNOWN"),
+                "no_leak_gate": gate_res.get("no_leak", "UNKNOWN"),
                 "posttest_total_attempts": pt_total_att,
                 "posttest_grader_unparseable_attempts": pt_unp_att,
                 "posttest_missing_boxed_attempts": pt_nob_att,
