@@ -476,5 +476,100 @@ class TestTrainingAndEvalGuards(unittest.TestCase):
         self.assertFalse(check_tech_failure_gate([tracker], max_rate=0.01)["ok"])
 
 
+
+
+class TestStage1And2V4DataLock(unittest.TestCase):
+    def test_refuses_legacy_dir_and_hash_mismatch_python_and_shell(self) -> None:
+        import os
+        import subprocess
+        import sys
+        from training.t077_state_sft.verify_v4_data_lock import (
+            FROZEN_V4_FILE_SHA256,
+            count_word_suffix_spared_lines,
+            main as lock_main,
+            sha256_file,
+            verify_v4_data_dir_and_hashes,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_dir = root / "sft_data"
+            v4_dir = root / "sft_data_v4"
+            old_dir.mkdir()
+            v4_dir.mkdir()
+            for fname in FROZEN_V4_FILE_SHA256:
+                (old_dir / fname).write_text("legacy\n", encoding="utf-8")
+                (v4_dir / fname).write_text(f"synthetic_{fname}\n", encoding="utf-8")
+
+            # 1. Legacy directory name MUST be refused (even if custom hashes matched!)
+            custom_old_hashes = {fn: sha256_file(old_dir / fn) for fn in FROZEN_V4_FILE_SHA256}
+            with self.assertRaises(ValueError):
+                verify_v4_data_dir_and_hashes(old_dir, expected_hashes=custom_old_hashes)
+
+            # 2. sft_data_v4 with matching hashes passes; tampering ANY of the 4 files fails
+            custom_v4_hashes = {fn: sha256_file(v4_dir / fn) for fn in FROZEN_V4_FILE_SHA256}
+            ok = verify_v4_data_dir_and_hashes(v4_dir, expected_hashes=custom_v4_hashes)
+            self.assertTrue(ok["ok"])
+            for target_fn in FROZEN_V4_FILE_SHA256:
+                tampered = dict(custom_v4_hashes)
+                tampered[target_fn] = "0" * 64
+                with self.assertRaises(ValueError):
+                    verify_v4_data_dir_and_hashes(v4_dir, expected_hashes=tampered)
+
+            # 3. CLI returns rc=2 on both old dir and hash mismatch against frozen v4 hashes
+            self.assertEqual(lock_main(["--data-dir", str(old_dir)]), 2)
+            self.assertEqual(lock_main(["--data-dir", str(v4_dir)]), 2)
+
+            # 4. Actual shell entry scripts (run_stage1_smoke.sh & run_stage2_train.sh) refuse both
+            #    legacy sft_data AND tampered sft_data_v4 with non-zero exit code!
+            script_dir = Path(__file__).resolve().parent
+            for script_name in ("run_stage1_smoke.sh", "run_stage2_train.sh"):
+                script_path = script_dir / script_name
+                base_env = {
+                    **os.environ,
+                    "PRO5000_PY": sys.executable,
+                    "T077_RUN_DIR": str(root / "run"),
+                    "T077_WORK_ROOT": str(root),
+                    "T077_PREFLIGHT_ONLY": "1",
+                }
+                # 4a. Pointing to legacy sft_data -> MUST exit non-zero
+                r_old = subprocess.run(
+                    ["bash", str(script_path)],
+                    env={**base_env, "T077_SFT_DATA_DIR": str(old_dir)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r_old.returncode, 0, msg=f"{script_name} accepted legacy sft_data!")
+
+                # 4b. Pointing to sft_data_v4 with wrong SHA-256 -> MUST exit non-zero
+                r_bad = subprocess.run(
+                    ["bash", str(script_path)],
+                    env={**base_env, "T077_SFT_DATA_DIR": str(v4_dir)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r_bad.returncode, 0, msg=f"{script_name} accepted tampered sft_data_v4!")
+
+        # 5. Word-suffix-spared line counter (Inbox #6 item 2)
+        sample_rows = [
+            {
+                "prompt_text": (
+                    "<|im_start|>assistant\n<think>\n[State]ment in history\nNormal line\n</think>\n\nHi<|im_end|>\n"
+                ),
+                "completion_text": "[Plan]ning in target\nNormal\n</think>\n\nReply<|im_end|>",
+            },
+            {
+                "prompt_text": "<|im_start|>assistant\n<think>\nClean\n</think>\n\nHi<|im_end|>\n",
+                "completion_text": "Clean\n</think>\n\nReply<|im_end|>",
+            },
+        ]
+        cnt = count_word_suffix_spared_lines(sample_rows)
+        self.assertEqual(cnt["n_examples"], 2)
+        self.assertEqual(cnt["target_spared_lines"], 1)
+        self.assertEqual(cnt["target_spared_examples"], 1)
+        self.assertEqual(cnt["history_spared_lines"], 1)
+        self.assertEqual(cnt["history_spared_turns"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
