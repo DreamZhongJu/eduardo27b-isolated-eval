@@ -358,7 +358,9 @@ def compute_per_arm_process_and_cost(
             outcomes[f"{mk}_n_problems"] = len(pm)
 
         p2 = compute_phase2_five_rates(recs) if recs else {}
-        solved_cls = sum(1 for r in recs if bool(r.get("ever_solved")))
+        valid_solve_recs = [r for r in recs if isinstance(r.get("ever_solved"), bool)]
+        missing_solve_cnt = len(recs) - len(valid_solve_recs)
+        solved_cls = sum(1 for r in valid_solve_recs if r["ever_solved"] is True)
         hit_10 = sum(1 for r in recs if bool(r.get("hit_10") or r.get("hit_10_turns") or r.get("finish_reason") == "max_teacher_turns"))
         budget_exh = sum(1 for r in recs if bool(r.get("truncated_seq") or r.get("finish_reason") == "context_length"))
         limit_union = sum(
@@ -412,8 +414,9 @@ def compute_per_arm_process_and_cost(
             "n_classrooms": n_cls,
             "outcomes": outcomes,
             "process": {
-                "example_solve_rate": round(solved_cls / n_cls, 6) if n_cls else None,
-                "example_solve_den": n_cls,
+                "example_solve_rate": round(solved_cls / len(valid_solve_recs), 6) if valid_solve_recs else None,
+                "example_solve_den": len(valid_solve_recs),
+                "example_solve_missing_count": missing_solve_cnt,
                 "phase2_rates": p2,
                 "hit_10_turns_count": hit_10,
                 "budget_exhausted_count": budget_exh,

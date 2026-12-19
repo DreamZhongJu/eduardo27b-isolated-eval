@@ -63,6 +63,14 @@ class LiveArmMonitor:
         self.calls[a] = self.calls.get(a, 0) + int(calls)
         self.failures[a] = self.failures.get(a, 0) + int(failures)
         self.retries[a] = self.retries.get(a, 0) + int(retries)
+        c = self.calls[a]
+        f = self.failures[a]
+        if c > 0 and (f / c) > self.max_fail_rate and not self.abort_event.is_set():
+            self.abort_reason = (
+                f"HARD STOP: Arm {a} exceeded {self.max_fail_rate:.2%} tech failure rate "
+                f"({f}/{c} = {f / c:.4%})"
+            )
+            self.abort_event.set()
 
     def check_not_aborted(self) -> None:
         if self.abort_event.is_set():
@@ -328,17 +336,19 @@ def validate_cached_slot(
     # Dialogue itself is valid & untampered if not dialogue-failed
     dialogue_valid = not bool(record.get("dialogue_tech_failed", False))
 
+    pt_samples = record.get("posttest_samples")
+    # Verify posttest_digest FIRST even for incomplete (final_valid=False) records:
+    # any tampering of a saved sample MUST reject the whole slot (never enter partial_resumable).
+    if isinstance(pt_samples, Mapping):
+        actual_pt_digest = compute_posttest_digest(pt_samples)
+        if not cached.get("posttest_digest") or cached.get("posttest_digest") != actual_pt_digest:
+            return False, "posttest_digest_mismatch", False
+
     if not bool(record.get("final_valid", False)):
         return False, "not_final_valid", dialogue_valid
 
-    pt_samples = record.get("posttest_samples")
     if not isinstance(pt_samples, Mapping):
         return False, "missing_posttest_samples", dialogue_valid
-
-    # Verify posttest_digest (catches any flipped `correct` / `tech_failed` bit)
-    actual_pt_digest = compute_posttest_digest(pt_samples)
-    if not cached.get("posttest_digest") or cached.get("posttest_digest") != actual_pt_digest:
-        return False, "posttest_digest_mismatch", dialogue_valid
 
     if expected_hw_keys is not None:
         if set(pt_samples.keys()) != set(expected_hw_keys):
@@ -675,6 +685,50 @@ async def run_t076_dialogue_with_telemetry(
         report_to_monitor=True,
     )
 
+    class _DialogueGraderProxy:
+        """Wraps dialogue-phase grader so calls & technical failures hit LiveArmMonitor in real time."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.calls = 0
+            self.failures = 0
+            self.turn_outcomes: list[tuple[int, bool, bool]] = []  # (turn_num, correct, tech_failed)
+            self._turn_counter = 0
+
+        async def grade(self, prob_txt: str, gold_txt: str, pred_txt: str) -> Any:
+            if monitor is not None:
+                monitor.check_not_aborted()
+            self._turn_counter += 1
+            turn_num = self._turn_counter + 1  # matches T-070 s_idx + 2
+            try:
+                g = await self._inner.grade(prob_txt, gold_txt, pred_txt)
+                used_llm = bool(
+                    getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False)
+                )
+                tech_fail = bool(
+                    getattr(g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False)
+                )
+                is_ok = bool(
+                    getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False)
+                )
+            except Exception:
+                used_llm = True
+                tech_fail = True
+                is_ok = False
+                g = {"correct": False, "used_llm": True, "tech_failed": True, "source": "dialogue_grader_exception"}
+
+            c_inc = 1 if (used_llm or tech_fail) else 0
+            f_inc = 1 if tech_fail else 0
+            if c_inc or f_inc:
+                self.calls += c_inc
+                self.failures += f_inc
+                if monitor is not None:
+                    monitor.record(spec.arm_id, calls=c_inc, failures=f_inc)
+            self.turn_outcomes.append((turn_num, (is_ok and not tech_fail), tech_fail))
+            return g
+
+    g_proxy = _DialogueGraderProxy(grader)
+
     roll = await rollout_t070_dialogue(
         spec=spec,
         problem=problem,
@@ -683,7 +737,7 @@ async def run_t076_dialogue_with_telemetry(
         tutor_model=tutor_model,
         student_client=s_proxy,
         student_model=student_model,
-        grader=grader,
+        grader=g_proxy,
         tokenizer=tokenizer,
         tutor_semaphore=tutor_semaphore,
         student_semaphore=student_semaphore,
@@ -699,6 +753,27 @@ async def run_t076_dialogue_with_telemetry(
     if not iso["isolated_ok"]:
         raise AssertionError(f"HARD STOP: Private state leaked to student in {spec.arm_id}: {iso['leaks']}")
 
+    # Exact call/failure parity with LiveArmMonitor (tutor + student + dialogue grader)
+    exact_calls = int(roll.get("tutor_turns", 0)) + int(roll.get("student_turns", 0)) + g_proxy.calls
+    exact_failures = (
+        int(bool(roll.get("finish_reason") == "tutor_failed"))
+        + int(bool(roll.get("finish_reason") == "student_failed"))
+        + g_proxy.failures
+    )
+    # If any dialogue grader turn had a technical failure before a confirmed solve, mark ever_solved/solved_turn missing (None)
+    failed_turns = [t for t, _ok, tf in g_proxy.turn_outcomes if tf]
+    first_valid_solve = next((t for t, ok, tf in g_proxy.turn_outcomes if ok and not tf), None)
+    ever_solved_out: Optional[bool] = bool(roll.get("ever_solved", False))
+    solved_turn_out: Optional[int] = roll.get("solved_turn")
+    if failed_turns:
+        first_fail = min(failed_turns)
+        if first_valid_solve is not None and first_valid_solve < first_fail:
+            ever_solved_out = True
+            solved_turn_out = first_valid_solve
+        else:
+            ever_solved_out = None
+            solved_turn_out = None
+
     digest = compute_conversation_digest(messages)
     binding = build_cache_binding(
         spec=spec,
@@ -713,6 +788,12 @@ async def run_t076_dialogue_with_telemetry(
     return {
         **roll,
         "messages": messages,
+        "calls": exact_calls,
+        "failures": exact_failures,
+        "ever_solved": ever_solved_out,
+        "solved_turn": solved_turn_out,
+        "dialogue_grader_tech_failed": bool(failed_turns),
+        "dialogue_grader_failed_turns": failed_turns,
         "dialogue_tech_failed": bool(roll.get("tech_failed", False)),
         "arm_id": spec.arm_id,
         "model_key": spec.model_key,

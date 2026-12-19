@@ -109,13 +109,16 @@ def load_cached_slots_state(
     """
     latest_by_slot: dict[tuple[str, str, int], dict[str, Any]] = {}
     fully_valid: dict[tuple[str, str, int], dict[str, Any]] = {}
+    raw_valid_records: list[dict[str, Any]] = []
+    duplicate_valid_slots: list[list[Any]] = []
     partial_resumable: dict[tuple[str, str, int], dict[str, Any]] = {}
     rejected: list[dict[str, Any]] = []
-    duplicate_valid_count = 0
 
     if not path.is_file():
         return {
             "fully_valid": fully_valid,
+            "raw_valid_records": raw_valid_records,
+            "duplicate_valid_slots": duplicate_valid_slots,
             "partial_resumable": partial_resumable,
             "rejected": rejected,
             "duplicate_valid_count": 0,
@@ -151,9 +154,11 @@ def load_cached_slots_state(
                 check_conversation_digest=True,
             )
             if ok:
+                raw_valid_records.append(rec)
                 if slot in fully_valid:
-                    duplicate_valid_count += 1
-                fully_valid[slot] = rec
+                    duplicate_valid_slots.append(list(slot))
+                else:
+                    fully_valid[slot] = rec
                 partial_resumable.pop(slot, None)
                 latest_by_slot[slot] = rec
             elif has_dialogue and (
@@ -173,9 +178,11 @@ def load_cached_slots_state(
 
     return {
         "fully_valid": fully_valid,
+        "raw_valid_records": raw_valid_records,
+        "duplicate_valid_slots": duplicate_valid_slots,
         "partial_resumable": partial_resumable,
         "rejected": rejected,
-        "duplicate_valid_count": duplicate_valid_count,
+        "duplicate_valid_count": len(duplicate_valid_slots),
     }
 
 
@@ -250,6 +257,8 @@ async def execute_group_run(
         k_samples=k_samples,
     )
     fully_valid: dict[tuple[str, str, int], dict[str, Any]] = cache_state["fully_valid"]
+    raw_valid_records: list[dict[str, Any]] = cache_state["raw_valid_records"]
+    duplicate_valid_count: int = int(cache_state["duplicate_valid_count"])
     partial_resumable: dict[tuple[str, str, int], dict[str, Any]] = cache_state["partial_resumable"]
     rejected = cache_state["rejected"]
 
@@ -266,13 +275,37 @@ async def execute_group_run(
     )
 
     # Seed live per-request arm monitor with ALL historical calls/failures/retries (never reset!)
-    monitor = LiveArmMonitor(target_arms)
+    # Combines JSONL slot history and persisted monitor_history.json via per-arm max so an exact
+    # restart after a mid-flight >1% abort reproduces identical calls, failures, and exit code.
+    monitor_hist_path = run_dir / f"t076_{mode}_{group}_monitor_history.json"
+    saved_mon: dict[str, dict[str, int]] = {}
+    if monitor_hist_path.is_file():
+        try:
+            loaded_m = json.loads(monitor_hist_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_m, Mapping):
+                saved_mon = {str(k): dict(v) for k, v in loaded_m.items() if isinstance(v, Mapping)}
+        except Exception:
+            saved_mon = {}
+
+    jsonl_arm_totals: dict[str, dict[str, int]] = {
+        a: {"calls": 0, "failures": 0, "retries": 0} for a in target_arms
+    }
     for rec in list(fully_valid.values()) + list(partial_resumable.values()):
+        a = str(rec["arm_id"])
+        if a in jsonl_arm_totals:
+            jsonl_arm_totals[a]["calls"] += int(rec.get("history_calls", rec.get("calls", 0)))
+            jsonl_arm_totals[a]["failures"] += int(rec.get("history_failures", rec.get("failures", 0)))
+            jsonl_arm_totals[a]["retries"] += int(rec.get("history_retries", rec.get("retries", 0)))
+
+    monitor = LiveArmMonitor(target_arms)
+    for a in target_arms:
+        sm = saved_mon.get(a, {})
+        jm = jsonl_arm_totals[a]
         monitor.seed_history(
-            str(rec["arm_id"]),
-            calls=int(rec.get("history_calls", rec.get("calls", 0))),
-            failures=int(rec.get("history_failures", rec.get("failures", 0))),
-            retries=int(rec.get("history_retries", rec.get("retries", 0))),
+            a,
+            calls=max(int(sm.get("calls", 0)), jm["calls"]),
+            failures=max(int(sm.get("failures", 0)), jm["failures"]),
+            retries=max(int(sm.get("retries", 0)), jm["retries"]),
         )
 
     active_model_keys = sorted({specs[a].model_key for a in target_arms})
@@ -468,10 +501,13 @@ async def execute_group_run(
                 skipped_due_to_abort += 1
                 return
 
-    await asyncio.gather(*(_run_one(idx, it) for idx, it in enumerate(pending)))
+    if duplicate_valid_count == 0 and not monitor.abort_event.is_set():
+        await asyncio.gather(*(_run_one(idx, it) for idx, it in enumerate(pending)))
+    elif monitor.abort_event.is_set():
+        skipped_due_to_abort = len(pending)
 
-    # Reconcile on combined latest-valid + newly computed records (no silent dedup of duplicate valid rows)
-    raw_all_records = list(fully_valid.values()) + list(newly_computed_records)
+    # Reconcile on RAW valid rows (BEFORE dedup/overwrite) + newly computed records
+    raw_all_records = list(raw_valid_records) + list(newly_computed_records)
     report = compute_t076_full_report(
         raw_all_records,
         expected_problem_ids=problem_ids,
@@ -483,7 +519,12 @@ async def execute_group_run(
         arm_history_override=monitor.snapshot(),
     )
 
-    closed_ok = bool(report["reconciliation"]["closed_ok"]) and (monitor.abort_reason is None)
+    closed_ok = (
+        bool(report["reconciliation"]["closed_ok"])
+        and (monitor.abort_reason is None)
+        and (duplicate_valid_count == 0)
+    )
+    # NEVER overwrite cache file when duplicate valid rows exist or reconciliation failed (preserve raw evidence!)
     if closed_ok:
         by_slot = {(r["problem_id"], r["arm_id"], int(r["rollout_idx"])): r for r in raw_all_records}
         ordered_recs = [by_slot[(it["problem_id"], it["arm_id"], it["rollout_idx"])] for it in schedule]
@@ -502,13 +543,22 @@ async def execute_group_run(
     report["weight_locks"] = {k: {fk: fv for fk, fv in v.items() if fk != "shards"} for k, v in weight_locks.items()}
     report["manifest_sha256"] = export_t076_locked_manifest(specs)["manifest_sha256"]
 
+    if duplicate_valid_count == 0:
+        monitor_hist_path.write_text(
+            json.dumps(monitor.snapshot(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        os.chmod(monitor_hist_path, 0o600)
+
     summary_path = run_dir / f"t076_{mode}_{group}_summary.json"
     summary_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     snap = monitor.snapshot()
     total_calls = sum(v["calls"] for v in snap.values())
     total_failures = sum(v["failures"] for v in snap.values())
-    if monitor.abort_reason is not None:
+    if duplicate_valid_count > 0:
+        status = "T076_HARD_STOP_DUPLICATE_CACHE_SLOTS"
+        rc = 2
+    elif monitor.abort_reason is not None:
         status = "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED"
         rc = 2
     elif not closed_ok:

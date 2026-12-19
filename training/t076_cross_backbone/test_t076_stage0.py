@@ -871,5 +871,210 @@ class TestT076Stage0(unittest.TestCase):
         self.assertIn("status: T076_STAGE0_DRYRUN_OK", buf.getvalue())
 
 
+    def test_13_dialogue_grader_tech_fail_live_abort_restart_parity_and_missing_solve(self) -> None:
+        """Inbox #4 #1/#3: dialogue grader GradeResult(llm_called=True, technical_failure=True)
+        hits LiveArmMonitor in real time, halts >1% on first run with rc=2, exact restart matches
+        calls/failures/rc, and failed dialogue grader turns record ever_solved=None (not False).
+        """
+        from dataclasses import dataclass
+
+        @dataclass
+        class _FakeGradeResult:
+            correct: bool
+            llm_called: bool
+            technical_failure: bool
+            method: str = "qwen4"
+
+        class _DialogueOnlyFailGrader:
+            async def grade(self, problem: str, gold: str, pred: str) -> _FakeGradeResult:
+                if problem.startswith("Solve x ="):
+                    return _FakeGradeResult(correct=False, llm_called=True, technical_failure=True, method="qwen4_fail")
+                return _FakeGradeResult(correct=True, llm_called=False, technical_failure=False, method="rule")
+
+        probs = _make_synthetic_dev_problems(3)
+        wlocks = _make_synthetic_weight_locks()
+        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
+        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                run_dir = Path(td) / "dlg_grader_abort"
+                tcs = {"qwen36_27b": [_MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)]}
+                scs = [_MockStudentClient("The answer is \\boxed{42}.")]
+                gr = _DialogueOnlyFailGrader()
+
+                # Run 1: Group 2, 3 probs, concurrency=12, default retries=2
+                r1 = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
+                    grader=gr, concurrency=12, student_concurrency=12, max_retries_per_slot=2, bootstrap_draws=100,
+                )
+                self.assertEqual(r1["rc"], 2)
+                self.assertEqual(r1["status"], "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED")
+                self.assertFalse(r1["report"]["comparable_results_valid"])
+                c1 = sum(v["calls"] for v in r1["report"]["live_arm_monitor"].values())
+                f1 = sum(v["failures"] for v in r1["report"]["live_arm_monitor"].values())
+                self.assertGreater(f1, 0)
+
+                # Run 2: exact restart on same dir -> MUST produce identical calls, failures, status, rc=2
+                r2 = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
+                    grader=gr, concurrency=12, student_concurrency=12, max_retries_per_slot=2, bootstrap_draws=100,
+                )
+                c2 = sum(v["calls"] for v in r2["report"]["live_arm_monitor"].values())
+                f2 = sum(v["failures"] for v in r2["report"]["live_arm_monitor"].values())
+                self.assertEqual(r2["rc"], r1["rc"])
+                self.assertEqual(r2["status"], r1["status"])
+                self.assertEqual((c2, f2), (c1, f1))
+
+            # Single dialogue grader failure (no abort) -> ever_solved=None, solved_turn=None, excluded from solve den
+            specs = build_all_t076_arm_specs()
+            res_single = await run_t076_dialogue_with_telemetry(
+                spec=specs["A1"], problem_id="p_miss_solve", rollout_idx=0,
+                problem="Solve x = 42.", gold_answer="42",
+                tutor_client=_MockTutorClient(list(_STANDARD_TUTOR_CYCLE)),
+                tutor_model="tutor-qwen36-27b",
+                student_client=_MockStudentClient("maybe 41"), student_model="student-8b",
+                grader=_DialogueOnlyFailGrader(), tokenizer=_RoundTripTokenizer("qwen36"),
+                weight_sha256="w", template_sha256="t",
+            )
+            self.assertIsNone(res_single["ever_solved"])
+            self.assertIsNone(res_single["solved_turn"])
+            self.assertTrue(res_single["dialogue_grader_tech_failed"])
+
+            rep = compute_t076_full_report(
+                [res_single, {"problem_id": "p2", "arm_id": "A1", "rollout_idx": 0, "final_valid": True, "ever_solved": True, "calls": 10, "failures": 0}],
+                expected_problem_ids=["p_miss_solve", "p2"], expected_arms=("A1",), rollouts_per_problem=1, bootstrap_draws=100,
+            )
+            proc = rep["per_arm"]["A1"]["process"]
+            self.assertEqual(proc["example_solve_den"], 1)
+            self.assertEqual(proc["example_solve_missing_count"], 1)
+            self.assertEqual(proc["example_solve_rate"], 1.0)
+
+        asyncio.run(_run())
+
+    def test_14_incomplete_cache_flipped_sample_rejected_end_to_end(self) -> None:
+        """Inbox #4 #2/#3: flipping 1 valid sample inside an incomplete (final_valid=False) record
+        MUST be rejected by load_cached_slots_state and NOT enter partial_resumable.
+        """
+        probs = _make_synthetic_dev_problems(6)
+        wlocks = _make_synthetic_weight_locks()
+        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
+        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+
+        class _Sub1PctFailGrader:
+            def __init__(self, active: bool) -> None:
+                self.active = active
+                self._c = 0
+
+            async def grade(self, problem: str, gold: str, pred: str) -> dict[str, object]:
+                if self.active and "Author transfer 47" in problem:
+                    pos = self._c % 18
+                    self._c += 1
+                    if pos in (0, 16, 17):
+                        return {"correct": False, "used_llm": True, "tech_failed": True, "source": "qwen4_fail"}
+                return {"correct": True, "used_llm": False, "tech_failed": False, "source": "rule"}
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                run_dir = Path(td) / "incomplete_tamper"
+                tc = _MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)
+                sc = _MockStudentClient("The answer is \\boxed{42}.")
+
+                # Run 1: produces 18 rows with 3 incomplete (final_valid=False) rows on prob 5
+                r1 = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    student_model_name="student-8b", grader=_Sub1PctFailGrader(True),
+                    concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
+                )
+                self.assertEqual(r1["rc"], 2)
+
+                # Flip 1 already-correct author sample (sample_idx=1) in ONE incomplete row
+                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen36_group_slots.jsonl"
+                lines = jsonl_p.read_text(encoding="utf-8").splitlines()
+                flipped_pid = None
+                for idx, ln in enumerate(lines):
+                    rec = json.loads(ln)
+                    if not rec.get("final_valid"):
+                        auth_hk = [k for k in rec["posttest_samples"] if k.startswith("auth::")][0]
+                        rec["posttest_samples"][auth_hk][1]["correct"] = False
+                        flipped_pid = (rec["problem_id"], rec["arm_id"])
+                        lines[idx] = json.dumps(rec)
+                        break
+                self.assertIsNotNone(flipped_pid)
+                jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+                # Run 2: tampered incomplete row MUST be rejected (NOT partial_resumed); only the other 2 partial-resume
+                r2 = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    student_model_name="student-8b", grader=_Sub1PctFailGrader(False),
+                    concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
+                )
+                self.assertEqual(r2["rc"], 0)
+                self.assertEqual(r2["report"]["rejected_cached_lines"], 1)
+                self.assertEqual(r2["report"]["partial_resumed_slots"], 2)
+                # Verify recomputed slot restored 100% author accuracy (1.0, NOT 15/16 = 0.9375)
+                final_recs = [json.loads(l) for l in jsonl_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+                target = [r for r in final_recs if (r["problem_id"], r["arm_id"]) == flipped_pid][0]
+                self.assertAlmostEqual(target["eduardo_post_acc"], 1.0, places=9)
+
+        asyncio.run(_run())
+
+    def test_15_duplicate_valid_row_appended_blocks_and_preserves_cache_file(self) -> None:
+        """Inbox #4 #2/#3: appending a duplicate valid row to a 9-row cache MUST return rc=2,
+        report duplicate_slots_count=1, block comparisons, and NEVER overwrite the raw cache file.
+        """
+        probs = _make_synthetic_dev_problems(3)
+        wlocks = _make_synthetic_weight_locks()
+        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
+        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                run_dir = Path(td) / "dup_valid_test"
+                tc = _MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)
+                sc = _MockStudentClient("The answer is \\boxed{42}.")
+                gr = _MockHybridGrader(trigger_llm_on_wrong=False)
+
+                r1 = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    student_model_name="student-8b", grader=gr,
+                    concurrency=4, student_concurrency=4, bootstrap_draws=100,
+                )
+                self.assertEqual(r1["rc"], 0)
+
+                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen36_group_slots.jsonl"
+                orig_lines = jsonl_p.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(orig_lines), 9)
+                # Append a duplicate of row 0 -> 10 lines total
+                raw_with_dup = "\n".join(orig_lines + [orig_lines[0]]) + "\n"
+                jsonl_p.write_text(raw_with_dup, encoding="utf-8")
+
+                r_dup = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    student_model_name="student-8b", grader=gr,
+                    concurrency=4, student_concurrency=4, bootstrap_draws=100,
+                )
+                self.assertEqual(r_dup["rc"], 2)
+                self.assertEqual(r_dup["status"], "T076_HARD_STOP_DUPLICATE_CACHE_SLOTS")
+                self.assertEqual(r_dup["report"]["reconciliation"]["duplicate_slots_count"], 1)
+                self.assertFalse(r_dup["report"]["reconciliation"]["closed_ok"])
+                self.assertFalse(r_dup["report"]["comparable_results_valid"])
+                # Raw 10-line cache file MUST remain completely untouched as forensic evidence!
+                self.assertEqual(jsonl_p.read_text(encoding="utf-8"), raw_with_dup)
+
+        asyncio.run(_run())
+
 if __name__ == "__main__":
     unittest.main()
