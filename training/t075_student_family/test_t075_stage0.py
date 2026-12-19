@@ -7,8 +7,75 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
+import types
 import unittest
+
+
+def _ensure_simple_reward_importable_on_cpu_host() -> None:
+    """On bare CPU-only hosts (e.g. cu04 without openai/eduardo installed), stub only the
+    unrelated top-level imports so the REAL training/routeA_reward/simple_reward.py runs verbatim.
+    """
+    try:
+        import training.routeA_reward.simple_reward  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    if "openai" not in sys.modules:
+        oa = types.ModuleType("openai")
+        for attr in ("AsyncClient", "AsyncOpenAI", "APITimeoutError", "APIConnectionError", "RateLimitError", "InternalServerError", "APIStatusError"):
+            setattr(oa, attr, type(attr, (Exception,), {}))
+        sys.modules["openai"] = oa
+    if "eduardo" not in sys.modules:
+        class _DummyMod(types.ModuleType):
+            def __getattr__(self, name: str):
+                return None
+
+        ed = _DummyMod("eduardo")
+        ed_m = _DummyMod("eduardo.metrics")
+        ed_mc = _DummyMod("eduardo.metrics.correctness")
+        ed_jq = _DummyMod("eduardo.metrics.judge_quality")
+        ed_jl = _DummyMod("eduardo.metrics.judge_leakage")
+        ed_u = _DummyMod("eduardo.utils")
+        ed_rf = _DummyMod("eduardo.reward_function")
+        ed_u.grade_math_answer = lambda *a, **kw: {"acc": False, "incorrect_format": 1}
+        ed_u.strip_teacher_controls = lambda s, **kw: s
+        ed.metrics = ed_m
+        ed.utils = ed_u
+        ed.reward_function = ed_rf
+        ed_m.correctness = ed_mc
+        ed_m.judge_quality = ed_jq
+        ed_m.judge_leakage = ed_jl
+        for name, mod in (
+            ("eduardo", ed),
+            ("eduardo.metrics", ed_m),
+            ("eduardo.metrics.correctness", ed_mc),
+            ("eduardo.metrics.judge_quality", ed_jq),
+            ("eduardo.metrics.judge_leakage", ed_jl),
+            ("eduardo.utils", ed_u),
+            ("eduardo.reward_function", ed_rf),
+        ):
+            sys.modules[name] = mod
+
+
+_ensure_simple_reward_importable_on_cpu_host()
+
+from training.routeA_reward.simple_reward import (  # noqa: E402
+    SimpleVariant,
+    compute_weighted_norm_reward,
+    wnorm_normalized_gain,
+    wnorm_weight,
+)
+from training.t075_student_family.recover_and_audit import (  # noqa: E402
+    _v9_buggy_weight,
+    attempt_recover_selfbuilt_variant_posts,
+)
+from training.t075_student_family.reeval_frozen_stage2 import (  # noqa: E402
+    EXPECTED_POSTTEST_ATTEMPTS_PER_STUDENT,
+    EXPECTED_POSTTEST_ATTEMPTS_PER_TEACHER,
+    EXPECTED_POSTTEST_ATTEMPTS_TOTAL,
+)
 
 from training.t075_student_family.stage2_runner import (
     STAGE2_BATCH_PLAN,
@@ -63,7 +130,6 @@ from training.t075_student_family.stats import (
     paired_problem_bootstrap,
     record_posttest_overflow_failure,
     summarize_student_pretest_distribution,
-    wnorm_weight,
 )
 from training.t075_student_family.templates import (
     MISTRAL_NEUTRAL_OPENER,
@@ -501,20 +567,64 @@ class TestT075StatsCardV2(unittest.TestCase):
         self.assertAlmostEqual(check_tech_failure_guardrail(1984 + add_c, add_f), 0.008, places=6)
 
     def test_own_pretest_weight_recomputation_and_did(self) -> None:
+        # Direct parity check against simple_reward.compute_weighted_norm_reward covering:
+        #   - 0/16 pretest (hardest, w > 1, positive gain)
+        #   - 16/16 ceiling pretest (w == 1.0, negative gain NOT multiplied by 16!)
+        #   - 8/16 intermediate pretest with negative gain (raw diff, NOT normalized)
+        self.assertAlmostEqual(wnorm_weight(16), 1.0, places=12)
+        self.assertGreater(wnorm_weight(0), 3.0)
+
         pre_s1 = {
-            ("q1", "v1"): {"n_correct_hybrid": 0, "n_scored": 16},
-            ("q1", "v2"): {"n_correct_hybrid": 8, "n_scored": 16},
-            ("q1", "author_transfer"): {"n_correct_hybrid": 4, "n_scored": 16},
+            ("q1", "v0"): {"n_correct_hybrid": 0, "n_scored": 16},
+            ("q1", "v8"): {"n_correct_hybrid": 8, "n_scored": 16},
+            ("q1", "v16"): {"n_correct_hybrid": 16, "n_scored": 16},
+            ("q1", "author_transfer"): {"n_correct_hybrid": 16, "n_scored": 16},
         }
+        posts = {"v0": 0.5, "v8": 0.25, "v16": 0.75}
         m1 = compute_dialogue_line_metrics(
             student_pretest_by_key=pre_s1,
             source_id="q1",
-            selfbuilt_post_acc={"v1": 0.5, "v2": 0.75},
-            author_post_acc=0.5,
+            selfbuilt_post_acc=posts,
+            author_post_acc=0.875,
         )
-        w1, w2 = wnorm_weight(0, 16), wnorm_weight(8, 16)
-        exp_gw = (w1 * (0.5 - 0.0) + w2 * (0.75 - 0.5)) / (w1 + w2)
-        self.assertAlmostEqual(m1["selfbuilt_gw"], exp_gw, places=9)
+        # Direct call to canonical simple_reward.compute_weighted_norm_reward
+        ref_vars = [
+            SimpleVariant(variant_id=vid, problem="", answer="", p_pre=pre_s1[("q1", vid)]["n_correct_hybrid"] / 16.0, n_correct_hybrid=pre_s1[("q1", vid)]["n_correct_hybrid"])
+            for vid in sorted(posts)
+        ]
+        ref_sb = compute_weighted_norm_reward(
+            variants=ref_vars,
+            per_variant_p_post=[posts[vid] for vid in sorted(posts)],
+            u=0.0,
+            no_leak="OK",
+            teaching="OK",
+        )
+        ref_au = compute_weighted_norm_reward(
+            variants=[SimpleVariant(variant_id="author_transfer", problem="", answer="", p_pre=1.0, n_correct_hybrid=16)],
+            per_variant_p_post=[0.875],
+            u=0.0,
+            no_leak="OK",
+            teaching="OK",
+        )
+        self.assertAlmostEqual(m1["selfbuilt_gw"], ref_sb["g_over_w"], places=12)
+        self.assertAlmostEqual(m1["author_norm_g"], ref_au["g_over_w"], places=12)
+        self.assertAlmostEqual(m1["author_norm_g"], -0.125, places=12)
+        self.assertAlmostEqual(wnorm_normalized_gain(0.75, 0.5), 0.5, places=12)
+        self.assertAlmostEqual(wnorm_normalized_gain(0.25, 0.5), -0.25, places=12)
+
+        # Positive author gain on non-ceiling pretest matches wnorm_normalized_gain
+        pre_s2 = {
+            ("q2", "v1"): {"n_correct_hybrid": 4, "n_scored": 16},
+            ("q2", "author_transfer"): {"n_correct_hybrid": 4, "n_scored": 16},
+        }
+        m2 = compute_dialogue_line_metrics(
+            student_pretest_by_key=pre_s2,
+            source_id="q2",
+            selfbuilt_post_acc={"v1": 0.625},
+            author_post_acc=0.625,
+        )
+        self.assertAlmostEqual(m2["author_norm_g"], (0.625 - 0.25) / (1.0 - 0.25), places=12)
+        self.assertAlmostEqual(m2["selfbuilt_gw"], m2["author_norm_g"], places=12)
 
         did = cross_student_difference_in_differences(
             student1_arm_a={"q1": [0.8] * 4, "q2": [0.6] * 4},
@@ -527,6 +637,68 @@ class TestT075StatsCardV2(unittest.TestCase):
             seed=42,
         )
         self.assertAlmostEqual(did["did_diff"], 0.15, places=9)
+
+    def test_v9_recoverability_inversion_and_reeval_constants(self) -> None:
+        # 1. V=1 direct recovery
+        r1 = attempt_recover_selfbuilt_variant_posts(
+            variant_pretest_items=[{"variant_id": "v1", "n_correct_hybrid": 0, "n_scored": 16}],
+            old_selfbuilt_post_acc=5.0 / 16.0,
+            old_selfbuilt_gw=5.0 / 16.0,
+        )
+        self.assertTrue(r1["recoverable"])
+        self.assertEqual(r1["recovered_counts"], {"v1": 5})
+
+        # 2. V=2 distinct pretest -> exact inversion + 1/16 check
+        n1_pre, n2_pre = 0, 8
+        p1_true, p2_true = 6.0 / 16.0, 11.0 / 16.0
+        w1, w2 = _v9_buggy_weight(n1_pre), _v9_buggy_weight(n2_pre)
+        old_mean = 0.5 * (p1_true + p2_true)
+        old_gw = (w1 * (p1_true - n1_pre / 16.0) + w2 * (p2_true - n2_pre / 16.0)) / (w1 + w2)
+        r2 = attempt_recover_selfbuilt_variant_posts(
+            variant_pretest_items=[
+                {"variant_id": "v1", "n_correct_hybrid": n1_pre, "n_scored": 16},
+                {"variant_id": "v2", "n_correct_hybrid": n2_pre, "n_scored": 16},
+            ],
+            old_selfbuilt_post_acc=old_mean,
+            old_selfbuilt_gw=old_gw,
+        )
+        self.assertTrue(r2["recoverable"])
+        self.assertEqual(r2["recovered_counts"], {"v1": 6, "v2": 11})
+
+        # 3. V=2 equal pretest -> singular, must NOT guess
+        r2_eq = attempt_recover_selfbuilt_variant_posts(
+            variant_pretest_items=[
+                {"variant_id": "v1", "n_correct_hybrid": 0, "n_scored": 16},
+                {"variant_id": "v2", "n_correct_hybrid": 0, "n_scored": 16},
+            ],
+            old_selfbuilt_post_acc=0.25,
+            old_selfbuilt_gw=0.25,
+        )
+        self.assertFalse(r2_eq["recoverable"])
+        self.assertEqual(r2_eq["reason"], "v2_equal_pretest_singular")
+
+        # 4. V=3 -> underdetermined
+        r3 = attempt_recover_selfbuilt_variant_posts(
+            variant_pretest_items=[
+                {"variant_id": "v1", "n_correct_hybrid": 0, "n_scored": 16},
+                {"variant_id": "v2", "n_correct_hybrid": 4, "n_scored": 16},
+                {"variant_id": "v3", "n_correct_hybrid": 8, "n_scored": 16},
+            ],
+            old_selfbuilt_post_acc=0.5,
+            old_selfbuilt_gw=0.2,
+        )
+        self.assertFalse(r3["recoverable"])
+        self.assertEqual(r3["reason"], "v_ge_3_underdetermined")
+
+        # 5. Re-eval expected attempt counts & script weight-lock ordering
+        self.assertEqual(EXPECTED_POSTTEST_ATTEMPTS_PER_TEACHER, 17792)
+        self.assertEqual(EXPECTED_POSTTEST_ATTEMPTS_PER_STUDENT, 53376)
+        self.assertEqual(EXPECTED_POSTTEST_ATTEMPTS_TOTAL, 106752)
+        sh_txt = (Path(__file__).resolve().parent / "run_stage2_reeval.sh").read_text(encoding="utf-8")
+        self.assertLess(
+            sh_txt.index("training.t075_student_family.weight_locks"),
+            sh_txt.index("check-gpus-only"),
+        )
 
     def test_tech_failure_1pct_guardrail(self) -> None:
         self.assertAlmostEqual(check_tech_failure_guardrail(1000, 10), 0.01, places=9)
@@ -652,7 +824,7 @@ class TestT075StatsCardV2(unittest.TestCase):
                         "author_pre_acc": 0.25,
                         "author_post_acc": 0.25 + ag,
                         "author_g": ag,
-                        "author_norm_g": ag * wnorm_weight(4, 16),
+                        "author_norm_g": wnorm_normalized_gain(0.25 + ag, 0.25),
                     })
         s2 = build_stage2_student_summary(
             student_slug="mistral_7b_v03",

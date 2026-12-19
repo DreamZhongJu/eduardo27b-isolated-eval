@@ -210,10 +210,15 @@ def compute_unparseable_posttest_rate(
     return out
 
 
-def wnorm_weight(n_correct_pretest: int, n_total: int = 16) -> float:
-    """Author/Route-A pretest weight matching training.routeA_reward.simple_reward.wnorm_weight."""
-    p = float(n_correct_pretest) / float(n_total)
-    return 1.0 / (1.0 - p + (1.0 / float(n_total)))
+def _load_simple_reward_fns():
+    """Import canonical Route A-2 weighted_norm functions directly from simple_reward.py."""
+    from training.routeA_reward.simple_reward import (
+        SimpleVariant,
+        compute_weighted_norm_reward,
+        wnorm_normalized_gain,
+        wnorm_weight,
+    )
+    return SimpleVariant, compute_weighted_norm_reward, wnorm_normalized_gain, wnorm_weight
 
 
 def compute_dialogue_line_metrics(
@@ -223,11 +228,14 @@ def compute_dialogue_line_metrics(
     selfbuilt_post_acc: Mapping[str, float],
     author_post_acc: Optional[float],
 ) -> dict[str, Optional[float]]:
-    """Compute selfbuilt (G/W, raw pre/post/gain) and author (G, norm_G, raw pre/post) for one dialogue."""
+    """Compute selfbuilt (G/W via simple_reward.compute_weighted_norm_reward, raw pre/post/gain)
+    and author (G, author_norm_g via simple_reward.compute_weighted_norm_reward, raw pre/post).
+    """
+    SimpleVariant, compute_weighted_norm_reward, _, _ = _load_simple_reward_fns()
+
+    sb_variants: list[Any] = []
     sb_pre_vals: list[float] = []
     sb_post_vals: list[float] = []
-    sb_gains: list[float] = []
-    sb_weights: list[float] = []
 
     for vid, p_post in sorted(selfbuilt_post_acc.items()):
         pt = student_pretest_by_key.get((source_id, vid))
@@ -238,18 +246,29 @@ def compute_dialogue_line_metrics(
         if n_scored <= 0:
             raise ValueError(f"Invalid pretest n_scored={n_scored} for ({source_id}, {vid})")
         p_pre = float(n_corr) / float(n_scored)
-        w = wnorm_weight(n_corr, n_scored)
+        sb_variants.append(
+            SimpleVariant(
+                variant_id=str(vid),
+                problem="",
+                answer="",
+                p_pre=p_pre,
+                n_correct_hybrid=n_corr,
+            )
+        )
         sb_pre_vals.append(p_pre)
         sb_post_vals.append(float(p_post))
-        sb_gains.append(float(p_post) - p_pre)
-        sb_weights.append(w)
 
-    if not sb_gains:
+    if not sb_variants:
         raise ValueError(f"No selfbuilt variants for {source_id}")
 
-    sum_w = sum(sb_weights)
-    sum_wg = sum(w * g for w, g in zip(sb_weights, sb_gains))
-    selfbuilt_gw = sum_wg / sum_w if sum_w > 0 else 0.0
+    sb_res = compute_weighted_norm_reward(
+        variants=sb_variants,
+        per_variant_p_post=sb_post_vals,
+        u=0.0,
+        no_leak="OK",
+        teaching="OK",
+    )
+    selfbuilt_gw = float(sb_res["g_over_w"])
     selfbuilt_pre = sum(sb_pre_vals) / len(sb_pre_vals)
     selfbuilt_post = sum(sb_post_vals) / len(sb_post_vals)
     selfbuilt_raw_gain = selfbuilt_post - selfbuilt_pre
@@ -267,7 +286,21 @@ def compute_dialogue_line_metrics(
             raise ValueError(f"Invalid author pretest n_scored={n_scored_a} for {source_id}")
         author_pre = float(n_corr_a) / float(n_scored_a)
         author_g = float(author_post_acc) - author_pre
-        author_norm_g = author_g * wnorm_weight(n_corr_a, n_scored_a)
+        au_variant = SimpleVariant(
+            variant_id="author_transfer",
+            problem="",
+            answer="",
+            p_pre=author_pre,
+            n_correct_hybrid=n_corr_a,
+        )
+        au_res = compute_weighted_norm_reward(
+            variants=[au_variant],
+            per_variant_p_post=[float(author_post_acc)],
+            u=0.0,
+            no_leak="OK",
+            teaching="OK",
+        )
+        author_norm_g = float(au_res["g_over_w"])
 
     return {
         "selfbuilt_gw": selfbuilt_gw,

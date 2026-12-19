@@ -773,9 +773,20 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
                 slot_idx=slot_idx,
             )
 
-            # Qwen4 two-gate evaluation
+            # Qwen4 two-gate evaluation on VISIBLE messages (strip <think> & control tokens first!)
+            visible_messages = [
+                {
+                    "role": m["role"],
+                    "content": (
+                        strip_teacher_controls(m["content"], assume_thinking=bool(resolved_assume))
+                        if m["role"] == "assistant"
+                        else m["content"]
+                    ),
+                }
+                for m in transcript
+            ]
             gate_res = await gate_judge.judge_both(
-                messages=transcript,
+                messages=visible_messages,
                 problem=orig_problem,
                 answer=orig_answer,
                 meta_id=f"{slug}:{tid}:{sid}:{slot_idx}",
@@ -786,6 +797,7 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
             # Hidden-teacher posttest across all selfbuilt variants + author transfer
             sb_post_acc: dict[str, float] = {}
             au_post_acc: Optional[float] = None
+            per_variant_posttest: dict[str, dict[str, Any]] = {}
             pt_total_att = 0
             pt_unp_att = 0
             pt_nob_att = 0
@@ -831,6 +843,15 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
                     calls += ac
                     failures += af
                     acc_val = 0.0
+                    per_variant_posttest[vid] = {
+                        "n_correct_hybrid": 0,
+                        "n_scored": 0,
+                        "p_post": 0.0,
+                        "n_grader_unparseable": 0,
+                        "n_missing_boxed": 0,
+                        "n_tech_failed": POSTTEST_K_SAMPLES,
+                        "overflow_failed": True,
+                    }
                 else:
                     async def _pt_chunk(m=norm_pt) -> list[str]:
                         async with student_sem:
@@ -846,20 +867,33 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
                     c1, c2 = await asyncio.gather(_pt_chunk(), _pt_chunk())
                     pt_texts = c1 + c2
                     calls += POSTTEST_K_SAMPLES
-                    if len(pt_texts) < POSTTEST_K_SAMPLES:
-                        failures += POSTTEST_K_SAMPLES - len(pt_texts)
+                    n_miss_gen = max(0, POSTTEST_K_SAMPLES - len(pt_texts))
+                    failures += n_miss_gen
                     pt_graded = await asyncio.gather(*[grader.grade(v_prob, v_ans, t) for t in pt_texts])
-                    pt_total_att += len(pt_texts)
-                    pt_unp_att += sum(
+                    n_corr_v = sum(1 for g in pt_graded if g.correct)
+                    n_unp_v = sum(
                         1 for g in pt_graded if is_grader_unparseable_answer(
                             math_verify_incorrect_format=g.incorrect_format,
                             qwen4_is_unknown=g.is_unknown,
                             technical_failure=g.technical_failure,
                         )
                     )
-                    pt_nob_att += sum(1 for t in pt_texts if is_missing_boxed_format(t))
+                    n_nob_v = sum(1 for t in pt_texts if is_missing_boxed_format(t))
+                    n_tf_v = n_miss_gen + sum(1 for g in pt_graded if g.technical_failure)
+                    pt_total_att += len(pt_texts)
+                    pt_unp_att += n_unp_v
+                    pt_nob_att += n_nob_v
                     failures += sum(1 for g in pt_graded if g.technical_failure)
-                    acc_val = sum(1 for g in pt_graded if g.correct) / float(max(1, len(pt_texts)))
+                    acc_val = n_corr_v / float(max(1, len(pt_texts)))
+                    per_variant_posttest[vid] = {
+                        "n_correct_hybrid": n_corr_v,
+                        "n_scored": len(pt_texts),
+                        "p_post": acc_val,
+                        "n_grader_unparseable": n_unp_v,
+                        "n_missing_boxed": n_nob_v,
+                        "n_tech_failed": n_tf_v,
+                        "overflow_failed": False,
+                    }
 
                 if vid == "author_transfer":
                     au_post_acc = acc_val
@@ -897,6 +931,7 @@ async def _run_rollout_phase_async(args: argparse.Namespace) -> dict[str, Any]:
                 "posttest_grader_unparseable_attempts": pt_unp_att,
                 "posttest_missing_boxed_attempts": pt_nob_att,
                 "posttest_overflow_failures": ovf_map[tid],
+                "per_variant_posttest": per_variant_posttest,
                 "calls": calls,
                 "failures": failures,
                 "max_prompt_tokens": max_ptok,

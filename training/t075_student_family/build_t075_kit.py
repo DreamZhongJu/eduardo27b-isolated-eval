@@ -32,6 +32,7 @@ EXTRA_FILES: tuple[str, ...] = (
     "training/t075_student_family/run_stage0_precheck.sh",
     "training/t075_student_family/run_stage1_smoke.sh",
     "training/t075_student_family/run_stage2.sh",
+    "training/t075_student_family/run_stage2_reeval.sh",
 )
 
 
