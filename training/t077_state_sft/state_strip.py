@@ -1,15 +1,17 @@
 """Surgical protocol status-line stripping and spontaneous-state metrics for T-077 (A7 vs B3).
 
-Only removes protocol-defined lines inside tutor private reasoning (``<think>`` body) that start
-with optional horizontal whitespace followed by ``[Spine]``, ``[State]``, ``[Phase]``, or ``[Plan]``
-(case-insensitive, matching T-053 ``lossless_state_tail._LINE_RES`` with word-boundary protection
-so tokens like ``[State]ment`` are never matched).
-
-Never touches:
-  - ordinary prose mentioning spine/state/phase/plan (e.g. "The state of...", "Plan: ..."),
-  - inline occurrences mid-line (e.g. "recall [State] from above"),
-  - visible tutor replies (after ``</think>``),
-  - student (user) turns or system prompts.
+Rework 1 (Inbox #2/#3/#4):
+  - Covers BOTH spaced protocol lines (``[State] turn=1/10``) AND no-space protocol values
+    (``[State]turn=1/10``, ``[Phase]PHASE_1_ALIGN``, ``[Spine]1)...``, ``[Plan]ask...``).
+  - When all 4 tags ``[Spine]``/``[State]``/``[Phase]``/``[Plan]`` appear at line start in a
+    turn's ``<think>`` (matching T-053 ``lossless_state_tail._LINE_RES``), all 4 protocol lines
+    are stripped unconditionally.
+  - When fewer than 4 tags appear (partial turn), strips only confirmable protocol lines:
+    tag followed by whitespace, colon, end-of-line, or protocol-value prefix (``turn=``,
+    ``step=``, ``diag=``, ``conf=``, ``PHASE_[123]_``, digit, or non-lowercase-letter),
+    preserving bracketed English word hacks like ``[State]ment`` or ``[Plan]ning``.
+  - Never touches ordinary prose (``The spine of...``, ``State: x=2``, inline ``[State]``),
+    visible tutor replies (after ``</think>``), student (user) turns, or system prompts.
 """
 from __future__ import annotations
 
@@ -20,16 +22,26 @@ from typing import Any, Mapping, Sequence
 STATE_TAGS = ("spine", "state", "phase", "plan")
 STATE_LABELS = ("Spine", "State", "Phase", "Plan")
 
-# Strict line-anchored protocol status-line patterns.
-# Matches: optional spaces/tabs + [Tag] followed by whitespace, colon, or end-of-line.
+# Broad T-053-equivalent line-start patterns (used when all 4 tags form a complete protocol block).
+T053_BROAD_LINE_RES: dict[str, re.Pattern[str]] = {
+    "spine": re.compile(r"(?im)^[ \t]*\[Spine\][^\n]*(?:\n|$)"),
+    "state": re.compile(r"(?im)^[ \t]*\[State\][^\n]*(?:\n|$)"),
+    "phase": re.compile(r"(?im)^[ \t]*\[Phase\][^\n]*(?:\n|$)"),
+    "plan": re.compile(r"(?im)^[ \t]*\[Plan\][^\n]*(?:\n|$)"),
+}
+T053_BROAD_ANY_RE = re.compile(r"(?im)^[ \t]*\[(Spine|State|Phase|Plan)\][^\n]*(?:\n|$)")
+
+# Confirmable protocol line pattern for partial turns (handles no-space protocol values like
+# [State]turn=..., [Phase]PHASE_..., [Spine]1)..., [Plan]Guide... while sparing [State]ment).
+_CONFIRMABLE_AFTER = r"(?:[ \t:：]|$|(?=turn=|step=|diag=|conf=|PHASE_[123]_|[0-9]|[^a-z]))"
 STATUS_LINE_RES: dict[str, re.Pattern[str]] = {
-    "spine": re.compile(r"(?im)^[ \t]*\[Spine\](?=[ \t:：]|$)[^\n]*(?:\n|$)"),
-    "state": re.compile(r"(?im)^[ \t]*\[State\](?=[ \t:：]|$)[^\n]*(?:\n|$)"),
-    "phase": re.compile(r"(?im)^[ \t]*\[Phase\](?=[ \t:：]|$)[^\n]*(?:\n|$)"),
-    "plan": re.compile(r"(?im)^[ \t]*\[Plan\](?=[ \t:：]|$)[^\n]*(?:\n|$)"),
+    "spine": re.compile(r"(?im)^[ \t]*\[Spine\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
+    "state": re.compile(r"(?im)^[ \t]*\[State\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
+    "phase": re.compile(r"(?im)^[ \t]*\[Phase\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
+    "plan": re.compile(r"(?im)^[ \t]*\[Plan\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
 }
 ANY_STATUS_LINE_RE = re.compile(
-    r"(?im)^[ \t]*\[(Spine|State|Phase|Plan)\](?=[ \t:：]|$)[^\n]*(?:\n|$)"
+    r"(?im)^[ \t]*\[(Spine|State|Phase|Plan)\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"
 )
 
 
@@ -37,13 +49,16 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
+def _has_complete_t053_block(think_body: str) -> bool:
+    body = think_body or ""
+    return all(T053_BROAD_LINE_RES[t].search(body) is not None for t in STATE_TAGS)
+
+
 def detect_state_lines(think_body: str) -> dict[str, list[str]]:
     """Return matched protocol status lines grouped by tag inside ``think_body``."""
     body = think_body or ""
-    found: dict[str, list[str]] = {}
-    for tag in STATE_TAGS:
-        found[tag] = [m.group(0).strip() for m in STATUS_LINE_RES[tag].finditer(body)]
-    return found
+    rx_map = T053_BROAD_LINE_RES if _has_complete_t053_block(body) else STATUS_LINE_RES
+    return {tag: [m.group(0).strip() for m in rx_map[tag].finditer(body)] for tag in STATE_TAGS}
 
 
 def classify_state_presence(think_body: str) -> dict[str, Any]:
@@ -77,14 +92,16 @@ def strip_state_lines_from_think(think_body: str) -> dict[str, Any]:
     B3 completions never start with a bare newline (preventing BPE ``\\n``+``\\n`` prefix merges).
     """
     raw = think_body or ""
+    complete_block = _has_complete_t053_block(raw)
     presence = classify_state_presence(raw)
-    stripped_raw = ANY_STATUS_LINE_RE.sub("", raw)
-    stripped = stripped_raw.strip()
+    rx = T053_BROAD_ANY_RE if complete_block else ANY_STATUS_LINE_RE
+    stripped = rx.sub("", raw).strip()
     residual = classify_state_presence(stripped)
     return {
         "think": stripped,
         "changed": stripped != raw.strip(),
         "empty_after_strip": len(stripped) == 0,
+        "complete_t053_block": complete_block,
         "presence_before": presence,
         "residual_after": residual,
         "lines_removed": presence["total_lines"],
@@ -117,21 +134,17 @@ def split_completion_think_visible(completion_text: str, eos_text: str = "") -> 
 
 def non_state_think_hash(think_body: str) -> str:
     """Canonical SHA-256 of non-state reasoning content in ``think_body``."""
-    stripped = ANY_STATUS_LINE_RE.sub("", think_body or "").strip()
-    return sha256_text(stripped)
+    return sha256_text(strip_state_lines_from_think(think_body)["think"])
 
 
 def compute_spontaneous_state_metrics(
     dialogues: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Compute T-077 Stage 3 spontaneous state-line emergence metrics with explicit denominators.
-
-    Each dialogue record should contain ``messages`` (list of ``{role, content}``).
-    Optionally uses ``blanked_turns`` / ``hit_max_turns`` / ``stopped_by_token_budget`` if present.
-    """
+    """Compute T-077 Stage 3 spontaneous state-line emergence and empty-think metrics."""
     n_dialogues = len(dialogues)
     n_tutor_turns = 0
     n_nonblank_tutor_turns = 0
+    n_empty_think_turns = 0
     tag_turns = {t: 0 for t in STATE_TAGS}
     any_turns = 0
     all4_turns = 0
@@ -156,6 +169,8 @@ def compute_spontaneous_state_metrics(
                 vis_part = ""
             if vis_part:
                 n_nonblank_tutor_turns += 1
+            if not think_part:
+                n_empty_think_turns += 1
             cls = classify_state_presence(think_part)
             for t in STATE_TAGS:
                 if cls["counts"][t] > 0:
@@ -179,6 +194,8 @@ def compute_spontaneous_state_metrics(
         "n_nonblank_tutor_turns": n_nonblank_tutor_turns,
         "turn_denominator": n_tutor_turns,
         "dialogue_denominator": n_dialogues,
+        "empty_think_turn_count": n_empty_think_turns,
+        "empty_think_turn_rate": n_empty_think_turns / denom_turns if n_tutor_turns else 0.0,
         "spine_turn_count": tag_turns["spine"],
         "state_turn_count": tag_turns["state"],
         "phase_turn_count": tag_turns["phase"],
