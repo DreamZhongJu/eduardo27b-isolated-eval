@@ -80,7 +80,8 @@ assert l2 == "1.10.2", f"expected latex2sympy2-extended==1.10.2, got {l2}"
 '
 
 echo "=== [3/5] T-077 Stage 0 unit tests ==="
-nice -n 19 "${PY_EXE}" -m unittest -v training/t077_state_sft/test_t077_stage0.py
+cd "${CODE_ROOT}"
+nice -n 19 "${PY_EXE}" -m unittest -v training.t077_state_sft.test_t077_stage0
 
 echo "=== [4/5] Real-data A7 reproduction + B3 build + diff & step-plan audit ==="
 DEV_ARG=()
