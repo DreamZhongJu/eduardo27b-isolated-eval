@@ -260,9 +260,14 @@ def build_stage2_student_summary(
         pt_unp = sum(int(r.get("posttest_grader_unparseable_attempts", 0)) for r in recs)
         pt_nob = sum(int(r.get("posttest_missing_boxed_attempts", 0)) for r in recs)
         pt_ovf = sum(int(r.get("posttest_overflow_failures", 0)) for r in recs)
+        cls_btag = str(recs[0].get("classroom_batch_tag") or recs[0].get("batch_tag", ""))
+        pt_btag = str(recs[0].get("posttest_batch_tag") or recs[0].get("batch_tag", ""))
         teacher_metrics[tid] = {
             "dialogues": n_d,
-            "batch_tag": str(recs[0].get("batch_tag", "")),
+            "batch_tag": cls_btag,
+            "classroom_batch_tag": cls_btag,
+            "posttest_batch_tag": pt_btag,
+            "posttest_total_attempts": pt_tot,
             "selfbuilt_gw": round(sum(float(r["selfbuilt_gw"]) for r in recs) / n_d, 6),
             "selfbuilt_pre_acc": round(sum(float(r["selfbuilt_pre_acc"]) for r in recs) / n_d, 6),
             "selfbuilt_post_acc": round(sum(float(r["selfbuilt_post_acc"]) for r in recs) / n_d, 6),
@@ -286,7 +291,7 @@ def build_stage2_student_summary(
             "posttest_overflow_failures": pt_ovf,
         }
 
-    def _pair(a_tid: str, b_tid: str, batch_rel: str) -> dict[str, Any]:
+    def _pair(a_tid: str, b_tid: str, classroom_batch_rel: str, posttest_batch_rel: str) -> dict[str, Any]:
         sb_gw = paired_problem_bootstrap(
             _by_prob(by_teacher[a_tid], "selfbuilt_gw"),
             _by_prob(by_teacher[b_tid], "selfbuilt_gw"),
@@ -309,20 +314,30 @@ def build_stage2_student_summary(
             seed=seed,
         )
         return {
-            "batch_relation": batch_rel,
+            "batch_relation": classroom_batch_rel,
+            "classroom_batch_relation": classroom_batch_rel,
+            "posttest_batch_relation": posttest_batch_rel,
             "selfbuilt_gw": sb_gw,
             "author_g": au_g,
             "selfbuilt_raw_gain": sb_raw,
         }
 
-    # Verify A7 & A4 share the exact same batch_tag (Inbox #6 Requirement 1)
-    a7_b = teacher_metrics["A7"]["batch_tag"]
-    a4_b = teacher_metrics["A4"]["batch_tag"]
-    if a7_b and a4_b and a7_b != a4_b:
-        raise ValueError(f"Primary contrast A7 ({a7_b}) vs A4 ({a4_b}) MUST be in the same batch")
+    # Verify A7 & A4 share the exact same classroom_batch_tag (Inbox #6 & #9)
+    a7_cb = teacher_metrics["A7"]["classroom_batch_tag"]
+    a4_cb = teacher_metrics["A4"]["classroom_batch_tag"]
+    a1_cb = teacher_metrics["A1"]["classroom_batch_tag"]
+    if a7_cb and a4_cb and a7_cb != a4_cb:
+        raise ValueError(f"Primary contrast A7 ({a7_cb}) vs A4 ({a4_cb}) MUST be in the same classroom batch")
 
-    a7_vs_a4 = _pair("A7", "A4", "same_batch")
-    a7_vs_a1 = _pair("A7", "A1", "cross_batch" if teacher_metrics["A1"]["batch_tag"] != a7_b else "same_batch")
+    a7_pb = teacher_metrics["A7"]["posttest_batch_tag"]
+    a4_pb = teacher_metrics["A4"]["posttest_batch_tag"]
+    a1_pb = teacher_metrics["A1"]["posttest_batch_tag"]
+    a7_a4_pt_rel = "same_batch" if a7_pb == a4_pb else "cross_batch"
+    a7_a1_cls_rel = "cross_batch" if a1_cb != a7_cb else "same_batch"
+    a7_a1_pt_rel = "same_batch" if a1_pb == a7_pb else "cross_batch"
+
+    a7_vs_a4 = _pair("A7", "A4", "same_batch", a7_a4_pt_rel)
+    a7_vs_a1 = _pair("A7", "A1", a7_a1_cls_rel, a7_a1_pt_rel)
 
     primary_reading = classify_stage2_reading(
         selfbuilt_diff=a7_vs_a4["selfbuilt_gw"]["diff"],

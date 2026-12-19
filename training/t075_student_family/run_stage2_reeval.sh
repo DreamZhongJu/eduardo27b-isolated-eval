@@ -9,7 +9,7 @@ set -euo pipefail
 #   106,752 total across both students). Always releases all 8 GPUs on exit.
 
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
-RUN_ROOT="${BASE}/runs/t075_student_family_v1/stage2_reeval_v10"
+RUN_ROOT="${BASE}/runs/t075_student_family_v1/stage2_reeval_v11"
 CONCURRENCY="${CONCURRENCY:-32}"
 CODE_ROOT="$(pwd)"
 
@@ -138,7 +138,7 @@ run_one_student_reeval() {
   local SERVED_NAME="$3"
   local TOK_MODE="$4"
   local SRC_DIR="${BASE}/runs/t075_student_family_v1/${SLUG}/stage2_dev100"
-  local OUT_DIR="${BASE}/runs/t075_student_family_v1/${SLUG}/stage2_reeval_v10"
+  local OUT_DIR="${BASE}/runs/t075_student_family_v1/${SLUG}/stage2_reeval_v11"
   mkdir -p "${OUT_DIR}/logs"
   chmod 700 "${OUT_DIR}"
 

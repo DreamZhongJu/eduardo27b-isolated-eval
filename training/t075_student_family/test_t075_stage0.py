@@ -1,7 +1,8 @@
 """Comprehensive CPU unit tests for T-075 Stage 0 & Stage 1 entry (Card v2, 0 GPU, 0 model calls)."""
 from __future__ import annotations
 
-from dataclasses import replace
+import asyncio
+from dataclasses import dataclass, replace
 from fractions import Fraction as F
 import hashlib
 import json
@@ -75,6 +76,11 @@ from training.t075_student_family.reeval_frozen_stage2 import (  # noqa: E402
     EXPECTED_POSTTEST_ATTEMPTS_PER_STUDENT,
     EXPECTED_POSTTEST_ATTEMPTS_PER_TEACHER,
     EXPECTED_POSTTEST_ATTEMPTS_TOTAL,
+    REEVAL_BATCH_TAG,
+    REEVAL_SCHEMA_VERSION,
+    grade_posttest_attempts_strict,
+    recompute_record_metrics_from_per_variant,
+    validate_and_load_reeval_resume_map,
 )
 
 from training.t075_student_family.stage2_runner import (
@@ -699,6 +705,166 @@ class TestT075StatsCardV2(unittest.TestCase):
             sh_txt.index("training.t075_student_family.weight_locks"),
             sh_txt.index("check-gpus-only"),
         )
+
+    def test_v11_strict_regrade_resume_guards_and_classroom_vs_posttest_batch(self) -> None:
+        @dataclass
+        class _FakeGrade:
+            correct: bool
+            incorrect_format: int = 0
+            is_unknown: bool = False
+            technical_failure: bool = False
+
+        # 1a. Transient grading technical failure on item #15 -> retries EXACT original response & succeeds (16/16)
+        class _TransientGrader:
+            def __init__(self) -> None:
+                self.seen: dict[str, int] = {}
+
+            async def grade(self, problem: str, answer: str, resp: str) -> _FakeGrade:
+                self.seen[resp] = self.seen.get(resp, 0) + 1
+                if resp == "resp_15" and self.seen[resp] == 1:
+                    return _FakeGrade(correct=False, incorrect_format=1, is_unknown=False, technical_failure=True)
+                if resp == "resp_14":
+                    # Normal unparseable answer (NOT tech failure) -> counted normally
+                    return _FakeGrade(correct=False, incorrect_format=1, is_unknown=True, technical_failure=False)
+                if resp == "resp_13":
+                    # Normal wrong answer -> counted normally
+                    return _FakeGrade(correct=False, incorrect_format=0, is_unknown=False, technical_failure=False)
+                return _FakeGrade(correct=True, incorrect_format=0, is_unknown=False, technical_failure=False)
+
+        responses = [f"resp_{i}" + (" \\boxed{1}" if i < 14 else "") for i in range(16)]
+        responses[15] = "resp_15"
+        responses[14] = "resp_14"
+        responses[13] = "resp_13"
+        tg = _TransientGrader()
+        res = asyncio.run(
+            grade_posttest_attempts_strict(
+                grader=tg, problem="p", answer="1", responses=responses, expected_k=16, max_regrade_rounds=3, retry_delay_sec=0.0
+            )
+        )
+        self.assertEqual(res["n_scored"], 16)
+        self.assertEqual(res["n_correct_hybrid"], 14)  # 0..12 + retried 15
+        self.assertEqual(res["n_grader_unparseable"], 1)  # resp_14
+        self.assertEqual(res["n_tech_failed"], 0)
+        self.assertEqual(res["regrade_attempts"], 1)
+        self.assertEqual(tg.seen["resp_15"], 2)
+
+        # 1b. Persistent grading technical failure on 1/16 -> MUST abort (never silently report 15/16)
+        class _PersistentFailGrader:
+            async def grade(self, problem: str, answer: str, resp: str) -> _FakeGrade:
+                if resp == "resp_15":
+                    return _FakeGrade(correct=False, incorrect_format=1, is_unknown=False, technical_failure=True)
+                return _FakeGrade(correct=True)
+
+        with self.assertRaises(RuntimeError):
+            asyncio.run(
+                grade_posttest_attempts_strict(
+                    grader=_PersistentFailGrader(), problem="p", answer="1", responses=responses, expected_k=16, max_regrade_rounds=2, retry_delay_sec=0.0
+                )
+            )
+
+        # 2. Resume guards: old cache, digest mismatch, and normal resume with per-variant recomputation
+        pretest_map = {
+            ("q1", "v1"): {"n_correct_hybrid": 0, "n_scored": 16},
+            ("q1", "author_transfer"): {"n_correct_hybrid": 8, "n_scored": 16},
+        }
+        frozen_map = {
+            ("A7", "q1", 0): {"transcript_sha256": "sha_frozen_ok", "batch_tag": "batch1_a7_a4"},
+            ("A4", "q1", 0): {"transcript_sha256": "sha_frozen_a4", "batch_tag": "batch1_a7_a4"},
+            ("A1", "q1", 0): {"transcript_sha256": "sha_frozen_a1", "batch_tag": "batch2_a1"},
+        }
+        valid_rec = {
+            "student_id": "mistralai/Mistral-7B-Instruct-v0.3",
+            "student_revision": "rev1",
+            "template_config_hash": "th1",
+            "sampling_config_hash": "sh1",
+            "dataset_version": "dev100_t051_v1",
+            "teacher_id": "A7",
+            "teacher_config_hash": "t7h",
+            "source_id": "q1",
+            "slot_idx": 0,
+            "transcript_sha256": "sha_frozen_ok",
+            "reeval_schema_version": REEVAL_SCHEMA_VERSION,
+            "classroom_batch_tag": "batch1_a7_a4",
+            "posttest_batch_tag": REEVAL_BATCH_TAG,
+            "batch_tag": "batch1_a7_a4",
+            "gate_stripped_think": True,
+            "selfbuilt_gw": -999.0,  # stale/wrong top-level value -> MUST be recomputed from per_variant_posttest!
+            "per_variant_posttest": {
+                "v1": {"n_correct_hybrid": 8, "n_scored": 16, "n_tech_failed": 0, "overflow_failed": False, "n_grader_unparseable": 0, "n_missing_boxed": 1},
+                "author_transfer": {"n_correct_hybrid": 12, "n_scored": 16, "n_tech_failed": 0, "overflow_failed": False, "n_grader_unparseable": 0, "n_missing_boxed": 0},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "reeval.jsonl"
+            # 2a. Normal resume passes & recomputes selfbuilt_gw from per_variant_posttest (0.5, not -999.0)
+            p.write_text(json.dumps(valid_rec) + "\n", encoding="utf-8")
+            loaded = validate_and_load_reeval_resume_map(
+                out_jsonl=p,
+                frozen_map=frozen_map,
+                pretest_map=pretest_map,
+                expected_variants_by_problem={"q1": {"v1", "author_transfer"}},
+                expected_student_id="mistralai/Mistral-7B-Instruct-v0.3",
+                expected_revision="rev1",
+                expected_template_hash="th1",
+                expected_sampling_hash="sh1",
+                expected_teacher_hashes={"A7": "t7h"},
+            )
+            self.assertEqual(len(loaded), 1)
+            self.assertAlmostEqual(loaded[("A7", "q1", 0)]["selfbuilt_gw"], 0.5, places=12)
+            self.assertAlmostEqual(loaded[("A7", "q1", 0)]["author_norm_g"], 0.5, places=12)
+
+            # 2b. Old cache (missing per_variant_posttest or old schema) rejected
+            old_cache = dict(valid_rec)
+            old_cache.pop("per_variant_posttest")
+            p.write_text(json.dumps(old_cache) + "\n", encoding="utf-8")
+            with self.assertRaises(CacheIsolationError):
+                validate_and_load_reeval_resume_map(
+                    out_jsonl=p, frozen_map=frozen_map, pretest_map=pretest_map,
+                    expected_variants_by_problem={"q1": {"v1", "author_transfer"}},
+                    expected_student_id="mistralai/Mistral-7B-Instruct-v0.3", expected_revision="rev1",
+                    expected_template_hash="th1", expected_sampling_hash="sh1", expected_teacher_hashes={"A7": "t7h"},
+                )
+
+            # 2c. Mismatched transcript_sha256 vs frozen classroom rejected
+            bad_sha = dict(valid_rec, transcript_sha256="wrong_digest")
+            p.write_text(json.dumps(bad_sha) + "\n", encoding="utf-8")
+            with self.assertRaises(CacheIsolationError):
+                validate_and_load_reeval_resume_map(
+                    out_jsonl=p, frozen_map=frozen_map, pretest_map=pretest_map,
+                    expected_variants_by_problem={"q1": {"v1", "author_transfer"}},
+                    expected_student_id="mistralai/Mistral-7B-Instruct-v0.3", expected_revision="rev1",
+                    expected_template_hash="th1", expected_sampling_hash="sh1", expected_teacher_hashes={"A7": "t7h"},
+                )
+
+        # 3. Classroom vs Posttest batch labels: A7-A1 must be classroom cross_batch even when posttest is same_batch!
+        pre_recs = [
+            {"source_id": "q1", "variant_id": "v1", "line": "selfbuilt", "n_correct_hybrid": 0, "n_scored": 16},
+            {"source_id": "q1", "variant_id": "author_transfer", "line": "author", "n_correct_hybrid": 8, "n_scored": 16},
+        ]
+        dlgs = []
+        for slot in range(4):
+            for tid, ctag in (("A7", "batch1_a7_a4"), ("A4", "batch1_a7_a4"), ("A1", "batch2_a1")):
+                dlgs.append({
+                    "teacher_id": tid, "classroom_batch_tag": ctag, "posttest_batch_tag": REEVAL_BATCH_TAG,
+                    "batch_tag": REEVAL_BATCH_TAG, "source_id": "q1", "slot_idx": slot,
+                    "teacher_turns": 5, "blanked_turns": 0, "eoc_used": True, "orig_solved": True,
+                    "finish_reason": "end_of_conversation", "teaching_gate": "OK", "no_leak_gate": "OK",
+                    "posttest_total_attempts": 32, "posttest_grader_unparseable_attempts": 0,
+                    "posttest_missing_boxed_attempts": 0, "posttest_overflow_failures": 0,
+                    "calls": 38, "failures": 0, "max_prompt_tokens": 1000, "over_12288_count": 0, "over_16384_count": 0,
+                    "selfbuilt_gw": 0.3 if tid == "A7" else 0.1, "selfbuilt_pre_acc": 0.0,
+                    "selfbuilt_post_acc": 0.3 if tid == "A7" else 0.1, "selfbuilt_raw_gain": 0.3 if tid == "A7" else 0.1,
+                    "author_pre_acc": 0.5, "author_post_acc": 0.75, "author_g": 0.25, "author_norm_g": 0.5,
+                })
+        s2 = build_stage2_student_summary(
+            student_slug="mistral_7b_v03", pretest_records=pre_recs, dialogue_records=dlgs,
+            expected_n_problems=1, expected_slots_per_problem=4, n_resamples=100, seed=42,
+        )
+        self.assertEqual(s2["paired_contrasts"]["A7_minus_A4_primary"]["batch_relation"], "same_batch")
+        self.assertEqual(s2["paired_contrasts"]["A7_minus_A4_primary"]["posttest_batch_relation"], "same_batch")
+        self.assertEqual(s2["paired_contrasts"]["A7_minus_A1_secondary"]["batch_relation"], "cross_batch")
+        self.assertEqual(s2["paired_contrasts"]["A7_minus_A1_secondary"]["classroom_batch_relation"], "cross_batch")
+        self.assertEqual(s2["paired_contrasts"]["A7_minus_A1_secondary"]["posttest_batch_relation"], "same_batch")
 
     def test_tech_failure_1pct_guardrail(self) -> None:
         self.assertAlmostEqual(check_tech_failure_guardrail(1000, 10), 0.01, places=9)
