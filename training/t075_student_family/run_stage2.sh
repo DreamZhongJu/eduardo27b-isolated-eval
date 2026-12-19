@@ -126,6 +126,11 @@ CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t075_student_family.download_
   --students mistral_7b_v03,qwen25_7b \
   --out-json "${RUN_ROOT}/weights_verification_receipt.json"
 
+# 2b. Verify A7 merged shards (CPU re-merge from /data adapter if lost), Qwen4 lock, and A4/A1 config BEFORE touching GPUs (Inbox #7)
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t075_student_family.weight_locks \
+  --base "${BASE}" \
+  --out-json "${RUN_ROOT}/core_weights_lock_receipt.json"
+
 # 3. Check 8 free GPUs
 FREE_LINE="$("${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_ROOT}")"
 echo "${FREE_LINE}"

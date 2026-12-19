@@ -16,6 +16,14 @@ from training.t075_student_family.stage2_runner import (
     load_resumable_dialogue_map,
     load_resumable_pretest_map,
 )
+from training.t075_student_family.weight_locks import (
+    LOCKED_QWEN4_CONFIG_SHA256,
+    LOCKED_QWEN4_INDEX_SHA256,
+    LOCKED_QWEN4_SHARD_COUNT,
+    LOCKED_QWEN4_TOTAL_SHARD_BYTES,
+    verify_a4_and_a1_config_lock,
+    verify_qwen4_weight_lock,
+)
 
 from training.t075_student_family.cache_isolation import (
     CacheIsolationError,
@@ -671,6 +679,89 @@ class TestT075StatsCardV2(unittest.TestCase):
                 n_resamples=100,
                 seed=42,
             )
+
+    def test_pre_gpu_core_weight_locks_qwen4_a4_and_script_order(self) -> None:
+        # 1. Verify hardcoded T-070 Qwen4 lock constants
+        self.assertEqual(len(LOCKED_QWEN4_CONFIG_SHA256), 64)
+        self.assertEqual(len(LOCKED_QWEN4_INDEX_SHA256), 64)
+        self.assertEqual(LOCKED_QWEN4_SHARD_COUNT, 33)
+        self.assertEqual(LOCKED_QWEN4_TOTAL_SHARD_BYTES, 113646722552)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            q4 = d / "Qwen4"
+            q4.mkdir()
+            cfg_bytes = b'{"model_type":"qwen4"}'
+            (q4 / "config.json").write_bytes(cfg_bytes)
+            idx_obj = {"weight_map": {"w1": "s1.safetensors", "w2": "s2.safetensors"}}
+            idx_bytes = json.dumps(idx_obj).encode("utf-8")
+            (q4 / "model.safetensors.index.json").write_bytes(idx_bytes)
+            (q4 / "s1.safetensors").write_bytes(b"1234")
+            (q4 / "s2.safetensors").write_bytes(b"56789")
+
+            c_sha = hashlib.sha256(cfg_bytes).hexdigest()
+            i_sha = hashlib.sha256(idx_bytes).hexdigest()
+            res = verify_qwen4_weight_lock(
+                qwen4_dir=q4,
+                expected_config_sha256=c_sha,
+                expected_index_sha256=i_sha,
+                expected_shard_count=2,
+                expected_total_shard_bytes=9,
+            )
+            self.assertTrue(res["qwen4_ok"])
+            self.assertEqual(res["shard_count"], 2)
+
+            # Config SHA mismatch must hard-stop
+            with self.assertRaises(AssertionError):
+                verify_qwen4_weight_lock(
+                    qwen4_dir=q4,
+                    expected_config_sha256="0" * 64,
+                    expected_index_sha256=i_sha,
+                    expected_shard_count=2,
+                    expected_total_shard_bytes=9,
+                )
+            # Total byte size mismatch must hard-stop
+            with self.assertRaises(AssertionError):
+                verify_qwen4_weight_lock(
+                    qwen4_dir=q4,
+                    expected_config_sha256=c_sha,
+                    expected_index_sha256=i_sha,
+                    expected_shard_count=2,
+                    expected_total_shard_bytes=999,
+                )
+            # Missing shard must hard-stop
+            (q4 / "s2.safetensors").unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify_qwen4_weight_lock(
+                    qwen4_dir=q4,
+                    expected_config_sha256=c_sha,
+                    expected_index_sha256=i_sha,
+                    expected_shard_count=2,
+                    expected_total_shard_bytes=9,
+                )
+
+            # A4 & A1 config lock
+            a4 = d / "A4"
+            a1 = d / "A1"
+            a4.mkdir()
+            a1.mkdir()
+            (a4 / "config.json").write_bytes(b'{"a":4}')
+            (a1 / "config.json").write_bytes(b'{"a":1}')
+            t_res = verify_a4_and_a1_config_lock(a4_dir=a4, a1_dir=a1)
+            self.assertTrue(t_res["A4"]["ok"] and t_res["A1"]["ok"])
+            self.assertEqual(len(t_res["A4"]["config_json_sha256"]), 64)
+            (a4 / "config.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify_a4_and_a1_config_lock(a4_dir=a4, a1_dir=a1)
+
+        # Verify run_stage2.sh runs weight_locks BEFORE check-gpus-only
+        sh_path = Path(__file__).resolve().parent / "run_stage2.sh"
+        sh_txt = sh_path.read_text(encoding="utf-8")
+        self.assertIn("training.t075_student_family.weight_locks", sh_txt)
+        self.assertLess(
+            sh_txt.index("training.t075_student_family.weight_locks"),
+            sh_txt.index("check-gpus-only"),
+        )
 
 
 if __name__ == "__main__":
