@@ -1,14 +1,13 @@
 """T-076 statistical analysis, strict raw-record reconciliation, process metrics, and cost/latency tables.
 
-Implements the exact T-076 v1 & Common Spec (2026-12-19) statistical protocol:
-  - Primary metric: Tiered-HW weighted normalized gain (G/W) across all classrooms.
-  - Secondary metrics: Eduardo-HW raw gain G, pre/post raw accuracies on both lines.
-  - Problem-level equal weighting after averaging rollouts per problem.
-  - Paired problem-level bootstrap: 10,000 resamples, seed=42, shared draw indices across all
-    7 arms; DiD (C3 - C1) - (A6 - A1) computed within-problem on the same draws.
-  - Strict raw-record reconciliation BEFORE deduplication/overwrite: catches duplicate slots,
-    missing slots, unexpected slots, missing whole posttest blocks, missing single attempts,
-    duplicate/unexpected hw keys or sample indices, and >1% per-arm technical failure rate.
+Rework 2 guarantees:
+  - Technical failures (any slot with `final_valid=False` / `tech_failed=True`, or any sample with
+    `tech_failed=True` or `correct is None`) MUST fail closure (`closed_ok=False`) even when
+    cumulative failure rate is below 1%.
+  - When `closed_ok=False`, paired comparisons are blocked (`comparable_results_valid=False`) so
+    incomplete/failed grading NEVER produces publishable comparisons.
+  - Cumulative failure history (`history_calls`, `history_failures`, `history_retries`) is
+    preserved across retries and resumes (never reset to zero after a successful retry).
 """
 from __future__ import annotations
 
@@ -63,8 +62,9 @@ def reconcile_slots_and_posttest(
     rollouts_per_problem: int = 4,
     expected_hw_keys_by_problem: Optional[Mapping[str, Sequence[str]]] = None,
     k_samples: int = 16,
+    arm_history_override: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Reconcile RAW records BEFORE dedup/overwrite; catch missing blocks/single attempts/dups/>1% fail."""
+    """Reconcile RAW records BEFORE dedup/overwrite; reject any terminal failure or missing valid grading."""
     expected_slots: set[tuple[str, str, int]] = set()
     for pid in expected_problem_ids:
         for arm in expected_arms:
@@ -81,7 +81,9 @@ def reconcile_slots_and_posttest(
     missing_hw_samples: list[str] = []
     duplicate_hw_samples: list[str] = []
     unexpected_hw_keys: list[str] = []
-    observed_posttest_attempts = 0
+    terminal_tech_failed_samples: list[str] = []
+    terminal_failed_slots: list[str] = []
+    observed_valid_posttest_attempts = 0
     planned_posttest_attempts = 0
     if expected_hw_keys_by_problem is not None:
         for pid in expected_problem_ids:
@@ -108,12 +110,20 @@ def reconcile_slots_and_posttest(
         if slot not in expected_slots:
             unexpected_slots.append(slot)
 
-        if arm in arm_calls:
-            arm_calls[arm] += int(rec.get("calls", 0))
-            arm_failures[arm] += int(rec.get("failures", 0))
-            arm_retries[arm] += int(rec.get("retries", 0))
+        # Track terminal slot failure even if fail_rate < 1%
+        is_slot_term_fail = (
+            bool(rec.get("tech_failed", False))
+            or bool(rec.get("dialogue_tech_failed", False))
+            or (rec.get("final_valid") is False)
+        )
+        if is_slot_term_fail:
+            terminal_failed_slots.append(f"{pid}|{arm}|{ridx}")
 
-        # Strict posttest closure check: NEVER skip missing whole posttest blocks
+        if arm in arm_calls:
+            arm_calls[arm] += int(rec.get("history_calls", rec.get("calls", 0)))
+            arm_failures[arm] += int(rec.get("history_failures", rec.get("failures", 0)))
+            arm_retries[arm] += int(rec.get("history_retries", rec.get("retries", 0)))
+
         if expected_hw_keys_by_problem is not None and pid in expected_hw_keys_by_problem:
             exp_hws = list(expected_hw_keys_by_problem[pid])
             exp_hw_set = set(exp_hws)
@@ -135,12 +145,20 @@ def reconcile_slots_and_posttest(
                         continue
                     seen_sidx: set[int] = set()
                     for item in s_list:
-                        sidx = int(item.get("sample_idx", -1)) if isinstance(item, Mapping) else -1
+                        if not isinstance(item, Mapping):
+                            unexpected_hw_keys.append(f"{pid}|{arm}|{ridx}|{hw_key}|bad_item")
+                            continue
+                        sidx = int(item.get("sample_idx", -1))
                         if sidx in seen_sidx:
                             duplicate_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{sidx}")
                         elif 0 <= sidx < int(k_samples):
                             seen_sidx.add(sidx)
-                            observed_posttest_attempts += 1
+                            if bool(item.get("tech_failed", False)) or (
+                                "correct" in item and not isinstance(item.get("correct"), bool)
+                            ):
+                                terminal_tech_failed_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{sidx}")
+                            else:
+                                observed_valid_posttest_attempts += 1
                         else:
                             unexpected_hw_keys.append(f"{pid}|{arm}|{ridx}|{hw_key}|bad_sidx:{sidx}")
                     for req_sidx in range(int(k_samples)):
@@ -148,7 +166,6 @@ def reconcile_slots_and_posttest(
                             missing_hw_samples.append(f"{pid}|{arm}|{ridx}|{hw_key}|{req_sidx}")
 
     missing_slots = sorted(expected_slots - set(seen_slots.keys()))
-    # Account for posttest attempts missing due to missing slots
     if expected_hw_keys_by_problem is not None:
         for pid, arm, ridx in missing_slots:
             for hw_key in expected_hw_keys_by_problem.get(pid, ()):
@@ -158,8 +175,14 @@ def reconcile_slots_and_posttest(
     arm_fail_rates: dict[str, dict[str, Any]] = {}
     exceeded_fail_rate_arms: list[str] = []
     for arm in expected_arms:
-        c = arm_calls[arm]
-        f = arm_failures[arm]
+        if arm_history_override and arm in arm_history_override:
+            c = int(arm_history_override[arm].get("calls", 0))
+            f = int(arm_history_override[arm].get("failures", 0))
+            rt = int(arm_history_override[arm].get("retries", 0))
+        else:
+            c = arm_calls[arm]
+            f = arm_failures[arm]
+            rt = arm_retries[arm]
         rate = (f / c) if c > 0 else 0.0
         exceeded = rate > MAX_TECH_FAIL_RATE
         if exceeded:
@@ -167,7 +190,7 @@ def reconcile_slots_and_posttest(
         arm_fail_rates[arm] = {
             "calls": c,
             "failures": f,
-            "retries": arm_retries[arm],
+            "retries": rt,
             "fail_rate": round(rate, 6),
             "exceeds_1pct_limit": exceeded,
         }
@@ -180,10 +203,12 @@ def reconcile_slots_and_posttest(
         and len(missing_hw_samples) == 0
         and len(duplicate_hw_samples) == 0
         and len(unexpected_hw_keys) == 0
+        and len(terminal_tech_failed_samples) == 0
+        and len(terminal_failed_slots) == 0
         and len(exceeded_fail_rate_arms) == 0
         and (
             expected_hw_keys_by_problem is None
-            or observed_posttest_attempts == planned_posttest_attempts
+            or observed_valid_posttest_attempts == planned_posttest_attempts
         )
     )
     return {
@@ -201,8 +226,10 @@ def reconcile_slots_and_posttest(
         "missing_hw_samples_count": len(missing_hw_samples),
         "duplicate_hw_samples_count": len(duplicate_hw_samples),
         "unexpected_hw_keys_count": len(unexpected_hw_keys),
+        "terminal_tech_failed_samples_count": len(terminal_tech_failed_samples),
+        "terminal_failed_slots_count": len(terminal_failed_slots),
         "planned_posttest_attempts": planned_posttest_attempts,
-        "observed_posttest_attempts": observed_posttest_attempts,
+        "observed_posttest_attempts": observed_valid_posttest_attempts,
         "arm_tech_failure_summary": arm_fail_rates,
         "exceeded_fail_rate_arms": exceeded_fail_rate_arms,
     }
@@ -214,6 +241,8 @@ def _compute_problem_arm_means(
 ) -> dict[str, dict[str, float]]:
     buckets: dict[str, dict[str, list[float]]] = {}
     for rec in records:
+        if rec.get("final_valid") is False or bool(rec.get("tech_failed", False)):
+            continue
         val = rec.get(metric_key)
         if val is None:
             continue
@@ -234,7 +263,6 @@ def compute_shared_paired_bootstrap(
     n_draws: int = BOOTSTRAP_DRAWS,
     seed: int = BOOTSTRAP_SEED,
 ) -> dict[str, Any]:
-    """Paired problem-level bootstrap sharing identical problem resample indices across ALL arms."""
     pmap_by_arm = _compute_problem_arm_means(records, metric_key)
     present_arms = [a for a in arms if a in pmap_by_arm and pmap_by_arm[a]]
     if not present_arms:
@@ -306,7 +334,6 @@ def compute_per_arm_process_and_cost(
     *,
     arms: Sequence[str] = T076_ALL_ARMS,
 ) -> dict[str, dict[str, Any]]:
-    """Compute per-arm outcome means, process metrics (explicit denominators), and cost/latency."""
     by_arm: dict[str, list[Mapping[str, Any]]] = {a: [] for a in arms}
     for rec in records:
         a = str(rec.get("arm_id", ""))
@@ -426,6 +453,7 @@ def compute_t076_full_report(
     k_samples: int = 16,
     bootstrap_draws: int = BOOTSTRAP_DRAWS,
     seed: int = BOOTSTRAP_SEED,
+    arm_history_override: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Build complete T-076 statistical & raw-record reconciliation summary."""
     recon = reconcile_slots_and_posttest(
@@ -435,15 +463,30 @@ def compute_t076_full_report(
         rollouts_per_problem=rollouts_per_problem,
         expected_hw_keys_by_problem=expected_hw_keys_by_problem,
         k_samples=k_samples,
+        arm_history_override=arm_history_override,
     )
     per_arm = compute_per_arm_process_and_cost(records, arms=expected_arms)
-    boot_tiered = compute_shared_paired_bootstrap(
-        records, metric_key="tiered_gw", arms=expected_arms, n_draws=bootstrap_draws, seed=seed
-    )
-    boot_eduardo = compute_shared_paired_bootstrap(
-        records, metric_key="eduardo_g", arms=expected_arms, n_draws=bootstrap_draws, seed=seed
-    )
+    if recon["closed_ok"]:
+        comparable_valid = True
+        boot_tiered = compute_shared_paired_bootstrap(
+            records, metric_key="tiered_gw", arms=expected_arms, n_draws=bootstrap_draws, seed=seed
+        )
+        boot_eduardo = compute_shared_paired_bootstrap(
+            records, metric_key="eduardo_g", arms=expected_arms, n_draws=bootstrap_draws, seed=seed
+        )
+    else:
+        comparable_valid = False
+        blocked_obj = {
+            "blocked": True,
+            "reason": "reconciliation_not_closed",
+            "comparisons": [],
+            "did": None,
+        }
+        boot_tiered = {**blocked_obj, "metric": "tiered_gw"}
+        boot_eduardo = {**blocked_obj, "metric": "eduardo_g"}
+
     return {
+        "comparable_results_valid": comparable_valid,
         "reconciliation": recon,
         "per_arm": per_arm,
         "paired_bootstrap_tiered_gw": boot_tiered,

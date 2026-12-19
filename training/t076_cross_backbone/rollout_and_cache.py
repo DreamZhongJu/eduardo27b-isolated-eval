@@ -1,16 +1,20 @@
-"""T-076 rollout wrapper, service-routing guard, cache-key binding, per-sample posttest, and telemetry.
+"""T-076 rollout wrapper, live per-request failure monitor, per-sample resume, and score integrity checks.
 
 Reuses T-070's verified `rollout_t070_dialogue`, T-052's `build_posttest_messages_omit_teacher` /
 `call_student_batched_n` / `score_dialogue_t051_parity` read-only.
-Key guarantees:
-  1. Strict `messages` field contract (raises immediately if `messages` is missing or empty).
-  2. Strict served-model identity check against /v1/models (hard-stop on wrong service/model).
-  3. Cache binding to (run_version, arm_id, problem_id, rollout_idx, model_key, weight_sha256,
-     template_sha256, prompt_sha256, history_policy, conversation_digest over real `messages`).
-  4. Standard omit-teacher posttest preserving per-(hw_key, sample_idx) outcomes for both
-     Tiered-HW (selfbuilt) and Eduardo-HW (author) lines, scored via frozen `score_dialogue_t051_parity`.
-  5. Per-request actual token & latency telemetry for teacher, student (interaction + posttest),
-     and judge (Qwen4), distinguishing native, offline_estimate, and missing counts.
+Key guarantees (Rework 2):
+  1. Strict `messages` field contract (hard-stop on missing/empty `messages`).
+  2. Live per-request `LiveArmMonitor`: records every tutor/student/judge call/failure/retry
+     immediately as it happens; halts dispatching across the group the instant any arm exceeds 1%.
+  3. Technical failures NEVER become wrong answers: failed student generations or `tech_failed=True`
+     grader outputs are marked `correct=None, tech_failed=True`, excluded from `n_scored`, and mark
+     the line/slot `final_valid=False` with `None` score (never 15/16 fake score).
+  4. Fine-grained key/sample resume: preserves valid dialogue `messages` and valid samples, retrying
+     ONLY missing or `tech_failed` `(hw_key, sample_idx)` entries while preserving cumulative failure
+     history (`history_calls`, `history_failures`, `history_retries`).
+  5. Full cache integrity verification: validates binding, `messages` digest, `posttest_digest`
+     (detects any flipped `correct` flag), AND recomputes frozen `score_dialogue_t051_parity`
+     against cached `tiered_gw` / `eduardo_g` / pre & post accuracies (detects any tampered score).
 """
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ from training.t070_csbsp_supplement.arm_configs import (
 from training.t070_csbsp_supplement.live_rollout import (
     rollout_t070_dialogue,
 )
+from training.t070_csbsp_supplement.stats import MAX_TECH_FAIL_RATE
 from training.cs_bsp_t051.prompts_and_protocol import (
     assert_no_private_tags,
     split_teacher_thinking_and_visible,
@@ -38,6 +43,61 @@ from training.t076_cross_backbone.arm_configs import (
 )
 
 
+class AbortDueToFailRateError(RuntimeError):
+    """Raised immediately before dispatching a new request once any arm exceeds 1% fail rate."""
+
+
+class LiveArmMonitor:
+    """Per-request cumulative call/failure/retry tracker with instant >1% abort trigger."""
+
+    def __init__(self, arms: Sequence[str], max_fail_rate: float = MAX_TECH_FAIL_RATE) -> None:
+        self.max_fail_rate = float(max_fail_rate)
+        self.calls: dict[str, int] = {str(a): 0 for a in arms}
+        self.failures: dict[str, int] = {str(a): 0 for a in arms}
+        self.retries: dict[str, int] = {str(a): 0 for a in arms}
+        self.abort_event = asyncio.Event()
+        self.abort_reason: Optional[str] = None
+
+    def seed_history(self, arm_id: str, *, calls: int, failures: int, retries: int) -> None:
+        a = str(arm_id)
+        self.calls[a] = self.calls.get(a, 0) + int(calls)
+        self.failures[a] = self.failures.get(a, 0) + int(failures)
+        self.retries[a] = self.retries.get(a, 0) + int(retries)
+
+    def check_not_aborted(self) -> None:
+        if self.abort_event.is_set():
+            raise AbortDueToFailRateError(self.abort_reason or "aborted due to >1% fail rate")
+
+    def record(self, arm_id: str, *, calls: int = 0, failures: int = 0, retries: int = 0) -> None:
+        a = str(arm_id)
+        self.calls[a] = self.calls.get(a, 0) + int(calls)
+        self.failures[a] = self.failures.get(a, 0) + int(failures)
+        self.retries[a] = self.retries.get(a, 0) + int(retries)
+        c = self.calls[a]
+        f = self.failures[a]
+        if c > 0 and (f / c) > self.max_fail_rate and not self.abort_event.is_set():
+            self.abort_reason = (
+                f"HARD STOP: Arm {a} exceeded {self.max_fail_rate:.2%} tech failure rate "
+                f"({f}/{c} = {f / c:.4%})"
+            )
+            self.abort_event.set()
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for a in sorted(self.calls.keys()):
+            c = self.calls[a]
+            f = self.failures[a]
+            rate = (f / c) if c > 0 else 0.0
+            out[a] = {
+                "calls": c,
+                "failures": f,
+                "retries": self.retries.get(a, 0),
+                "fail_rate": round(rate, 6),
+                "exceeds_1pct_limit": rate > self.max_fail_rate,
+            }
+        return out
+
+
 def compute_conversation_digest(messages: Sequence[Mapping[str, Any]]) -> str:
     """Canonical SHA-256 digest of a non-empty dialogue `messages` list."""
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)) or len(messages) == 0:
@@ -46,6 +106,26 @@ def compute_conversation_digest(messages: Sequence[Mapping[str, Any]]) -> str:
         {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
         for m in messages
     ]
+    return hashlib.sha256(
+        json.dumps(canon, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def compute_posttest_digest(posttest_samples: Mapping[str, Sequence[Mapping[str, Any]]]) -> str:
+    """Canonical SHA-256 digest over all posttest homework keys and per-sample grading outcomes."""
+    canon: dict[str, list[dict[str, Any]]] = {}
+    for hk in sorted(posttest_samples.keys()):
+        items = sorted(posttest_samples[hk], key=lambda x: int(x.get("sample_idx", -1)))
+        canon[str(hk)] = [
+            {
+                "sample_idx": int(x.get("sample_idx", -1)),
+                "correct": (bool(x["correct"]) if isinstance(x.get("correct"), bool) else None),
+                "tech_failed": bool(x.get("tech_failed", False)),
+                "used_llm": bool(x.get("used_llm", False)),
+                "grade_source": str(x.get("grade_source", "")),
+            }
+            for x in items
+        ]
     return hashlib.sha256(
         json.dumps(canon, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -73,6 +153,7 @@ def build_cache_binding(
     template_sha256: str,
     run_version: str = T076_RUN_VERSION,
     conversation_digest: str = "",
+    posttest_digest: str = "",
 ) -> dict[str, Any]:
     """Build strict cache-key metadata for one (arm, problem, rollout) slot."""
     history_policy = f"{spec.history_think}|mem={int(bool(spec.use_cs_bsp_memory))}|think={int(bool(spec.enable_thinking))}"
@@ -88,25 +169,135 @@ def build_cache_binding(
         "prompt_sha256": str(spec.system_prompt_sha256),
         "history_policy": history_policy,
         "conversation_digest": str(conversation_digest),
+        "posttest_digest": str(posttest_digest),
     }
     binding["binding_key_sha256"] = sha256_canonical_json(
-        {k: v for k, v in binding.items() if k != "conversation_digest"}
+        {k: v for k, v in binding.items() if k not in ("conversation_digest", "posttest_digest")}
     )
     return binding
+
+
+def compute_scores_from_posttest_samples(
+    prob: Mapping[str, Any],
+    posttest_samples: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    k_samples: int = 16,
+) -> dict[str, Any]:
+    """Compute exact T-051/T-070 scores from per-sample records, excluding any tech_failed samples.
+
+    If ANY sample in a line is missing or `tech_failed=True` (or `correct is None`), that line is
+    marked invalid and its score is `None` (never treats technical failure as wrong / 0).
+    """
+    from training.cs_bsp_t052.eval_dev100_4b import score_dialogue_t051_parity
+
+    sb_vars = list(prob.get("selfbuilt_variants") or [])
+    auth_var = prob.get("author_variant")
+
+    def _build_var_entry(idx: int, v: Mapping[str, Any], prefix: str) -> tuple[dict[str, Any], bool, int]:
+        vid = str(v.get("variant_id", f"{prefix}_{idx}"))
+        hw_key = f"{prefix}::{vid}"
+        items = list(posttest_samples.get(hw_key) or [])
+        by_sidx: dict[int, Mapping[str, Any]] = {}
+        for x in items:
+            if isinstance(x, Mapping):
+                by_sidx[int(x.get("sample_idx", -1))] = x
+
+        valid_correct = 0
+        valid_scored = 0
+        missing_or_failed = 0
+        for s_idx in range(int(k_samples)):
+            item = by_sidx.get(s_idx)
+            if (
+                item is None
+                or bool(item.get("tech_failed", False))
+                or not isinstance(item.get("correct"), bool)
+            ):
+                missing_or_failed += 1
+            else:
+                valid_scored += 1
+                if item["correct"] is True:
+                    valid_correct += 1
+
+        var_complete = (missing_or_failed == 0 and valid_scored == int(k_samples))
+        p_pre = v.get("p_pre")
+        if p_pre is None and v.get("n_correct_hybrid") is not None:
+            p_pre = float(v["n_correct_hybrid"]) / float(v.get("n_scored", k_samples))
+        post_rate = (valid_correct / valid_scored) if (var_complete and valid_scored > 0) else None
+        return (
+            {
+                "variant_id": vid,
+                "hw_key": hw_key,
+                "n_correct": valid_correct,
+                "n_scored": valid_scored if var_complete else 0,
+                "post_rate": post_rate,
+                "p_pre": float(p_pre) if p_pre is not None else None,
+            },
+            var_complete,
+            missing_or_failed,
+        )
+
+    sb_entries: list[dict[str, Any]] = []
+    sb_all_complete = True
+    total_missing_or_failed = 0
+    for i, v in enumerate(sb_vars):
+        ent, ok, miss = _build_var_entry(i, v, "sb")
+        sb_entries.append(ent)
+        if not ok:
+            sb_all_complete = False
+        total_missing_or_failed += miss
+
+    auth_entry: Optional[dict[str, Any]] = None
+    auth_complete = True
+    if auth_var is not None:
+        auth_entry, auth_complete, miss = _build_var_entry(len(sb_vars), auth_var, "auth")
+        total_missing_or_failed += miss
+
+    post_sb = {"variants": sb_entries}
+    post_auth = {"variants": [auth_entry]} if auth_entry is not None else None
+    scores = score_dialogue_t051_parity(prob, post_sb, post_auth)
+
+    sb_pre_vals = [float(x["p_pre"]) for x in sb_entries if x.get("p_pre") is not None]
+    tiered_pre_acc = (sum(sb_pre_vals) / len(sb_pre_vals)) if sb_pre_vals else None
+    tiered_post_acc = (
+        (sum(float(x["post_rate"]) for x in sb_entries) / len(sb_entries))
+        if (sb_all_complete and sb_entries)
+        else None
+    )
+
+    return {
+        "selfbuilt_complete": sb_all_complete,
+        "author_complete": auth_complete,
+        "all_posttest_complete": bool(sb_all_complete and auth_complete and total_missing_or_failed == 0),
+        "terminal_missing_samples": total_missing_or_failed,
+        "tiered_gw": float(scores["wnorm_g_over_w"]) if sb_all_complete else None,
+        "tiered_pre_acc": tiered_pre_acc,
+        "tiered_post_acc": tiered_post_acc,
+        "eduardo_g": (float(scores["author_transfer_g"]) if (auth_complete and scores.get("author_transfer_g") is not None) else None),
+        "eduardo_pre_acc": scores.get("author_transfer_p_pre"),
+        "eduardo_post_acc": (scores.get("author_transfer_p_post") if auth_complete else None),
+        "scores_t051_parity": scores if (sb_all_complete and auth_complete) else None,
+    }
 
 
 def validate_cached_slot(
     record: Mapping[str, Any],
     expected_binding: Mapping[str, Any],
     *,
+    prob: Optional[Mapping[str, Any]] = None,
     expected_hw_keys: Optional[Sequence[str]] = None,
     k_samples: int = 16,
     check_conversation_digest: bool = True,
-) -> tuple[bool, str]:
-    """Validate cached slot against binding, non-empty `messages` digest, and posttest completeness."""
+) -> tuple[bool, str, bool]:
+    """Validate cached slot; returns (is_fully_reusable, reason, has_reusable_dialogue).
+
+    - Rejects any tampering of `messages`, `posttest_samples` (e.g., flipping a `correct` bit),
+      or cached scores (`tiered_gw`, `eduardo_g`, pre/post accuracies).
+    - If dialogue `messages` is valid & matches digest, returns `has_reusable_dialogue=True` even
+      when posttest is incomplete/failed so resume can keep the original dialogue and valid samples.
+    """
     cached = record.get("cache_binding")
     if not isinstance(cached, Mapping):
-        return False, "missing_cache_binding"
+        return False, "missing_cache_binding", False
 
     required_fields = (
         "run_version",
@@ -123,30 +314,63 @@ def validate_cached_slot(
     )
     for field in required_fields:
         if cached.get(field) != expected_binding.get(field):
-            return False, f"binding_mismatch:{field}"
+            return False, f"binding_mismatch:{field}", False
 
     msgs = record.get("messages")
     if not isinstance(msgs, Sequence) or isinstance(msgs, (str, bytes)) or len(msgs) == 0:
-        return False, "missing_or_empty_messages"
+        return False, "missing_or_empty_messages", False
 
     if check_conversation_digest:
         actual_digest = compute_conversation_digest(msgs)
         if cached.get("conversation_digest") != actual_digest:
-            return False, "conversation_digest_mismatch"
+            return False, "conversation_digest_mismatch", False
+
+    # Dialogue itself is valid & untampered if not dialogue-failed
+    dialogue_valid = not bool(record.get("dialogue_tech_failed", False))
+
+    if not bool(record.get("final_valid", False)):
+        return False, "not_final_valid", dialogue_valid
+
+    pt_samples = record.get("posttest_samples")
+    if not isinstance(pt_samples, Mapping):
+        return False, "missing_posttest_samples", dialogue_valid
+
+    # Verify posttest_digest (catches any flipped `correct` / `tech_failed` bit)
+    actual_pt_digest = compute_posttest_digest(pt_samples)
+    if not cached.get("posttest_digest") or cached.get("posttest_digest") != actual_pt_digest:
+        return False, "posttest_digest_mismatch", dialogue_valid
 
     if expected_hw_keys is not None:
-        pt_samples = record.get("posttest_samples")
-        if not isinstance(pt_samples, Mapping):
-            return False, "missing_posttest_samples"
+        if set(pt_samples.keys()) != set(expected_hw_keys):
+            return False, "posttest_hw_keys_mismatch", dialogue_valid
         for hk in expected_hw_keys:
             items = pt_samples.get(hk)
             if not isinstance(items, Sequence) or len(items) != int(k_samples):
-                return False, f"incomplete_posttest_key:{hk}"
-            sidxs = {int(x.get("sample_idx", -1)) for x in items if isinstance(x, Mapping)}
+                return False, f"incomplete_posttest_key:{hk}", dialogue_valid
+            sidxs = set()
+            for x in items:
+                if not isinstance(x, Mapping):
+                    return False, f"bad_sample_item:{hk}", dialogue_valid
+                if bool(x.get("tech_failed", False)) or not isinstance(x.get("correct"), bool):
+                    return False, f"tech_failed_sample:{hk}", dialogue_valid
+                sidxs.add(int(x.get("sample_idx", -1)))
             if sidxs != set(range(int(k_samples))):
-                return False, f"bad_sample_indices:{hk}"
+                return False, f"bad_sample_indices:{hk}", dialogue_valid
 
-    return True, "ok"
+    # Recompute scores from posttest_samples and verify exact match against cached scores
+    if prob is not None:
+        recomp = compute_scores_from_posttest_samples(prob, pt_samples, k_samples=k_samples)
+        if not recomp["all_posttest_complete"]:
+            return False, "recomputed_posttest_incomplete", dialogue_valid
+        for mk in ("tiered_gw", "tiered_pre_acc", "tiered_post_acc", "eduardo_g", "eduardo_pre_acc", "eduardo_post_acc"):
+            exp_v = recomp.get(mk)
+            got_v = record.get(mk)
+            if exp_v is None and got_v is None:
+                continue
+            if exp_v is None or got_v is None or abs(float(got_v) - float(exp_v)) > 1e-9:
+                return False, f"score_consistency_mismatch:{mk}", dialogue_valid
+
+    return True, "ok", True
 
 
 def verify_served_model_identity(
@@ -156,7 +380,6 @@ def verify_served_model_identity(
     timeout_s: float = 10.0,
     models_response_override: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Query /v1/models (or synthetic response) and hard-stop if expected served model is absent."""
     if models_response_override is not None:
         payload = dict(models_response_override)
     else:
@@ -194,7 +417,6 @@ def _extract_usage_dict(resp: Any) -> tuple[Optional[int], Optional[int], Option
     ct = _get(usage, "completion_tokens")
     details = _get(usage, "prompt_tokens_details")
     cached = _get(details, "cached_tokens") if details is not None else _get(usage, "cached_tokens")
-
     if isinstance(pt, int) and isinstance(ct, int):
         return pt, ct, (int(cached) if isinstance(cached, int) else None), "native"
     return None, None, None, "missing"
@@ -208,14 +430,22 @@ class _TelemetryCompletionsProxy:
         expected_model: Optional[str],
         records: list[dict[str, Any]],
         tokenizer: Any = None,
+        monitor: Optional[LiveArmMonitor] = None,
+        arm_id: Optional[str] = None,
+        report_to_monitor: bool = False,
     ) -> None:
         self._inner_fn = inner_fn
         self._role = role
         self._expected_model = expected_model
         self._records = records
         self._tokenizer = tokenizer
+        self._monitor = monitor
+        self._arm_id = arm_id
+        self._report_to_monitor = report_to_monitor
 
     async def create(self, **kwargs: Any) -> Any:
+        if self._monitor is not None:
+            self._monitor.check_not_aborted()
         req_model = str(kwargs.get("model", ""))
         if self._expected_model and req_model != self._expected_model:
             raise RuntimeError(
@@ -223,8 +453,18 @@ class _TelemetryCompletionsProxy:
                 f"got {req_model!r}, expected {self._expected_model!r}"
             )
         t0 = time.monotonic()
-        resp = await self._inner_fn(**kwargs)
+        try:
+            resp = await self._inner_fn(**kwargs)
+        except Exception:
+            if self._monitor is not None and self._arm_id and self._report_to_monitor:
+                n_req = int(kwargs.get("n", 1))
+                self._monitor.record(self._arm_id, calls=n_req, failures=n_req)
+            raise
         dt = time.monotonic() - t0
+
+        if self._monitor is not None and self._arm_id and self._report_to_monitor:
+            n_req = int(kwargs.get("n", 1))
+            self._monitor.record(self._arm_id, calls=n_req, failures=0)
 
         pt, ct, cached, src = _extract_usage_dict(resp)
         if src == "missing" and self._tokenizer is not None:
@@ -251,7 +491,7 @@ class _TelemetryCompletionsProxy:
 
 
 class TelemetryClientProxy:
-    """Transparent async proxy around AsyncOpenAI recording per-request tokens & latency."""
+    """Transparent async proxy recording per-request tokens, latency, and live fail-rate monitoring."""
 
     def __init__(
         self,
@@ -261,6 +501,9 @@ class TelemetryClientProxy:
         expected_model: Optional[str] = None,
         tokenizer: Any = None,
         records_sink: Optional[list[dict[str, Any]]] = None,
+        monitor: Optional[LiveArmMonitor] = None,
+        arm_id: Optional[str] = None,
+        report_to_monitor: bool = False,
     ) -> None:
         self._inner = inner
         self.role = role
@@ -268,7 +511,14 @@ class TelemetryClientProxy:
         self.records: list[dict[str, Any]] = records_sink if records_sink is not None else []
         if hasattr(inner, "completions"):
             self.completions = _TelemetryCompletionsProxy(
-                inner.completions.create, role, expected_model, self.records, tokenizer=tokenizer
+                inner.completions.create,
+                role,
+                expected_model,
+                self.records,
+                tokenizer=tokenizer,
+                monitor=monitor,
+                arm_id=arm_id,
+                report_to_monitor=report_to_monitor,
             )
         if hasattr(inner, "chat") and hasattr(inner.chat, "completions"):
             self.chat = type(
@@ -276,14 +526,20 @@ class TelemetryClientProxy:
                 (),
                 {
                     "completions": _TelemetryCompletionsProxy(
-                        inner.chat.completions.create, role, expected_model, self.records, tokenizer=tokenizer
+                        inner.chat.completions.create,
+                        role,
+                        expected_model,
+                        self.records,
+                        tokenizer=tokenizer,
+                        monitor=monitor,
+                        arm_id=arm_id,
+                        report_to_monitor=report_to_monitor,
                     )
                 },
             )()
 
 
 def summarize_role_telemetry(recs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Aggregate per-role request count, tokens (native/offline/missing), and latency sum."""
     prompts = [int(r["prompt_tokens"]) for r in recs if isinstance(r.get("prompt_tokens"), int)]
     comps = [int(r["completion_tokens"]) for r in recs if isinstance(r.get("completion_tokens"), int)]
     cached = [int(r["cached_tokens"]) for r in recs if isinstance(r.get("cached_tokens"), int)]
@@ -312,7 +568,6 @@ def summarize_classroom_telemetry(
     tokenizer: Any,
     assume_thinking: bool = True,
 ) -> dict[str, Any]:
-    """Aggregate per-classroom token counts & latencies across teacher, student, and judge."""
     vis_tok = 0
     think_tok = 0
     for m in messages:
@@ -346,7 +601,6 @@ def check_student_view_isolation(
     arm_id: str,
     assume_thinking: bool = True,
 ) -> dict[str, Any]:
-    """Verify no private tags (<think>, <cs_bsp_memory>, [Spine], [State], etc.) leak to student."""
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)) or len(messages) == 0:
         raise ValueError(f"HARD STOP: Cannot check isolation on missing/empty `messages` for {arm_id}")
     leaks: list[dict[str, Any]] = []
@@ -388,9 +642,13 @@ async def run_t076_dialogue_with_telemetry(
     template_sha256: str,
     tutor_semaphore: Optional[asyncio.Semaphore] = None,
     student_semaphore: Optional[asyncio.Semaphore] = None,
+    monitor: Optional[LiveArmMonitor] = None,
     run_version: str = T076_RUN_VERSION,
 ) -> dict[str, Any]:
-    """Run one T-076 dialogue via T-070's verified rollout + per-request telemetry & cache binding."""
+    """Run one T-076 dialogue via T-070's verified rollout + per-request monitoring & telemetry."""
+    if monitor is not None:
+        monitor.check_not_aborted()
+
     expected_tutor_model = T076_SERVED_MODEL_NAMES[spec.model_key]
     if tutor_model != expected_tutor_model:
         raise RuntimeError(
@@ -399,10 +657,22 @@ async def run_t076_dialogue_with_telemetry(
         )
 
     t_proxy = TelemetryClientProxy(
-        tutor_client, role="teacher", expected_model=expected_tutor_model, tokenizer=tokenizer
+        tutor_client,
+        role="teacher",
+        expected_model=expected_tutor_model,
+        tokenizer=tokenizer,
+        monitor=monitor,
+        arm_id=spec.arm_id,
+        report_to_monitor=True,
     )
     s_proxy = TelemetryClientProxy(
-        student_client, role="student_interaction", expected_model=student_model, tokenizer=None
+        student_client,
+        role="student_interaction",
+        expected_model=student_model,
+        tokenizer=None,
+        monitor=monitor,
+        arm_id=spec.arm_id,
+        report_to_monitor=True,
     )
 
     roll = await rollout_t070_dialogue(
@@ -419,7 +689,6 @@ async def run_t076_dialogue_with_telemetry(
         student_semaphore=student_semaphore,
     )
 
-    # Hard contract: T-070 returns real `messages`; missing/empty must hard-stop immediately
     if "messages" not in roll or not isinstance(roll["messages"], Sequence) or len(roll["messages"]) == 0:
         raise RuntimeError(f"HARD STOP: rollout_t070_dialogue returned missing/empty `messages` for {spec.arm_id}")
     messages = list(roll["messages"])
@@ -444,6 +713,7 @@ async def run_t076_dialogue_with_telemetry(
     return {
         **roll,
         "messages": messages,
+        "dialogue_tech_failed": bool(roll.get("tech_failed", False)),
         "arm_id": spec.arm_id,
         "model_key": spec.model_key,
         "interleave_group": spec.interleave_group,
@@ -463,15 +733,18 @@ async def run_t076_posttest_standard_with_samples(
     student_clients: Sequence[Any],
     student_model: str,
     grader: Any,
+    arm_id: str = "",
     student_posttest_k: int = 16,
     student_posttest_chunk_n: int = 8,
     student_semaphore: Optional[asyncio.Semaphore] = None,
     rr_offset: int = 0,
+    existing_posttest_samples: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+    max_sample_retries: int = 2,
+    monitor: Optional[LiveArmMonitor] = None,
     judge_telemetry_sink: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Run standard omit-teacher posttest preserving per-(hw_key, sample_idx) outcomes & exact T-051/T-070 scores.
-
-    Uses frozen `build_posttest_messages_omit_teacher`, `call_student_batched_n`, and `score_dialogue_t051_parity`.
+    """Run standard omit-teacher posttest with per-key/per-sample resume, live fail-rate monitoring,
+    and strict exclusion of technical failures from scores.
     """
     from training.cs_bsp_t052.batch_n_clients import (
         STUDENT_FINAL_MAX_TOKENS,
@@ -479,7 +752,6 @@ async def run_t076_posttest_standard_with_samples(
         build_posttest_messages_omit_teacher,
         call_student_batched_n,
     )
-    from training.cs_bsp_t052.eval_dev100_4b import score_dialogue_t051_parity
 
     if not isinstance(dialogue_messages, Sequence) or len(dialogue_messages) == 0:
         raise ValueError("HARD STOP: `dialogue_messages` must be non-empty for standard posttest.")
@@ -489,7 +761,13 @@ async def run_t076_posttest_standard_with_samples(
     pt_stu_records: list[dict[str, Any]] = []
     wrapped_students = [
         TelemetryClientProxy(
-            sc, role="student_posttest", expected_model=student_model, records_sink=pt_stu_records
+            sc,
+            role="student_posttest",
+            expected_model=student_model,
+            records_sink=pt_stu_records,
+            monitor=monitor,
+            arm_id=arm_id,
+            report_to_monitor=True,
         )
         for sc in student_clients
     ]
@@ -499,133 +777,155 @@ async def run_t076_posttest_standard_with_samples(
     auth_var = prob.get("author_variant")
     posttest_samples: dict[str, list[dict[str, Any]]] = {}
 
-    async def _eval_one(idx: int, v: Mapping[str, Any], prefix: str) -> dict[str, Any]:
+    async def _eval_one(idx: int, v: Mapping[str, Any], prefix: str) -> dict[str, int]:
         vid = str(v.get("variant_id", f"{prefix}_{idx}"))
         hw_key = f"{prefix}::{vid}"
         client = wrapped_students[(rr_offset + idx) % len(wrapped_students)]
         msgs = build_posttest_messages_omit_teacher(
             dialogue_messages, str(v["problem"]), original_problem=problem_text
         )
-        res = await call_student_batched_n(
-            client,
-            model=student_model,
-            messages=msgs,
-            total_k=student_posttest_k,
-            chunk_n=student_posttest_chunk_n,
-            temperature=STUDENT_FINAL_TEMP,
-            max_tokens=STUDENT_FINAL_MAX_TOKENS,
-            semaphore=student_semaphore,
-        )
         gt = str(v["answer"])
         v_prob = str(v["problem"])
-        n_correct = 0
-        grader_calls = 0
-        grader_failures = 0
-        samples_list: list[dict[str, Any]] = []
 
-        for s_idx, resp_text in enumerate(res["responses"]):
-            t0_g = time.monotonic()
-            g = await grader.grade(v_prob, gt, resp_text)
-            dt_g = time.monotonic() - t0_g
-            used_llm = bool(getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False))
-            tech_fail = bool(getattr(g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False))
-            is_ok = bool(getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False))
-            g_src = str(getattr(g, "method", g.get("source", "hybrid") if isinstance(g, Mapping) else "hybrid"))
-            if used_llm:
-                grader_calls += 1
-                if judge_telemetry_sink is not None:
-                    judge_telemetry_sink.append(
-                        {
-                            "role": "judge",
-                            "hw_key": hw_key,
-                            "sample_idx": s_idx,
-                            "prompt_tokens": None,
-                            "completion_tokens": None,
-                            "cached_tokens": None,
-                            "count_source": "missing",
-                            "latency_s": round(dt_g, 6),
-                        }
-                    )
-            if tech_fail:
-                grader_failures += 1
-            if is_ok:
-                n_correct += 1
-            samples_list.append(
-                {
-                    "sample_idx": s_idx,
-                    "correct": is_ok,
-                    "used_llm": used_llm,
-                    "tech_failed": tech_fail,
-                    "grade_source": g_src,
-                }
+        # Preserve already-valid samples from prior partial/failed run
+        sample_map: dict[int, dict[str, Any]] = {}
+        if existing_posttest_samples and hw_key in existing_posttest_samples:
+            for item in existing_posttest_samples[hw_key]:
+                if (
+                    isinstance(item, Mapping)
+                    and not bool(item.get("tech_failed", False))
+                    and isinstance(item.get("correct"), bool)
+                ):
+                    sidx = int(item.get("sample_idx", -1))
+                    if 0 <= sidx < int(student_posttest_k):
+                        sample_map[sidx] = dict(item)
+
+        missing_sidxs = [s for s in range(int(student_posttest_k)) if s not in sample_map]
+        var_calls = 0
+        var_failures = 0
+        var_retries = 0
+
+        for attempt in range(int(max_sample_retries) + 1):
+            if not missing_sidxs:
+                break
+            if monitor is not None:
+                monitor.check_not_aborted()
+
+            if attempt > 0:
+                var_retries += len(missing_sidxs)
+                if monitor is not None and arm_id:
+                    monitor.record(arm_id, retries=len(missing_sidxs))
+
+            n_need = len(missing_sidxs)
+            res = await call_student_batched_n(
+                client,
+                model=student_model,
+                messages=msgs,
+                total_k=n_need,
+                chunk_n=min(int(student_posttest_chunk_n), n_need),
+                temperature=STUDENT_FINAL_TEMP,
+                max_tokens=STUDENT_FINAL_MAX_TOKENS,
+                semaphore=student_semaphore,
             )
+            var_calls += int(res["total_attempts"])
+            var_failures += int(res["failed_attempts"])
 
-        posttest_samples[hw_key] = samples_list
-        n_scored = len(res["responses"])
-        post_rate = (n_correct / n_scored) if n_scored > 0 else 0.0
-        p_pre = v.get("p_pre")
-        if p_pre is None and v.get("n_correct_hybrid") is not None:
-            p_pre = float(v["n_correct_hybrid"]) / float(v.get("n_scored", 16))
-        delta = (post_rate - float(p_pre)) if p_pre is not None else None
-        return {
-            "variant_id": vid,
-            "hw_key": hw_key,
-            "n_correct": n_correct,
-            "n_scored": n_scored,
-            "post_rate": post_rate,
-            "p_pre": float(p_pre) if p_pre is not None else None,
-            "delta_transfer": delta,
-            "student_attempts": int(res["total_attempts"]),
-            "student_failed": int(res["failed_attempts"]),
-            "grader_calls": grader_calls,
-            "grader_failures": grader_failures,
-        }
+            responses = list(res["responses"])
+            next_missing: list[int] = []
+            for pos, s_idx in enumerate(missing_sidxs):
+                if pos >= len(responses) or responses[pos] is None:
+                    # Student generation failed for this sample -> mark tech_failed, NEVER mark wrong
+                    sample_map[s_idx] = {
+                        "sample_idx": s_idx,
+                        "correct": None,
+                        "used_llm": False,
+                        "tech_failed": True,
+                        "grade_source": "student_failed",
+                    }
+                    next_missing.append(s_idx)
+                    continue
 
-    sb_per_var = list(await asyncio.gather(*[_eval_one(i, v, "sb") for i, v in enumerate(sb_vars)]))
-    post_sb = {
-        "variants": sb_per_var,
-        "student_attempts": sum(x["student_attempts"] for x in sb_per_var),
-        "student_failed": sum(x["student_failed"] for x in sb_per_var),
-        "grader_calls": sum(x["grader_calls"] for x in sb_per_var),
-        "grader_failures": sum(x["grader_failures"] for x in sb_per_var),
-    }
+                if monitor is not None:
+                    monitor.check_not_aborted()
 
-    post_auth: Optional[dict[str, Any]] = None
+                resp_text = str(responses[pos])
+                t0_g = time.monotonic()
+                try:
+                    g = await grader.grade(v_prob, gt, resp_text)
+                    dt_g = time.monotonic() - t0_g
+                    used_llm = bool(getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False))
+                    tech_fail = bool(getattr(g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False))
+                    is_ok = bool(getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False))
+                    g_src = str(getattr(g, "method", g.get("source", "hybrid") if isinstance(g, Mapping) else "hybrid"))
+                except Exception:
+                    dt_g = time.monotonic() - t0_g
+                    used_llm = True
+                    tech_fail = True
+                    is_ok = False
+                    g_src = "grader_exception"
+
+                if used_llm or tech_fail:
+                    var_calls += 1
+                    if tech_fail:
+                        var_failures += 1
+                    if monitor is not None and arm_id:
+                        monitor.record(arm_id, calls=1, failures=(1 if tech_fail else 0))
+                    if judge_telemetry_sink is not None:
+                        judge_telemetry_sink.append(
+                            {
+                                "role": "judge",
+                                "hw_key": hw_key,
+                                "sample_idx": s_idx,
+                                "prompt_tokens": None,
+                                "completion_tokens": None,
+                                "cached_tokens": None,
+                                "count_source": "missing",
+                                "latency_s": round(dt_g, 6),
+                            }
+                        )
+
+                if tech_fail:
+                    # Technical failure MUST NEVER be counted as wrong (correct=None, not False)
+                    sample_map[s_idx] = {
+                        "sample_idx": s_idx,
+                        "correct": None,
+                        "used_llm": used_llm,
+                        "tech_failed": True,
+                        "grade_source": g_src,
+                    }
+                    next_missing.append(s_idx)
+                else:
+                    sample_map[s_idx] = {
+                        "sample_idx": s_idx,
+                        "correct": is_ok,
+                        "used_llm": used_llm,
+                        "tech_failed": False,
+                        "grade_source": g_src,
+                    }
+
+            missing_sidxs = next_missing
+
+        posttest_samples[hw_key] = [sample_map[s] for s in sorted(sample_map.keys())]
+        return {"calls": var_calls, "failures": var_failures, "retries": var_retries}
+
+    tasks = [_eval_one(i, v, "sb") for i, v in enumerate(sb_vars)]
     if auth_var is not None:
-        a_one = await _eval_one(len(sb_vars), auth_var, "auth")
-        post_auth = {
-            "variants": [a_one],
-            "student_attempts": a_one["student_attempts"],
-            "student_failed": a_one["student_failed"],
-            "grader_calls": a_one["grader_calls"],
-            "grader_failures": a_one["grader_failures"],
-        }
+        tasks.append(_eval_one(len(sb_vars), auth_var, "auth"))
+    var_stats = list(await asyncio.gather(*tasks))
 
-    scores = score_dialogue_t051_parity(prob, post_sb, post_auth)
+    total_calls = sum(x["calls"] for x in var_stats)
+    total_failures = sum(x["failures"] for x in var_stats)
+    total_retries = sum(x["retries"] for x in var_stats)
 
-    sb_pre_vals = [float(x["p_pre"]) for x in sb_per_var if x.get("p_pre") is not None]
-    sb_post_vals = [float(x["post_rate"]) for x in sb_per_var]
-    tiered_pre_acc = (sum(sb_pre_vals) / len(sb_pre_vals)) if sb_pre_vals else None
-    tiered_post_acc = (sum(sb_post_vals) / len(sb_post_vals)) if sb_post_vals else None
-
-    calls = int(post_sb["student_attempts"]) + int(post_sb["grader_calls"])
-    failures = int(post_sb["student_failed"]) + int(post_sb["grader_failures"])
-    if post_auth is not None:
-        calls += int(post_auth["student_attempts"]) + int(post_auth["grader_calls"])
-        failures += int(post_auth["student_failed"]) + int(post_auth["grader_failures"])
-
+    scored = compute_scores_from_posttest_samples(prob, posttest_samples, k_samples=student_posttest_k)
     return {
         "mode": "standard",
-        "calls": calls,
-        "failures": failures,
-        "tech_failed": bool(failures > 0),
+        "calls": total_calls,
+        "failures": total_failures,
+        "retries": total_retries,
+        "tech_failed": (not scored["all_posttest_complete"]),
         "posttest_samples": posttest_samples,
-        "tiered_gw": scores.get("wnorm_g_over_w"),
-        "tiered_pre_acc": tiered_pre_acc,
-        "tiered_post_acc": tiered_post_acc,
-        "eduardo_g": scores.get("author_transfer_g"),
-        "eduardo_pre_acc": scores.get("author_transfer_p_pre"),
-        "eduardo_post_acc": scores.get("author_transfer_p_post"),
-        "scores_t051_parity": scores,
+        "posttest_digest": compute_posttest_digest(posttest_samples),
+        **scored,
         "_student_posttest_telemetry_records": pt_stu_records,
     }

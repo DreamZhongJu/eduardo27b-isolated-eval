@@ -17,6 +17,12 @@ STUDENT_DIR="${STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
 CONCURRENCY="${CONCURRENCY:-12}"
 CODE_ROOT="$(pwd)"
 
+if [[ -z "${EXPECTED_PRETEST_SHA256:-}" ]]; then
+  echo "HARD STOP: EXPECTED_PRETEST_SHA256 must be explicitly set to the confirmed 64-hex frozen pretest SHA-256." >&2
+  exit 2
+fi
+
+
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTHONDONTWRITEBYTECODE=1
@@ -110,7 +116,7 @@ echo "[t076_stage1_smoke] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t076_cross_backbone.test_t076_stage0
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
   --base "${BASE}" --qwen38-dir "${QWEN38_DIR}" --qwen36-dir "${QWEN36_DIR}" \
-  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" --verify-lfs-sha256 \
+  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" --verify-lfs-sha256 --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
   --out-json "${RUN_DIR}/stage1_weight_locks.json"
 
 # 2. Check 8 free GPUs (< 500 MiB, no processes)
@@ -171,7 +177,7 @@ wait_url "http://127.0.0.1:${P_Q38}/v1/models" 900 "${PID_Q38}" qwen38
 wait_url "http://127.0.0.1:${P_EDU}/v1/models" 900 "${PID_EDU}" eduardo
 
 "${PY_EXE}" -B -m training.t076_cross_backbone.runner \
-  --mode smoke --group qwen38_eduardo_group --base "${BASE}" --run-dir "${RUN_DIR}" \
+  --mode smoke --group qwen38_eduardo_group --base "${BASE}" --run-dir "${RUN_DIR}" --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
   --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" --qwen36-dir "${QWEN36_DIR}" \
   --qwen38-api-bases "http://127.0.0.1:${P_Q38}/v1" \
   --eduardo-api-bases "http://127.0.0.1:${P_EDU}/v1" \
@@ -202,7 +208,7 @@ wait_url "http://127.0.0.1:${P_Q36_0}/v1/models" 900 "${PID_Q36_0}" qwen36_0
 wait_url "http://127.0.0.1:${P_Q36_1}/v1/models" 900 "${PID_Q36_1}" qwen36_1
 
 "${PY_EXE}" -B -m training.t076_cross_backbone.runner \
-  --mode smoke --group qwen36_group --base "${BASE}" --run-dir "${RUN_DIR}" \
+  --mode smoke --group qwen36_group --base "${BASE}" --run-dir "${RUN_DIR}" --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
   --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" --qwen36-dir "${QWEN36_DIR}" \
   --qwen36-api-bases "http://127.0.0.1:${P_Q36_0}/v1,http://127.0.0.1:${P_Q36_1}/v1" \
   --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \

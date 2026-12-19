@@ -1,8 +1,14 @@
-"""T-076 pre-GPU weight, template, storage, and Dev-100 pretest manifest verification.
+"""T-076 pre-GPU weight, template, storage, and Dev-100 frozen pretest verification.
 
 CPU-only (GPU 0, Model calls 0, Agnes 0). Never hard-asserts /dev/shm realpath (Worker Rule #25).
-Hard-stops (non-zero exit) on quantized weights, missing/bad shards, SHA-256 drift, missing/corrupt
-frozen pretest (278 unique keys = 178 selfbuilt + 100 author, 16 attempts each), or forbidden paths.
+Hard-stops (non-zero exit) on:
+  - Quantized weights, missing/corrupt shards, or metadata/LFS SHA-256 drift.
+  - Frozen pretest (`runs/t051_cs_bsp_dev100_v1/pretest/pretest_ckpt.jsonl`) missing, duplicate keys,
+    key count != 278 (178 selfbuilt + 100 author), any record failing T-051 writer invariants
+    (`k_samples==16`, `student_calls==16`, `n_scored==16`, `student_failed==0`, `grader_tech_failed==0`),
+    wrong provenance metadata (student/dtype/judge/tokenizer/grading versions), or missing/mismatched
+    confirmed SHA-256 (required for Stage 1/2; Stage 0 read-only evidence collection requires explicit
+    `--stage0-collect-evidence`).
 """
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from typing import Any, Mapping, Optional, Sequence
@@ -38,6 +45,22 @@ EXPECTED_DEV100_PRETEST_SB_KEYS = 178
 EXPECTED_DEV100_PRETEST_AUTH_KEYS = 100
 EXPECTED_DEV100_PRETEST_TOTAL_KEYS = 278
 EXPECTED_PRETEST_K_SAMPLES = 16
+
+# Confirmed expected provenance values for frozen Dev-100 pretest reuse
+EXPECTED_PRETEST_PROVENANCE: dict[str, tuple[str, ...]] = {
+    "student_model": ("Meta-Llama-3.1-8B-Instruct", "student-8b", "meta-llama/Llama-3.1-8B-Instruct"),
+    "dtype": ("bfloat16", "bf16"),
+    "judge_model": ("Qwen4-35B-A3B", "qwen4-35b-a3b", "Qwen/Qwen4-35B-A3B"),
+    "tokenizer": ("Meta-Llama-3.1-8B-Instruct", "meta-llama/Llama-3.1-8B-Instruct"),
+    "math_verify_version": ("0.8.0",),
+    "latex2sympy2_extended_version": ("1.10.2",),
+}
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def is_valid_sha256_hex(val: Optional[str]) -> bool:
+    return bool(isinstance(val, str) and _HEX64_RE.match(val.strip().lower()))
 
 
 def sha256_file(path: Path) -> str:
@@ -228,50 +251,87 @@ def verify_storage_budget(
     return res
 
 
+def _check_provenance_field(field: str, val: Any, errors: list[str], context: str) -> None:
+    if val is None or field not in EXPECTED_PRETEST_PROVENANCE:
+        return
+    allowed = EXPECTED_PRETEST_PROVENANCE[field]
+    s_val = str(val).strip()
+    if s_val not in allowed:
+        errors.append(f"provenance_mismatch:{context}:{field}={s_val!r} not in {allowed!r}")
+
+
 def verify_frozen_pretest_ckpt(
     pretest_path: Path,
     *,
     expected_sha256: Optional[str] = None,
+    require_expected_sha256: bool = True,
     expected_sb_keys: int = EXPECTED_DEV100_PRETEST_SB_KEYS,
     expected_auth_keys: int = EXPECTED_DEV100_PRETEST_AUTH_KEYS,
     expected_k_samples: int = EXPECTED_PRETEST_K_SAMPLES,
+    expected_keys: Optional[Sequence[tuple[str, str]]] = None,
 ) -> dict[str, Any]:
     """Strictly verify frozen T-051 pretest checkpoint (`pretest/pretest_ckpt.jsonl`).
 
-    Checks:
-      - File exists & non-empty; matches `expected_sha256` if provided.
-      - Zero duplicate `(source_id, variant_id)` keys.
-      - Exact unique key counts: 178 selfbuilt + 100 author = 278 total.
-      - Every key has `n_scored == 16` (and if `student_attempts` present, `== 16`, `student_failed == 0`).
-      - Optional provenance metadata (student model, dtype, grading/judge) checked if present.
+    Checks T-051 writer fields (`t049_test_sw/pretest.py:238-257`):
+      - `k_samples == 16`, `student_calls == 16`, `n_scored == 16`
+      - `student_failed == 0`, `grader_tech_failed == 0` (and `grader_failures == 0` if present)
+      - `p_pre` consistent with `n_correct / n_scored`
+      - Exact 278 unique `(source_id, variant_id)` keys (178 selfbuilt + 100 author), zero duplicates
+      - Provenance metadata (student_model, dtype, judge_model, tokenizer, grading versions) MUST match
+        expected values whenever present (in JSONL records or sibling metadata files).
+      - Confirmed 64-hex `expected_sha256` MUST be provided and match when `require_expected_sha256=True`
+        (Stage 1/2 mandatory; Stage 0 read-only evidence collection passes `require_expected_sha256=False`).
     """
     assert_no_forbidden_stage01_path(pretest_path)
     errors: list[str] = []
+
+    if require_expected_sha256 and not is_valid_sha256_hex(expected_sha256):
+        errors.append(
+            f"missing_or_invalid_expected_pretest_sha256: {expected_sha256!r} "
+            "(Stage 1/2 requires a confirmed 64-hex SHA-256; never self-certify from unverified file)"
+        )
+
     if not pretest_path.is_file() or pretest_path.stat().st_size == 0:
+        errors.append(f"pretest_ckpt missing or empty: {pretest_path}")
         return {
             "ok": False,
             "path": str(pretest_path),
             "exists": False,
-            "errors": [f"pretest_ckpt missing or empty: {pretest_path}"],
+            "sha256": None,
+            "hash_locked": False,
+            "errors": errors,
         }
 
     actual_sha = sha256_file(pretest_path)
-    if expected_sha256 and actual_sha != expected_sha256.strip().lower():
-        errors.append(f"pretest_sha256_mismatch: got {actual_sha}, expected {expected_sha256}")
+    hash_locked = False
+    if expected_sha256 is not None:
+        if not is_valid_sha256_hex(expected_sha256):
+            if not require_expected_sha256:
+                errors.append(f"invalid_expected_pretest_sha256_format: {expected_sha256!r}")
+        elif actual_sha != expected_sha256.strip().lower():
+            errors.append(f"pretest_sha256_mismatch: got {actual_sha}, expected {expected_sha256}")
+        else:
+            hash_locked = True
+
+    # Inspect optional sibling metadata file if present
+    sibling_meta_path = pretest_path.parent / "pretest_meta.json"
+    if sibling_meta_path.is_file():
+        try:
+            smeta = json.loads(sibling_meta_path.read_text(encoding="utf-8"))
+            if isinstance(smeta, Mapping):
+                for mf in EXPECTED_PRETEST_PROVENANCE:
+                    _check_provenance_field(mf, smeta.get(mf), errors, "pretest_meta.json")
+        except Exception as exc:
+            errors.append(f"invalid_pretest_meta_json: {exc}")
 
     seen_keys: set[tuple[str, str]] = set()
     dup_keys: list[list[str]] = []
     sb_count = 0
     auth_count = 0
     other_line_count = 0
-    bad_k_keys: list[str] = []
+    bad_field_keys: list[str] = []
     failed_keys: list[str] = []
-    meta_values: dict[str, set[str]] = {
-        "student_model": set(),
-        "dtype": set(),
-        "judge_model": set(),
-        "tokenizer": set(),
-    }
+    meta_values: dict[str, set[str]] = {k: set() for k in EXPECTED_PRETEST_PROVENANCE}
 
     with pretest_path.open("r", encoding="utf-8") as f:
         for line_no, raw in enumerate(f, 1):
@@ -301,17 +361,36 @@ def verify_frozen_pretest_ckpt(
             else:
                 other_line_count += 1
 
-            n_scored = rec.get("n_scored")
-            if n_scored is None or int(n_scored) != int(expected_k_samples):
-                bad_k_keys.append(f"{sid}::{vid}:n_scored={n_scored}")
-            if rec.get("student_failed") is not None and int(rec["student_failed"]) > 0:
-                failed_keys.append(f"{sid}::{vid}:student_failed={rec['student_failed']}")
-            if rec.get("grader_failures") is not None and int(rec["grader_failures"]) > 0:
-                failed_keys.append(f"{sid}::{vid}:grader_failures={rec['grader_failures']}")
+            # Strict T-051 writer field checks (t049_test_sw/pretest.py:238-257)
+            k_val = rec.get("k_samples")
+            sc_val = rec.get("student_calls")
+            ns_val = rec.get("n_scored")
+            sf_val = rec.get("student_failed")
+            gtf_val = rec.get("grader_tech_failed")
+            gf_legacy = rec.get("grader_failures")
 
-            for mk in meta_values:
+            if k_val is None or int(k_val) != int(expected_k_samples):
+                bad_field_keys.append(f"{sid}::{vid}:k_samples={k_val}")
+            if sc_val is None or int(sc_val) != int(expected_k_samples):
+                bad_field_keys.append(f"{sid}::{vid}:student_calls={sc_val}")
+            if ns_val is None or int(ns_val) != int(expected_k_samples):
+                bad_field_keys.append(f"{sid}::{vid}:n_scored={ns_val}")
+            if sf_val is None or int(sf_val) != 0:
+                failed_keys.append(f"{sid}::{vid}:student_failed={sf_val}")
+            if gtf_val is None or int(gtf_val) != 0:
+                failed_keys.append(f"{sid}::{vid}:grader_tech_failed={gtf_val}")
+            if gf_legacy is not None and int(gf_legacy) != 0:
+                failed_keys.append(f"{sid}::{vid}:grader_failures={gf_legacy}")
+
+            if rec.get("n_correct") is not None and ns_val and int(ns_val) > 0 and rec.get("p_pre") is not None:
+                exp_p = float(rec["n_correct"]) / float(ns_val)
+                if abs(float(rec["p_pre"]) - exp_p) > 1e-6:
+                    bad_field_keys.append(f"{sid}::{vid}:p_pre_mismatch")
+
+            for mk in EXPECTED_PRETEST_PROVENANCE:
                 if rec.get(mk) is not None:
                     meta_values[mk].add(str(rec[mk]))
+                    _check_provenance_field(mk, rec.get(mk), errors, f"line_{line_no}")
 
     if dup_keys:
         errors.append(f"duplicate_pretest_keys: {len(dup_keys)} (sample={dup_keys[:5]})")
@@ -326,8 +405,14 @@ def verify_frozen_pretest_ckpt(
             f"total_unique_keys_mismatch: got {len(seen_keys)}, "
             f"expected {int(expected_sb_keys) + int(expected_auth_keys)}"
         )
-    if bad_k_keys:
-        errors.append(f"k_samples_mismatch: {len(bad_k_keys)} (sample={bad_k_keys[:5]})")
+    if expected_keys is not None:
+        exp_set = {(str(a), str(b)) for a, b in expected_keys}
+        if seen_keys != exp_set:
+            errors.append(
+                f"expected_key_set_mismatch: missing={len(exp_set - seen_keys)}, extra={len(seen_keys - exp_set)}"
+            )
+    if bad_field_keys:
+        errors.append(f"pretest_field_mismatch: {len(bad_field_keys)} (sample={bad_field_keys[:5]})")
     if failed_keys:
         errors.append(f"pretest_tech_failures_present: {len(failed_keys)} (sample={failed_keys[:5]})")
 
@@ -336,11 +421,13 @@ def verify_frozen_pretest_ckpt(
         "path": str(pretest_path),
         "exists": True,
         "sha256": actual_sha,
+        "hash_locked": hash_locked,
         "unique_keys": len(seen_keys),
         "selfbuilt_keys": sb_count,
         "author_keys": auth_count,
         "duplicate_keys_count": len(dup_keys),
-        "bad_k_count": len(bad_k_keys),
+        "bad_field_count": len(bad_field_keys),
+        "failed_keys_count": len(failed_keys),
         "observed_metadata": {k: sorted(v) for k, v in meta_values.items() if v},
         "errors": errors,
     }
@@ -351,6 +438,7 @@ def verify_dev100_pretest_manifest(
     base_dir: Path = Path(PRO5000_BASE),
     pretest_ckpt_path: Optional[Path] = None,
     expected_pretest_sha256: Optional[str] = None,
+    require_expected_pretest_sha256: bool = True,
     val_parquet_path: Optional[Path] = None,
     t023_jsonl_path: Optional[Path] = None,
     source_pretest_path: Optional[Path] = None,
@@ -394,9 +482,12 @@ def verify_dev100_pretest_manifest(
             "match": match,
         }
 
-    # Same pretest path as T-070 stage1_runner.py:234-245,858
     pt_path = Path(pretest_ckpt_path or (base_dir / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl"))
-    pt_check = verify_frozen_pretest_ckpt(pt_path, expected_sha256=expected_pretest_sha256)
+    pt_check = verify_frozen_pretest_ckpt(
+        pt_path,
+        expected_sha256=expected_pretest_sha256,
+        require_expected_sha256=require_expected_pretest_sha256,
+    )
     if not pt_check["ok"]:
         errors.extend(pt_check["errors"])
 
@@ -467,6 +558,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--qwen4-dir", default=T076_DEFAULT_MODEL_PATHS["qwen4_judge"])
     parser.add_argument("--pretest-ckpt", default=None)
     parser.add_argument("--expected-pretest-sha256", default=None)
+    parser.add_argument(
+        "--stage0-collect-evidence",
+        action="store_true",
+        help="Stage 0 read-only evidence collection mode: allows missing expected-pretest-sha256.",
+    )
     parser.add_argument("--allow-missing-qwen38", action="store_true")
     parser.add_argument("--verify-lfs-sha256", action="store_true")
     parser.add_argument("--out-json", default=f"{T076_RUN_ROOT}/stage0_precheck_receipt.json")
@@ -480,6 +576,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         base_dir=base,
         pretest_ckpt_path=(Path(args.pretest_ckpt) if args.pretest_ckpt else None),
         expected_pretest_sha256=args.expected_pretest_sha256,
+        require_expected_pretest_sha256=(not bool(args.stage0_collect_evidence)),
     )
     if not receipt["dev100_manifest"]["ok"]:
         hard_errors.extend(receipt["dev100_manifest"]["errors"])
@@ -540,6 +637,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"eduardo_ok: {receipt['eduardo_lock'].get('ok', False)}")
     print(f"qwen4_ok: {receipt['qwen4_lock'].get('qwen4_ok', False)}")
     print(f"dev100_manifest_ok: {receipt['dev100_manifest']['ok']}")
+    print(f"pretest_hash_locked: {receipt['dev100_manifest']['pretest_ckpt'].get('hash_locked', False)}")
     print(f"pretest_unique_keys: {receipt['dev100_manifest']['pretest_ckpt'].get('unique_keys', 0)}")
     print(f"pretest_sha256: {receipt['dev100_manifest']['pretest_ckpt'].get('sha256', 'MISSING')}")
     if hard_errors:

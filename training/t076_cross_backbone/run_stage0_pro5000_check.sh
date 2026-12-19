@@ -60,6 +60,7 @@ echo "=== WEIGHT & DEV-100 MANIFEST LOCKS ==="
   --base "${BASE}" \
   --qwen38-dir "${QWEN38_DIR}" \
   --allow-missing-qwen38 \
+  --stage0-collect-evidence \
   --out-json "${RUN_DIR}/stage0_precheck_receipt.json"
 
 echo "[t076_stage0_precheck] end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
