@@ -571,5 +571,61 @@ class TestStage1And2V4DataLock(unittest.TestCase):
         self.assertEqual(cnt["history_spared_turns"], 1)
 
 
+
+    def test_base_manifest_lock_t053_ref_and_a7_adapter_guard(self) -> None:
+        from training.t077_state_sft.verify_v4_data_lock import (
+            sha256_file,
+            verify_a7_adapter_backup,
+            verify_base_model_and_lock,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_dir = root / "Qwen3.6-27B"
+            base_dir.mkdir()
+            (base_dir / "config.json").write_text('{"arch": "qwen36"}', encoding="utf-8")
+            (base_dir / "model-00001.safetensors").write_bytes(b"shard_bytes_v1")
+            lock_path = root / "base_lock.json"
+
+            # 1. No T-053 ref -> records "未核实" and creates baseline lock
+            r1 = verify_base_model_and_lock(base_dir, manifest_lock_path=lock_path)
+            self.assertEqual(r1["t053_base_record_status"], "未核实")
+            self.assertEqual(r1["base_manifest_lock_status"], "CREATED_BASELINE")
+
+            # 2. Second run (Stage 2) matches baseline lock
+            r2 = verify_base_model_and_lock(base_dir, manifest_lock_path=lock_path)
+            self.assertEqual(r2["base_manifest_lock_status"], "MATCHED_LOCK")
+            self.assertEqual(r1["manifest_sha256"], r2["manifest_sha256"])
+
+            # 3. Valid T-053 sha256_27B.txt matches; tampered T-053 ref fails
+            good_ref = root / "sha256_27B.txt"
+            good_ref.write_text(
+                f"{sha256_file(base_dir / 'model-00001.safetensors')}  model-00001.safetensors\n",
+                encoding="utf-8",
+            )
+            r3 = verify_base_model_and_lock(base_dir, manifest_lock_path=lock_path, t053_ref_paths=[good_ref])
+            self.assertIn("MATCHED", r3["t053_base_record_status"])
+
+            bad_ref = root / "bad_sha256.txt"
+            bad_ref.write_text(f"{'0' * 64}  model-00001.safetensors\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_base_model_and_lock(base_dir, manifest_lock_path=lock_path, t053_ref_paths=[bad_ref])
+
+            # 4. Tampering base shard fails against locked baseline
+            (base_dir / "model-00001.safetensors").write_bytes(b"tampered_shard")
+            with self.assertRaises(ValueError):
+                verify_base_model_and_lock(base_dir, manifest_lock_path=lock_path)
+
+            # 5. A7 adapter backup check passes on expected hash and fails on tamper
+            a7_dir = root / "a7_adapter"
+            a7_dir.mkdir()
+            af = a7_dir / "adapter_model.safetensors"
+            af.write_bytes(b"fake_adapter_weights")
+            a7_sha = sha256_file(af)
+            self.assertTrue(verify_a7_adapter_backup(a7_dir, expected_sha256=a7_sha)["ok"])
+            with self.assertRaises(ValueError):
+                verify_a7_adapter_backup(a7_dir, expected_sha256="f" * 64)
+
+
 if __name__ == "__main__":
     unittest.main()

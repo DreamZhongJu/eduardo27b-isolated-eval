@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # T-077 Stage 1 isolated 2-step B3 smoke + CPU merge + Hard Gate A (run ONLY after entry quick-review & GPU handoff).
-# Strictly locked to sft_data_v4 + full 4-file SHA-256 verification (Inbox #6); zero fallback to legacy sft_data.
+# Strictly locked to sft_data_v4 + 4-file SHA-256 + Qwen3.6-27B full manifest + A7 adapter SHA-256 (Inbox #6/#7).
+# Zero silent fallback to legacy sft_data or /dev/shm base copy.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,13 +12,13 @@ PY_EXE="${PRO5000_PY:-${ENV_DIR}/bin/python}"
 SHM="${T077_SHM_ROOT:-/dev/shm/zhujie_a_group}"
 
 QWEN_DIR="${T077_QWEN_DIR:-${BASE}/weights/Qwen3.6-27B}"
-[ -d "${QWEN_DIR}" ] || QWEN_DIR="${SHM}/Qwen3.6-27B"
+A7_ADAPTER_DIR="${T077_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 RUN_DIR="${T077_RUN_DIR:-${BASE}/runs/t077_state_sft_v1}"
 WORK="${T077_WORK_ROOT:-${SHM}/t077_work}"
 SFT_DATA_DIR="${T077_SFT_DATA_DIR:-${WORK}/sft_data_v4}"
+BASE_MANIFEST_LOCK="${T077_BASE_MANIFEST_LOCK:-${RUN_DIR}/b3_base_qwen36_manifest_lock.json}"
 SMOKE_DIR="${WORK}/stage1_smoke_tmp"
 
-# Hard-assert sft_data_v4 directory and all 4 frozen SHA-256 hashes BEFORE creating GPU jobs
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
@@ -29,6 +30,12 @@ fi
 
 "${PY_EXE}" -m training.t077_state_sft.verify_v4_data_lock \
   --data-dir "${SFT_DATA_DIR}" \
+  --base-model "${QWEN_DIR}" \
+  --base-manifest-lock "${BASE_MANIFEST_LOCK}" \
+  --t053-ref "${BASE}/models/sha256_27B.txt" \
+  --t053-ref "${BASE}/runs/t053_cs_bsp_27b_v1/stage1/weights_templates.json" \
+  --t053-ref "${BASE}/runs/t053_cs_bsp_27b_v1/precheck/weights_templates.json" \
+  --a7-adapter-dir "${A7_ADAPTER_DIR}" \
   --count-suffix-spared \
   --out-json "${RUN_DIR}/stage1_smoke/v4_data_lock_receipt.json"
 
@@ -54,7 +61,7 @@ export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export PATH="${ENV_DIR}/bin:${PATH}"
 export HF_HUB_DISABLE_TELEMETRY=1
 
-echo "=== [Stage 1 Preflight] sft_data_v4 lock & word-suffix-spared counts ==="
+echo "=== [Stage 1 Preflight] sft_data_v4 + base + A7 lock & word-suffix-spared counts ==="
 cat "${RUN_DIR}/stage1_smoke/v4_data_lock_receipt.json"
 
 torchrun --standalone --nproc_per_node=8 -m training.t077_state_sft.train_b3_27b train \

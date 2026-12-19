@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # T-077 Stage 2 formal 8-GPU 27B FSDP LoRA SFT for B3 + CPU merge + Hard Gate A (run ONLY after Stage 1 dual review & GPU handoff).
-# Strictly locked to sft_data_v4 + full 4-file SHA-256 verification (Inbox #6); zero fallback to legacy sft_data.
+# Strictly locked to sft_data_v4 + 4-file SHA-256 + Qwen3.6-27B full manifest + A7 adapter SHA-256 (Inbox #6/#7).
+# Zero silent fallback to legacy sft_data or /dev/shm base copy.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,14 +12,14 @@ PY_EXE="${PRO5000_PY:-${ENV_DIR}/bin/python}"
 SHM="${T077_SHM_ROOT:-/dev/shm/zhujie_a_group}"
 
 QWEN_DIR="${T077_QWEN_DIR:-${BASE}/weights/Qwen3.6-27B}"
-[ -d "${QWEN_DIR}" ] || QWEN_DIR="${SHM}/Qwen3.6-27B"
+A7_ADAPTER_DIR="${T077_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 RUN_DIR="${T077_RUN_DIR:-${BASE}/runs/t077_state_sft_v1}"
 WORK="${T077_WORK_ROOT:-${SHM}/t077_work}"
 SFT_DATA_DIR="${T077_SFT_DATA_DIR:-${WORK}/sft_data_v4}"
+BASE_MANIFEST_LOCK="${T077_BASE_MANIFEST_LOCK:-${RUN_DIR}/b3_base_qwen36_manifest_lock.json}"
 BEST_ADAPTER_DIR="${WORK}/b3_best_adapter"
 MERGED_DIR="${WORK}/b3_27b_sft_merged"
 
-# Hard-assert sft_data_v4 directory and all 4 frozen SHA-256 hashes BEFORE launching training
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
@@ -30,6 +31,12 @@ fi
 
 "${PY_EXE}" -m training.t077_state_sft.verify_v4_data_lock \
   --data-dir "${SFT_DATA_DIR}" \
+  --base-model "${QWEN_DIR}" \
+  --base-manifest-lock "${BASE_MANIFEST_LOCK}" \
+  --t053-ref "${BASE}/models/sha256_27B.txt" \
+  --t053-ref "${BASE}/runs/t053_cs_bsp_27b_v1/stage1/weights_templates.json" \
+  --t053-ref "${BASE}/runs/t053_cs_bsp_27b_v1/precheck/weights_templates.json" \
+  --a7-adapter-dir "${A7_ADAPTER_DIR}" \
   --out-json "${RUN_DIR}/stage2_train/v4_data_lock_receipt.json"
 
 if [ "${T077_PREFLIGHT_ONLY:-0}" = "1" ]; then
