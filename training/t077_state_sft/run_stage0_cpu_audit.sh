@@ -25,7 +25,7 @@ PRETEST_CKPT="${BASE}/runs/t051_cs_bsp_dev100_v1/pretest/pretest_ckpt.jsonl"
 
 RUN_DIR="${T077_RUN_DIR:-${BASE}/runs/t077_state_sft_v1}"
 WORK="${SHM}/t077_work"
-SFT_DATA_DIR="${WORK}/sft_data"
+SFT_DATA_DIR="${T077_SFT_DATA_DIR:-${WORK}/sft_data_v4}"
 AUDIT_DIR="${RUN_DIR}/stage0_audit"
 
 # Guard: forbid test-set paths
@@ -84,17 +84,11 @@ cd "${CODE_ROOT}"
 nice -n 19 "${PY_EXE}" -m unittest -v training.t077_state_sft.test_t077_stage0
 
 echo "=== [4/5] Real-data A7 reproduction + B3 build + diff & step-plan audit ==="
-DEV_ARG=()
-if [ -f "${DEV100_PARQUET}" ]; then
-  DEV_ARG=(--dev100-val-parquet "${DEV100_PARQUET}")
-fi
-
 nice -n 19 "${PY_EXE}" -m training.t077_state_sft.data_builder \
   --train-jsonl "${TRAIN_SYNTH}" \
   --tokenizer-dir "${QWEN_DIR}" \
   --out-dir "${SFT_DATA_DIR}" \
   --out-audit-json "${AUDIT_DIR}/data_audit_summary.json" \
-  "${DEV_ARG[@]}" \
   --max-seq-len 14080 \
   --val-share 0.05 \
   --seed 42 \

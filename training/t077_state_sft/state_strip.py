@@ -1,17 +1,18 @@
 """Surgical protocol status-line stripping and spontaneous-state metrics for T-077 (A7 vs B3).
 
-Rework 1 (Inbox #2/#3/#4):
-  - Covers BOTH spaced protocol lines (``[State] turn=1/10``) AND no-space protocol values
-    (``[State]turn=1/10``, ``[Phase]PHASE_1_ALIGN``, ``[Spine]1)...``, ``[Plan]ask...``).
-  - When all 4 tags ``[Spine]``/``[State]``/``[Phase]``/``[Plan]`` appear at line start in a
-    turn's ``<think>`` (matching T-053 ``lossless_state_tail._LINE_RES``), all 4 protocol lines
-    are stripped unconditionally.
-  - When fewer than 4 tags appear (partial turn), strips only confirmable protocol lines:
-    tag followed by whitespace, colon, end-of-line, or protocol-value prefix (``turn=``,
-    ``step=``, ``diag=``, ``conf=``, ``PHASE_[123]_``, digit, or non-lowercase-letter),
-    preserving bracketed English word hacks like ``[State]ment`` or ``[Plan]ning``.
-  - Never touches ordinary prose (``The spine of...``, ``State: x=2``, inline ``[State]``),
-    visible tutor replies (after ``</think>``), student (user) turns, or system prompts.
+Rework 2 (Inbox #5):
+  - Removes protocol-defined lines inside tutor private reasoning (``<think>`` body) starting
+    with optional horizontal whitespace + ``[Spine]``/``[State]``/``[Phase]``/``[Plan]``
+    (case-insensitive), covering:
+      * spaced values (``[State] turn=1/10``),
+      * empty-value lines (``[Plan]`` followed immediately by newline/EOL),
+      * no-space protocol values in BOTH complete 4-line blocks AND partial blocks
+        (e.g., ``[Plan]guide student``, ``[State]turn=1/10``, ``[Phase]PHASE_1_ALIGN``,
+        ``[Spine]1) setup``).
+  - Preserves bracketed English word hacks (``[State]ment``, ``[Plan]ning``, ``[Phase]s``,
+    ``[Spine]s``) when NOT part of a complete 4-tag T-053 block, and ALWAYS preserves ordinary
+    prose (``The spine of...``, ``State: x=2``, inline ``[State]``), visible tutor replies
+    (after ``</think>``), student (user) turns, and system prompts.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from typing import Any, Mapping, Sequence
 STATE_TAGS = ("spine", "state", "phase", "plan")
 STATE_LABELS = ("Spine", "State", "Phase", "Plan")
 
-# Broad T-053-equivalent line-start patterns (used when all 4 tags form a complete protocol block).
+# Broad T-053-equivalent line-start patterns (matches lossless_state_tail._LINE_RES).
 T053_BROAD_LINE_RES: dict[str, re.Pattern[str]] = {
     "spine": re.compile(r"(?im)^[ \t]*\[Spine\][^\n]*(?:\n|$)"),
     "state": re.compile(r"(?im)^[ \t]*\[State\][^\n]*(?:\n|$)"),
@@ -31,17 +32,18 @@ T053_BROAD_LINE_RES: dict[str, re.Pattern[str]] = {
 }
 T053_BROAD_ANY_RE = re.compile(r"(?im)^[ \t]*\[(Spine|State|Phase|Plan)\][^\n]*(?:\n|$)")
 
-# Confirmable protocol line pattern for partial turns (handles no-space protocol values like
-# [State]turn=..., [Phase]PHASE_..., [Spine]1)..., [Plan]Guide... while sparing [State]ment).
-_CONFIRMABLE_AFTER = r"(?:[ \t:：]|$|(?=turn=|step=|diag=|conf=|PHASE_[123]_|[0-9]|[^a-z]))"
+# Negative lookahead sparing only genuine English word-suffix continuations after ]
+# (e.g. [State]ment, [Plan]ning, [Phase]s, [Spine]s) while matching [Plan]guide student,
+# [State]turn=..., [Phase]PHASE_..., [Spine]1)..., [Plan]\n, etc.
+_NOT_WORD_SUFFIX = r"(?!(?:ment|ments|ning|ned|s|ed|ing|er|ers|al)\b)"
 STATUS_LINE_RES: dict[str, re.Pattern[str]] = {
-    "spine": re.compile(r"(?im)^[ \t]*\[Spine\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
-    "state": re.compile(r"(?im)^[ \t]*\[State\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
-    "phase": re.compile(r"(?im)^[ \t]*\[Phase\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
-    "plan": re.compile(r"(?im)^[ \t]*\[Plan\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"),
+    "spine": re.compile(r"(?im)^[ \t]*\[Spine\]" + _NOT_WORD_SUFFIX + r"[^\n]*(?:\n|$)"),
+    "state": re.compile(r"(?im)^[ \t]*\[State\]" + _NOT_WORD_SUFFIX + r"[^\n]*(?:\n|$)"),
+    "phase": re.compile(r"(?im)^[ \t]*\[Phase\]" + _NOT_WORD_SUFFIX + r"[^\n]*(?:\n|$)"),
+    "plan": re.compile(r"(?im)^[ \t]*\[Plan\]" + _NOT_WORD_SUFFIX + r"[^\n]*(?:\n|$)"),
 }
 ANY_STATUS_LINE_RE = re.compile(
-    r"(?im)^[ \t]*\[(Spine|State|Phase|Plan)\]" + _CONFIRMABLE_AFTER + r"[^\n]*(?:\n|$)"
+    r"(?im)^[ \t]*\[(Spine|State|Phase|Plan)\]" + _NOT_WORD_SUFFIX + r"[^\n]*(?:\n|$)"
 )
 
 
@@ -86,11 +88,7 @@ def classify_state_presence(think_body: str) -> dict[str, Any]:
 
 
 def strip_state_lines_from_think(think_body: str) -> dict[str, Any]:
-    """Strip only protocol status lines from ``think_body`` while preserving all other reasoning.
-
-    Outer leading/trailing whitespace left behind by removed top/bottom lines is stripped so
-    B3 completions never start with a bare newline (preventing BPE ``\\n``+``\\n`` prefix merges).
-    """
+    """Strip only protocol status lines from ``think_body`` while preserving all other reasoning."""
     raw = think_body or ""
     complete_block = _has_complete_t053_block(raw)
     presence = classify_state_presence(raw)
@@ -109,7 +107,7 @@ def strip_state_lines_from_think(think_body: str) -> dict[str, Any]:
 
 
 def format_completion_from_think_and_visible(think_body: str, visible: str) -> str:
-    """Format assistant completion ``think\\n</think>\\n\\nvisible`` (or ``</think>\\n\\nvisible`` if think empty)."""
+    """Format current supervised target completion (no <think> opener; prompt ends with <think>\\n)."""
     vis = (visible or "").strip()
     th = (think_body or "").strip()
     if not th:

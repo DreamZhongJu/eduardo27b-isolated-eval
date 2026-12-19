@@ -31,6 +31,7 @@ PROMPT_SUFFIXES: tuple[str, ...] = (".txt",)
 EXTRA_FILES: tuple[str, ...] = (
     "training/t077_state_sft/run_stage0_cpu_audit.sh",
     "training/t077_state_sft/run_stage0_rework1_audit.sh",
+    "training/t077_state_sft/run_stage0_rework2_rebuild_and_audit.sh",
     "training/t077_state_sft/run_stage1_smoke.sh",
     "training/t077_state_sft/run_stage2_train.sh",
 )
@@ -63,7 +64,7 @@ def _collect(root: Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build T-077 code-only release kit zip")
-    parser.add_argument("--version", default="v3", help="Kit version suffix (e.g. v3)")
+    parser.add_argument("--version", default="v4", help="Kit version suffix (e.g. v4)")
     args = parser.parse_args()
 
     rels = _collect(REPO_ROOT)

@@ -85,4 +85,4 @@ echo "status: T077_STAGE0_REWORK1_READONLY_AUDIT_DONE"
 echo "rc: ${AUDIT_RC}"
 echo "calls: 0"
 echo "failures: $([ "${AUDIT_RC}" -eq 0 ] && echo 0 || echo 1)"
-exit 0
+exit "${AUDIT_RC}"
