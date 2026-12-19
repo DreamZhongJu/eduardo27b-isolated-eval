@@ -1076,5 +1076,81 @@ class TestT076Stage0(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_16_teacher_empty_reply_counted_for_a1_a6_and_restart_parity(self) -> None:
+        """Inbox #5: teacher returning empty string on turn 1 MUST count failures=1 in both
+        persisted record and LiveArmMonitor (matching T-070 for both A1 & A6), halt >1% on
+        first run, and produce identical calls/failures/rc on exact restart.
+        """
+        from training.t070_csbsp_supplement.live_rollout import rollout_t070_dialogue
+        from training.t076_cross_backbone.rollout_and_cache import LiveArmMonitor
+
+        specs = build_all_t076_arm_specs()
+        probs = _make_synthetic_dev_problems(1)
+        wlocks = _make_synthetic_weight_locks()
+        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
+        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+
+        async def _run() -> None:
+            # 1) Direct parity vs frozen T-070 for BOTH A1 (author loop) and A6 (memory loop)
+            for aid in ("A1", "A6"):
+                spec = specs[aid]
+                t070_res = await rollout_t070_dialogue(
+                    spec=spec, problem="Solve x = 42.", gold_answer="42",
+                    tutor_client=_MockTutorClient([("", "stop")]), tutor_model="tutor-qwen36-27b",
+                    student_client=_MockStudentClient(), student_model="student-8b",
+                    grader=_MockHybridGrader(), tokenizer=_RoundTripTokenizer("qwen36"),
+                )
+                mon = LiveArmMonitor([aid])
+                t076_res = await run_t076_dialogue_with_telemetry(
+                    spec=spec, problem_id="p_empty_1", rollout_idx=0,
+                    problem="Solve x = 42.", gold_answer="42",
+                    tutor_client=_MockTutorClient([("", "stop")]), tutor_model="tutor-qwen36-27b",
+                    student_client=_MockStudentClient(), student_model="student-8b",
+                    grader=_MockHybridGrader(), tokenizer=_RoundTripTokenizer("qwen36"),
+                    weight_sha256="w", template_sha256="t", monitor=mon,
+                )
+                self.assertEqual(t070_res["finish_reason"], "teacher_empty")
+                self.assertEqual(t076_res["finish_reason"], "teacher_empty")
+                self.assertTrue(t076_res["dialogue_tech_failed"])
+                self.assertEqual(t076_res["failures"], int(t070_res["failures"]))
+                self.assertEqual(t076_res["failures"], 1)
+                self.assertEqual(mon.snapshot()[aid]["failures"], 1)
+                self.assertEqual(mon.snapshot()[aid]["calls"], 1)
+                self.assertTrue(mon.abort_event.is_set())
+
+            # 2) Full execute_group_run E2E: first run halts >1% (rc=2); exact restart matches counts & rc
+            with tempfile.TemporaryDirectory() as td:
+                run_dir = Path(td) / "teacher_empty_e2e"
+                tcs = {"qwen36_27b": [_MockTutorClient([("", "stop")], repeat_cycle=True)]}
+                scs = [_MockStudentClient()]
+                gr = _MockHybridGrader()
+
+                r1 = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
+                    grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
+                )
+                self.assertEqual(r1["rc"], 2)
+                self.assertEqual(r1["status"], "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED")
+                self.assertFalse(r1["report"]["comparable_results_valid"])
+                c1 = sum(v["calls"] for v in r1["report"]["live_arm_monitor"].values())
+                f1 = sum(v["failures"] for v in r1["report"]["live_arm_monitor"].values())
+                self.assertEqual((c1, f1), (1, 1))
+
+                r2 = await execute_group_run(
+                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
+                    grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
+                )
+                c2 = sum(v["calls"] for v in r2["report"]["live_arm_monitor"].values())
+                f2 = sum(v["failures"] for v in r2["report"]["live_arm_monitor"].values())
+                self.assertEqual(r2["rc"], r1["rc"])
+                self.assertEqual(r2["status"], r1["status"])
+                self.assertEqual((c2, f2), (c1, f1))
+
+        asyncio.run(_run())
+
 if __name__ == "__main__":
     unittest.main()

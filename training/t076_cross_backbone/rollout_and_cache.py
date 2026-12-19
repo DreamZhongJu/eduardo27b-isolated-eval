@@ -452,6 +452,8 @@ class _TelemetryCompletionsProxy:
         self._monitor = monitor
         self._arm_id = arm_id
         self._report_to_monitor = report_to_monitor
+        self.calls_count = 0
+        self.exception_failures = 0
 
     async def create(self, **kwargs: Any) -> Any:
         if self._monitor is not None:
@@ -466,14 +468,17 @@ class _TelemetryCompletionsProxy:
         try:
             resp = await self._inner_fn(**kwargs)
         except Exception:
+            n_req = int(kwargs.get("n", 1))
+            self.calls_count += n_req
+            self.exception_failures += n_req
             if self._monitor is not None and self._arm_id and self._report_to_monitor:
-                n_req = int(kwargs.get("n", 1))
                 self._monitor.record(self._arm_id, calls=n_req, failures=n_req)
             raise
         dt = time.monotonic() - t0
 
+        n_req = int(kwargs.get("n", 1))
+        self.calls_count += n_req
         if self._monitor is not None and self._arm_id and self._report_to_monitor:
-            n_req = int(kwargs.get("n", 1))
             self._monitor.record(self._arm_id, calls=n_req, failures=0)
 
         pt, ct, cached, src = _extract_usage_dict(resp)
@@ -547,6 +552,22 @@ class TelemetryClientProxy:
                     )
                 },
             )()
+
+    def proxy_calls(self) -> int:
+        total = 0
+        if hasattr(self, "completions"):
+            total += int(getattr(self.completions, "calls_count", 0))
+        if hasattr(self, "chat") and hasattr(self.chat, "completions"):
+            total += int(getattr(self.chat.completions, "calls_count", 0))
+        return total
+
+    def proxy_exception_failures(self) -> int:
+        total = 0
+        if hasattr(self, "completions"):
+            total += int(getattr(self.completions, "exception_failures", 0))
+        if hasattr(self, "chat") and hasattr(self.chat, "completions"):
+            total += int(getattr(self.chat.completions, "exception_failures", 0))
+        return total
 
 
 def summarize_role_telemetry(recs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -753,13 +774,18 @@ async def run_t076_dialogue_with_telemetry(
     if not iso["isolated_ok"]:
         raise AssertionError(f"HARD STOP: Private state leaked to student in {spec.arm_id}: {iso['leaks']}")
 
-    # Exact call/failure parity with LiveArmMonitor (tutor + student + dialogue grader)
-    exact_calls = int(roll.get("tutor_turns", 0)) + int(roll.get("student_turns", 0)) + g_proxy.calls
-    exact_failures = (
-        int(bool(roll.get("finish_reason") == "tutor_failed"))
-        + int(bool(roll.get("finish_reason") == "student_failed"))
-        + g_proxy.failures
-    )
+    # Exact call/failure parity with T-070 & LiveArmMonitor (includes teacher_empty tech_failed)
+    dialogue_tech_fail = bool(roll.get("tech_failed", False))
+    exact_calls = max(
+        int(roll.get("tutor_turns", 0)) + int(roll.get("student_turns", 0)),
+        t_proxy.proxy_calls() + s_proxy.proxy_calls(),
+    ) + g_proxy.calls
+    exact_failures = int(dialogue_tech_fail) + g_proxy.failures
+    proxy_exc_failures = t_proxy.proxy_exception_failures() + s_proxy.proxy_exception_failures()
+    if dialogue_tech_fail and proxy_exc_failures == 0 and monitor is not None:
+        # e.g. teacher_empty: request succeeded without exception so proxy recorded calls=1, failures=0;
+        # credit 1 technical failure to LiveArmMonitor without double-counting exceptions.
+        monitor.record(spec.arm_id, calls=0, failures=1)
     # If any dialogue grader turn had a technical failure before a confirmed solve, mark ever_solved/solved_turn missing (None)
     failed_turns = [t for t, _ok, tf in g_proxy.turn_outcomes if tf]
     first_valid_solve = next((t for t, ok, tf in g_proxy.turn_outcomes if ok and not tf), None)
