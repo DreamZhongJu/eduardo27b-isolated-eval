@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 import zipfile
 
-DEFAULT_KIT = "t074-stage0-kit-v3.zip"
+DEFAULT_KIT = "t074-stage0-kit-v4.zip"
 
 FILES = (
     "training/t074_grpo27b/__init__.py",

@@ -390,22 +390,36 @@ class TestT074KitV3Fixes(unittest.TestCase):
             self.assertTrue(isclose(rows[1]["actor_kl_loss"], 0.0004, abs_tol=1e-9))
 
     def test_service_plan_pins_gpus_and_script_does_not_unset_cuda_visible_devices(self) -> None:
-        plan = s1.build_service_plan(
-            py_exe=Path("/env/python"),
-            qwen4_py=Path("/env/qwen4/python"),
-            ports=[18961, 18971, 18972, 18981],
-        )
-        self.assertEqual(plan["trainer_cuda_visible_devices"], "0,1,2,3")
-        by_name = {s["name"]: s for s in plan["services"]}
-        self.assertEqual(by_name["student_0"]["cuda_visible_devices"], "6")
-        self.assertEqual(by_name["student_1"]["cuda_visible_devices"], "7")
-        self.assertEqual(by_name["qwen4_judge"]["cuda_visible_devices"], "4,5")
-        self.assertEqual(plan["student_api_base"], "http://127.0.0.1:18961/v1")
-        self.assertEqual(plan["judge_api_base"], "http://127.0.0.1:18981/v1")
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            plan = s1.build_service_plan(
+                py_exe=Path("/env/python"),
+                qwen4_py=Path("/env/qwen4/python"),
+                work_dir=work_dir,
+                ports=[18961, 18962, 18971, 18972, 18981],
+            )
+            self.assertEqual(plan["trainer_cuda_visible_devices"], "0,1,2,3")
+            by_name = {s["name"]: s for s in plan["services"]}
+            self.assertEqual(by_name["student_0"]["cuda_visible_devices"], "6")
+            self.assertEqual(by_name["student_1"]["cuda_visible_devices"], "7")
+            self.assertEqual(by_name["qwen4_judge"]["cuda_visible_devices"], "4,5")
+            self.assertEqual(by_name["serving_proxy"]["cuda_visible_devices"], "")
+            self.assertEqual(plan["student_api_base"], "http://127.0.0.1:18961/v1")
+            self.assertEqual(plan["judge_api_base"], "http://127.0.0.1:18962/v1")
+            proxy_cmd = by_name["serving_proxy"]["cmd"]
+            self.assertIn("--work", proxy_cmd)
+            self.assertIn("--student-port", proxy_cmd)
+            self.assertIn("--student-backends", proxy_cmd)
+            self.assertIn("--judge-port", proxy_cmd)
+            self.assertIn("--judge-backends", proxy_cmd)
+            sb_idx = proxy_cmd.index("--student-backends")
+            self.assertEqual(proxy_cmd[sb_idx + 1:sb_idx + 3], ["http://127.0.0.1:18971", "http://127.0.0.1:18972"])
+            jb_idx = proxy_cmd.index("--judge-backends")
+            self.assertEqual(proxy_cmd[jb_idx + 1], "http://127.0.0.1:18981")
 
-        sh_path = Path(__file__).resolve().parent / "run_stage1_smoke.sh"
-        sh_text = sh_path.read_text(encoding="utf-8")
-        self.assertNotIn("unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES", sh_text)
+            sh_path = Path(__file__).resolve().parent / "run_stage1_smoke.sh"
+            sh_text = sh_path.read_text(encoding="utf-8")
+            self.assertNotIn("unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES", sh_text)
 
     def test_smoke_report_timing_reject_stop_and_lr_rule(self) -> None:
         audit_rows = [
@@ -454,6 +468,241 @@ class TestT074KitV3Fixes(unittest.TestCase):
         self.assertTrue(rep["gating"]["reject_rate_stop_triggered"])
         self.assertTrue(isclose(rep["gating"]["overall_reject_rate"], 0.4, abs_tol=1e-9))
         self.assertEqual(rep["stage2_lr_recommendation"], "2e-5")
+
+
+class TestT074KitV4ProxyAndGpuGuard(unittest.TestCase):
+    """Verify kit-v4 fixes: real serving_proxy e2e forwarding, strict 8-GPU idle guard, clean run_dir."""
+
+    def test_strict_gpu_idle_guard_rejects_all_unsafe_cases(self) -> None:
+        # 1. nvidia-smi query raises error
+        def _fail(_cmd):
+            raise OSError("nvidia-smi failed")
+
+        ok, reason, _ = s1.check_gpus_idle(query_fn=_fail)
+        self.assertFalse(ok)
+        self.assertIn("gpu_mem_query_failed", reason)
+
+        # 2. Only 7 GPUs reported (missing GPU 7)
+        def _seven_gpus(cmd):
+            if "memory.used" in " ".join(cmd):
+                return "\n".join(f"{i}, 0" for i in range(7))
+            return ""
+
+        ok, reason, _ = s1.check_gpus_idle(query_fn=_seven_gpus)
+        self.assertFalse(ok)
+        self.assertIn("incomplete_gpu_set", reason)
+
+        # 3. Single GPU at exact 500 MiB (>= 500 must fail)
+        def _mem_500(cmd):
+            if "memory.used" in " ".join(cmd):
+                return "\n".join(f"{i}, {500 if i == 6 else 0}" for i in range(8))
+            return ""
+
+        ok, reason, _ = s1.check_gpus_idle(query_fn=_mem_500)
+        self.assertFalse(ok)
+        self.assertIn("gpu_memory_busy", reason)
+
+        # 4. Memory all 0 MiB, but compute process exists
+        def _has_proc(cmd):
+            if "memory.used" in " ".join(cmd):
+                return "\n".join(f"{i}, 0" for i in range(8))
+            return "GPU-uuid-0, 12345, 100"
+
+        ok, reason, _ = s1.check_gpus_idle(query_fn=_has_proc)
+        self.assertFalse(ok)
+        self.assertIn("gpu_compute_process_present", reason)
+
+        # 5. All 8 GPUs < 500 MiB (including 499) and 0 compute processes -> pass
+        def _all_idle(cmd):
+            if "memory.used" in " ".join(cmd):
+                return "\n".join(f"{i}, {499 if i == 6 else 0}" for i in range(8))
+            return ""
+
+        ok, reason, details = s1.check_gpus_idle(query_fn=_all_idle)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ALL_8_GPUS_IDLE")
+        self.assertEqual(len(details["mem_by_gpu"]), 8)
+
+    def test_smoke_dir_refuses_reuse_and_verifies_24_manifest(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest_dir = root / "manifests"
+            manifest_dir.mkdir()
+            ids = [f"smoke_{i:02d}" for i in range(24)]
+            (manifest_dir / "smoke_24_ids.jsonl").write_text(
+                "".join(json.dumps({"source_id": sid}) + "\n" for sid in ids),
+                encoding="utf-8",
+            )
+            sha = ps.sha256_id_list(ids)
+            (manifest_dir / "manifest_summary.json").write_text(
+                json.dumps({"smoke_order_sha256": sha}),
+                encoding="utf-8",
+            )
+            sft_dir = root / "sft"
+            sft_dir.mkdir()
+            for shard in tcfg.EXPECTED_SFT_SHARD_SHA256:
+                (sft_dir / shard).write_bytes(b"fake")
+            stu_dir = root / "student"
+            stu_dir.mkdir()
+            q4_dir = root / "qwen4"
+            q4_dir.mkdir()
+
+            clean_run = root / "smoke_clean"
+            out = s1.preflight_smoke_inputs(
+                run_dir=clean_run,
+                manifest_dir=manifest_dir,
+                expected_smoke_sha256=sha,
+                sft_dir=sft_dir,
+                student_dir=stu_dir,
+                qwen4_dir=q4_dir,
+                check_disk=False,
+            )
+            self.assertEqual(out["smoke_ids_count"], 24)
+            self.assertEqual(out["smoke_order_sha256"], sha)
+
+            # Non-empty smoke dir must be refused
+            clean_run.mkdir(parents=True)
+            (clean_run / "t074_step_audit.jsonl").write_text("{}\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                s1.preflight_smoke_inputs(
+                    run_dir=clean_run,
+                    manifest_dir=manifest_dir,
+                    expected_smoke_sha256=sha,
+                    sft_dir=sft_dir,
+                    student_dir=stu_dir,
+                    qwen4_dir=q4_dir,
+                    check_disk=False,
+                )
+
+    def test_real_serving_proxy_health_forwarding_and_cleanup(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import json
+        import subprocess
+        import sys
+        import threading
+        import urllib.request
+
+        try:
+            import aiohttp  # noqa: F401
+        except ImportError:
+            self.skipTest("aiohttp not installed in local test interpreter")
+
+        proxy_script = Path(__file__).resolve().parents[1] / "a_group_pro5000" / "serving_proxy.py"
+        self.assertTrue(proxy_script.is_file(), f"Missing real serving_proxy.py at {proxy_script}")
+
+        hits: dict[str, int] = {"s0": 0, "s1": 0, "j0": 0}
+        lock = threading.Lock()
+
+        def _make_server(tag: str, port: int) -> tuple[HTTPServer, threading.Thread]:
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    return
+
+                def do_GET(self):
+                    if self.path == "/health":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"ok")
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    _ = self.rfile.read(length) if length else b""
+                    with lock:
+                        hits[tag] += 1
+                    body = json.dumps(
+                        {
+                            "backend": tag,
+                            "choices": [{"message": {"content": tag}}],
+                            "usage": {"completion_tokens": 5},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = HTTPServer(("127.0.0.1", port), Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return srv, th
+
+        ports = s1.pick_free_ports([0, 0, 0, 0, 0])
+        s_lb, j_lb, s0, s1_p, j0 = ports
+        servers = [_make_server("s0", s0), _make_server("s1", s1_p), _make_server("j0", j0)]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                work_dir = Path(td)
+                proc = None
+                try:
+                    plan = s1.build_service_plan(
+                        py_exe=Path(sys.executable),
+                        qwen4_py=Path(sys.executable),
+                        work_dir=work_dir,
+                        ports=ports,
+                        proxy_script=proxy_script,
+                    )
+                    proxy_svc = [s for s in plan["services"] if s["name"] == "serving_proxy"][0]
+                    proc = subprocess.Popen(
+                        proxy_svc["cmd"],
+                        cwd=work_dir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    # 1. Health checks on both proxy frontends
+                    for url in proxy_svc["health_urls"]:
+                        s1._wait_health(url, timeout_s=15.0, procs=[("serving_proxy", proc)])
+
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+                    def _post_chat(api_base: str) -> dict:
+                        req = urllib.request.Request(
+                            f"{api_base}/chat/completions",
+                            data=json.dumps({"model": "fake", "n": 1, "max_tokens": 16}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with opener.open(req, timeout=5.0) as resp:
+                            self.assertEqual(resp.status, 200)
+                            return json.loads(resp.read().decode("utf-8"))
+
+                    # 2. Forward 4 requests to 2 student backends (round-robin -> 2 + 2)
+                    stu_backends = [_post_chat(plan["student_api_base"])["backend"] for _ in range(4)]
+                    self.assertEqual(hits["s0"], 2)
+                    self.assertEqual(hits["s1"], 2)
+                    self.assertEqual(set(stu_backends), {"s0", "s1"})
+
+                    # 3. Forward 2 requests to 1 judge backend
+                    jdg_backends = [_post_chat(plan["judge_api_base"])["backend"] for _ in range(2)]
+                    self.assertEqual(hits["j0"], 2)
+                    self.assertEqual(jdg_backends, ["j0", "j0"])
+
+                    # 4. Simulated error cleanup terminates process group cleanly
+                    s1._terminate_pg(proc.pid, grace_s=5.0)
+                    rc = proc.wait(timeout=5.0)
+                    self.assertIsNotNone(rc)
+                    proc = None
+
+                    # Verify proxy jsonl logs written
+                    stu_lines = [x for x in (work_dir / "proxy-student.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+                    jdg_lines = [x for x in (work_dir / "proxy-judge.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+                    self.assertEqual(len(stu_lines), 4)
+                    self.assertEqual(len(jdg_lines), 2)
+                finally:
+                    if proc is not None and proc.poll() is None:
+                        s1._terminate_pg(proc.pid, grace_s=3.0)
+                        proc.wait(timeout=5.0)
+        finally:
+            for srv, _ in servers:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

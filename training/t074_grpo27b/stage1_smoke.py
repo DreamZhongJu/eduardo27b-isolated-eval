@@ -1,19 +1,25 @@
-"""Stage 1 smoke self-contained 8-GPU launcher for T-074 (3 steps default).
+"""Stage 1 smoke self-contained 8-GPU launcher for T-074 (3 steps default, kit v4).
 
 Orchestrates the entire 8-GPU layout in a single command:
-1. Launches 2 dedicated Llama-3.1-8B-Instruct Student vLLM servers on GPU 6 and GPU 7
-   + local HTTP round-robin proxy (``serving_proxy.py``).
-2. Launches 1 Qwen4-35B-A3B Judge vLLM server (TP=2, ``vllm-qwen4`` env, worker rule 24)
-   on GPU 4,5.
-3. Waits for HTTP ``/health`` on all services, then exports ``STUDENT_API_BASE``
-   and ``JUDGE_API_BASE``.
-4. Launches ``trainer_entry`` with ``CUDA_VISIBLE_DEVICES=0,1,2,3`` explicitly pinned
-   (so Ray can never schedule onto GPUs 4, 5, 6, 7).
-5. On exit or signal, terminates trainer and all Student/Proxy/Judge process groups,
+1. Enforces strict idle-GPU precheck across all 8 GPUs (0..7): query failure,
+   incomplete GPU set, any GPU >= 500 MiB, or any compute process aborts
+   immediately (never waits for GPUs, never kills other processes).
+2. Verifies 24-problem smoke manifest & sha256, read-only weights, disk/quota,
+   and refuses to reuse a non-empty smoke directory (never mixes old records).
+3. Allocates 5 distinct localhost ports (``s_lb, j_lb, s0, s1, j0``):
+   - Launches 2 dedicated Llama-3.1-8B-Instruct Student vLLM servers on GPU 6 & 7
+   - Launches 1 Qwen4-35B-A3B Judge vLLM server (TP=2, ``vllm-qwen4`` env) on GPU 4,5
+   - Launches ``serving_proxy.py`` with ``--work``, ``--student-port``,
+     ``--student-backends <s0_root> <s1_root>``, ``--judge-port``,
+     ``--judge-backends <j0_root>``.
+4. Waits for HTTP 200 ``/health`` on all backends and both proxy frontends, then
+   exports ``STUDENT_API_BASE=http://127.0.0.1:<s_lb>/v1`` and
+   ``JUDGE_API_BASE=http://127.0.0.1:<j_lb>/v1``.
+5. Launches ``trainer_entry`` with ``CUDA_VISIBLE_DEVICES=0,1,2,3`` explicitly pinned.
+6. On exit or signal, terminates trainer and all service process groups,
    verifies GPU release, and writes empirical Stage 1 summary via ``smoke_report.py``.
 
-Supports ``--check-only`` (0 GPU) for dry-run verification of service commands,
-GPU pinning, and Hydra config composition.
+Supports ``--check-only`` (0 GPU) for dry-run verification.
 """
 from __future__ import annotations
 
@@ -21,13 +27,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 import urllib.request
 
 from training.t074_grpo27b import config as tcfg
@@ -36,28 +44,39 @@ from training.t074_grpo27b import smoke_report as sr
 from training.t074_grpo27b import trainer_entry as te
 
 PRO5000_DIR = Path(__file__).resolve().parents[1] / "a_group_pro5000"
+EXPECTED_GPU_INDICES = tuple(range(8))
+GPU_IDLE_MEM_LIMIT_MIB = 500
+EXPECTED_SMOKE_ORDER_SHA256 = "fd7e416a28c1f2c8b2dd7fced07205a18d6b7eb81ccca8c27038b3a57f2f2bd0"
+MIN_DATA_FREE_GIB = 15.0
+MIN_SHM_FREE_GIB = 80.0
 
 
 def pick_free_ports(preferred: Sequence[int]) -> list[int]:
+    """Allocate distinct free localhost TCP ports (1 per preferred slot)."""
     ports: list[int] = []
     used: set[int] = set()
     for p in preferred:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.bind(("127.0.0.1", int(p)))
-            chosen = int(p)
-        except OSError:
-            sock.bind(("127.0.0.1", 0))
-            chosen = int(sock.getsockname()[1])
-        finally:
-            sock.close()
-        while chosen in used:
+        chosen: Optional[int] = None
+        if int(p) > 0 and int(p) not in used:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind(("127.0.0.1", int(p)))
+                chosen = int(sock.getsockname()[1])
+            except OSError:
+                chosen = None
+            finally:
+                sock.close()
+        while chosen is None or chosen <= 0 or chosen in used:
             s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s2.bind(("127.0.0.1", 0))
-            chosen = int(s2.getsockname()[1])
-            s2.close()
+            try:
+                s2.bind(("127.0.0.1", 0))
+                chosen = int(s2.getsockname()[1])
+            finally:
+                s2.close()
         used.add(chosen)
         ports.append(chosen)
+    if len(set(ports)) != len(preferred) or any(p <= 0 for p in ports):
+        raise RuntimeError(f"Failed to allocate {len(preferred)} distinct positive ports: {ports}")
     return ports
 
 
@@ -117,73 +136,283 @@ def build_qwen4_vllm_cmd(
     return cmd
 
 
+def build_proxy_cmd(
+    py_exe: Path,
+    *,
+    work_dir: Path,
+    student_port: int,
+    student_backends: Sequence[str],
+    judge_port: int,
+    judge_backends: Sequence[str],
+    proxy_script: Path = PRO5000_DIR / "serving_proxy.py",
+) -> list[str]:
+    """Build CLI args matching ``training/a_group_pro5000/serving_proxy.py``."""
+    if len(student_backends) != 2:
+        raise ValueError(f"Expected 2 student backends, got {len(student_backends)}")
+    if len(judge_backends) != 1:
+        raise ValueError(f"Expected 1 judge backend, got {len(judge_backends)}")
+    return [
+        str(py_exe), "-B", str(proxy_script),
+        "--work", str(work_dir),
+        "--student-port", str(int(student_port)),
+        "--student-backends", str(student_backends[0]), str(student_backends[1]),
+        "--judge-port", str(int(judge_port)),
+        "--judge-backends", str(judge_backends[0]),
+    ]
+
+
 def build_service_plan(
     *,
     py_exe: Path,
     qwen4_py: Path,
+    work_dir: Path,
     ports: Sequence[int],
     help_text: str = "",
+    proxy_script: Path = PRO5000_DIR / "serving_proxy.py",
 ) -> dict[str, Any]:
-    """Build exact per-GPU service commands and explicit ``CUDA_VISIBLE_DEVICES`` bindings."""
-    if len(ports) != 4:
-        raise ValueError(f"Expected 4 ports (s_lb, s0, s1, j0), got {len(ports)}")
-    s_lb, s0, s1, j0 = [int(p) for p in ports]
-    proxy_script = PRO5000_DIR / "serving_proxy.py"
+    """Build exact per-GPU service commands and explicit ``CUDA_VISIBLE_DEVICES`` bindings.
+
+    Requires 5 distinct ports: ``(s_lb, j_lb, s0, s1, j0)``.
+    """
+    if len(ports) != 5:
+        raise ValueError(f"Expected 5 ports (s_lb, j_lb, s0, s1, j0), got {len(ports)}")
+    if len(set(int(p) for p in ports)) != 5:
+        raise ValueError(f"Ports must all be distinct, got {list(ports)}")
+    s_lb, j_lb, s0, s1, j0 = [int(p) for p in ports]
+    s0_root = f"http://127.0.0.1:{s0}"
+    s1_root = f"http://127.0.0.1:{s1}"
+    j0_root = f"http://127.0.0.1:{j0}"
+
     return {
+        "ports": {"s_lb": s_lb, "j_lb": j_lb, "s0": s0, "s1": s1, "j0": j0},
         "student_api_base": f"http://127.0.0.1:{s_lb}/v1",
-        "judge_api_base": f"http://127.0.0.1:{j0}/v1",
+        "judge_api_base": f"http://127.0.0.1:{j_lb}/v1",
         "trainer_cuda_visible_devices": "0,1,2,3",
         "services": [
             {
                 "name": "student_0",
                 "cuda_visible_devices": "6",
-                "health_url": f"http://127.0.0.1:{s0}/health",
+                "health_urls": [f"{s0_root}/health"],
                 "cmd": build_student_vllm_cmd(py_exe, port=s0),
                 "log": "student_0.log",
             },
             {
                 "name": "student_1",
                 "cuda_visible_devices": "7",
-                "health_url": f"http://127.0.0.1:{s1}/health",
+                "health_urls": [f"{s1_root}/health"],
                 "cmd": build_student_vllm_cmd(py_exe, port=s1),
                 "log": "student_1.log",
             },
             {
-                "name": "student_proxy",
-                "cuda_visible_devices": "",
-                "health_url": f"http://127.0.0.1:{s_lb}/health",
-                "cmd": [
-                    str(py_exe), "-B", str(proxy_script),
-                    "--host", "127.0.0.1", "--port", str(s_lb),
-                    "--backends", f"http://127.0.0.1:{s0},http://127.0.0.1:{s1}",
-                ],
-                "log": "student_proxy.log",
-            },
-            {
                 "name": "qwen4_judge",
                 "cuda_visible_devices": "4,5",
-                "health_url": f"http://127.0.0.1:{j0}/health",
+                "health_urls": [f"{j0_root}/health"],
                 "cmd": build_qwen4_vllm_cmd(qwen4_py, port=j0, help_text=help_text),
                 "log": "qwen4_judge.log",
+            },
+            {
+                "name": "serving_proxy",
+                "cuda_visible_devices": "",
+                "health_urls": [
+                    f"http://127.0.0.1:{s_lb}/health",
+                    f"http://127.0.0.1:{j_lb}/health",
+                ],
+                "cmd": build_proxy_cmd(
+                    py_exe,
+                    work_dir=work_dir,
+                    student_port=s_lb,
+                    student_backends=[s0_root, s1_root],
+                    judge_port=j_lb,
+                    judge_backends=[j0_root],
+                    proxy_script=proxy_script,
+                ),
+                "log": "serving_proxy.log",
             },
         ],
     }
 
 
-def _wait_health(url: str, *, timeout_s: float = 600.0, procs: Sequence[tuple[str, subprocess.Popen]] = ()) -> None:
+def _default_nvidia_smi_query(cmd: Sequence[str]) -> str:
+    return subprocess.check_output(list(cmd), text=True, stderr=subprocess.STDOUT, timeout=15)
+
+
+def check_gpus_idle(
+    *,
+    expected_indices: Sequence[int] = EXPECTED_GPU_INDICES,
+    mem_limit_mib: int = GPU_IDLE_MEM_LIMIT_MIB,
+    query_fn: Callable[[Sequence[str]], str] = _default_nvidia_smi_query,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Strictly verify all 8 GPUs are idle (<500 MiB and 0 compute processes).
+
+    Aborts on:
+    - nvidia-smi query error or unparseable output
+    - missing or duplicate GPU indices (must match exact 0..7)
+    - any GPU memory.used >= mem_limit_mib (500 MiB)
+    - any active compute process on any GPU
+    """
+    mem_cmd = ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"]
+    proc_cmd = ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"]
+
+    try:
+        mem_out = query_fn(mem_cmd)
+    except Exception as exc:
+        return False, f"gpu_mem_query_failed: {exc}", {"mem_by_gpu": {}, "compute_apps": []}
+
+    mem_by_gpu: dict[int, int] = {}
+    for raw in mem_out.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 2:
+            return False, f"gpu_mem_parse_error: {line!r}", {"mem_by_gpu": mem_by_gpu, "compute_apps": []}
+        try:
+            idx = int(parts[0])
+            used = int(float(parts[1]))
+        except ValueError:
+            return False, f"gpu_mem_parse_error: {line!r}", {"mem_by_gpu": mem_by_gpu, "compute_apps": []}
+        if idx in mem_by_gpu:
+            return False, f"duplicate_gpu_index: {idx}", {"mem_by_gpu": mem_by_gpu, "compute_apps": []}
+        mem_by_gpu[idx] = used
+
+    exp_set = set(int(i) for i in expected_indices)
+    if set(mem_by_gpu.keys()) != exp_set:
+        return (
+            False,
+            f"incomplete_gpu_set: got={sorted(mem_by_gpu.keys())} expected={sorted(exp_set)}",
+            {"mem_by_gpu": mem_by_gpu, "compute_apps": []},
+        )
+
+    busy = {idx: used for idx, used in sorted(mem_by_gpu.items()) if used >= int(mem_limit_mib)}
+    if busy:
+        return (
+            False,
+            f"gpu_memory_busy: {busy} (limit < {mem_limit_mib} MiB)",
+            {"mem_by_gpu": mem_by_gpu, "compute_apps": []},
+        )
+
+    try:
+        proc_out = query_fn(proc_cmd)
+    except Exception as exc:
+        return False, f"gpu_proc_query_failed: {exc}", {"mem_by_gpu": mem_by_gpu, "compute_apps": []}
+
+    compute_apps = [line.strip() for line in proc_out.splitlines() if line.strip()]
+    if compute_apps:
+        return (
+            False,
+            f"gpu_compute_process_present: count={len(compute_apps)}",
+            {"mem_by_gpu": mem_by_gpu, "compute_apps": compute_apps},
+        )
+
+    return True, "ALL_8_GPUS_IDLE", {"mem_by_gpu": mem_by_gpu, "compute_apps": []}
+
+
+def check_data_quota_gib() -> dict[str, Any]:
+    """Best-effort personal quota check on /data (in addition to df free)."""
+    info: dict[str, Any] = {"df_data_free_gib": round(shutil.disk_usage("/data").free / (1024.0 ** 3), 2)}
+    info["df_shm_free_gib"] = round(shutil.disk_usage("/dev/shm").free / (1024.0 ** 3), 2)
+    try:
+        out = subprocess.check_output(["quota", "-u", "-w"], text=True, stderr=subprocess.STDOUT, timeout=10)
+        for line in out.splitlines():
+            if "/data" in line or re.search(r"\b\d+\*?\s+\d+\s+\d+\b", line):
+                nums = re.findall(r"(\d+)\*?", line)
+                if len(nums) >= 3:
+                    used_kb, soft_kb, hard_kb = int(nums[0]), int(nums[1]), int(nums[2])
+                    if soft_kb > 0:
+                        info["quota_used_gib"] = round(used_kb / (1024.0 ** 2), 2)
+                        info["quota_soft_gib"] = round(soft_kb / (1024.0 ** 2), 2)
+                        info["quota_hard_gib"] = round(hard_kb / (1024.0 ** 2), 2)
+                        info["quota_rem_gib"] = round((soft_kb - used_kb) / (1024.0 ** 2), 2)
+                        break
+    except Exception as exc:
+        info["quota_cmd_note"] = str(exc)
+    return info
+
+
+def preflight_smoke_inputs(
+    *,
+    run_dir: Path,
+    manifest_dir: Path = tcfg.RUN_DIR / "manifests",
+    expected_smoke_sha256: Optional[str] = EXPECTED_SMOKE_ORDER_SHA256,
+    sft_dir: Path = tcfg.SFT_MERGED_DIR,
+    student_dir: Path = tcfg.STUDENT_MODEL_DIR,
+    qwen4_dir: Path = tcfg.QWEN4_JUDGE_DIR,
+    check_disk: bool = True,
+) -> dict[str, Any]:
+    """Verify clean run_dir, 24-problem manifest hash, read-only weights, and disk/quota."""
+    stale_markers = (
+        run_dir / "t074_step_audit.jsonl",
+        run_dir / "t074_smoke_summary.json",
+        run_dir / "transcripts" / "t074_lessons.jsonl",
+        run_dir / "proxy-student.jsonl",
+        run_dir / "proxy-judge.jsonl",
+    )
+    existing_stale = [str(p) for p in stale_markers if p.exists()]
+    if existing_stale:
+        raise RuntimeError(
+            f"Refusing to reuse non-empty smoke directory {run_dir}; found existing files: {existing_stale}"
+        )
+
+    smoke_ids_path = manifest_dir / "smoke_24_ids.jsonl"
+    summary_path = manifest_dir / "manifest_summary.json"
+    if not smoke_ids_path.is_file() or not summary_path.is_file():
+        raise FileNotFoundError(f"Missing smoke_24 manifest files under {manifest_dir}")
+
+    smoke_ids = ps.load_jsonl_ids(smoke_ids_path)
+    if len(smoke_ids) != 24 or len(set(smoke_ids)) != 24:
+        raise ValueError(f"smoke_24_ids.jsonl must contain 24 unique IDs, got {len(smoke_ids)}")
+    actual_sha = ps.sha256_id_list(smoke_ids)
+    summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary_sha = str(summary_data.get("smoke_order_sha256") or "")
+    if actual_sha != summary_sha:
+        raise ValueError(f"smoke_24_ids sha256 mismatch vs manifest_summary.json: {actual_sha} != {summary_sha}")
+    if expected_smoke_sha256 is not None and actual_sha != expected_smoke_sha256:
+        raise ValueError(f"smoke_24_ids sha256 mismatch vs locked hash: {actual_sha} != {expected_smoke_sha256}")
+
+    for label, d in (("SFT_MERGED", sft_dir), ("STUDENT", student_dir), ("QWEN4", qwen4_dir)):
+        if not d.is_dir():
+            raise FileNotFoundError(f"Missing {label} weight dir: {d}")
+    for shard_name in tcfg.EXPECTED_SFT_SHARD_SHA256:
+        if not (sft_dir / shard_name).is_file():
+            raise FileNotFoundError(f"Missing SFT shard {shard_name} under {sft_dir}")
+
+    disk_info: dict[str, Any] = {}
+    if check_disk:
+        disk_info = check_data_quota_gib()
+        if disk_info["df_shm_free_gib"] < MIN_SHM_FREE_GIB:
+            raise RuntimeError(f"/dev/shm free {disk_info['df_shm_free_gib']} GiB < {MIN_SHM_FREE_GIB} GiB")
+        rem_data = disk_info.get("quota_rem_gib", disk_info["df_data_free_gib"])
+        if rem_data < MIN_DATA_FREE_GIB:
+            raise RuntimeError(f"/data remaining {rem_data} GiB < {MIN_DATA_FREE_GIB} GiB")
+
+    return {
+        "smoke_ids_count": len(smoke_ids),
+        "smoke_order_sha256": actual_sha,
+        "weights_ok": True,
+        "disk": disk_info,
+    }
+
+
+def _wait_health(
+    url: str,
+    *,
+    timeout_s: float = 600.0,
+    procs: Sequence[tuple[str, subprocess.Popen]] = (),
+) -> None:
     deadline = time.monotonic() + timeout_s
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         for name, p in procs:
             if p.poll() is not None:
                 raise RuntimeError(f"Service {name} exited early with rc={p.returncode}")
         try:
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with opener.open(req, timeout=5.0) as resp:
                 if resp.status == 200:
                     return
         except Exception:
             pass
-        time.sleep(2.0)
+        time.sleep(0.5)
     raise TimeoutError(f"Service health check timed out after {timeout_s}s: {url}")
 
 
@@ -203,25 +432,13 @@ def _terminate_pg(pid: int, grace_s: float = 15.0) -> None:
                 os.killpg(pgid, 0)
             except OSError:
                 return
-            time.sleep(0.5)
-
-
-def _gpu_used_mib() -> list[int]:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=15,
-        )
-        return [int(line.strip()) for line in out.splitlines() if line.strip()]
-    except Exception:
-        return []
+            time.sleep(0.25)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher")
+    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher (kit v4)")
     ap.add_argument("--base", type=Path, default=tcfg.BASE)
-    ap.add_argument("--run-dir", type=Path, default=tcfg.RUN_DIR / "smoke")
+    ap.add_argument("--run-dir", type=Path, default=None)
     ap.add_argument("--steps", type=int, default=int(tcfg.T074_HYPERPARAMS["stage1_v2_gate_steps"]))
     ap.add_argument("--check-only", action="store_true")
     args = ap.parse_args(argv)
@@ -235,7 +452,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not qwen4_py.is_file():
         qwen4_py = py_exe
 
-    ports = pick_free_ports([18961, 18971, 18972, 18981])
+    run_dir = (
+        Path(args.run_dir)
+        if args.run_dir is not None
+        else (tcfg.RUN_DIR / "smoke" / f"smoke_v4_{time.strftime('%Y%m%d_%H%M%S')}")
+    )
+    ports = pick_free_ports([18961, 18962, 18971, 18972, 18981])
     help_text = ""
     if not args.check_only and qwen4_py.is_file():
         try:
@@ -248,17 +470,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except Exception:
             help_text = ""
 
-    plan = build_service_plan(py_exe=py_exe, qwen4_py=qwen4_py, ports=ports, help_text=help_text)
-    args.run_dir.mkdir(parents=True, exist_ok=True)
+    plan = build_service_plan(
+        py_exe=py_exe,
+        qwen4_py=qwen4_py,
+        work_dir=run_dir,
+        ports=ports,
+        help_text=help_text,
+    )
     eduardo_cfg_dir = base / "source" / "EduardoRL" / "eduardo" / "configs"
-    ckpt_dir = Path("/dev/shm/zhujie_a_group/t074_smoke_ckpt")
-    raytmp = args.run_dir / "raytmp"
+    ckpt_dir = Path("/dev/shm/zhujie_a_group/t074_smoke_ckpt") / run_dir.name
+    raytmp = run_dir / "raytmp"
 
     if args.check_only:
+        run_dir.mkdir(parents=True, exist_ok=True)
         for k, v in (
             ("USER", os.environ.get("USER", "preflight")),
             ("SERVING_API_KEY", "EMPTY"),
-            ("WORK_DIR", str(args.run_dir)),
+            ("WORK_DIR", str(run_dir)),
             ("EDUARDO_RECIPE_DIR", str(eduardo_cfg_dir.parent)),
             ("EXPERIMENT", "t074_smoke_check"),
             ("STUDENT_API_BASE", plan["student_api_base"]),
@@ -267,7 +495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.environ.setdefault(k, v)
         res = te.run_trainer(
             eduardo_config_dir=eduardo_cfg_dir,
-            work_dir=args.run_dir,
+            work_dir=run_dir,
             ckpt_dir=ckpt_dir,
             raytmp=raytmp,
             train_parquet=tcfg.T061_POOL_TRAIN_PARQUET,
@@ -282,19 +510,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("calls: 0")
         print("failures: 0")
         print(f"smoke_steps: {args.steps}")
+        print(f"ports: {plan['ports']}")
         print(f"trainer_cuda_visible_devices: {plan['trainer_cuda_visible_devices']}")
         print(f"service_gpus: {','.join(s['name'] + '=' + s['cuda_visible_devices'] for s in plan['services'])}")
         print(f"lora_hooks_wired: {res['lora_hooks_wired']}")
         return int(res["rc"])
 
-    # Live 8-GPU smoke execution (only after explicit GPU handoff!)
-    gpus_before = _gpu_used_mib()
-    if gpus_before and any(v > 500 for v in gpus_before):
-        print(f"status: GPU_BUSY_ABORT\nrc: 3\ncalls: 0\nfailures: 0\ngpus_before: {gpus_before}")
+    # 1. Strict 8-GPU idle guard (never waits, never kills other processes)
+    idle_ok, idle_reason, gpu_details = check_gpus_idle()
+    if not idle_ok:
+        print("status: GPU_BUSY_ABORT")
+        print("rc: 3")
+        print("calls: 0")
+        print("failures: 0")
+        print(f"gpu_guard_reason: {idle_reason}")
+        print(f"gpus_before: {gpu_details['mem_by_gpu']}")
         return 3
 
+    # 2. Verify clean run_dir, 24-problem manifest, weights, and disk/quota
+    pre = preflight_smoke_inputs(run_dir=run_dir)
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ckpt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (run_dir / "smoke_preflight_receipt.json").write_text(
+        json.dumps({"gpu_before": gpu_details, "preflight": pre, "ports": plan["ports"]}, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
     smoke_ids_path = tcfg.RUN_DIR / "manifests" / "smoke_24_ids.jsonl"
-    smoke_parquet = args.run_dir / "data" / "smoke_24.parquet"
+    smoke_parquet = run_dir / "data" / "smoke_24.parquet"
     smoke_ids = ps.load_jsonl_ids(smoke_ids_path)
     ps.filter_parquet_by_ordered_ids(tcfg.T061_POOL_TRAIN_PARQUET, smoke_ids, smoke_parquet)
 
@@ -307,7 +550,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "SERVING_API_KEY": token,
             "STUDENT_API_BASE": plan["student_api_base"],
             "JUDGE_API_BASE": plan["judge_api_base"],
-            "WORK_DIR": str(args.run_dir),
+            "WORK_DIR": str(run_dir),
             "EDUARDO_RECIPE_DIR": str(eduardo_cfg_dir.parent),
             "EXPERIMENT": "t074_stage1_smoke",
         }
@@ -333,16 +576,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     rc = 1
     try:
-        # 1-2. Launch Student (GPU 6, 7), Proxy, and Qwen4 Judge (GPU 4, 5)
+        # 3. Launch backends (student_0, student_1, qwen4_judge) + serving_proxy
         for svc in plan["services"]:
             svc_env = dict(base_env)
             svc_env["CUDA_VISIBLE_DEVICES"] = svc["cuda_visible_devices"]
-            fh = (args.run_dir / svc["log"]).open("ab")
+            fh = (run_dir / svc["log"]).open("ab")
             try:
                 p = subprocess.Popen(
                     svc["cmd"],
                     env=svc_env,
-                    cwd=args.run_dir,
+                    cwd=run_dir,
                     stdin=subprocess.DEVNULL,
                     stdout=fh,
                     stderr=subprocess.STDOUT,
@@ -352,17 +595,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 fh.close()
             procs.append((svc["name"], p))
 
-        # 3. Wait for all health checks
+        # 4. Wait for health checks (backends first, then both proxy frontends)
         for svc in plan["services"]:
-            _wait_health(svc["health_url"], timeout_s=600.0, procs=procs)
+            for url in svc["health_urls"]:
+                _wait_health(url, timeout_s=600.0, procs=procs)
 
-        # 4. Launch trainer explicitly pinned to CUDA_VISIBLE_DEVICES=0,1,2,3
+        # 5. Launch trainer explicitly pinned to CUDA_VISIBLE_DEVICES=0,1,2,3
         trainer_env = dict(base_env)
         trainer_env["CUDA_VISIBLE_DEVICES"] = plan["trainer_cuda_visible_devices"]
         trainer_cmd = [
             str(py_exe), "-B", "-m", "training.t074_grpo27b.trainer_entry",
             "--eduardo-config-dir", str(eduardo_cfg_dir),
-            "--work-dir", str(args.run_dir),
+            "--work-dir", str(run_dir),
             "--ckpt-dir", str(ckpt_dir),
             "--raytmp", str(raytmp),
             "--train-parquet", str(smoke_parquet),
@@ -371,11 +615,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--save-freq", str(args.steps),
             "--test-freq", "1000",
         ]
-        with (args.run_dir / "trainer.log").open("ab") as tfh:
+        with (run_dir / "trainer.log").open("ab") as tfh:
             trainer_proc = subprocess.Popen(
                 trainer_cmd,
                 env=trainer_env,
-                cwd=args.run_dir,
+                cwd=run_dir,
                 stdin=subprocess.DEVNULL,
                 stdout=tfh,
                 stderr=subprocess.STDOUT,
@@ -386,13 +630,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     finally:
         _cleanup()
 
-    gpus_after = _gpu_used_mib()
-    sr.main(["--work-dir", str(args.run_dir)])
+    after_ok, after_reason, after_details = check_gpus_idle()
+    sr.main(["--work-dir", str(run_dir)])
+    print(f"run_dir: {run_dir}")
     print(f"status: {'T074_SMOKE_DONE' if rc == 0 else 'T074_SMOKE_FAILED'}")
     print(f"rc: {rc}")
     print("calls: 0")
     print(f"failures: {0 if rc == 0 else 1}")
-    print(f"gpus_after: {gpus_after}")
+    print(f"gpus_after_ok: {after_ok}")
+    print(f"gpus_after_reason: {after_reason}")
+    print(f"gpus_after: {after_details['mem_by_gpu']}")
     return int(rc)
 
 
