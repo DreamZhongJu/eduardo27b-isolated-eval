@@ -635,24 +635,31 @@ def check_student_view_isolation(
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)) or len(messages) == 0:
         raise ValueError(f"HARD STOP: Cannot check isolation on missing/empty `messages` for {arm_id}")
     leaks: list[dict[str, Any]] = []
+    raw_visible_leaks: list[dict[str, Any]] = []
     for idx, m in enumerate(messages):
         if m.get("role") != "assistant":
             continue
         raw_content = str(m.get("content") or "")
         sp = split_teacher_thinking_and_visible(raw_content, assume_thinking=assume_thinking)
         raw_visible = raw_content.split("</think>", 1)[1] if "</think>" in raw_content else ""
-        for chan, txt in (("visible_raw", raw_visible), ("visible_clean", str(sp.get("visible_clean") or ""))):
-            if not txt:
-                continue
+        if raw_visible:
             try:
-                assert_no_private_tags(txt, context=f"{arm_id}_turn_{idx}_{chan}")
+                assert_no_private_tags(raw_visible, context=f"{arm_id}_turn_{idx}_visible_raw")
             except AssertionError as exc:
-                leaks.append({"turn_idx": idx, "channel": chan, "error": str(exc)})
+                raw_visible_leaks.append({"turn_idx": idx, "channel": "visible_raw", "error": str(exc)})
+        vis_clean = str(sp.get("visible_clean") or "")
+        if vis_clean:
+            try:
+                assert_no_private_tags(vis_clean, context=f"{arm_id}_turn_{idx}_visible_clean")
+            except AssertionError as exc:
+                leaks.append({"turn_idx": idx, "channel": "visible_clean", "error": str(exc)})
     return {
         "arm_id": arm_id,
         "isolated_ok": len(leaks) == 0,
         "leak_count": len(leaks),
         "leaks": leaks,
+        "raw_visible_leak_count": len(raw_visible_leaks),
+        "raw_visible_leaks": raw_visible_leaks,
     }
 
 

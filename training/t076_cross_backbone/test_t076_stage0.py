@@ -1152,5 +1152,36 @@ class TestT076Stage0(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_17_raw_visible_private_tag_stripped_not_hard_stop(self) -> None:
+        """Stage 1 fix: model emitting [Spine] after </think> in visible_raw is stripped by T-051/T-070
+        into clean visible_clean (student view), so isolated_ok remains True and raw_visible_leak_count
+        is recorded as telemetry; only surviving visible_clean leaks trigger isolated_ok=False."""
+        msgs = [
+            {"role": "user", "content": "Help me solve x + 1 = 2."},
+            {
+                "role": "assistant",
+                "content": (
+                    "<think>\n[Spine] Solve linear equation\n[State] Start\n[Phase] I\n[Plan] Ask step\n</think>\n"
+                    "[Spine] Solve linear equation\nTry subtracting 1 from both sides."
+                ),
+            },
+        ]
+        iso = check_student_view_isolation(msgs, arm_id="C3", assume_thinking=True)
+        self.assertTrue(iso["isolated_ok"])
+        self.assertEqual(iso["leak_count"], 0)
+        self.assertEqual(iso["raw_visible_leak_count"], 1)
+        self.assertEqual(iso["raw_visible_leaks"][0]["channel"], "visible_raw")
+
+        from unittest import mock
+        with mock.patch(
+            "training.t076_cross_backbone.rollout_and_cache.split_teacher_thinking_and_visible",
+            return_value={"thinking": "", "visible_clean": "[Spine] leaked to student"},
+        ):
+            iso_bad = check_student_view_isolation(msgs, arm_id="C3", assume_thinking=True)
+            self.assertFalse(iso_bad["isolated_ok"])
+            self.assertEqual(iso_bad["leak_count"], 1)
+            self.assertEqual(iso_bad["leaks"][0]["channel"], "visible_clean")
+
+
 if __name__ == "__main__":
     unittest.main()

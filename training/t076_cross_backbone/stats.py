@@ -373,6 +373,10 @@ def compute_per_arm_process_and_cost(
         total_blank_turns = sum(int(r.get("blanked_turns", 0)) for r in recs)
         cls_with_blank = sum(1 for r in recs if int(r.get("blanked_turns", 0)) > 0)
         leak_cls = sum(1 for r in recs if bool(r.get("leak_gate_flagged")))
+        student_view_leak_turns = sum(int((r.get("student_view_isolation") or {}).get("leak_count", 0)) for r in recs)
+        raw_vis_tag_turns = sum(int((r.get("student_view_isolation") or {}).get("raw_visible_leak_count", 0)) for r in recs)
+        raw_vis_tag_cls = sum(1 for r in recs if int((r.get("student_view_isolation") or {}).get("raw_visible_leak_count", 0)) > 0)
+        mem_parse_turns = sum(int(r.get("a6_memory_parse_turns", 0)) for r in recs)
 
         t_prompt, t_comp, t_vis, t_think, t_cached = [], [], [], [], []
         t_lat, s_lat, s_int_lat, s_pt_lat, j_lat = [], [], [], [], []
@@ -427,6 +431,12 @@ def compute_per_arm_process_and_cost(
                 "empty_reply_classroom_den": n_cls,
                 "leak_gate_descriptive_rate": round(leak_cls / n_cls, 6) if n_cls else None,
                 "leak_gate_descriptive_den": n_cls,
+                "student_view_leak_turns": student_view_leak_turns,
+                "raw_visible_private_tag_turns": raw_vis_tag_turns,
+                "raw_visible_private_tag_turn_rate": round(raw_vis_tag_turns / total_t_turns, 6) if total_t_turns else None,
+                "raw_visible_private_tag_classroom_count": raw_vis_tag_cls,
+                "a6_memory_parse_turns": mem_parse_turns,
+                "a6_memory_parse_turn_rate": round(mem_parse_turns / total_t_turns, 6) if total_t_turns else None,
             },
             "cost_and_latency": {
                 "teacher_prompt_tokens": _summary_stats(t_prompt, n_cls),
