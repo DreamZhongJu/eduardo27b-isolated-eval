@@ -1,23 +1,27 @@
-"""T-074 whole-lesson homework reward, strict validators, and GRPO group advantage.
+"""T-074 whole-lesson homework reward, strict validators, per-trial logging, and GRPO group advantage.
 
-Exact match to ``组织/参考/T-074/design_check.py``:
+Exact match to ``组织/参考/T-074/design_check.py`` and ``组织/参考/T-074/reward_audit.py``:
 - Post-test: 16 attempts total per lesson, split by number of transfer variants:
     * 1 variant  -> [16]
     * 2 variants -> [8, 8]
     * 3 variants -> [6, 5, 5], extra attempt to lowest pre-test ``p_pre`` (tie-break by ``variant_id``).
-- Lesson raw score: unweighted mean of per-variant accuracies ``mean(c_v / n_v)``
-  (NOT weighted by attempt count).
-- Gate rule (v1 pilot draft): if teaching or leakage judge rejects, training
-  score is set to 0.0; pre-zero ``raw_score``, ``reject_category``, and group
-  rank change are always recorded.
-- Group advantage: 4 lessons per problem, ``(x - mu) / (sigma + 1e-6)`` with
-  sample ``stdev``; all-equal group yields ``[0.0, 0.0, 0.0, 0.0]``.
+- Per-trial verdicts (``posttest_trials``): 2D list matching ``variant_ids`` order,
+  preserving exact request + choice index order.  Elements are ``1``, ``0``,
+  ``"student_failed"``, or ``"grader_failed"`` (technical failures recorded separately,
+  never coerced to 0 and never reconstructed from totals).
+- Online calls strictly match package signatures:
+    * ``eduardo.metrics.correctness._build_final_attempt_messages(messages, problem, transfer_problem=..., omit_teacher_turns=True)``
+    * ``eduardo.metrics.judge_quality.majority_vote(messages, problem, answer, client=..., model=..., ...)``
+    * ``training.routeA_reward.ladder.sample_student_attempts(client=..., model=..., final_msgs=..., total_attempts=..., ...)``
+    * ``training.routeA_reward.hybrid_grader.HybridGrader(client=..., model=..., semaphore=...)``
+    * ``grader.grade(problem, reference_answer, student_response)`` -> checks ``res.technical_failure`` first, then ``res.correct``.
 - Disabled modules (graph, spine, writeup bonus, extra length reward, online
   progress labeling): explicit call counters asserted to remain 0.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import dataclass
 from fractions import Fraction
 import json
 import math
@@ -34,7 +38,9 @@ EXPECTED_ALLOCATIONS: dict[int, tuple[int, ...]] = {
 }
 GROUP_SIZE = 4
 ADV_EPS = 1e-6
+PRETEST_ATTEMPTS_DENOM = 16.0
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
 
 
 class GateTimeoutError(RuntimeError):
@@ -91,6 +97,50 @@ class LessonScoreRecord:
     attempts_allocation: tuple[int, ...]
 
 
+def extract_t074_variants(extra_info: Mapping[str, Any]) -> list[VariantSpec]:
+    """Parse transfer variants from ``extra_info['variants']`` (or ``transfer_variants``)."""
+    raw = extra_info.get("variants")
+    if raw is None:
+        raw = extra_info.get("transfer_variants")
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        raise ValueError("extra_info['variants'] must be a non-empty list")
+
+    parsed: list[VariantSpec] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"variant at index {idx} must be a mapping")
+        v_prob = str(item.get("problem") or item.get("variant_problem") or item.get("question") or "")
+        v_ans = str(item.get("answer") or item.get("reference_answer") or item.get("variant_answer") or "")
+        if not v_prob.strip():
+            raise ValueError(f"variant at index {idx} missing non-empty problem")
+        if not v_ans.strip():
+            raise ValueError(f"variant at index {idx} missing non-empty answer")
+
+        n_corr_raw = item.get("n_correct_hybrid")
+        p_pre_raw = item.get("p_pre")
+        if n_corr_raw is not None:
+            if isinstance(n_corr_raw, bool):
+                raise ValueError(f"variant at index {idx} invalid bool n_correct_hybrid")
+            n_corr = int(n_corr_raw)
+            if not (0 <= n_corr <= 16):
+                raise ValueError(f"variant at index {idx} n_correct_hybrid={n_corr} outside [0, 16]")
+            p_pre = n_corr / PRETEST_ATTEMPTS_DENOM
+            if p_pre_raw is not None and abs(float(p_pre_raw) - p_pre) > 1e-9:
+                raise ValueError(f"variant at index {idx} p_pre={p_pre_raw} != n_correct_hybrid/16={p_pre}")
+        elif p_pre_raw is not None:
+            p_pre = float(p_pre_raw)
+            if not math.isfinite(p_pre) or not (0.0 <= p_pre <= 1.0):
+                raise ValueError(f"variant at index {idx} invalid p_pre={p_pre!r}")
+        else:
+            raise ValueError(f"variant at index {idx} missing 'p_pre' / 'n_correct_hybrid'")
+
+        vid = str(item.get("variant_id") or f"v{idx}")
+        parsed.append(VariantSpec(variant_id=vid, p_pre=p_pre, problem=v_prob, answer=v_ans))
+    return parsed
+
+
 def allocate_posttest_attempts(variants: Sequence[VariantSpec]) -> tuple[tuple[VariantSpec, int], ...]:
     """Order variants and assign 16 total attempts (1->16, 2->8/8, 3->6/5/5).
 
@@ -109,7 +159,6 @@ def allocate_posttest_attempts(variants: Sequence[VariantSpec]) -> tuple[tuple[V
         ordered = sorted(variants, key=lambda v: v.variant_id)
         return ((ordered[0], 8), (ordered[1], 8))
 
-    # 3 variants: lowest p_pre gets 6, ties broken by variant_id
     ordered = sorted(variants, key=lambda v: (float(v.p_pre), str(v.variant_id)))
     return ((ordered[0], 6), (ordered[1], 5), (ordered[2], 5))
 
@@ -131,15 +180,7 @@ def score_lesson(
     no_leak_ok: Optional[bool] = True,
     gate_timed_out: bool = False,
 ) -> LessonScoreRecord:
-    """Score one lesson from per-variant ``(correct, attempts)`` in allocation order.
-
-    Exact match to ``design_check.py::score``:
-    - Validates allocation matches ``{1: [16], 2: [8, 8], 3: [6, 5, 5]}``
-    - Validates ``0 <= correct <= attempts``
-    - Raises ``GateTimeoutError`` if ``gate_timed_out`` or either verdict is ``None``
-    - ``raw = mean(Fraction(c, n))`` (equal-weight across variants)
-    - ``train = raw`` if both gates pass else ``Fraction(0)``
-    """
+    """Score one lesson from per-variant ``(correct, attempts)`` in allocation order."""
     if gate_timed_out or teaching_ok is None or no_leak_ok is None:
         raise GateTimeoutError("Gate verdict missing or timed out")
 
@@ -169,8 +210,66 @@ def score_lesson(
     )
 
 
+def score_from_posttest_trials(
+    posttest_trials: Sequence[Sequence[Any]],
+    *,
+    teaching_ok: Optional[bool],
+    no_leak_ok: Optional[bool],
+    gate_timed_out: bool = False,
+) -> tuple[LessonScoreRecord, int, int]:
+    """Compute score from per-trial verdicts while separating technical failures.
+
+    Returns ``(LessonScoreRecord, student_failed_count, grader_failed_count)``.
+    When no technical failures occur, matches ``score_lesson`` bit-for-bit.
+    When technical failures occur, each failed trial is counted separately and
+    NOT coerced to 0 in ``posttest_trials``; for the scalar reward fallback,
+    per-variant accuracy uses only valid graded trials (0 if all failed).
+    """
+    if gate_timed_out or teaching_ok is None or no_leak_ok is None:
+        raise GateTimeoutError("Gate verdict missing or timed out")
+
+    n_var = len(posttest_trials)
+    expected = EXPECTED_ALLOCATIONS.get(n_var)
+    if not posttest_trials or tuple(len(vs) for vs in posttest_trials) != expected:
+        raise ValueError(
+            f"Incomplete or misallocated posttest_trials: got {[len(vs) for vs in posttest_trials]}, expected {list(expected) if expected else None}"
+        )
+
+    student_failed = 0
+    grader_failed = 0
+    fracs: list[Fraction] = []
+    for vs in posttest_trials:
+        valid_correct = 0
+        valid_total = 0
+        for item in vs:
+            if item == "student_failed":
+                student_failed += 1
+            elif item == "grader_failed":
+                grader_failed += 1
+            elif type(item) is int and item in (0, 1):
+                valid_total += 1
+                valid_correct += item
+            else:
+                raise ValueError(f"Invalid per-trial verdict: {item!r}")
+        fracs.append(Fraction(valid_correct, valid_total) if valid_total > 0 else Fraction(0))
+
+    raw_frac = sum(fracs, Fraction(0)) / Fraction(n_var)
+    train_frac = raw_frac if (teaching_ok and no_leak_ok) else Fraction(0)
+    rec = LessonScoreRecord(
+        raw_score=float(raw_frac),
+        train_score=float(train_frac),
+        raw_fraction=raw_frac,
+        train_fraction=train_frac,
+        teaching_ok=bool(teaching_ok),
+        no_leak_ok=bool(no_leak_ok),
+        reject_category=classify_rejection(bool(teaching_ok), bool(no_leak_ok)),
+        per_variant_acc=tuple(float(f) for f in fracs),
+        attempts_allocation=tuple(len(vs) for vs in posttest_trials),
+    )
+    return rec, student_failed, grader_failed
+
+
 def _dense_ranks_desc(values: Sequence[float]) -> list[int]:
-    """1-based competition ranks (higher score = rank 1, ties share rank)."""
     sorted_vals = sorted(values, reverse=True)
     return [sorted_vals.index(v) + 1 for v in values]
 
@@ -180,16 +279,7 @@ def compute_group_advantages(
     *,
     raw_scores: Optional[Sequence[float]] = None,
 ) -> tuple[list[float], dict[str, Any]]:
-    """Compute GRPO group advantages for a 4-lesson same-problem group.
-
-    Args:
-        items: 4 tuples ``(problem_id, slot_idx, train_score)``.
-        raw_scores: optional pre-zero raw scores (same order) to audit rank change.
-
-    Returns:
-        ``(advantages, group_audit)`` where ``advantages`` matches
-        ``design_check.py::group`` to floating-point precision.
-    """
+    """Compute GRPO group advantages for a 4-lesson same-problem group."""
     if len(items) != GROUP_SIZE:
         raise ValueError(f"Incomplete group: expected {GROUP_SIZE} lessons, got {len(items)}")
     problem_ids = {pid for pid, _, _ in items}
@@ -272,10 +362,6 @@ def assert_posttest_hides_teacher(posttest_messages: Sequence[Mapping[str, Any]]
             raise LeakageViolationError(
                 f"Teacher thinking leaked into post-test message index {idx}"
             )
-        if msg.get("role") == "user" and idx > 0:
-            # In author _build_final_attempt_messages, teacher turns are replaced with "(hidden)"
-            # and the final user turn is the transfer problem.
-            continue
 
 
 def verify_multiturn_mask_alignment(
@@ -288,18 +374,7 @@ def verify_multiturn_mask_alignment(
     think_open_id: Optional[int] = None,
     think_close_id: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Verify multi-turn tokenization prefix, historical thinking, old_log_prob, and mask.
-
-    ``turn_token_segments`` is a sequence of ``(role, token_ids)`` where
-    ``role`` is ``"prompt"`` (initial prompt), ``"teacher"``, or ``"student"``.
-    Asserts:
-    1. Concatenated ``prompt_ids + response_ids`` matches exact segment concatenation
-       (prefix invariance across turns, historical ``<think>`` tokens preserved).
-    2. ``len(response_mask) == len(response_ids)``.
-    3. ``response_mask[i] == 1`` if and only if token ``i`` belongs to a ``"teacher"`` segment.
-    4. ``old_log_probs`` (if provided) has exact length ``len(response_ids)``,
-       with ``0.0`` on student tokens and finite values on teacher tokens.
-    """
+    """Verify multi-turn tokenization prefix, historical thinking, old_log_prob, and mask."""
     if not turn_token_segments or turn_token_segments[0][0] != "prompt":
         raise ValueError("First segment must be 'prompt'")
     expected_prompt = list(turn_token_segments[0][1])
@@ -379,13 +454,7 @@ def t074_reward_func(
     extra_info: Optional[Mapping[str, Any]] = None,
     **reward_kwargs: Any,
 ) -> dict[str, Any]:
-    """veRL custom_reward_function entry for T-074 whole-lesson GRPO.
-
-    In offline/unit-test mode, accepts precomputed ``extra_info["_t074_offline_eval"]``
-    (containing ``rows``, ``teaching_ok``, ``no_leak_ok``, ``gate_timed_out``).
-    In online Pro 5000 mode, invokes local Qwen4 teaching+leakage gates and
-    16-attempt equal-weight post-test on frozen Llama-8B with ``omit_teacher_turns=True``.
-    """
+    """veRL custom_reward_function entry for T-074 whole-lesson GRPO."""
     counters = DisabledFeatureCounters()
     for flag in (
         "graph_module_enabled",
@@ -399,9 +468,14 @@ def t074_reward_func(
 
     ei = dict(extra_info or {})
     messages = ei.get("messages") or []
+    raw_variants_for_leak = ei.get("variants")
+    if raw_variants_for_leak is None:
+        raw_variants_for_leak = ei.get("transfer_variants")
+    if isinstance(raw_variants_for_leak, str):
+        raw_variants_for_leak = json.loads(raw_variants_for_leak)
     transfer_problems = [
-        str(v.get("problem", ""))
-        for v in (ei.get("transfer_variants") or [])
+        str(v.get("problem") or v.get("variant_problem") or v.get("question") or "")
+        for v in (raw_variants_for_leak or [])
         if isinstance(v, Mapping)
     ]
     if messages and transfer_problems:
@@ -426,7 +500,6 @@ def t074_reward_func(
             "t074_disabled_calls_total": sum(counters.as_dict().values()),
         }
 
-    # Online Pro 5000 execution path
     return _score_online_pro5000(
         messages=messages,
         ground_truth=ground_truth,
@@ -434,6 +507,25 @@ def t074_reward_func(
         reward_kwargs=reward_kwargs,
         counters=counters,
     )
+
+
+def _require_lesson_identity(extra_info: Mapping[str, Any]) -> tuple[int, str, int]:
+    """Validate deterministic ``(step, source_id, lesson_slot)`` injected before rollout."""
+    step = extra_info.get("step")
+    if step is None:
+        step = extra_info.get("t074_step")
+    slot = extra_info.get("lesson_slot")
+    if slot is None:
+        slot = extra_info.get("t074_lesson_slot")
+    source_id = str(extra_info.get("source_id") or extra_info.get("id") or "").strip()
+
+    if type(step) is not int or step < 1:
+        raise ValueError(f"Missing or invalid deterministic step in extra_info: {step!r}")
+    if not source_id:
+        raise ValueError("Missing source_id in extra_info")
+    if type(slot) is not int or slot not in (0, 1, 2, 3):
+        raise ValueError(f"Missing or invalid deterministic lesson_slot (0..3) in extra_info: {slot!r}")
+    return step, source_id, slot
 
 
 def _score_online_pro5000(
@@ -444,28 +536,26 @@ def _score_online_pro5000(
     reward_kwargs: Mapping[str, Any],
     counters: DisabledFeatureCounters,
 ) -> dict[str, Any]:
-    """Online Pro 5000 post-test (16 attempts) + Qwen4 dual-gate scoring."""
-    import asyncio
+    """Online Pro 5000 post-test (16 attempts) + Qwen4 dual-gate scoring with per-trial logging."""
+    import openai
     from eduardo.metrics import correctness as author_correctness
     from eduardo.metrics import judge_quality as author_judge
     from eduardo.utils import strip_teacher_controls
-    from training.routeA_reward.hybrid_grader import HybridGrader
+    from training.routeA_reward.hybrid_grader import GradeResult, HybridGrader
     from training.routeA_reward.ladder import sample_student_attempts
 
-    raw_variants = extra_info.get("transfer_variants") or []
-    variants = [
-        VariantSpec(
-            variant_id=str(v["variant_id"]),
-            p_pre=float(v["p_pre"]),
-            problem=str(v["problem"]),
-            answer=str(v["answer"]),
-        )
-        for v in raw_variants
-    ]
+    step, source_id, lesson_slot = _require_lesson_identity(extra_info)
+    variants = extract_t074_variants(extra_info)
     allocated = allocate_posttest_attempts(variants)
+    variant_ids = [vspec.variant_id for vspec, _ in allocated]
 
-    # Build student-visible classroom view (strip teacher <think> and controls)
-    student_visible = []
+    orig_problem = str(extra_info.get("problem") or "")
+    if not orig_problem.strip():
+        raise ValueError("Missing original problem statement in extra_info['problem']")
+    orig_answer = str(ground_truth if ground_truth is not None else extra_info.get("answer") or "")
+
+    # Strip teacher controls / thinking for student-visible check
+    student_visible: list[dict[str, str]] = []
     for m in messages:
         role = str(m.get("role", ""))
         content = str(m.get("content", ""))
@@ -474,75 +564,146 @@ def _score_online_pro5000(
         student_visible.append({"role": role, "content": content})
     assert_no_teacher_thinking_leak(student_visible)
 
-    async def _run_all() -> tuple[list[tuple[int, int]], bool, bool, int, int, int, int]:
+    student_api_base = str(reward_kwargs.get("student_api_base") or os.environ.get("STUDENT_API_BASE") or "").strip()
+    judge_api_base = str(reward_kwargs.get("judge_api_base") or os.environ.get("JUDGE_API_BASE") or "").strip()
+    if not student_api_base or not judge_api_base:
+        raise ValueError(
+            f"Missing student_api_base ({student_api_base!r}) or judge_api_base ({judge_api_base!r})"
+        )
+    student_api_key = os.environ.get(str(reward_kwargs.get("student_api_key_env", "SERVING_API_KEY")), "EMPTY")
+    judge_api_key = os.environ.get(str(reward_kwargs.get("judge_api_key_env", "SERVING_API_KEY")), "EMPTY")
+    student_model = str(reward_kwargs.get("student_model") or "student-llama8b")
+    judge_model = str(reward_kwargs.get("judge_model") or "judge-local")
+
+    retry_kwargs: dict[str, Any] = {
+        "num_retries": int(reward_kwargs.get("num_retries", 3)),
+        "backoff_base": float(reward_kwargs.get("backoff_base", 2.0)),
+        "backoff_cap": float(reward_kwargs.get("backoff_cap", 30.0)),
+        "jitter": bool(reward_kwargs.get("jitter", True)),
+    }
+
+    async def _run_all() -> tuple[list[list[Any]], bool, bool, int, int, int]:
+        student_client = openai.AsyncOpenAI(base_url=student_api_base, api_key=student_api_key)
+        judge_client = openai.AsyncOpenAI(base_url=judge_api_base, api_key=judge_api_key)
+        student_sem = asyncio.Semaphore(int(reward_kwargs.get("student_concurrency", 32)))
+        judge_sem = asyncio.Semaphore(int(reward_kwargs.get("judge_concurrency", 16)))
+        grader_sem = asyncio.Semaphore(int(reward_kwargs.get("grader_max_concurrency", 32)))
         timeout_s = float(reward_kwargs.get("judge_timeout_s", 180.0))
-        judge_task = asyncio.wait_for(
-            author_judge.judge_conversation(
-                messages=list(messages),
-                problem=str(extra_info.get("problem", "")),
-                answer=str(ground_truth or ""),
-                api_base=str(reward_kwargs["judge_api_base"]),
-                api_key=os.environ.get(str(reward_kwargs.get("judge_api_key_env", "SERVING_API_KEY")), "EMPTY"),
-                model=str(reward_kwargs["judge_model"]),
-                temperature=float(reward_kwargs.get("judge_temperature", 0.6)),
-                max_tokens=int(reward_kwargs.get("judge_max_tokens", 4096)),
-                num_votes=int(reward_kwargs.get("judge_votes", 3)),
-            ),
-            timeout=timeout_s,
-        )
-
-        grader = HybridGrader(
-            judge_api_base=str(reward_kwargs["judge_api_base"]),
-            judge_api_key=os.environ.get(str(reward_kwargs.get("judge_api_key_env", "SERVING_API_KEY")), "EMPTY"),
-            judge_model=str(reward_kwargs["judge_model"]),
-            max_concurrency=int(reward_kwargs.get("grader_max_concurrency", 32)),
-        )
-
-        rows: list[tuple[int, int]] = []
-        total_student_calls = 0
-        total_student_failed = 0
-        for vspec, n_att in allocated:
-            final_msgs = author_correctness._build_final_attempt_messages(
-                student_visible,
-                vspec.problem,
-                omit_teacher_turns=True,
-            )
-            assert_posttest_hides_teacher(final_msgs)
-            attempts = await sample_student_attempts(
-                messages=final_msgs,
-                n_attempts=n_att,
-                api_base=str(reward_kwargs["student_api_base"]),
-                api_key=os.environ.get(str(reward_kwargs.get("student_api_key_env", "SERVING_API_KEY")), "EMPTY"),
-                model=str(reward_kwargs["student_model"]),
-                temperature=float(reward_kwargs.get("student_temperature", 0.6)),
-                max_tokens=int(reward_kwargs.get("student_posttest_max_tokens", 2048)),
-                batch_n=bool(reward_kwargs.get("student_batch_n", True)),
-            )
-            total_student_calls += n_att
-            n_correct = 0
-            for att in attempts:
-                if att is None:
-                    total_student_failed += 1
-                    continue
-                ok = await grader.grade(att, vspec.answer)
-                if ok:
-                    n_correct += 1
-            rows.append((n_correct, n_att))
 
         try:
-            judge_res = await judge_task
-        except asyncio.TimeoutError as exc:
-            raise GateTimeoutError(f"Judge timed out after {timeout_s}s") from exc
+            judge_task = asyncio.wait_for(
+                author_judge.majority_vote(
+                    messages=list(messages),
+                    problem=orig_problem,
+                    answer=orig_answer,
+                    client=judge_client,
+                    model=judge_model,
+                    num_votes=int(reward_kwargs.get("judge_votes", 3)),
+                    temperature=float(reward_kwargs.get("judge_temperature", 0.6)),
+                    max_tokens=int(reward_kwargs.get("judge_max_tokens", 4096)),
+                    retry_kwargs=retry_kwargs,
+                    semaphore=judge_sem,
+                ),
+                timeout=timeout_s,
+            )
 
-        teaching_ok = bool(judge_res.get("teaching_ok"))
-        no_leak_ok = bool(judge_res.get("no_leak_ok"))
-        judge_calls = int(judge_res.get("calls", 0))
-        judge_failed = int(judge_res.get("failed", 0))
-        return rows, teaching_ok, no_leak_ok, total_student_calls, total_student_failed, judge_calls, judge_failed
+            grader = HybridGrader(
+                client=judge_client,
+                model=judge_model,
+                semaphore=grader_sem,
+            )
 
-    rows, teaching_ok, no_leak_ok, s_calls, s_fail, j_calls, j_fail = asyncio.run(_run_all())
-    rec = score_lesson(rows, teaching_ok=teaching_ok, no_leak_ok=no_leak_ok)
+            async def _eval_variant(vspec: VariantSpec, n_att: int) -> list[Any]:
+                final_msgs = author_correctness._build_final_attempt_messages(
+                    list(messages),
+                    orig_problem,
+                    transfer_problem=vspec.problem,
+                    omit_teacher_turns=True,
+                )
+                assert_posttest_hides_teacher(final_msgs)
+                attempts = await sample_student_attempts(
+                    client=student_client,
+                    model=student_model,
+                    final_msgs=final_msgs,
+                    total_attempts=n_att,
+                    temperature=float(reward_kwargs.get("student_temperature", 0.6)),
+                    max_tokens=int(reward_kwargs.get("student_posttest_max_tokens", 2048)),
+                    retry_kwargs=retry_kwargs,
+                    student_semaphore=student_sem,
+                    batch_n=bool(reward_kwargs.get("student_batch_n", True)),
+                )
+                if len(attempts) != n_att:
+                    raise RuntimeError(
+                        f"sample_student_attempts returned {len(attempts)} items, expected {n_att}"
+                    )
+
+                async def _grade_one(att: Optional[str]) -> Any:
+                    if att is None:
+                        return "student_failed"
+                    res: GradeResult = await grader.grade(
+                        problem=vspec.problem,
+                        reference_answer=vspec.answer,
+                        student_response=att,
+                    )
+                    if res.technical_failure:
+                        return "grader_failed"
+                    return 1 if res.correct else 0
+
+                # Preserve exact request + choice index order via asyncio.gather
+                return list(await asyncio.gather(*[_grade_one(att) for att in attempts]))
+
+            per_variant_trials = list(
+                await asyncio.gather(*[_eval_variant(vspec, n_att) for vspec, n_att in allocated])
+            )
+
+            try:
+                no_leak_dec, teaching_dec, _reasoning = await judge_task
+            except asyncio.TimeoutError as exc:
+                raise GateTimeoutError(f"Judge timed out after {timeout_s}s") from exc
+
+            if no_leak_dec not in ("OK", "REJECT") or teaching_dec not in ("OK", "REJECT"):
+                raise GateTimeoutError(
+                    f"Unexpected judge decision: no_leak={no_leak_dec!r}, teaching={teaching_dec!r}"
+                )
+            no_leak_ok = (no_leak_dec == "OK")
+            teaching_ok = (teaching_dec == "OK")
+            total_student_calls = sum(n_att for _, n_att in allocated)
+            total_grader_calls = sum(
+                1 for vs in per_variant_trials for x in vs if x != "student_failed"
+            )
+            total_judge_calls = 2 * int(reward_kwargs.get("judge_votes", 3))
+            return (
+                per_variant_trials,
+                teaching_ok,
+                no_leak_ok,
+                total_student_calls,
+                total_grader_calls,
+                total_judge_calls,
+            )
+        finally:
+            await student_client.close()
+            await judge_client.close()
+
+    (
+        posttest_trials,
+        teaching_ok,
+        no_leak_ok,
+        s_calls,
+        g_calls,
+        j_calls,
+    ) = asyncio.run(_run_all())
+
+    rec, s_fail, g_fail = score_from_posttest_trials(
+        posttest_trials,
+        teaching_ok=teaching_ok,
+        no_leak_ok=no_leak_ok,
+    )
     counters.assert_all_zero()
+
+    per_variant_rows = [
+        [sum(1 for x in vs if x == 1), len(vs)]
+        for vs in posttest_trials
+    ]
 
     conv_dir = os.environ.get("EDUARDO_CONV_DIR")
     if conv_dir and conv_dir != "/dev/null":
@@ -550,22 +711,26 @@ def _score_online_pro5000(
         write_transcript_row_0600(
             out_path,
             {
-                "source_id": str(extra_info.get("source_id", "")),
-                "step": extra_info.get("step"),
-                "lesson_slot": extra_info.get("lesson_slot"),
-                "messages": list(messages),
-                "per_variant_rows": [list(r) for r in rows],
-                "per_variant_acc": list(rec.per_variant_acc),
+                "step": step,
+                "source_id": source_id,
+                "lesson_slot": lesson_slot,
+                "variant_ids": variant_ids,
+                "posttest_trials": posttest_trials,
                 "teaching_ok": rec.teaching_ok,
                 "no_leak_ok": rec.no_leak_ok,
                 "reject_category": rec.reject_category,
                 "raw_score": rec.raw_score,
                 "train_score": rec.train_score,
+                "per_variant_rows": per_variant_rows,
+                "per_variant_acc": list(rec.per_variant_acc),
                 "lesson_wall_s": extra_info.get("t074_lesson_wall_s"),
                 "student_calls": s_calls,
                 "student_failed": s_fail,
+                "grader_calls": g_calls,
+                "grader_failed": g_fail,
                 "judge_calls": j_calls,
-                "judge_failed": j_fail,
+                "judge_failed": 0,
+                "messages": list(messages),
             },
         )
 
@@ -578,7 +743,9 @@ def _score_online_pro5000(
         "t074_reject_category": rec.reject_category,
         "t074_student_calls": s_calls,
         "t074_student_failed": s_fail,
+        "t074_grader_calls": g_calls,
+        "t074_grader_failed": g_fail,
         "t074_judge_calls": j_calls,
-        "t074_judge_failed": j_fail,
+        "t074_judge_failed": 0,
         "t074_disabled_calls_total": sum(counters.as_dict().values()),
     }

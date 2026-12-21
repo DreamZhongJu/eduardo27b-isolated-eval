@@ -226,9 +226,56 @@ def _append_jsonl(path: Path, row: Mapping[str, Any]) -> None:
         fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+def assign_deterministic_lesson_slots(prompts: Any, *, group_size: int = 4) -> int:
+    """Stamp immutable ``(step, lesson_slot)`` onto each repeated prompt before async rollout.
+
+    Assigns ``lesson_slot = 0..group_size-1`` strictly by pre-rollout batch order per
+    ``source_id`` (NEVER by async completion order), replacing each ``extra_info`` dict
+    with an independent shallow copy so ``DataProto.repeat`` shared references cannot alias.
+    Returns the number of stamped items (0 if validation batch with step < 1).
+    """
+    meta = getattr(prompts, "meta_info", None) or {}
+    step_raw = meta.get("global_steps")
+    if step_raw is None or int(step_raw) < 1:
+        return 0
+    step = int(step_raw)
+
+    ntb = getattr(prompts, "non_tensor_batch", None)
+    if not isinstance(ntb, Mapping) or "extra_info" not in ntb:
+        return 0
+
+    extra_arr = ntb["extra_info"]
+    seen_slots: dict[str, int] = {}
+    new_extras: list[dict[str, Any]] = []
+    for idx, raw_ei in enumerate(extra_arr):
+        ei = dict(raw_ei) if isinstance(raw_ei, Mapping) else {}
+        sid = str(ei.get("source_id") or ei.get("id") or "").strip()
+        if not sid:
+            raise ValueError(f"Prompt index {idx} at step {step} missing source_id in extra_info")
+        slot = seen_slots.get(sid, 0)
+        if slot >= group_size:
+            raise ValueError(f"Prompt {sid!r} at step {step} exceeded group_size={group_size}")
+        seen_slots[sid] = slot + 1
+        ei["step"] = step
+        ei["lesson_slot"] = slot
+        new_extras.append(ei)
+
+    bad_counts = {sid: cnt for sid, cnt in seen_slots.items() if cnt != group_size}
+    if bad_counts:
+        raise ValueError(f"Incomplete pre-rollout groups at step {step}: {bad_counts}")
+
+    try:
+        import numpy as np
+        ntb["extra_info"] = np.array(new_extras, dtype=object)
+    except Exception:
+        ntb["extra_info"] = new_extras
+    return len(new_extras)
+
+
 def bound_t074_trainer(native_cls: type, *, audit_jsonl: Path) -> type:
-    """Wrap ``RayPPOTrainer`` to enforce step-0 LoRA identity, per-step LoRA delta,
-    and per-step ``rollout_probs_diff`` + ``actor/kl_loss`` + ``actor/pg_clipfrac`` logging."""
+    """Wrap ``RayPPOTrainer`` to enforce deterministic pre-rollout ``(step, lesson_slot)``
+    assignment, step-0 LoRA identity, per-step LoRA delta, and per-step
+    ``rollout_probs_diff`` + ``actor/kl_loss`` + ``actor/pg_clipfrac`` logging."""
 
     class T074RayPPOTrainer(native_cls):  # type: ignore[misc,valid-type]
         def init_workers(self, *args: Any, **kwargs: Any) -> Any:
@@ -238,6 +285,17 @@ def bound_t074_trainer(native_cls: type, *, audit_jsonl: Path) -> type:
             self._t074_prev_lora_l2 = l2_snap
             self._t074_step_counter = 0
             self._t074_last_lora_update: dict[str, Any] = {}
+
+            arm = getattr(self, "async_rollout_manager", None)
+            if arm is not None and hasattr(arm, "generate_sequences"):
+                orig_gen = arm.generate_sequences
+
+                def _wrapped_generate_sequences(prompts: Any, *g_args: Any, **g_kwargs: Any) -> Any:
+                    assign_deterministic_lesson_slots(prompts, group_size=4)
+                    return orig_gen(prompts, *g_args, **g_kwargs)
+
+                arm.generate_sequences = _wrapped_generate_sequences
+
             _append_jsonl(
                 audit_jsonl,
                 {

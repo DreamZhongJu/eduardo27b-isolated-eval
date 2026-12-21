@@ -1,4 +1,4 @@
-"""Build the code-only T-074 Stage 0 release kit zip + .sha256."""
+"""Build the code-only T-074 Stage 0/1 release kit zip + .sha256 (kit v5)."""
 from __future__ import annotations
 
 import argparse
@@ -7,12 +7,13 @@ from pathlib import Path
 from typing import Optional, Sequence
 import zipfile
 
-DEFAULT_KIT = "t074-stage0-kit-v4.zip"
+DEFAULT_KIT = "t074-stage0-kit-v5.zip"
 
 FILES = (
     "training/t074_grpo27b/__init__.py",
     "training/t074_grpo27b/config.py",
     "training/t074_grpo27b/reward_t074.py",
+    "training/t074_grpo27b/reward_audit.py",
     "training/t074_grpo27b/agent_loop_t074.py",
     "training/t074_grpo27b/pool_sampler.py",
     "training/t074_grpo27b/stats_bootstrap.py",
@@ -27,6 +28,9 @@ FILES = (
     "training/routeA_reward/__init__.py",
     "training/routeA_reward/hybrid_grader.py",
     "training/routeA_reward/ladder.py",
+    "training/routeA_reward/rasch.py",
+    "training/routeA_reward/reward_function.py",
+    "training/routeA_reward/simple_reward.py",
 )
 
 

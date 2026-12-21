@@ -455,7 +455,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir = (
         Path(args.run_dir)
         if args.run_dir is not None
-        else (tcfg.RUN_DIR / "smoke" / f"smoke_v4_{time.strftime('%Y%m%d_%H%M%S')}")
+        else (tcfg.RUN_DIR / "smoke" / f"smoke_v5_{time.strftime('%Y%m%d_%H%M%S')}")
     )
     ports = pick_free_ports([18961, 18962, 18971, 18972, 18981])
     help_text = ""
@@ -631,7 +631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _cleanup()
 
     after_ok, after_reason, after_details = check_gpus_idle()
-    sr.main(["--work-dir", str(run_dir)])
+    sr.main(["--work-dir", str(run_dir), "--steps", str(args.steps)])
     print(f"run_dir: {run_dir}")
     print(f"status: {'T074_SMOKE_DONE' if rc == 0 else 'T074_SMOKE_FAILED'}")
     print(f"rc: {rc}")

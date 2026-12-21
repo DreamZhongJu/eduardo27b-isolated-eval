@@ -1,6 +1,8 @@
-"""Empirical Stage 1 smoke summary: timing, long-tail lesson duration, gate
-rejection breakdown, pre-zero raw score distribution, LoRA/vLLM sync check,
-pre-registered Stage 2 LR rule, and empirical Stage 2 + Stage 3 GPU-hour estimate.
+"""Empirical Stage 1/2 summary: timing, long-tail lesson duration, gate rejection
+breakdown, pre-zero raw score distribution, LoRA/vLLM sync check, pre-registered
+Stage 2 LR rule, empirical Stage 2 + Stage 3 GPU-hour estimate, and the 3 offline
+reward diagnostics from ``reward_audit.py`` (per-trial coverage/failures, split-half
+ranking lift with 95% CI in percentage points, and gate advantage shift).
 """
 from __future__ import annotations
 
@@ -11,7 +13,10 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Optional, Sequence
 
+from training.t074_grpo27b import reward_audit as ra
+
 REJECT_RATE_STOP_THRESHOLD = 0.30
+TECH_FAIL_STOP_THRESHOLD = 0.01
 KL_LR_BUMP_THRESHOLD = 1e-4
 CLIPFRAC_LR_BUMP_THRESHOLD = 1e-4
 STAGE2_STEPS = 16
@@ -57,13 +62,56 @@ def parse_trainer_log_timings(log_text: str) -> dict[str, list[float]]:
     return out
 
 
+def compute_reward_diagnostics(
+    lesson_rows: Sequence[Mapping[str, Any]],
+    *,
+    expected_steps: Optional[int] = None,
+) -> dict[str, Any]:
+    """Run ``reward_audit.summarize`` when per-trial details exist; report gap otherwise."""
+    if not lesson_rows:
+        return {"available": False, "reason": "no_lesson_rows"}
+
+    has_trials = all("posttest_trials" in r and "variant_ids" in r for r in lesson_rows)
+    if not has_trials:
+        return {"available": False, "reason": "missing_posttest_trials_legacy_format"}
+
+    steps = expected_steps
+    if steps is None:
+        inferred = {int(r["step"]) for r in lesson_rows if type(r.get("step")) is int}
+        steps = max(inferred) if inferred else 3
+    if steps not in (3, 16):
+        return {"available": False, "reason": f"unsupported_steps_{steps}"}
+
+    raw = ra.summarize(list(lesson_rows), steps=steps)
+    total_trials = int(raw["trials"])
+    total_failed = int(raw["failures"]["student_failed"]) + int(raw["failures"]["grader_failed"])
+    tech_fail_rate = (total_failed / total_trials) if total_trials > 0 else 0.0
+
+    def _pp(val: Optional[float]) -> Optional[float]:
+        return round(float(val) * 100.0, 4) if val is not None else None
+
+    ci = raw["lift_ci95"]
+    return {
+        "available": True,
+        "steps": steps,
+        **raw,
+        "lift_ab_pp": _pp(raw["lift_ab"]),
+        "lift_ba_pp": _pp(raw["lift_ba"]),
+        "lift_pp": _pp(raw["lift"]),
+        "lift_ci95_pp": [_pp(ci[0]), _pp(ci[1])] if ci is not None else None,
+        "tech_failure_rate": round(tech_fail_rate, 6),
+        "tech_failure_stop_triggered": tech_fail_rate > TECH_FAIL_STOP_THRESHOLD,
+    }
+
+
 def summarize_smoke_run(
     *,
     step_audit_rows: Sequence[Mapping[str, Any]],
     lesson_rows: Sequence[Mapping[str, Any]],
     trainer_log_text: str = "",
+    expected_steps: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Compute all Stage 1 empirical metrics required by dual-review Inbox #3."""
+    """Compute all Stage 1 empirical metrics + 3 offline reward diagnostics."""
     step0_rows = [r for r in step_audit_rows if r.get("event") == "step0_lora_init"]
     update_rows = [r for r in step_audit_rows if r.get("event") == "step_update_audit"]
     update_rows.sort(key=lambda r: int(r.get("step", 0)))
@@ -101,7 +149,6 @@ def summarize_smoke_run(
     lesson_walls = [float(r["lesson_wall_s"]) for r in lesson_rows if r.get("lesson_wall_s") is not None]
     lesson_wall_dist = _dist_summary(lesson_walls)
 
-    # Empirical Stage 2 (16 steps) + Stage 3 (400 Dev-100 lessons) projection
     est_stage2_h = round((STAGE2_STEPS * mean_step_s) / 3600.0, 3) if mean_step_s is not None else None
     est_stage2_max_h = round((STAGE2_STEPS * max_step_s) / 3600.0, 3) if max_step_s is not None else None
     gen_plus_rew_s = (
@@ -109,7 +156,6 @@ def summarize_smoke_run(
         if mean_gen_s is not None
         else (mean_step_s * 0.8 if mean_step_s is not None else None)
     )
-    # Stage 3 has 400 lessons (400/32 = 12.5 rollout-batches) and 16 attempts/variant (up to ~2-3x posttest vs 16/lesson)
     est_stage3_h = (
         round(((STAGE3_LESSONS / LESSONS_PER_STEP) * gen_plus_rew_s) / 3600.0, 3)
         if gen_plus_rew_s is not None
@@ -121,7 +167,6 @@ def summarize_smoke_run(
         else None
     )
 
-    # Rejection breakdown & pre-zero raw score distribution
     n_lessons = len(lesson_rows)
     cat_counts = {"ok": 0, "teaching_only": 0, "leak_only": 0, "both": 0}
     raw_all: list[float] = []
@@ -143,7 +188,6 @@ def summarize_smoke_run(
     overall_reject_rate = (n_rejected / n_lessons) if n_lessons > 0 else 0.0
     reject_rate_stop = overall_reject_rate > REJECT_RATE_STOP_THRESHOLD
 
-    # Pre-registered Stage 2 LR decision rule (from T-074 Stage 0 dual review)
     last_step = update_rows[-1] if update_rows else {}
     last_kl = last_step.get("actor_kl_loss")
     last_clip = last_step.get("actor_pg_clipfrac")
@@ -154,6 +198,8 @@ def summarize_smoke_run(
             stage2_lr_rec = "5e-6"
     else:
         stage2_lr_rec = "pending_metrics"
+
+    diag = compute_reward_diagnostics(lesson_rows, expected_steps=expected_steps)
 
     return {
         "steps_completed": len(update_rows),
@@ -195,13 +241,15 @@ def summarize_smoke_run(
             "raw_score_ok": _dist_summary(raw_ok),
             "raw_score_rejected": _dist_summary(raw_rej),
         },
+        "reward_diagnostics": diag,
         "stage2_lr_recommendation": stage2_lr_rec,
     }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Summarize T-074 Stage 1 smoke run")
+    ap = argparse.ArgumentParser(description="Summarize T-074 Stage 1/2 run + 3 reward diagnostics")
     ap.add_argument("--work-dir", type=Path, required=True)
+    ap.add_argument("--steps", type=int, default=None, help="Expected steps (3 for smoke, 16 for short train)")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args(argv)
 
@@ -225,6 +273,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         step_audit_rows=audit_rows,
         lesson_rows=lesson_rows,
         trainer_log_text=log_text,
+        expected_steps=args.steps,
     )
     out_path = args.out_json or (args.work_dir / "t074_smoke_summary.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,6 +281,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     t = summary["timing"]
     g = summary["gating"]
+    d = summary["reward_diagnostics"]
     print(f"summary_json: {out_path}")
     print(f"steps_completed: {summary['steps_completed']}")
     print(f"step0_lora_identity_ok: {summary['step0_lora_identity_ok']}")
@@ -244,6 +294,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"overall_reject_rate: {g['overall_reject_rate']}")
     print(f"reject_rate_stop_triggered: {g['reject_rate_stop_triggered']}")
     print(f"stage2_lr_recommendation: {summary['stage2_lr_recommendation']}")
+    print(f"diag_available: {d.get('available')}")
+    if d.get("available"):
+        print(f"diag_usable_groups: {d['usable_groups']}/{d['groups']}")
+        print(f"diag_failures: {json.dumps(d['failures'], sort_keys=True)}")
+        print(f"diag_tech_failure_rate: {d['tech_failure_rate']}")
+        print(f"diag_tech_failure_stop: {d['tech_failure_stop_triggered']}")
+        print(f"diag_lift_ab_pp: {d['lift_ab_pp']}")
+        print(f"diag_lift_ba_pp: {d['lift_ba_pp']}")
+        print(f"diag_lift_pp: {d['lift_pp']}")
+        print(f"diag_lift_ci95_pp: {d['lift_ci95_pp']}")
+        print(f"diag_lift_signs: {d['lift_signs']}")
+        print(f"diag_kinds: {json.dumps(d['kinds'], sort_keys=True)}")
+        print(f"diag_rank_changed_groups: {d['rank_changed_groups']}")
+        print(f"diag_pos_new_lost: {d['positive']}/{d['new_positive']}/{d['lost_positive']}")
+        print(f"diag_mean_abs_gate_delta: {d['mean_abs_gate_delta']}")
     return 0
 
 

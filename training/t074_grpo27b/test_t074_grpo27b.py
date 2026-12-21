@@ -28,6 +28,7 @@ import unittest
 from training.t074_grpo27b import agent_loop_t074 as al
 from training.t074_grpo27b import config as tcfg
 from training.t074_grpo27b import pool_sampler as ps
+from training.t074_grpo27b import reward_audit as ra
 from training.t074_grpo27b import reward_t074 as rw
 from training.t074_grpo27b import smoke_report as sr
 from training.t074_grpo27b import stage1_smoke as s1
@@ -703,6 +704,326 @@ class TestT074KitV4ProxyAndGpuGuard(unittest.TestCase):
             for srv, _ in servers:
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestT074KitV5OnlineRewardAndAudit(unittest.TestCase):
+    """End-to-end tests for kit-v5 online reward branch, deterministic slots, and 3 reward diagnostics."""
+
+    def test_assign_deterministic_lesson_slots_ignores_async_order(self) -> None:
+        class FakePrompts:
+            def __init__(self, step: int, extras: list[dict]) -> None:
+                self.meta_info = {"global_steps": step}
+                self.non_tensor_batch = {"extra_info": extras}
+
+        shared = [{"source_id": f"q_{i}"} for i in range(8)]
+        repeated = [item for item in shared for _ in range(4)]
+        prompts = FakePrompts(step=2, extras=repeated)
+        stamped = te.assign_deterministic_lesson_slots(prompts, group_size=4)
+        self.assertEqual(stamped, 32)
+        out_extras = list(prompts.non_tensor_batch["extra_info"])
+        self.assertEqual(len({id(x) for x in out_extras}), 32)
+        for i in range(8):
+            grp = out_extras[4 * i : 4 * (i + 1)]
+            self.assertEqual([g["step"] for g in grp], [2, 2, 2, 2])
+            self.assertEqual([g["source_id"] for g in grp], [f"q_{i}"] * 4)
+            self.assertEqual([g["lesson_slot"] for g in grp], [0, 1, 2, 3])
+
+    def test_reward_audit_reference_parity_3_and_16_steps(self) -> None:
+        def _votes(n: int, total: int = 8) -> list[int]:
+            return [1] * n + [0] * (total - n)
+
+        def _make_group(counts, rejected=(), step=1, q="mock"):
+            rows = []
+            for slot, item in enumerate(counts):
+                trials = [_votes(item[0]) + _votes(item[1])] if isinstance(item, tuple) else item
+                rec = rw.score_lesson([(sum(xs), len(xs)) for xs in trials], teaching_ok=(slot not in rejected), no_leak_ok=True)
+                rows.append(
+                    {
+                        "step": step,
+                        "source_id": q,
+                        "lesson_slot": slot,
+                        "variant_ids": [str(i) for i in range(len(trials))],
+                        "posttest_trials": trials,
+                        "teaching_ok": slot not in rejected,
+                        "no_leak_ok": True,
+                        "raw_score": rec.raw_score,
+                        "train_score": rec.train_score,
+                    }
+                )
+            return rows
+
+        first = [[1] * 6, [1, 1, 0, 0, 0], [1, 1, 0, 0, 0]]
+        low = [[0] * 6, [0] * 5, [0] * 5]
+        g3 = _make_group([first, low, low, low])
+        self.assertAlmostEqual(g3[0]["raw_score"], 0.6)
+        r3 = ra.audit_group(g3)
+        self.assertAlmostEqual(r3["lift_ba"], 2 / 3)
+
+        only = ra.audit_group(_make_group([(4, 4)] * 4, rejected=(0,)))
+        self.assertEqual((only["kind"], only["new_positive"], only["lift"]), ("gate_only", 3, 0))
+
+        for steps in (3, 16):
+            rows = [
+                r
+                for s in range(1, steps + 1)
+                for i in range(8)
+                for r in _make_group([(8, 8), (4, 4), (4, 4), (0, 0)], step=s, q=f"{s}-{i}")
+            ]
+            diag = sr.compute_reward_diagnostics(rows[::-1], expected_steps=steps)
+            self.assertTrue(diag["available"])
+            self.assertEqual((diag["usable_groups"], diag["trials"]), (8 * steps, 512 * steps))
+            self.assertEqual(diag["lift_ci95_pp"], [50.0, 50.0])
+            self.assertFalse(diag["tech_failure_stop_triggered"])
+
+    def test_real_online_reward_branch_with_fake_openai_servers_and_audit(self) -> None:
+        """Full production online reward branch with fake OpenAI HTTP servers (0 real model calls).
+
+        Covers: 1/2/3 variant allocations, correct & wrong answers, teaching/leak gate
+        rejections, student_failed & grader_failed technical failures, async out-of-order
+        submissions, 0600 JSONL logging, and 3-step (24-group) reward_audit summary.
+        NEVER uses _t074_offline_eval.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import json
+        import os
+        import threading
+
+        try:
+            import openai  # noqa: F401
+            import eduardo  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"Online branch dependency unavailable in local env: {exc}")
+
+        class FakeStudentHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                n = int(payload.get("n", 1))
+                blob = " ".join(str(m.get("content", "")) for m in payload.get("messages", []))
+
+                if "TRIGGER_STUDENT_FAIL" in blob:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"simulated student 500")
+                    return
+
+                choices = []
+                for idx in range(n):
+                    if "TRIGGER_GRADER_FAIL" in blob and idx == 0:
+                        content = "Let me guess \\boxed{TRIGGER_GRADER_FAIL_ANS}"
+                    elif "ALL_CORRECT" in blob:
+                        content = "Therefore the answer is \\boxed{42}."
+                    elif "HALF_CORRECT" in blob:
+                        content = "Ans: \\boxed{42}" if (idx % 2 == 0) else "Ans: \\boxed{999}"
+                    else:
+                        content = "Ans: \\boxed{999}"
+                    choices.append(
+                        {
+                            "index": idx,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
+                    )
+
+                body = json.dumps(
+                    {
+                        "id": "chatcmpl-stu",
+                        "object": "chat.completion",
+                        "choices": choices,
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 8 * n, "total_tokens": 10 + 8 * n},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class FakeJudgeHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                blob = " ".join(str(m.get("content", "")) for m in payload.get("messages", []))
+
+                if "TRIGGER_GRADER_FAIL_ANS" in blob:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"simulated grader 500")
+                    return
+                if "reference_answer" in blob or "student_response" in blob or "equivalent" in blob.lower():
+                    content = json.dumps({"correct": False})
+                else:
+                    if "TRIGGER_TEACH_REJECT" in blob:
+                        content = json.dumps({"decision": "REJECT", "reasoning": "mock teach reject"})
+                    else:
+                        content = json.dumps({"decision": "OK", "reasoning": "mock ok"})
+
+                body = json.dumps(
+                    {
+                        "id": "chatcmpl-jdg",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": content},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        stu_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeStudentHandler)
+        jdg_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeJudgeHandler)
+        stu_port = stu_srv.server_address[1]
+        jdg_port = jdg_srv.server_address[1]
+        threading.Thread(target=stu_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=jdg_srv.serve_forever, daemon=True).start()
+
+        old_conv_dir = os.environ.get("EDUARDO_CONV_DIR")
+        old_key = os.environ.get("SERVING_API_KEY")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                conv_dir = Path(td) / "transcripts"
+                os.environ["EDUARDO_CONV_DIR"] = str(conv_dir)
+                os.environ["SERVING_API_KEY"] = "EMPTY"
+
+                reward_kwargs = {
+                    "student_api_base": f"http://127.0.0.1:{stu_port}/v1",
+                    "judge_api_base": f"http://127.0.0.1:{jdg_port}/v1",
+                    "student_model": "fake-student",
+                    "judge_model": "fake-judge",
+                    "student_concurrency": 16,
+                    "judge_concurrency": 16,
+                    "grader_max_concurrency": 16,
+                    "student_batch_n": True,
+                    "judge_votes": 3,
+                    "num_retries": 0,
+                    "backoff_base": 0.01,
+                    "backoff_cap": 0.01,
+                    "jitter": False,
+                    "graph_module_enabled": False,
+                    "spine_enabled": False,
+                    "writeup_bonus_enabled": False,
+                    "length_reward_enabled": False,
+                    "online_progress_label_enabled": False,
+                }
+
+                tasks: list[tuple[dict, str]] = []
+                for step in range(1, 4):
+                    for qi in range(8):
+                        sid = f"s{step}_q{qi}"
+                        n_var = (qi % 3) + 1
+                        if n_var == 1:
+                            variants = [{"variant_id": "v0", "p_pre": 0.25, "problem": f"V0 {sid}", "answer": "42"}]
+                        elif n_var == 2:
+                            variants = [
+                                {"variant_id": "v1", "p_pre": 0.5, "problem": f"V1 {sid}", "answer": "42"},
+                                {"variant_id": "v0", "p_pre": 0.25, "problem": f"V0 {sid}", "answer": "42"},
+                            ]
+                        else:
+                            variants = [
+                                {"variant_id": "v_hi", "p_pre": 0.75, "problem": f"VH {sid}", "answer": "42"},
+                                {"variant_id": "v_lo", "p_pre": 0.125, "problem": f"VL {sid}", "answer": "42"},
+                                {"variant_id": "v_mid", "p_pre": 0.5, "problem": f"VM {sid}", "answer": "42"},
+                            ]
+
+                        for slot in (3, 1, 0, 2):
+                            tag = "ALL_CORRECT" if slot == 0 else ("HALF_CORRECT" if slot in (1, 2) else "ALL_WRONG")
+                            if step == 1 and qi == 0 and slot == 0:
+                                tag += " TRIGGER_TEACH_REJECT"
+                            if step == 2 and qi == 0 and slot == 1:
+                                tag += " TRIGGER_STUDENT_FAIL"
+                            if step == 2 and qi == 1 and slot == 2:
+                                tag += " TRIGGER_GRADER_FAIL"
+
+                            ei = {
+                                "step": step,
+                                "source_id": sid,
+                                "lesson_slot": slot,
+                                "problem": f"Original problem {sid}",
+                                "variants": variants,
+                                "t074_lesson_wall_s": 12.5 + slot,
+                                "messages": [
+                                    {"role": "user", "content": f"Help me with {sid}"},
+                                    {"role": "assistant", "content": f"<think>plan</think>Here is a hint {tag}"},
+                                    {"role": "user", "content": f"Got it {tag}"},
+                                ],
+                            }
+                            tasks.append((ei, "42"))
+
+                def _invoke(item: tuple[dict, str]) -> dict:
+                    ei, gt = item
+                    return rw.t074_reward_func(
+                        data_source="t074_online_test",
+                        solution_str="",
+                        ground_truth=gt,
+                        extra_info=ei,
+                        **reward_kwargs,
+                    )
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    results = list(pool.map(_invoke, tasks))
+
+                self.assertEqual(len(results), 96)
+                self.assertTrue(all(r["t074_disabled_calls_total"] == 0 for r in results))
+
+                lessons_path = conv_dir / "t074_lessons.jsonl"
+                self.assertTrue(lessons_path.is_file())
+                logged = [json.loads(line) for line in lessons_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(logged), 96)
+
+                rej_row = [r for r in logged if r["source_id"] == "s1_q0" and r["lesson_slot"] == 0][0]
+                self.assertAlmostEqual(rej_row["raw_score"], 1.0)
+                self.assertAlmostEqual(rej_row["train_score"], 0.0)
+                self.assertFalse(rej_row["teaching_ok"])
+
+                v3_row = [r for r in logged if r["source_id"] == "s1_q2" and r["lesson_slot"] == 0][0]
+                self.assertEqual(v3_row["variant_ids"], ["v_lo", "v_mid", "v_hi"])
+                self.assertEqual([len(vs) for vs in v3_row["posttest_trials"]], [6, 5, 5])
+                self.assertAlmostEqual(v3_row["train_score"], 1.0)
+
+                sf_row = [r for r in logged if r["source_id"] == "s2_q0" and r["lesson_slot"] == 1][0]
+                self.assertTrue(all(x == "student_failed" for vs in sf_row["posttest_trials"] for x in vs))
+                gf_row = [r for r in logged if r["source_id"] == "s2_q1" and r["lesson_slot"] == 2][0]
+                self.assertIn("grader_failed", [x for vs in gf_row["posttest_trials"] for x in vs])
+
+                diag = sr.compute_reward_diagnostics(logged, expected_steps=3)
+                self.assertTrue(diag["available"])
+                self.assertEqual(diag["groups"], 24)
+                self.assertEqual(diag["usable_groups"], 22)
+                self.assertEqual(diag["unusable_groups"], 2)
+                self.assertEqual(diag["trials"], 1536)
+                self.assertEqual(diag["failures"]["student_failed"], 16)
+                self.assertGreaterEqual(diag["failures"]["grader_failed"], 1)
+                self.assertIsNotNone(diag["lift_pp"])
+                self.assertIsNotNone(diag["lift_ci95_pp"])
+                self.assertGreaterEqual(diag["rank_changed_groups"], 1)
+        finally:
+            if old_conv_dir is None:
+                os.environ.pop("EDUARDO_CONV_DIR", None)
+            else:
+                os.environ["EDUARDO_CONV_DIR"] = old_conv_dir
+            if old_key is None:
+                os.environ.pop("SERVING_API_KEY", None)
+            else:
+                os.environ["SERVING_API_KEY"] = old_key
+            stu_srv.shutdown()
+            stu_srv.server_close()
+            jdg_srv.shutdown()
+            jdg_srv.server_close()
 
 
 if __name__ == "__main__":
