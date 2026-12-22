@@ -294,7 +294,7 @@ class TestStage3ConfigParityAndGWParity(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch.object(sr, "verify_base_model_and_lock", return_value={"manifest_sha256": sr.LOCKED_BASE_MANIFEST_SHA256}))
                 stack.enter_context(patch.object(sr, "sha256_file", return_value=sr.LOCKED_LLAMA8B_CONFIG_SHA256))
-                stack.enter_context(patch("training.t070_csbsp_supplement.live_rollout.verify_qwen4_weight_lock", return_value={"qwen4_lock_ok": True}))
+                stack.enter_context(patch("training.t070_csbsp_supplement.live_rollout.verify_qwen4_weight_lock", return_value={"qwen4_ok": True}))
                 stack.enter_context(patch.object(sr, "verify_or_remerge_arm_weight", side_effect=[{"manifest_sha256": "a7_sha"}, {"manifest_sha256": "b3_sha"}]))
                 stack.enter_context(patch("training.t049_test_sw.pretest.load_pretest_ckpt", return_value=fake_pretest))
                 rc = sr._cmd_preflight(fake_args)

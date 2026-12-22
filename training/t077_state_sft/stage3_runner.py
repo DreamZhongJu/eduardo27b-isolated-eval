@@ -457,7 +457,7 @@ def _cmd_preflight(a: argparse.Namespace) -> int:
     if not llama_cfg.is_file() or sha256_file(llama_cfg) != LOCKED_LLAMA8B_CONFIG_SHA256:
         raise ValueError(f"Llama-3.1-8B-Instruct config.json mismatch at {llama_cfg}")
     qwen4_res = verify_qwen4_weight_lock(qwen4_dir=qwen4_dir)
-    if not qwen4_res.get("qwen4_lock_ok", False):
+    if not qwen4_res.get("qwen4_ok", False):
         raise ValueError(f"Qwen4 weight lock failed: {qwen4_res}")
 
     # 2. A7 & B3 merged weights (auto-remerge from /data adapter if missing & allowed)
