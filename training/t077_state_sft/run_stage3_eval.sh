@@ -138,19 +138,24 @@ A7_SHA="$("${PY_EXE}" -c "import json; print(json.load(open('${PREFLIGHT_JSON}')
 B3_SHA="$("${PY_EXE}" -c "import json; print(json.load(open('${PREFLIGHT_JSON}'))['b3_weight']['manifest_sha256'])")"
 
 echo "=== [3/4] Launch 8-GPU vLLM servers (A7:0-1 B3:2-3 Qwen4:4-5 Student:6,7) ==="
+EXTRA_27B=()
+if "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
+  EXTRA_27B+=("--language-model-only")
+fi
+
 setsid env CUDA_VISIBLE_DEVICES=0,1 "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
-  --model "${A7_MERGED_DIR}" --served-model-name tutor-a7-cs-bsp-27b-sft --host 127.0.0.1 --port "${P_A7}" \
+  --model "${A7_MERGED_DIR}" --tokenizer "${QWEN_BASE}" --served-model-name tutor-a7-cs-bsp-27b-sft --host 127.0.0.1 --port "${P_A7}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
-  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
+  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching "${EXTRA_27B[@]}" \
   > "${OUT_DIR}/logs/vllm_a7.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_A7=$!; PIDS+=("${PID_A7}")
 
 setsid env CUDA_VISIBLE_DEVICES=2,3 "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
-  --model "${B3_MERGED_DIR}" --served-model-name tutor-b3-state-stripped-27b-sft --host 127.0.0.1 --port "${P_B3}" \
+  --model "${B3_MERGED_DIR}" --tokenizer "${QWEN_BASE}" --served-model-name tutor-b3-state-stripped-27b-sft --host 127.0.0.1 --port "${P_B3}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
-  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
+  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching "${EXTRA_27B[@]}" \
   > "${OUT_DIR}/logs/vllm_b3.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_B3=$!; PIDS+=("${PID_B3}")
 
 EXTRA_Q4=()
 if "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
@@ -161,41 +166,46 @@ setsid env CUDA_VISIBLE_DEVICES=4,5 VLLM_USE_FLASHINFER_SAMPLER=0 \
   "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server \
   --model "${QWEN4_DIR}" --served-model-name qwen4-35b-a3b --host 127.0.0.1 --port "${P_Q4}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
-  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching "${EXTRA_Q4[@]}" \
+  --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
+  --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4[@]}" \
   > "${OUT_DIR}/logs/vllm_qwen4.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_Q4=$!; PIDS+=("${PID_Q4}")
 
 setsid env CUDA_VISIBLE_DEVICES=6 "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${STUDENT_DIR}" --served-model-name Meta-Llama-3.1-8B-Instruct --host 127.0.0.1 --port "${P_S0}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 16384 --max-num-seqs 256 \
   --enable-chunked-prefill --enable-prefix-caching \
   > "${OUT_DIR}/logs/vllm_student_0.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_S0=$!; PIDS+=("${PID_S0}")
 
 setsid env CUDA_VISIBLE_DEVICES=7 "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${STUDENT_DIR}" --served-model-name Meta-Llama-3.1-8B-Instruct --host 127.0.0.1 --port "${P_S1}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 16384 --max-num-seqs 256 \
   --enable-chunked-prefill --enable-prefix-caching \
   > "${OUT_DIR}/logs/vllm_student_1.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_S1=$!; PIDS+=("${PID_S1}")
 
 wait_health() {
-  local port="$1" name="$2"
+  local port="$1" name="$2" pid="$3"
   for _ in $(seq 1 240); do
     if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
       echo "READY: ${name} (port ${port})"
       return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "ERROR: ${name} (pid=${pid}) exited before becoming healthy" >&2
+      return 2
     fi
     sleep 3
   done
   echo "ERROR: timeout waiting for ${name} on port ${port}" >&2
   return 2
 }
-wait_health "${P_S0}" "student_0"
-wait_health "${P_S1}" "student_1"
-wait_health "${P_A7}" "tutor_a7"
-wait_health "${P_B3}" "tutor_b3"
-wait_health "${P_Q4}" "qwen4_judge"
+wait_health "${P_S0}" "student_0" "${PID_S0}"
+wait_health "${P_S1}" "student_1" "${PID_S1}"
+wait_health "${P_A7}" "tutor_a7" "${PID_A7}"
+wait_health "${P_B3}" "tutor_b3" "${PID_B3}"
+wait_health "${P_Q4}" "qwen4_judge" "${PID_Q4}"
 
 echo "=== [4/4] Run Stage 3 ${MODE} evaluation ==="
 "${PY_EXE}" -m training.t077_state_sft.stage3_runner eval \
