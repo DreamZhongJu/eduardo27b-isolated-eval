@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from training.routeA_reward.simple_reward import SimpleVariant, compute_weighted_norm_reward
+from training.routeA_reward.simple_reward import SimpleVariant, allocate_simple_attempts, compute_weighted_norm_reward
 from training.t056_test500.weights_lock import (
     LOCKED_ADAPTER_SHA256 as A7_LOCKED_ADAPTER_SHA256,
     LOCKED_MERGED_SHARDS as A7_LOCKED_MERGED_SHARDS,
@@ -282,59 +282,152 @@ def compute_gw_via_simple_reward(
     )
 
 
+def _reconstruct_post_sb_from_record(
+    rec: Mapping[str, Any],
+    prob: Mapping[str, Any],
+) -> tuple[Optional[dict[str, Any]], str]:
+    """Reconstruct ``post_sb`` (``{"variants": [{"n_scored", "n_correct"}]}``) from a stored record.
+
+    Supports:
+      1. ``per_variant_outcomes`` / ``simple_per_variant_outcomes`` (T-051 / T-052 real field:
+         list of per-variant 0/1 attempt outcome lists).
+      2. ``tier_gw_groups.by_generation_tier`` (T-053 ``dev100_27b_eval.jsonl`` real field when
+         each variant sits in a singleton generation tier): uniquely inverts ``wnorm_normalized_gain``
+         to exact integer ``n_correct / n_scored`` using ``allocate_simple_attempts(..., 16)``.
+    """
+    sb_vars = list(prob.get("selfbuilt_variants") or [])
+    if not sb_vars:
+        return None, "no_variants"
+
+    raw_outs = rec.get("per_variant_outcomes")
+    if raw_outs is None:
+        raw_outs = rec.get("simple_per_variant_outcomes")
+    if isinstance(raw_outs, list) and len(raw_outs) == len(sb_vars):
+        variants_post: list[dict[str, int]] = []
+        for outs in raw_outs:
+            if not isinstance(outs, list):
+                return None, "malformed_outcomes"
+            sc = [int(x) for x in outs if x is not None]
+            variants_post.append({"n_scored": len(sc), "n_correct": sum(sc)})
+        return {"variants": variants_post}, "per_variant_outcomes"
+
+    tgroups = rec.get("tier_gw_groups") or {}
+    by_gen = tgroups.get("by_generation_tier") or {}
+    if isinstance(by_gen, Mapping) and by_gen:
+        simple_vars = [
+            SimpleVariant(
+                variant_id=str(v.get("variant_id") or f"v{i}"),
+                problem=str(v.get("problem") or ""),
+                answer=str(v.get("answer") or ""),
+                p_pre=float(v["p_pre"]),
+                n_correct_hybrid=int(
+                    v["n_correct_hybrid"]
+                    if v.get("n_correct_hybrid") is not None
+                    else round(float(v["p_pre"]) * 16.0)
+                ),
+            )
+            for i, v in enumerate(sb_vars)
+        ]
+        alloc = allocate_simple_attempts(simple_vars, total_attempts=16)
+        variants_post = []
+        ok_all = True
+        for v, ns in zip(sb_vars, alloc):
+            gt = str(v.get("generation_tier") or "")
+            bucket = by_gen.get(gt)
+            if (
+                not isinstance(bucket, Mapping)
+                or not bucket.get("valid")
+                or int(bucket.get("n_vars", 0)) != 1
+            ):
+                ok_all = False
+                break
+            delta = float(bucket["g_over_w"])
+            p_pre = float(v["p_pre"])
+            if delta > 0.0 and p_pre < 1.0:
+                p_post = p_pre + delta * (1.0 - p_pre)
+            else:
+                p_post = p_pre + delta
+            nc = int(round(p_post * ns))
+            if nc < 0 or nc > ns or abs((nc / float(ns)) - p_post) > 1e-9:
+                ok_all = False
+                break
+            variants_post.append({"n_scored": int(ns), "n_correct": int(nc)})
+        if ok_all and len(variants_post) == len(sb_vars):
+            return {"variants": variants_post}, "tier_gw_groups_singleton_exact"
+
+    return None, "unsupported_schema"
+
+
 def verify_t070_a7_gw_parity(
     records: Sequence[Mapping[str, Any]],
     *,
-    pretest_p_pre_by_variant_key: Optional[Mapping[str, float]] = None,
-    max_records: int = 50,
+    problems_by_source_id: Mapping[str, Mapping[str, Any]],
+    min_checked: int = 50,
+    max_records: int = 100,
     tol: float = 1e-12,
 ) -> dict[str, Any]:
-    """Recompute G/W via ``simple_reward.compute_weighted_norm_reward`` on stored A7 records and assert bit-exact parity.
+    """Recompute G/W via ``score_dialogue_t051_parity`` on stored A7 records and assert bit-exact parity.
 
-    Each record should carry ``wnorm_g_over_w`` (or ``tiered_gw``) and ``per_variant_details`` (or
-    ``selfbuilt_variant_results``) containing per-variant ``p_pre`` (or ``variant_key``) and ``p_post``.
+    Uses the exact same ``training.cs_bsp_t052.eval_dev100_4b.score_dialogue_t051_parity`` entry point
+    as live Stage 3 evaluation. Requires ``n_checked >= min_checked`` (default 50) and ``n_mismatches == 0``
+    within ``tol`` (default ``1e-12``).
     """
+    from training.cs_bsp_t052.eval_dev100_4b import score_dialogue_t051_parity
+
     checked = 0
     mismatches = 0
     max_abs_diff = 0.0
+    mode_counts: dict[str, int] = {}
+    skipped_counts: dict[str, int] = {}
+
     for rec in records:
         if checked >= int(max_records):
             break
         arm = str(rec.get("arm_id") or "")
         if arm and arm not in ("A7", "CS-BSP-27B-SFT"):
             continue
-        stored_gw = rec.get("wnorm_g_over_w", rec.get("tiered_gw"))
-        vdetails = rec.get("per_variant_details") or rec.get("selfbuilt_variant_results") or (rec.get("selfbuilt_posttest") or {}).get("variants")
-        if stored_gw is None or not isinstance(vdetails, list) or not vdetails:
+        if not rec.get("wnorm_valid", True):
+            skipped_counts["invalid_wnorm"] = skipped_counts.get("invalid_wnorm", 0) + 1
             continue
-        variants_in: list[dict[str, Any]] = []
-        p_posts: list[Optional[float]] = []
-        for vd in vdetails:
-            p_pre = vd.get("p_pre")
-            if p_pre is None and pretest_p_pre_by_variant_key is not None:
-                vk = str(vd.get("variant_key") or vd.get("key") or "")
-                p_pre = pretest_p_pre_by_variant_key.get(vk)
-            if p_pre is None:
-                raise ValueError(f"missing p_pre in stored A7 variant detail: {vd.keys()}")
-            variants_in.append({"p_pre": float(p_pre), "n_correct_hybrid": vd.get("n_correct_hybrid"), "tier": str(vd.get("tier") or "")})
-            pp = vd.get("p_post")
-            p_posts.append(float(pp) if pp is not None else None)
-        recomp = compute_gw_via_simple_reward(variants=variants_in, per_variant_p_post=p_posts)
-        got_gw = float(recomp["g_over_w"])
-        diff = abs(got_gw - float(stored_gw))
+        stored_gw = rec.get("wnorm_g_over_w", rec.get("tiered_gw"))
+        if stored_gw is None:
+            skipped_counts["missing_wnorm_g_over_w"] = skipped_counts.get("missing_wnorm_g_over_w", 0) + 1
+            continue
+        sid = str(rec.get("source_id") or "")
+        prob = problems_by_source_id.get(sid)
+        if prob is None:
+            skipped_counts["missing_problem"] = skipped_counts.get("missing_problem", 0) + 1
+            continue
+        post_sb, mode = _reconstruct_post_sb_from_record(rec, prob)
+        if post_sb is None:
+            skipped_counts[mode] = skipped_counts.get(mode, 0) + 1
+            continue
+
+        recomp = score_dialogue_t051_parity(prob, post_sb, None)
+        diffs = [abs(float(recomp["wnorm_g_over_w"]) - float(stored_gw))]
+        if rec.get("wnorm_g") is not None:
+            diffs.append(abs(float(recomp["wnorm_g"]) - float(rec["wnorm_g"])))
+        if rec.get("wnorm_w") is not None:
+            diffs.append(abs(float(recomp["wnorm_w"]) - float(rec["wnorm_w"])))
+        diff = max(diffs)
         if diff > max_abs_diff:
             max_abs_diff = diff
         if diff > float(tol):
             mismatches += 1
+        mode_counts[mode] = mode_counts.get(mode, 0) + 1
         checked += 1
 
-    ok = checked > 0 and mismatches == 0
+    ok = (checked >= int(min_checked)) and (mismatches == 0)
     return {
         "ok": ok,
         "n_checked": checked,
+        "min_checked": int(min_checked),
         "n_mismatches": mismatches,
         "max_abs_diff": max_abs_diff,
-        "tol": tol,
+        "tol": float(tol),
+        "source_modes": mode_counts,
+        "skipped": skipped_counts,
+        "scorer": "training.cs_bsp_t052.eval_dev100_4b.score_dialogue_t051_parity",
     }
 
 
@@ -410,17 +503,58 @@ def _cmd_preflight(a: argparse.Namespace) -> int:
     if len(pretest_map) != int(a.expect_pretest_keys):
         raise ValueError(f"pretest_ckpt has {len(pretest_map)} keys, expected {a.expect_pretest_keys}")
 
-    # 5. Optional T-070 A7 stored-dialogue G/W parity check
-    t070_parity: dict[str, Any] = {"skipped": True}
-    if a.t070_a7_jsonl and Path(a.t070_a7_jsonl).is_file():
-        rows = [
-            json.loads(ln)
-            for ln in Path(a.t070_a7_jsonl).read_text(encoding="utf-8").splitlines()
-            if ln.strip()
-        ]
-        t070_parity = verify_t070_a7_gw_parity(rows, max_records=50)
-        if not t070_parity["ok"]:
-            raise ValueError(f"T-070 A7 G/W parity check failed: {t070_parity}")
+    # 5. MANDATORY stored A7 G/W bit-exact parity check via score_dialogue_t051_parity (exit 2 on missing or n_checked < 50)
+    a7_ref_path = Path(a.t070_a7_jsonl) if a.t070_a7_jsonl else None
+    if a7_ref_path is None or not a7_ref_path.is_file():
+        print(f"ERROR: missing required stored A7 JSONL for G/W parity check: {a.t070_a7_jsonl!r}")
+        print("status: T077_STAGE3_PREFLIGHT_FAIL")
+        print("rc: 2")
+        return 2
+
+    from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+    from training.cs_bsp_t052.eval_dev100_4b import (
+        _seed_t051_author_lookup_cache,
+        attach_t051_pretest_strict,
+    )
+    from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
+
+    preflight_work_dir = (
+        Path(a.out_json).resolve().parent
+        if a.out_json
+        else (Path(a.base) / "runs/t077_state_sft_v1/stage3_preflight_tmp")
+    )
+    preflight_work_dir.mkdir(parents=True, exist_ok=True)
+    _seed_t051_author_lookup_cache(Path(a.base), preflight_work_dir)
+    ds = load_t051_dev100_dataset(
+        base=Path(a.base),
+        run_dir=preflight_work_dir,
+        val_parquet=DEFAULT_T026_VAL_PARQUET,
+        verify_sha256=True,
+    )
+    problems, _ = attach_t051_pretest_strict(ds["problems"], pretest_map)
+    problems_by_sid = {str(p["source_id"]): p for p in problems}
+    rows = [
+        json.loads(ln)
+        for ln in a7_ref_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    t070_parity = verify_t070_a7_gw_parity(
+        rows,
+        problems_by_source_id=problems_by_sid,
+        min_checked=50,
+        max_records=100,
+        tol=1e-12,
+    )
+    print(
+        f"a7_gw_parity: ok={t070_parity['ok']} n_checked={t070_parity['n_checked']} "
+        f"n_mismatches={t070_parity['n_mismatches']} max_abs_diff={t070_parity['max_abs_diff']:.3e} "
+        f"source_modes={t070_parity['source_modes']} scorer={t070_parity['scorer']}"
+    )
+    if not t070_parity["ok"]:
+        print(f"ERROR: A7 G/W parity check failed (require ok=True, n_checked>=50, n_mismatches=0): {t070_parity}")
+        print("status: T077_STAGE3_PREFLIGHT_FAIL")
+        print("rc: 2")
+        return 2
 
     out_payload = {
         "status": "T077_STAGE3_PREFLIGHT_PASS",

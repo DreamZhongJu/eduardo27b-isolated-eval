@@ -179,62 +179,126 @@ class TestStage3ConfigParityAndGWParity(unittest.TestCase):
                 b3_weight_sha256="b3_hash",
             )
 
-    def test_gw_bit_exact_with_simple_reward_and_t070_parity(self) -> None:
-        # Multi-tier synthetic A7 dialogue records scored directly by simple_reward.compute_weighted_norm_reward
-        cases = [
+    def _make_real_prob_and_records(self, n_records: int, *, include_outcomes: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        from training.cs_bsp_t052.eval_dev100_4b import score_dialogue_t051_parity
+
+        probs: dict[str, Any] = {}
+        recs: list[dict[str, Any]] = []
+        # 3 distinct realistic Dev-100 problem templates (3 variants with distinct generation tiers: easier/nearby/harder)
+        templates = [
             (
-                [{"p_pre": 0.25, "tier": "easy"}, {"p_pre": 0.125, "tier": "hard"}],
-                [0.75, 0.5],
+                [
+                    {"variant_id": "v1", "problem": "p1", "answer": "1", "p_pre": 12 / 16.0, "n_correct_hybrid": 12, "b": -1.0, "generation_tier": "easier", "pretest_tier": "easy", "gen_tier_3band": "easy"},
+                    {"variant_id": "v2", "problem": "p2", "answer": "2", "p_pre": 6 / 16.0, "n_correct_hybrid": 6, "b": 0.5, "generation_tier": "nearby", "pretest_tier": "moderate", "gen_tier_3band": "moderate"},
+                    {"variant_id": "v3", "problem": "p3", "answer": "3", "p_pre": 2 / 16.0, "n_correct_hybrid": 2, "b": 1.8, "generation_tier": "harder", "pretest_tier": "hard", "gen_tier_3band": "hard"},
+                ],
+                # alloc for 3 variants: lowest p_pre (v3) gets 6, v1 gets 5, v2 gets 5
+                [(5, 4), (5, 3), (6, 3)],
             ),
             (
-                [{"p_pre": 0.0, "tier": "hard"}, {"p_pre": 1.0, "tier": "easy"}],
-                [0.5, 1.0],
+                [
+                    {"variant_id": "v1", "problem": "p1", "answer": "1", "p_pre": 0.0, "n_correct_hybrid": 0, "b": 3.5, "generation_tier": "harder", "pretest_tier": "hard", "gen_tier_3band": "hard"},
+                    {"variant_id": "v2", "problem": "p2", "answer": "2", "p_pre": 1.0, "n_correct_hybrid": 16, "b": -3.5, "generation_tier": "easier", "pretest_tier": "easy", "gen_tier_3band": "easy"},
+                ],
+                [(8, 4), (8, 8)],
             ),
             (
-                [{"p_pre": 0.5, "tier": "moderate"}],
-                [0.25],
+                [
+                    {"variant_id": "v1", "problem": "p1", "answer": "1", "p_pre": 8 / 16.0, "n_correct_hybrid": 8, "b": 0.0, "generation_tier": "nearby", "pretest_tier": "moderate", "gen_tier_3band": "moderate"},
+                ],
+                [(16, 4)],
             ),
         ]
-        stored_records: list[dict[str, Any]] = []
-        for idx, (vs, posts) in enumerate(cases):
-            svs = [
-                SimpleVariant(
-                    variant_id=f"v{j}",
-                    problem="",
-                    answer="",
-                    p_pre=float(v["p_pre"]),
-                    n_correct_hybrid=int(round(float(v["p_pre"]) * 16.0)),
-                )
-                for j, v in enumerate(vs)
-            ]
-            ref = compute_weighted_norm_reward(
-                variants=svs, per_variant_p_post=posts, u=0.0, no_leak="OK", teaching="OK"
-            )
-            got = compute_gw_via_simple_reward(variants=vs, per_variant_p_post=posts)
-            self.assertEqual(float(got["g_over_w"]), float(ref["g_over_w"]))
-            stored_records.append(
-                {
-                    "arm_id": "A7",
-                    "source_id": f"dev_{idx:03d}",
-                    "wnorm_g_over_w": float(ref["g_over_w"]),
-                    "per_variant_details": [
-                        {"p_pre": v["p_pre"], "tier": v["tier"], "p_post": pp}
-                        for v, pp in zip(vs, posts)
-                    ],
-                }
-            )
+        for idx in range(n_records):
+            vars_tpl, pairs = templates[idx % len(templates)]
+            sid = f"dev_{idx:03d}"
+            prob = {"source_id": sid, "problem": "orig", "answer": "0", "selfbuilt_variants": [dict(v) for v in vars_tpl]}
+            probs[sid] = prob
+            post_sb = {"variants": [{"n_scored": ns, "n_correct": nc} for ns, nc in pairs]}
+            scored = score_dialogue_t051_parity(prob, post_sb, None)
+            rec: dict[str, Any] = {
+                "arm_id": "CS-BSP-27B-SFT",
+                "source_id": sid,
+                "dialogue_idx": 0,
+                **scored,
+            }
+            if include_outcomes:
+                rec["per_variant_outcomes"] = [[1] * nc + [0] * (ns - nc) for ns, nc in pairs]
+            recs.append(rec)
+        return probs, recs
 
-        parity_ok = verify_t070_a7_gw_parity(stored_records)
+    def test_gw_bit_exact_with_simple_reward_and_t070_parity(self) -> None:
+        # 1. Real per_variant_outcomes schema: positive (50 records), tampered negative, and <50 count negative
+        probs_out, recs_out = self._make_real_prob_and_records(50, include_outcomes=True)
+        parity_ok = verify_t070_a7_gw_parity(recs_out, problems_by_source_id=probs_out, min_checked=50, max_records=100)
         self.assertTrue(parity_ok["ok"])
-        self.assertEqual(parity_ok["n_checked"], 3)
-        self.assertEqual(parity_ok["max_abs_diff"], 0.0)
+        self.assertEqual(parity_ok["n_checked"], 50)
+        self.assertEqual(parity_ok["n_mismatches"], 0)
+        self.assertLessEqual(parity_ok["max_abs_diff"], 1e-12)
+        self.assertEqual(parity_ok["source_modes"], {"per_variant_outcomes": 50})
+        self.assertEqual(parity_ok["scorer"], "training.cs_bsp_t052.eval_dev100_4b.score_dialogue_t051_parity")
 
-        # Tampered stored G/W (e.g. from hand-rolled bug) MUST fail parity check!
-        tampered = [dict(r) for r in stored_records]
-        tampered[0]["wnorm_g_over_w"] = float(tampered[0]["wnorm_g_over_w"]) + 1e-4
-        parity_bad = verify_t070_a7_gw_parity(tampered)
+        tampered_out = [dict(r) for r in recs_out]
+        tampered_out[0]["wnorm_g_over_w"] = float(tampered_out[0]["wnorm_g_over_w"]) + 1e-4
+        parity_bad = verify_t070_a7_gw_parity(tampered_out, problems_by_source_id=probs_out, min_checked=50, max_records=100)
         self.assertFalse(parity_bad["ok"])
         self.assertEqual(parity_bad["n_mismatches"], 1)
+
+        parity_short = verify_t070_a7_gw_parity(recs_out[:49], problems_by_source_id=probs_out, min_checked=50, max_records=100)
+        self.assertFalse(parity_short["ok"])
+        self.assertEqual(parity_short["n_checked"], 49)
+
+        # 2. Real T-053 dev100_27b_eval.jsonl schema (tier_gw_groups without per_variant_outcomes): positive + tampered negative
+        probs_t53, recs_t53 = self._make_real_prob_and_records(50, include_outcomes=False)
+        parity_t53_ok = verify_t070_a7_gw_parity(recs_t53, problems_by_source_id=probs_t53, min_checked=50, max_records=100)
+        self.assertTrue(parity_t53_ok["ok"])
+        self.assertEqual(parity_t53_ok["n_checked"], 50)
+        self.assertEqual(parity_t53_ok["n_mismatches"], 0)
+        self.assertLessEqual(parity_t53_ok["max_abs_diff"], 1e-12)
+        self.assertEqual(parity_t53_ok["source_modes"], {"tier_gw_groups_singleton_exact": 50})
+
+        tampered_t53 = [dict(r) for r in recs_t53]
+        tampered_t53[0]["wnorm_g_over_w"] = float(tampered_t53[0]["wnorm_g_over_w"]) + 1e-4
+        parity_t53_bad = verify_t070_a7_gw_parity(tampered_t53, problems_by_source_id=probs_t53, min_checked=50, max_records=100)
+        self.assertFalse(parity_t53_bad["ok"])
+        self.assertEqual(parity_t53_bad["n_mismatches"], 1)
+
+    def test_preflight_exits_2_on_missing_a7_jsonl(self) -> None:
+        import argparse
+        from unittest.mock import patch
+        from training.t077_state_sft import stage3_runner as sr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            llama_dir = root / "llama"
+            llama_dir.mkdir()
+            (llama_dir / "config.json").write_text("{}", encoding="utf-8")
+            fake_args = argparse.Namespace(
+                base=str(root),
+                base_model=str(root / "base"),
+                base_manifest_lock="",
+                a7_merged_dir=str(root / "a7m"),
+                a7_adapter_dir=str(root / "a7a"),
+                b3_merged_dir=str(root / "b3m"),
+                b3_adapter_dir=str(root / "b3a"),
+                qwen4_dir=str(root / "q4"),
+                student_dir=str(llama_dir),
+                pretest_ckpt=str(root / "pretest.jsonl"),
+                expect_pretest_keys=278,
+                t070_a7_jsonl=str(root / "nonexistent_dev100_27b_eval.jsonl"),
+                allow_remerge=False,
+                out_json="",
+            )
+            fake_pretest = {(f"s{i}", "v1"): {"n_scored": 16, "n_correct_hybrid": 8} for i in range(278)}
+            import contextlib
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(sr, "verify_base_model_and_lock", return_value={"manifest_sha256": sr.LOCKED_BASE_MANIFEST_SHA256}))
+                stack.enter_context(patch.object(sr, "sha256_file", return_value=sr.LOCKED_LLAMA8B_CONFIG_SHA256))
+                stack.enter_context(patch("training.t070_csbsp_supplement.live_rollout.verify_qwen4_weight_lock", return_value={"qwen4_lock_ok": True}))
+                stack.enter_context(patch.object(sr, "verify_or_remerge_arm_weight", side_effect=[{"manifest_sha256": "a7_sha"}, {"manifest_sha256": "b3_sha"}]))
+                stack.enter_context(patch("training.t049_test_sw.pretest.load_pretest_ckpt", return_value=fake_pretest))
+                rc = sr._cmd_preflight(fake_args)
+            self.assertEqual(rc, 2)
 
     def test_preregistered_descriptive_metrics_and_denominators(self) -> None:
         sids = ["p0", "p1", "p2"]
