@@ -1,6 +1,7 @@
 """T-077 Stage 3 entry unit tests (0 GPU, CPU only, covers all 5 Stage 3 entry conditions)."""
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -436,6 +437,188 @@ class TestStage3ShellGuardsAndAntiTestLeak(unittest.TestCase):
         runner_src = (Path(__file__).resolve().parent / "stage3_runner.py").read_text(encoding="utf-8")
         for forbidden in ("test_500", "test500_v", "test_set_parquet", "testset"):
             self.assertNotIn(forbidden, runner_src.lower())
+
+
+
+
+class TestStage3RecordSummaryAndFieldCheckV13(unittest.TestCase):
+    """Inbox #16 (kit-v13): real rollout_27b_dialogue return structure positive & negative tests."""
+
+    def _build_fixture(self):
+        from training.cs_bsp_t052.eval_dev100_4b import score_dialogue_t051_parity
+        from training.t077_state_sft.stage3_runner import (
+            build_final_tech_failure_gate,
+            build_stage3_dialogue_record,
+            verify_stage3_field_check,
+        )
+
+        sids = ["dev_001", "dev_002", "dev_003"]
+        sched = build_interleaved_schedule(sids, dialogues_per_problem=1)
+        probs = {
+            sid: {
+                "source_id": sid,
+                "problem": f"prob {sid}",
+                "answer": "42",
+                "selfbuilt_variants": [
+                    {"variant_id": "v1", "problem": "p1", "answer": "1", "p_pre": 0.25, "n_correct_hybrid": 4, "b": 1.0, "generation_tier": "harder", "pretest_tier": "hard", "gen_tier_3band": "hard"},
+                    {"variant_id": "v2", "problem": "p2", "answer": "2", "p_pre": 0.75, "n_correct_hybrid": 12, "b": -1.0, "generation_tier": "easier", "pretest_tier": "easy", "gen_tier_3band": "easy"},
+                ],
+                "author_variant": {"variant_id": "author_transfer", "problem": "ap", "answer": "9", "p_pre": 0.5, "n_correct_hybrid": 8, "b": 0.0},
+            }
+            for sid in sids
+        }
+        # 3 distinct realistic rollout_27b_dialogue return shapes: normal EOC, hit_10, token_budget
+        roll_templates = {
+            "dev_001": {
+                "messages": [
+                    {"role": "assistant", "content": "step\n[Spine] s\n[State] st\n[Phase] PHASE_1_ALIGN\n[Plan] pl\n</think>\n\nHi"},
+                    {"role": "user", "content": "ok 42"},
+                    {"role": "assistant", "content": "good\n</think>\n\nDone <end_of_conversation>"},
+                ],
+                "tutor_turns": 2,
+                "teacher_turns": 2,
+                "student_turns": 1,
+                "blanked_turns": 0,
+                "eoc_used": True,
+                "truncated_seq": False,
+                "finish_reason": "end_of_conversation",
+                "conversation_tokens_final": 1200,
+                "ever_solved": True,
+                "solved_turn": 2,
+                "worked_boxed_correct": True,
+                "hit_10": False,
+                "hit_max_turns": False,
+                "thinking_tokens_total": 300,
+                "visible_tokens_total": 120,
+                "calls": 10,
+                "failures": 0,
+            },
+            "dev_002": {
+                "messages": [
+                    {"role": "assistant", "content": "</think>\n\nTry step 1"},
+                    {"role": "user", "content": "hmm"},
+                ],
+                "tutor_turns": 11,
+                "teacher_turns": 11,
+                "student_turns": 10,
+                "blanked_turns": 0,
+                "eoc_used": False,
+                "truncated_seq": False,
+                "finish_reason": "max_teacher_turns",
+                "conversation_tokens_final": 8400,
+                "ever_solved": False,
+                "solved_turn": None,
+                "worked_boxed_correct": False,
+                "hit_10": True,
+                "hit_max_turns": True,
+                "thinking_tokens_total": 2400,
+                "visible_tokens_total": 900,
+                "calls": 21,
+                "failures": 0,
+            },
+            "dev_003": {
+                "messages": [
+                    {"role": "assistant", "content": "long\n</think>\n\nLet us continue"},
+                    {"role": "user", "content": "ok"},
+                ],
+                "tutor_turns": 5,
+                "teacher_turns": 5,
+                "student_turns": 4,
+                "blanked_turns": 0,
+                "eoc_used": False,
+                "truncated_seq": True,
+                "finish_reason": "token_budget",
+                "conversation_tokens_final": 16400,
+                "ever_solved": False,
+                "solved_turn": None,
+                "worked_boxed_correct": False,
+                "hit_10": False,
+                "hit_max_turns": False,
+                "thinking_tokens_total": 14000,
+                "visible_tokens_total": 2400,
+                "calls": 15,
+                "failures": 0,
+            },
+        }
+        recs = []
+        for idx, s in enumerate(sched):
+            arm = s["arm_id"]
+            sid = s["source_id"]
+            prob = probs[sid]
+            roll = dict(roll_templates[sid])
+            post_sb = {"variants": [{"n_scored": 8, "n_correct": 6 if arm == "A7" else 4}, {"n_scored": 8, "n_correct": 7}]}
+            post_auth = {"variants": [{"n_scored": 16, "n_correct": 12 if arm == "A7" else 10}]}
+            gate = {"no_leak": "OK", "teaching": "OK"}
+            scores = score_dialogue_t051_parity(prob, post_sb, post_auth)
+            rec = build_stage3_dialogue_record(
+                arm_id=arm,
+                sid=sid,
+                d_idx=0,
+                cache_key=f"ck_{arm}_{sid}",
+                prob=prob,
+                roll=roll,
+                post_sb=post_sb,
+                post_auth=post_auth,
+                gate=gate,
+                scores=scores,
+                tok_est={"thinking_tokens": roll["thinking_tokens_total"], "visible_tokens": roll["visible_tokens_total"]},
+                calls_n=80 + idx,
+                fails_n=0,
+            )
+            recs.append(rec)
+        return sched, recs, build_final_tech_failure_gate, verify_stage3_field_check
+
+    def test_v13_real_rollout_record_summary_and_field_check_pass(self) -> None:
+        sched, recs, build_final_tech_failure_gate, verify_stage3_field_check = self._build_fixture()
+        summary = summarize_a7_vs_b3(recs, expected_schedule=sched, n_bootstrap=200, seed=42)
+        summary["tech_failure_gate"] = build_final_tech_failure_gate(recs)
+        fc = verify_stage3_field_check(recs, summary, expected_count=len(sched))
+        self.assertTrue(fc["ok"], f"field check failed: {fc}")
+        self.assertEqual(fc["n_null_in_summary"], 0)
+        self.assertEqual(fc["gate_calls_sum"], sum(r["calls"] for r in recs))
+        for arm in ("A7", "B3"):
+            proc = summary["arms"][arm]["process"]
+            self.assertEqual(proc["hit_10_count"], 1)
+            self.assertEqual(proc["token_budget_stop_count"], 1)
+            self.assertEqual(proc["limit_union_count"], 2)
+            outc = summary["arms"][arm]["outcomes"]
+            for k in ("tiered_pre_mean", "tiered_post_mean", "eduardo_pre_mean", "eduardo_post_mean"):
+                self.assertIsNotNone(outc[k])
+        by_sid = {(r["arm_id"], r["source_id"]): r for r in recs}
+        self.assertEqual(by_sid[("A7", "dev_003")]["finish_reason"], "token_budget")
+        self.assertTrue(by_sid[("A7", "dev_003")]["truncated_seq"])
+        self.assertTrue(by_sid[("A7", "dev_003")]["stopped_by_token_budget"])
+        self.assertEqual(by_sid[("A7", "dev_002")]["teacher_turns"], 11)
+        self.assertTrue(by_sid[("A7", "dev_002")]["hit_10"])
+        self.assertEqual(len(by_sid[("A7", "dev_001")]["per_variant_outcomes"]), 2)
+
+    def test_v13_field_check_rejects_null_fields_fake_zero_and_call_mismatch(self) -> None:
+        sched, recs, build_final_tech_failure_gate, verify_stage3_field_check = self._build_fixture()
+        summary = summarize_a7_vs_b3(recs, expected_schedule=sched, n_bootstrap=200, seed=42)
+        summary["tech_failure_gate"] = build_final_tech_failure_gate(recs)
+
+        bad_recs = [dict(r) for r in recs]
+        for r in bad_recs:
+            if r["source_id"] == "dev_003":
+                r["stopped_by_token_budget"] = False
+        fc1 = verify_stage3_field_check(bad_recs, summary, expected_count=len(sched))
+        self.assertFalse(fc1["ok"])
+        self.assertTrue(any("stopped_by_token_budget" in e for e in fc1["errors"]))
+
+        bad_recs2 = [dict(r) for r in recs]
+        bad_recs2[0]["finish_reason"] = None
+        bad_sum = json.loads(json.dumps(summary))
+        bad_sum["arms"]["A7"]["outcomes"]["tiered_pre_mean"] = None
+        fc2 = verify_stage3_field_check(bad_recs2, bad_sum, expected_count=len(sched))
+        self.assertFalse(fc2["ok"])
+        self.assertTrue(any("finish_reason" in e for e in fc2["errors"]))
+        self.assertTrue(any("tiered_pre_mean" in e for e in fc2["errors"]))
+
+        bad_sum3 = json.loads(json.dumps(summary))
+        bad_sum3["tech_failure_gate"]["by_arm"]["A7:eval"]["calls"] = 0
+        fc3 = verify_stage3_field_check(recs, bad_sum3, expected_count=len(sched))
+        self.assertFalse(fc3["ok"])
+        self.assertTrue(any("tech_failure_gate_calls_mismatch" in e for e in fc3["errors"]))
 
 
 if __name__ == "__main__":

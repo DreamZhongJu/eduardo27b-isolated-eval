@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from training.routeA_reward.simple_reward import SimpleVariant, allocate_simple_attempts, compute_weighted_norm_reward
+from training.routeA_reward.simple_reward import SimpleVariant, allocate_simple_attempts, compute_weighted_norm_reward, wnorm_weight
 from training.t056_test500.weights_lock import (
     LOCKED_ADAPTER_SHA256 as A7_LOCKED_ADAPTER_SHA256,
     LOCKED_MERGED_SHARDS as A7_LOCKED_MERGED_SHARDS,
@@ -606,6 +606,245 @@ def _count_turn_tokens(messages: Sequence[Mapping[str, Any]], tokenizer: Any) ->
     return {"thinking_tokens": think_toks, "visible_tokens": vis_toks}
 
 
+def _extract_per_variant_outcomes(post: Mapping[str, Any]) -> list[list[int]]:
+    """Convert ``evaluate_student_variants_batched`` output to T-051 ``per_variant_outcomes``."""
+    out: list[list[int]] = []
+    for v in post.get("variants") or []:
+        ns = int(v.get("n_scored", 0))
+        nc = int(v.get("n_correct", 0))
+        if ns <= 0:
+            out.append([])
+        else:
+            nc_clamped = max(0, min(ns, nc))
+            out.append([1] * nc_clamped + [0] * (ns - nc_clamped))
+    return out
+
+
+def _compute_tiered_raw_pre_post(
+    prob: Mapping[str, Any],
+    post_sb: Mapping[str, Any],
+) -> tuple[float, float]:
+    """Compute dialogue-level Tiered-HW pre/post raw solve rates (weighted by ``wnorm_weight``)."""
+    sb_vars = list(prob.get("selfbuilt_variants") or [])
+    post_vars = list(post_sb.get("variants") or [])
+    w_sum_pre = 0.0
+    num_pre = 0.0
+    raw_pres: list[float] = []
+    w_sum_post = 0.0
+    num_post = 0.0
+    raw_posts: list[float] = []
+    for i, v in enumerate(sb_vars):
+        p_pre = float(v["p_pre"])
+        n_hyb = int(
+            v["n_correct_hybrid"]
+            if v.get("n_correct_hybrid") is not None
+            else round(p_pre * 16.0)
+        )
+        w = float(wnorm_weight(n_hyb))
+        raw_pres.append(p_pre)
+        w_sum_pre += w
+        num_pre += w * p_pre
+        if i < len(post_vars):
+            ns = int(post_vars[i].get("n_scored", 0))
+            nc = int(post_vars[i].get("n_correct", 0))
+            if ns > 0:
+                pp = float(nc) / float(ns)
+                raw_posts.append(pp)
+                w_sum_post += w
+                num_post += w * pp
+    pre_val = (num_pre / w_sum_pre) if w_sum_pre > 0.0 else (sum(raw_pres) / max(1, len(raw_pres)))
+    post_val = (num_post / w_sum_post) if w_sum_post > 0.0 else (sum(raw_posts) / max(1, len(raw_posts)))
+    return float(pre_val), float(post_val)
+
+
+def build_stage3_dialogue_record(
+    *,
+    arm_id: str,
+    sid: str,
+    d_idx: int,
+    cache_key: str,
+    prob: Mapping[str, Any],
+    roll: Mapping[str, Any],
+    post_sb: Mapping[str, Any],
+    post_auth: Optional[Mapping[str, Any]],
+    gate: Mapping[str, Any],
+    scores: Mapping[str, Any],
+    tok_est: Mapping[str, int],
+    calls_n: int,
+    fails_n: int,
+) -> dict[str, Any]:
+    """Build one persisted Stage 3 JSONL record from real ``rollout_27b_dialogue`` & posttest outputs."""
+    finish_reason = str(roll["finish_reason"])
+    truncated_seq = bool(roll["truncated_seq"])
+    hit_10 = bool(roll["hit_10"])
+    stopped_by_token_budget = bool(truncated_seq or finish_reason in ("token_budget", "context_length"))
+    teacher_turns = int(roll.get("teacher_turns", roll.get("tutor_turns", 0)))
+    tutor_turns = int(roll.get("tutor_turns", teacher_turns))
+    conv_toks_final = int(roll["conversation_tokens_final"])
+    think_toks = int(roll.get("thinking_tokens_total", tok_est["thinking_tokens"]))
+    vis_toks = int(roll.get("visible_tokens_total", tok_est["visible_tokens"]))
+    per_var_outcomes = _extract_per_variant_outcomes(post_sb)
+    auth_outcomes = _extract_per_variant_outcomes(post_auth) if post_auth is not None else None
+    tiered_pre, tiered_post = _compute_tiered_raw_pre_post(prob, post_sb)
+    edu_pre = scores.get("author_transfer_p_pre")
+    edu_post = scores.get("author_transfer_p_post")
+    if edu_pre is None and prob.get("author_variant") is not None:
+        edu_pre = float(prob["author_variant"]["p_pre"])
+    if edu_post is None and post_auth is not None:
+        av_list = list(post_auth.get("variants") or [])
+        if av_list and int(av_list[0].get("n_scored", 0)) > 0:
+            edu_post = float(av_list[0]["n_correct"]) / float(av_list[0]["n_scored"])
+
+    return {
+        "arm_id": arm_id,
+        "source_id": sid,
+        "dialogue_idx": int(d_idx),
+        "cache_key": cache_key,
+        "history_think": "keep",
+        **scores,
+        "tiered_gw": float(scores["wnorm_g_over_w"]),
+        "tiered_pre": float(tiered_pre),
+        "tiered_post": float(tiered_post),
+        "eduardo_g": float(scores.get("author_transfer_g") or 0.0),
+        "eduardo_pre": float(edu_pre) if edu_pre is not None else None,
+        "eduardo_post": float(edu_post) if edu_post is not None else None,
+        "per_variant_outcomes": per_var_outcomes,
+        "author_per_variant_outcomes": auth_outcomes,
+        "ever_solved": bool(roll["ever_solved"]),
+        "solved_turn": roll["solved_turn"],
+        "worked_boxed_correct": bool(roll["worked_boxed_correct"]),
+        "finish_reason": finish_reason,
+        "truncated_seq": truncated_seq,
+        "hit_10": hit_10,
+        "hit_max_turns": hit_10,
+        "stopped_by_token_budget": stopped_by_token_budget,
+        "teacher_turns": teacher_turns,
+        "tutor_turns": tutor_turns,
+        "conversation_tokens_final": conv_toks_final,
+        "blanked_turns": int(roll.get("blanked_turns", 0)),
+        "no_leak": str(gate.get("no_leak", "ERROR")),
+        "teaching": str(gate.get("teaching", "ERROR")),
+        "thinking_tokens": think_toks,
+        "visible_tokens": vis_toks,
+        "prompt_tokens": conv_toks_final,
+        "completion_tokens": think_toks + vis_toks,
+        "token_count_source": "estimated",
+        "calls": int(calls_n),
+        "failures": int(fails_n),
+        "messages": roll["messages"],
+    }
+
+
+def build_final_tech_failure_gate(
+    all_records: Sequence[Mapping[str, Any]],
+    *,
+    arms: Sequence[str] = ARMS_T077,
+    max_rate: float = 0.01,
+) -> dict[str, Any]:
+    """Aggregate calls and technical failures across ALL final records (including resumed records)."""
+    from training.t070_csbsp_supplement.stats import ArmModeFailureTracker
+
+    trackers = {arm_id: ArmModeFailureTracker(arm_id=arm_id, mode="eval") for arm_id in arms}
+    for r in all_records:
+        arm_id = str(r.get("arm_id") or "")
+        if arm_id in trackers:
+            trackers[arm_id].record_attempt(
+                calls=int(r.get("calls", 0)),
+                failures=int(r.get("failures", 0)),
+                is_retry=False,
+            )
+    return check_tech_failure_gate([trackers[a] for a in arms], max_rate=max_rate)
+
+
+def _find_null_paths(obj: Any, prefix: str = "") -> list[str]:
+    found: list[str] = []
+    if obj is None:
+        found.append(prefix or "<root>")
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            found.extend(_find_null_paths(v, f"{prefix}.{k}" if prefix else str(k)))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            found.extend(_find_null_paths(v, f"{prefix}[{i}]"))
+    return found
+
+
+def verify_stage3_field_check(
+    all_records: Sequence[Mapping[str, Any]],
+    summary: Mapping[str, Any],
+    *,
+    expected_count: int,
+) -> dict[str, Any]:
+    """End-of-run field self-check required by T-077 Stage 3 smoke review (Inbox #16)."""
+    import math
+
+    errors: list[str] = []
+    if len(all_records) != int(expected_count):
+        errors.append(f"record_count_mismatch: got={len(all_records)} expected={expected_count}")
+
+    for idx, r in enumerate(all_records):
+        tag = f"rec[{idx}]({r.get('arm_id')}:{r.get('source_id')})"
+        fr = r.get("finish_reason")
+        if not isinstance(fr, str) or not fr.strip():
+            errors.append(f"{tag}: missing/empty finish_reason={fr!r}")
+        if not isinstance(r.get("truncated_seq"), bool):
+            errors.append(f"{tag}: truncated_seq not bool: {r.get('truncated_seq')!r}")
+        tt = r.get("teacher_turns")
+        if not isinstance(tt, int) or isinstance(tt, bool) or tt <= 0:
+            errors.append(f"{tag}: invalid teacher_turns={tt!r}")
+        ctf = r.get("conversation_tokens_final")
+        if not isinstance(ctf, int) or isinstance(ctf, bool) or ctf <= 0:
+            errors.append(f"{tag}: invalid conversation_tokens_final={ctf!r}")
+        if not isinstance(r.get("hit_10"), bool):
+            errors.append(f"{tag}: hit_10 not bool: {r.get('hit_10')!r}")
+        stb = r.get("stopped_by_token_budget")
+        if not isinstance(stb, bool):
+            errors.append(f"{tag}: stopped_by_token_budget not bool: {stb!r}")
+        else:
+            expected_stb = bool(r.get("truncated_seq")) or (str(fr or "") in ("token_budget", "context_length"))
+            if stb != expected_stb:
+                errors.append(f"{tag}: stopped_by_token_budget={stb} != derived={expected_stb}")
+        pvo = r.get("per_variant_outcomes")
+        if not isinstance(pvo, list) or not pvo or any((not isinstance(x, list) or len(x) == 0) for x in pvo):
+            errors.append(f"{tag}: missing/empty per_variant_outcomes")
+        for fld in ("tiered_pre", "tiered_post"):
+            val = r.get(fld)
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                errors.append(f"{tag}: invalid {fld}={val!r}")
+
+    for arm in ARMS_T077:
+        outcomes = ((summary.get("arms") or {}).get(arm) or {}).get("outcomes") or {}
+        for fld in ("tiered_pre_mean", "tiered_post_mean", "eduardo_pre_mean", "eduardo_post_mean"):
+            val = outcomes.get(fld)
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                errors.append(f"summary.arms.{arm}.outcomes.{fld} invalid/null: {val!r}")
+
+    null_paths = _find_null_paths(summary)
+    if null_paths:
+        errors.append(f"summary_contains_null_fields: {null_paths[:10]}")
+
+    by_arm = (summary.get("tech_failure_gate") or {}).get("by_arm") or {}
+    gate_calls = sum(int(v.get("calls", 0)) for v in by_arm.values())
+    gate_fails = sum(int(v.get("failures", 0)) for v in by_arm.values())
+    rec_calls = sum(int(r.get("calls", 0)) for r in all_records)
+    rec_fails = sum(int(r.get("failures", 0)) for r in all_records)
+    if gate_calls != rec_calls:
+        errors.append(f"tech_failure_gate_calls_mismatch: gate={gate_calls} records_sum={rec_calls}")
+    if gate_fails != rec_fails:
+        errors.append(f"tech_failure_gate_failures_mismatch: gate={gate_fails} records_sum={rec_fails}")
+
+    return {
+        "ok": len(errors) == 0,
+        "n_records_checked": len(all_records),
+        "n_null_in_summary": len(null_paths),
+        "gate_calls_sum": gate_calls,
+        "records_calls_sum": rec_calls,
+        "gate_failures_sum": gate_fails,
+        "records_failures_sum": rec_fails,
+        "errors": errors,
+    }
+
+
 async def _run_live_eval_async(a: argparse.Namespace) -> int:
     from openai import AsyncOpenAI
     from transformers import AutoTokenizer
@@ -850,33 +1089,21 @@ async def _run_live_eval_async(a: argparse.Namespace) -> int:
             trackers[arm_id].record_attempt(calls=calls_n, failures=fails_n, is_retry=False)
 
             tok_est = _count_turn_tokens(roll["messages"], tokenizers[arm_id])
-            rec: dict[str, Any] = {
-                "arm_id": arm_id,
-                "source_id": sid,
-                "dialogue_idx": d_idx,
-                "cache_key": expected_ck[(arm_id, sid, d_idx)],
-                "history_think": "keep",
-                **scores,
-                "tiered_gw": float(scores["wnorm_g_over_w"]),
-                "eduardo_g": float(scores.get("author_transfer_g") or 0.0),
-                "ever_solved": bool(roll["ever_solved"]),
-                "solved_turn": roll["solved_turn"],
-                "worked_boxed_correct": bool(roll["worked_boxed_correct"]),
-                "hit_max_turns": bool(roll.get("hit_max_turns", False)),
-                "stopped_by_token_budget": bool(roll.get("stopped_by_token_budget", False)),
-                "tutor_turns": int(roll.get("tutor_turns", 0)),
-                "blanked_turns": int(roll.get("blanked_turns", 0)),
-                "no_leak": str(gate.get("no_leak", "ERROR")),
-                "teaching": str(gate.get("teaching", "ERROR")),
-                "thinking_tokens": tok_est["thinking_tokens"],
-                "visible_tokens": tok_est["visible_tokens"],
-                "prompt_tokens": int(roll.get("prompt_tokens", 0)),
-                "completion_tokens": int(roll.get("completion_tokens", 0)),
-                "token_count_source": "native" if int(roll.get("prompt_tokens", 0)) > 0 else "estimated",
-                "calls": calls_n,
-                "failures": fails_n,
-                "messages": roll["messages"],
-            }
+            rec = build_stage3_dialogue_record(
+                arm_id=arm_id,
+                sid=sid,
+                d_idx=d_idx,
+                cache_key=expected_ck[(arm_id, sid, d_idx)],
+                prob=prob,
+                roll=roll,
+                post_sb=post_sb,
+                post_auth=post_auth,
+                gate=gate,
+                scores=scores,
+                tok_est=tok_est,
+                calls_n=calls_n,
+                fails_n=fails_n,
+            )
             async with write_lock:
                 fd = os.open(transcripts_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
@@ -887,7 +1114,7 @@ async def _run_live_eval_async(a: argparse.Namespace) -> int:
     await asyncio.gather(*[_run_slot(i, s) for i, s in todo])
 
     all_records = [existing[(s["arm_id"], s["source_id"], int(s["dialogue_idx"]))] for s in schedule if (s["arm_id"], s["source_id"], int(s["dialogue_idx"])) in existing]
-    tech_gate = check_tech_failure_gate([trackers["A7"], trackers["B3"]])
+    tech_gate = build_final_tech_failure_gate(all_records, arms=ARMS_T077)
     summary = summarize_a7_vs_b3(
         all_records,
         expected_schedule=schedule,
@@ -899,16 +1126,22 @@ async def _run_live_eval_async(a: argparse.Namespace) -> int:
     summary["elapsed_seconds"] = round(time.monotonic() - t0, 2)
     summary["tech_failure_gate"] = tech_gate
     summary["config_parity"] = assert_a7_b3_config_parity(cfgs)
+    field_check = verify_stage3_field_check(all_records, summary, expected_count=len(schedule))
+    summary["field_check"] = field_check
 
     sum_path = out_dir / "stage3_eval_summary.json"
     fd = os.open(sum_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
-    tot_calls = sum(t.total_calls for t in trackers.values())
-    tot_fails = sum(t.tech_failures for t in trackers.values())
-    ok = bool(summary["reconciliation"]["ok"]) and bool(tech_gate["ok"])
+    tot_calls = sum(int(r.get("calls", 0)) for r in all_records)
+    tot_fails = sum(int(r.get("failures", 0)) for r in all_records)
+    ok = bool(summary["reconciliation"]["ok"]) and bool(tech_gate["ok"]) and bool(field_check["ok"])
     rc = 0 if ok else 2
+    if field_check["ok"]:
+        print("T077_FIELD_CHECK_PASS")
+    else:
+        print(f"T077_FIELD_CHECK_FAIL: {field_check['errors']}")
     gw = summary["paired_contrasts"].get("A7_minus_B3_tiered_gw", {})
     edu = summary["paired_contrasts"].get("A7_minus_B3_eduardo_g", {})
     print(f"status: {'T077_STAGE3_EVAL_PASS' if ok else 'T077_STAGE3_EVAL_FAIL'}")

@@ -218,22 +218,30 @@ def _arm_summary_metrics(
     for sid, recs in by_problem.items():
         p_tiered_gw[sid] = sum(float(r["tiered_gw"]) for r in recs) / len(recs)
         p_edu_g[sid] = sum(float(r["eduardo_g"]) for r in recs) / len(recs)
-        if all("tiered_pre" in r for r in recs):
+        if all(r.get("tiered_pre") is not None for r in recs):
             p_tiered_pre[sid] = sum(float(r["tiered_pre"]) for r in recs) / len(recs)
-        if all("tiered_post" in r for r in recs):
+        if all(r.get("tiered_post") is not None for r in recs):
             p_tiered_post[sid] = sum(float(r["tiered_post"]) for r in recs) / len(recs)
-        if all("eduardo_pre" in r for r in recs):
+        if all(r.get("eduardo_pre") is not None for r in recs):
             p_edu_pre[sid] = sum(float(r["eduardo_pre"]) for r in recs) / len(recs)
-        if all("eduardo_post" in r for r in recs):
+        if all(r.get("eduardo_post") is not None for r in recs):
             p_edu_post[sid] = sum(float(r["eduardo_post"]) for r in recs) / len(recs)
+
+    def _is_hit10(r: Mapping[str, Any]) -> bool:
+        return bool(r.get("hit_10", r.get("hit_max_turns", False)))
+
+    def _is_budget_stop(r: Mapping[str, Any]) -> bool:
+        return (
+            bool(r.get("stopped_by_token_budget", False))
+            or bool(r.get("truncated_seq", False))
+            or str(r.get("finish_reason") or "") in ("token_budget", "context_length")
+        )
 
     n_prob = max(1, len(by_problem))
     n_solved = sum(1 for r in records if bool(r.get("ever_solved")))
-    n_hit10 = sum(1 for r in records if bool(r.get("hit_max_turns")))
-    n_budget = sum(1 for r in records if bool(r.get("stopped_by_token_budget")))
-    n_limit_union = sum(
-        1 for r in records if bool(r.get("hit_max_turns")) or bool(r.get("stopped_by_token_budget"))
-    )
+    n_hit10 = sum(1 for r in records if _is_hit10(r))
+    n_budget = sum(1 for r in records if _is_budget_stop(r))
+    n_limit_union = sum(1 for r in records if _is_hit10(r) or _is_budget_stop(r))
     n_no_leak_ok = sum(1 for r in records if str(r.get("no_leak")) == "OK")
     n_teach_ok = sum(1 for r in records if str(r.get("teaching")) == "OK")
     n_both_ok = sum(1 for r in records if str(r.get("no_leak")) == "OK" and str(r.get("teaching")) == "OK")
