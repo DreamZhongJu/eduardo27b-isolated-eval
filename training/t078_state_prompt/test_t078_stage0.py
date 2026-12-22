@@ -112,6 +112,12 @@ from training.t078_state_prompt.memory_and_rollout import (
     update_t078_memory_turn,
     validate_t078_cached_slot,
 )
+from training.t078_state_prompt.pretest_runner import (
+    _run_live_pretest,
+    assert_safe_t078_pretest_dir,
+    execute_t078_dev100_pretest,
+    main as pretest_runner_main,
+)
 from training.t078_state_prompt.recount import main as recount_main, recount_t078_artifacts
 from training.t078_state_prompt.runner import (
     _run_live,
@@ -2263,6 +2269,499 @@ class TestT078Stage0(unittest.TestCase):
                     asyncio.run(_run_live(live_args))
                 self.assertIn("Cannot reuse frozen Dev-100 pretest", str(cm_live.exception))
                 mock_ds_load.assert_not_called()
+
+    def test_22_fresh_dev100_pretest_278_items_4448_attempts_and_handoff_to_run_live(self) -> None:
+        """Inbox #6 #3: standalone Dev-100 fresh pretest (278 x 16 = 4,448) produces verified_exact_hash
+        provenance, attaches strictly to Dev-100, and unlocks real `runner._run_live` without mocks on locks."""
+        from training.cs_bsp_t051.dataset_and_pretest import build_t051_pretest_items
+        from training.cs_bsp_t052.eval_dev100_4b import attach_t051_pretest_strict
+        from training.t049_test_sw.pretest import load_pretest_ckpt
+
+        async def _noop_sleep(_delay: float) -> None:
+            return None
+
+        # Build 100 synthetic Dev-100 problems with 178 selfbuilt variants (78 x 2 + 22 x 1) + 100 author = 278 items
+        probs_100 = []
+        for i in range(100):
+            sid = f"D{i:03d}"
+            n_sb = 2 if i < 78 else 1
+            sb = [
+                {
+                    "variant_id": f"{sid}_sb{j}",
+                    "problem": f"Solve {sid} sb{j}: x=42",
+                    "answer": "42",
+                    "old_p_pre": 0.25,
+                    "old_n_correct": 4,
+                    "generation_tier": "same_tier",
+                    "tier": "same_tier",
+                }
+                for j in range(n_sb)
+            ]
+            probs_100.append(
+                {
+                    "row_idx": i,
+                    "source_id": sid,
+                    "is_hard46": i < 46,
+                    "problem": f"Solve {sid}: 2x + 6 = 90.",
+                    "answer": "42",
+                    "selfbuilt_variants": sb,
+                    "author_variant": {
+                        "variant_id": "author_transfer",
+                        "tier": "author",
+                        "problem": f"Author {sid}: y=42",
+                        "answer": "42",
+                        "old_p_pre": 0.25,
+                        "old_n_correct": 4,
+                    },
+                }
+            )
+        items_278 = build_t051_pretest_items(probs_100)
+        self.assertEqual(len(items_278), 278)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "Meta-Llama-3.1-8B-Instruct"
+            sdir.mkdir()
+            (sdir / "config.json").write_text(
+                json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "torch_dtype": "bfloat16"}),
+                encoding="utf-8",
+            )
+            (sdir / "tokenizer_config.json").write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}', encoding="utf-8")
+            (sdir / "tokenizer.json").write_text('{"version":"1.0"}', encoding="utf-8")
+            (sdir / "model-00001-of-00002.safetensors").write_bytes(b"STU_SHARD_1")
+            (sdir / "model-00002-of-00002.safetensors").write_bytes(b"STU_SHARD_2!")
+            (sdir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "w1": "model-00001-of-00002.safetensors",
+                            "w2": "model-00002-of-00002.safetensors",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            slock = verify_student_weight_lock(sdir, verify_shard_sha256=True)
+
+            pretest_dir = root / "runs" / "t078_state_prompt_v1" / "pretest_dev100"
+
+            class _PretestMockClient:
+                created_instances = []
+
+                def __init__(self, base_url: str = "", api_key: str = "") -> None:
+                    self.base_url = base_url
+                    self.batched_calls = 0
+                    self.completions = self
+                    self.chat = type("_Chat", (), {"completions": self})()
+                    _PretestMockClient.created_instances.append(self)
+
+                async def create(self, **kwargs):
+                    n = int(kwargs.get("n", 1) or 1)
+                    if "prompt" in kwargs:
+                        prompt = str(kwargs["prompt"])
+                        n_asst = prompt.count("<|im_start|>assistant\n") - 1
+                        outs = [
+                            "<think>\nT1\n[Spine] 2x=84 -> x=42\n[State] turn=1/10 | step=1/2 | diag=NO_ATTEMPT | conf=VERIFIED\n[Phase] PHASE_1_ALIGN\n[Plan] Subtract 6\n</think>\nSubtract 6.",
+                            "<think>\nT2\n[State] turn=2/10 | step=2/2 | diag=SOLVED_RAW | conf=VERIFIED\n[Phase] PHASE_2_SYNTHESIZE\n[Plan] Wrap up\n</think>\nWrite 3-part solution.",
+                            "<think>\nT3\n[State] turn=3/10 | step=2/2 | diag=CONSOLIDATED | conf=VERIFIED\n[Phase] PHASE_3_CLOSE\n[Plan] Close\n</think>\nNice.",
+                            "<think>\nT4\n[State] turn=4/10 | step=2/2 | diag=CONSOLIDATED | conf=VERIFIED\n[Phase] PHASE_3_CLOSE\n[Plan] Close\n</think>\nDone.\n" + END_OF_CONVERSATION,
+                        ]
+                        return _FakeResp([_FakeChoice(text=outs[min(max(0, n_asst), len(outs) - 1)], finish_reason="stop")])
+                    if n > 1:
+                        self.batched_calls += 1
+                        # Half correct ("\\boxed{42}"), half wrong ("\\boxed{0}") -> p_pre = 0.5
+                        choices = [
+                            _FakeChoice(content="\\boxed{42}" if k % 2 == 0 else "\\boxed{0}")
+                            for k in range(n)
+                        ]
+                        return _FakeResp(choices)
+                    return _FakeResp([_FakeChoice(content="x = \\boxed{42}")])
+
+            fake_openai = types.ModuleType("openai")
+            fake_openai.AsyncOpenAI = _PretestMockClient
+            fake_tf = types.ModuleType("transformers")
+            fake_tf.AutoTokenizer = type(
+                "_AT", (), {"from_pretrained": staticmethod(lambda *a, **kw: _FakeTokenizer())}
+            )
+
+            pre_args = types.SimpleNamespace(
+                base=str(root),
+                pretest_dir=str(pretest_dir),
+                student_dir=str(sdir),
+                qwen4_dir=str(root / "q4"),
+                student_api_bases="http://127.0.0.1:19001/v1,http://127.0.0.1:19002/v1",
+                qwen4_api_base="http://127.0.0.1:19003/v1",
+                student_model_name="student-8b",
+                qwen4_model_name="qwen4-35b-a3b",
+                item_concurrency=16,
+                student_concurrency=32,
+            )
+
+            with patch.dict(sys.modules, {"openai": fake_openai}), \
+                patch("importlib.metadata.version", side_effect=lambda p: "0.8.0" if p == "math-verify" else "1.10.2"), \
+                patch("training.t078_state_prompt.pretest_runner.check_storage_floor", return_value={"ok": True}), \
+                patch("training.t078_state_prompt.pretest_runner.verify_dev100_source_manifests", return_value={"ok": True, "files": {}}), \
+                patch("training.t078_state_prompt.pretest_runner.verify_qwen4_weight_lock", return_value={"qwen4_ok": True}), \
+                patch("training.t078_state_prompt.pretest_runner.verify_served_model_identity", return_value={"ok": True}), \
+                patch("training.cs_bsp_t052.eval_dev100_4b._seed_t051_author_lookup_cache"), \
+                patch("training.cs_bsp_t051.dataset_and_pretest.load_t051_dev100_dataset", return_value={"problems": probs_100}), \
+                patch("training.cs_bsp_t051.qwen4_judges.Qwen4HybridGrader", side_effect=lambda **kw: _StubGrader("42")):
+                rc_pre = asyncio.run(_run_live_pretest(pre_args))
+
+            self.assertEqual(rc_pre, 0)
+            pt_summary = json.loads((pretest_dir / "pretest_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(pt_summary["status"], "PRETEST_OK")
+            self.assertEqual(pt_summary["observed_keys"], 278)
+            self.assertEqual(pt_summary["selfbuilt_keys"], 178)
+            self.assertEqual(pt_summary["author_keys"], 100)
+            self.assertEqual(pt_summary["total_attempts_ok"], 4448)
+            self.assertEqual(pt_summary["failures"], 0)
+            self.assertEqual(pt_summary["same_source_status"], "verified_exact_hash")
+            ckpt_path = pretest_dir / "pretest_ckpt.jsonl"
+            ckpt_sha = pt_summary["pretest_ckpt_sha256"]
+
+            # Real v5 lock verification MUST pass with zero missing items
+            v_lock = verify_frozen_dev100_pretest(
+                ckpt_path, expected_sha256=ckpt_sha, stage0_collect_evidence=False, student_lock=slock
+            )
+            self.assertEqual(v_lock["provenance_audit"]["same_source_status"], "verified_exact_hash")
+            self.assertEqual(v_lock["provenance_audit"]["missing_items"], [])
+
+            # Strict attachment with frozen `load_pretest_ckpt` + `attach_t051_pretest_strict`
+            pmap = load_pretest_ckpt(ckpt_path)
+            self.assertEqual(len(pmap), 278)
+            attached_probs, _ = attach_t051_pretest_strict(probs_100, pmap)
+            self.assertEqual(len(attached_probs), 100)
+            self.assertAlmostEqual(attached_probs[0]["selfbuilt_variants"][0]["p_pre"], 0.5, places=9)
+
+            # Restarting pretest on same dir makes 0 new requests and preserves exact counts + SHA-256
+            zero_stu = _PretestMockClient()
+            res_restart = asyncio.run(
+                execute_t078_dev100_pretest(
+                    items=items_278,
+                    pretest_dir=pretest_dir,
+                    student_clients=[zero_stu],
+                    student_model="student-8b",
+                    grader=_StubGrader("42"),
+                    student_lock=slock,
+                    verify_full_278_lock=True,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res_restart["rc"], 0)
+            self.assertEqual(zero_stu.batched_calls, 0)
+            self.assertEqual(res_restart["calls"], pt_summary["calls"])
+            self.assertEqual(res_restart["pretest_ckpt_sha256"], ckpt_sha)
+
+            # End-to-end handoff into REAL `runner._run_live` (with REAL student_lock & REAL verify_frozen_dev100_pretest!)
+            smoke_dir = root / "runs" / "t078_state_prompt_v1" / "stage1_smoke"
+            live_args = types.SimpleNamespace(
+                mode="smoke",
+                confirm_stage1_passed=False,
+                base=str(root),
+                run_dir=str(smoke_dir),
+                pretest_ckpt=str(ckpt_path),
+                expected_pretest_sha256=ckpt_sha,
+                qwen36_dir=str(root / "q36"),
+                qwen4_dir=str(root / "q4"),
+                student_dir=str(sdir),
+                qwen36_api_bases="http://127.0.0.1:19101/v1",
+                student_api_bases="http://127.0.0.1:19102/v1",
+                qwen4_api_base="http://127.0.0.1:19103/v1",
+                student_model_name="student-8b",
+                qwen4_model_name="qwen4-35b-a3b",
+                concurrency=6,
+                student_concurrency=6,
+            )
+            with patch.dict(sys.modules, {"openai": fake_openai, "transformers": fake_tf}), \
+                patch("training.t078_state_prompt.runner.verify_qwen36_weight_lock", return_value={"weight_lock_sha256": "wsha", "template_sha256": "tsha"}), \
+                patch("training.t078_state_prompt.runner.verify_qwen4_weight_lock", return_value={"qwen4_ok": True}), \
+                patch("training.t078_state_prompt.runner.probe_qwen36_template_serialization", return_value={"ok": True}), \
+                patch("training.t078_state_prompt.runner.verify_served_model_identity", return_value={"ok": True}), \
+                patch("training.cs_bsp_t052.eval_dev100_4b._seed_t051_author_lookup_cache"), \
+                patch("training.cs_bsp_t051.dataset_and_pretest.load_t051_dev100_dataset", return_value={"problems": probs_100}), \
+                patch("training.cs_bsp_t051.qwen4_judges.Qwen4HybridGrader", side_effect=lambda **kw: _StubGrader("42")):
+                rc_smoke = asyncio.run(_run_live(live_args))
+
+            self.assertEqual(rc_smoke, 0)
+            smoke_sum = json.loads((smoke_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(smoke_sum["status"], "OK")
+            self.assertEqual(smoke_sum["reconciliation"]["expected_slot_count"], 18)
+            self.assertEqual(smoke_sum["reconciliation"]["observed_valid_total_posttest_attempts"], 9 * 6 * 16)
+
+            # Equal-length 1-byte flip on student shard AFTER pretest generation MUST break lock!
+            (sdir / "model-00001-of-00002.safetensors").write_bytes(b"STU_SHARD_9")
+            slock_flipped = verify_student_weight_lock(sdir, verify_shard_sha256=True)
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(
+                    ckpt_path, expected_sha256=ckpt_sha, stage0_collect_evidence=False, student_lock=slock_flipped
+                )
+
+    def test_23_fresh_pretest_safety_guards_no_t051_overwrite_and_short_chunk_abort(self) -> None:
+        """Inbox #6 #3: forbid overwriting T-051/prior runs, short-chunk 7/8 aborts immediately without writing
+        pretest_meta.json, native GradeResult all-wrong is 0/16, and post-pretest 1-byte shard tamper fails lock."""
+        for bad_dir in (
+            "/data/users/zhujie/bzhang/a_group_pro5000/runs/t051_cs_bsp_dev100_v1/pretest",
+            "/data/users/zhujie/bzhang/a_group_pro5000/runs/t070_csbsp_supplement_v1/pretest",
+            "/data/users/zhujie/bzhang/a_group_pro5000/runs/t077_state_sft_v1/pretest",
+            "/data/t056_test500/pretest",
+        ):
+            with self.assertRaises(PermissionError):
+                assert_safe_t078_pretest_dir(bad_dir)
+
+        async def _noop_sleep(_delay: float) -> None:
+            return None
+
+        items_2 = [
+            {
+                "source_id": "S01",
+                "variant_id": "S01_sb0",
+                "line": "selfbuilt",
+                "tier": "same_tier",
+                "problem": "Solve x=42",
+                "answer": "42",
+                "old_p_pre": 0.25,
+                "old_n_correct": 4,
+            },
+            {
+                "source_id": "S01",
+                "variant_id": "author_transfer",
+                "line": "author",
+                "tier": "author",
+                "problem": "Solve y=42",
+                "answer": "42",
+                "old_p_pre": 0.25,
+                "old_n_correct": 4,
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "Meta-Llama-3.1-8B-Instruct"
+            sdir.mkdir()
+            (sdir / "config.json").write_text(
+                json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "torch_dtype": "bfloat16"}),
+                encoding="utf-8",
+            )
+            (sdir / "tokenizer_config.json").write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}', encoding="utf-8")
+            (sdir / "tokenizer.json").write_text('{"version":"1.0"}', encoding="utf-8")
+            shard = sdir / "model-00001-of-00001.safetensors"
+            shard.write_bytes(b"SHARD_ORIG")
+            (sdir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w1": "model-00001-of-00001.safetensors"}}),
+                encoding="utf-8",
+            )
+            slock = verify_student_weight_lock(sdir, verify_shard_sha256=True)
+
+            # A) First batched chunk of 8 returns 7 -> immediate abort, rc=2, NO pretest_meta.json written!
+            class _ShortFirstClient:
+                def __init__(self) -> None:
+                    self.batched_calls = 0
+                    self.chat = type("_Chat", (), {"completions": self})()
+
+                async def create(self, **kwargs):
+                    n = int(kwargs.get("n", 1) or 1)
+                    self.batched_calls += 1
+                    ret_n = 7 if self.batched_calls == 1 else n
+                    return _FakeResp([_FakeChoice(content="\\boxed{42}") for _ in range(ret_n)])
+
+            pdir_ab = root / "runs" / "t078_state_prompt_v1" / "pretest_aborted"
+            sc_ab = _ShortFirstClient()
+            res_ab = asyncio.run(
+                execute_t078_dev100_pretest(
+                    items=items_2,
+                    pretest_dir=pdir_ab,
+                    student_clients=[sc_ab],
+                    student_model="student-8b",
+                    grader=_StubGrader("42"),
+                    student_lock=slock,
+                    item_concurrency=1,
+                    student_concurrency=1,
+                    max_fail_rate=0.01,
+                    verify_full_278_lock=False,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res_ab["status"], "ABORTED_FAIL_RATE")
+            self.assertEqual(res_ab["rc"], 2)
+            self.assertEqual(sc_ab.batched_calls, 1)
+            self.assertEqual(res_ab["failures"], 8)
+            self.assertFalse(res_ab["pretest_meta_written"])
+            self.assertFalse((pdir_ab / "pretest_meta.json").exists())
+
+            # Restarting aborted pretest dir stays aborted with 0 new requests
+            sc_ab2 = _ShortFirstClient()
+            res_ab2 = asyncio.run(
+                execute_t078_dev100_pretest(
+                    items=items_2,
+                    pretest_dir=pdir_ab,
+                    student_clients=[sc_ab2],
+                    student_model="student-8b",
+                    grader=_StubGrader("42"),
+                    student_lock=slock,
+                    item_concurrency=1,
+                    student_concurrency=1,
+                    max_fail_rate=0.01,
+                    verify_full_278_lock=False,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res_ab2["status"], "ABORTED_FAIL_RATE")
+            self.assertEqual(res_ab2["rc"], 2)
+            self.assertEqual(sc_ab2.batched_calls, 0)
+
+            # B) Native GradeResult all-wrong -> 0/16 correct (NOT 16/16!)
+            class _AllWrongGrader:
+                async def grade(self, problem: str, gold: str, pred: str) -> GradeResult:
+                    return GradeResult(
+                        correct=False,
+                        status="incorrect",
+                        source="llm",
+                        rule_correct=False,
+                        incorrect_format=0,
+                        llm_called=True,
+                        is_unknown=False,
+                        technical_failure=False,
+                        attempts=1,
+                    )
+
+            pdir_w = root / "runs" / "t078_state_prompt_v1" / "pretest_wrong"
+            res_w = asyncio.run(
+                execute_t078_dev100_pretest(
+                    items=items_2,
+                    pretest_dir=pdir_w,
+                    student_clients=[_ScriptedStudentClient(["ok"], posttest_answer="\\boxed{999}")],
+                    student_model="student-8b",
+                    grader=_AllWrongGrader(),
+                    student_lock=slock,
+                    item_concurrency=1,
+                    verify_full_278_lock=False,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res_w["rc"], 0)
+            rows_w = [
+                json.loads(l)
+                for l in (pdir_w / "pretest_ckpt.jsonl").read_text(encoding="utf-8").splitlines()
+                if l.strip()
+            ]
+            self.assertEqual(len(rows_w), 2)
+            for r in rows_w:
+                self.assertEqual(r["n_scored"], 16)
+                self.assertEqual(r["n_correct"], 0)
+                self.assertAlmostEqual(r["p_pre"], 0.0, places=9)
+
+    def test_24_fresh_pretest_below_1pct_retry_and_dry_run_exact_parity(self) -> None:
+        """Inbox #6 #3: below-1%-threshold short-chunk retry in fresh pretest preserves exact
+        monitor/summary/cache/restart parity (0 new calls on restart), and dry-run returns rc=0."""
+        self.assertEqual(pretest_runner_main(["--mode", "dry-run"]), 0)
+
+        async def _noop_sleep(_delay: float) -> None:
+            return None
+
+        # 30 items x 32 calls/item = 960 calls; trigger 7/8 short return on chunk #59 (item 30, chunk 1):
+        # 8 / (29*32 + 8) = 8 / 936 = 0.855% <= 1.0%, retries cleanly with 8/8!
+        items_30 = [
+            {
+                "source_id": f"PR{i:02d}",
+                "variant_id": f"PR{i:02d}_sb0",
+                "line": "selfbuilt",
+                "tier": "same_tier",
+                "problem": f"Solve PR{i:02d}: x=42",
+                "answer": "42",
+                "old_p_pre": 0.25,
+                "old_n_correct": 4,
+            }
+            for i in range(30)
+        ]
+
+        class _LateShortPretestClient:
+            def __init__(self, fail_on: int) -> None:
+                self.fail_on = fail_on
+                self.batched_calls = 0
+                self.chat = type("_Chat", (), {"completions": self})()
+
+            async def create(self, **kwargs):
+                n = int(kwargs.get("n", 1) or 1)
+                self.batched_calls += 1
+                ret_n = (n - 1) if self.batched_calls == self.fail_on else n
+                return _FakeResp([_FakeChoice(content="\\boxed{42}") for _ in range(ret_n)])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "Meta-Llama-3.1-8B-Instruct"
+            sdir.mkdir()
+            (sdir / "config.json").write_text(
+                json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "torch_dtype": "bfloat16"}),
+                encoding="utf-8",
+            )
+            (sdir / "tokenizer_config.json").write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}', encoding="utf-8")
+            (sdir / "tokenizer.json").write_text('{"version":"1.0"}', encoding="utf-8")
+            (sdir / "model-00001-of-00001.safetensors").write_bytes(b"SHARD_DATA")
+            (sdir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w1": "model-00001-of-00001.safetensors"}}),
+                encoding="utf-8",
+            )
+            slock = verify_student_weight_lock(sdir, verify_shard_sha256=True)
+
+            pdir = root / "runs" / "t078_state_prompt_v1" / "pretest_retry"
+            stu1 = _LateShortPretestClient(fail_on=59)
+            res1 = asyncio.run(
+                execute_t078_dev100_pretest(
+                    items=items_30,
+                    pretest_dir=pdir,
+                    student_clients=[stu1],
+                    student_model="student-8b",
+                    grader=_StubGrader("42"),
+                    student_lock=slock,
+                    item_concurrency=1,
+                    student_concurrency=1,
+                    max_fail_rate=0.01,
+                    verify_full_278_lock=False,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res1["rc"], 0, res1["status"])
+            self.assertEqual(stu1.batched_calls, 61)  # 60 normal + 1 retry
+            self.assertEqual(res1["calls"], 30 * 32 + 8)
+            self.assertEqual(res1["failures"], 8)
+            self.assertEqual(res1["retries"], 8)
+            self.assertEqual(res1["monitor_snapshot"]["pretest"]["calls"], res1["calls"])
+            self.assertEqual(res1["monitor_snapshot"]["pretest"]["failures"], 8)
+            self.assertEqual(res1["monitor_snapshot"]["pretest"]["retries"], 8)
+
+            rows1 = [
+                json.loads(l)
+                for l in (pdir / "pretest_ckpt.jsonl").read_text(encoding="utf-8").splitlines()
+                if l.strip()
+            ]
+            self.assertEqual(sum(int(r["history_calls"]) for r in rows1), res1["calls"])
+            self.assertEqual(sum(int(r["history_failures"]) for r in rows1), 8)
+            self.assertEqual(sum(int(r["history_retries"]) for r in rows1), 8)
+
+            # Restart with 0 new requests -> exact parity
+            stu2 = _LateShortPretestClient(fail_on=9999)
+            res2 = asyncio.run(
+                execute_t078_dev100_pretest(
+                    items=items_30,
+                    pretest_dir=pdir,
+                    student_clients=[stu2],
+                    student_model="student-8b",
+                    grader=_StubGrader("42"),
+                    student_lock=slock,
+                    item_concurrency=1,
+                    student_concurrency=1,
+                    max_fail_rate=0.01,
+                    verify_full_278_lock=False,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res2["rc"], 0)
+            self.assertEqual(stu2.batched_calls, 0)
+            self.assertEqual(res2["calls"], res1["calls"])
+            self.assertEqual(res2["failures"], 8)
+            self.assertEqual(res2["retries"], 8)
+            self.assertEqual(res2["pretest_ckpt_sha256"], res1["pretest_ckpt_sha256"])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ set -euo pipefail
 
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
 RUN_DIR="${RUN_DIR:-${BASE}/runs/t078_state_prompt_v1/stage2_dev100}"
+PRETEST_CKPT="${PRETEST_CKPT:-${BASE}/runs/t051_cs_bsp_dev100_v1/pretest/pretest_ckpt.jsonl}"
 QWEN36_DIR="${QWEN36_DIR:-${BASE}/weights/Qwen3.6-27B}"
 QWEN4_DIR="${QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
 STUDENT_DIR="${STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
@@ -118,7 +119,8 @@ PY
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t078_state_prompt.test_t078_stage0
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t078_state_prompt.weight_locks \
   --base "${BASE}" --qwen36-dir "${QWEN36_DIR}" --qwen4-dir "${QWEN4_DIR}" \
-  --student-dir "${STUDENT_DIR}" --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
+  --student-dir "${STUDENT_DIR}" --pretest-ckpt "${PRETEST_CKPT}" \
+  --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
   --out-json "${RUN_DIR}/stage2_weight_locks.json"
 
 FREE_LINE="$("${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}")"
@@ -178,7 +180,8 @@ wait_url "http://127.0.0.1:${P_Q36_1}/v1/models" 900 "${PID_Q36_1}" qwen36_1
 
 "${PY_EXE}" -B -m training.t078_state_prompt.runner \
   --mode full --confirm-stage1-passed \
-  --base "${BASE}" --run-dir "${RUN_DIR}" --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
+  --base "${BASE}" --run-dir "${RUN_DIR}" --pretest-ckpt "${PRETEST_CKPT}" \
+  --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
   --qwen36-dir "${QWEN36_DIR}" --qwen4-dir "${QWEN4_DIR}" --student-dir "${STUDENT_DIR}" \
   --qwen36-api-bases "http://127.0.0.1:${P_Q36_0}/v1,http://127.0.0.1:${P_Q36_1}/v1" \
   --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \

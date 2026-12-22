@@ -30,6 +30,7 @@ PROMPT_DIR = "evaluation/official/eduardo/configs/prompts"
 PROMPT_SUFFIXES: tuple[str, ...] = (".txt",)
 EXTRA_FILES: tuple[str, ...] = (
     "training/t078_state_prompt/run_stage0_pro5000_check.sh",
+    "training/t078_state_prompt/run_dev100_pretest.sh",
     "training/t078_state_prompt/run_stage1_smoke.sh",
     "training/t078_state_prompt/run_stage2_dev100.sh",
 )
