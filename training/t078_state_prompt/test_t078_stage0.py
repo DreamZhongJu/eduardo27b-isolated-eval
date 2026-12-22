@@ -1056,15 +1056,40 @@ class TestT078Stage0(unittest.TestCase):
             p = Path(td) / "pretest_ckpt.jsonl"
             rows = []
             for i in range(178):
-                rows.append({"key": f"sb::v{i}", "k_samples": 16, "n_scored": 16, "student_calls": 16, "student_failed": 0, "grader_tech_failed": 0})
+                rows.append(
+                    {
+                        "source_id": f"src_{i // 2}",
+                        "variant_id": f"v{i}",
+                        "line": "selfbuilt",
+                        "k_samples": 16,
+                        "n_scored": 16,
+                        "student_calls": 16,
+                        "student_failed": 0,
+                        "grader_tech_failed": 0,
+                    }
+                )
             for i in range(100):
-                rows.append({"key": f"auth::a{i}", "is_author": True, "k_samples": 16, "n_scored": 16, "student_calls": 16, "student_failed": 0, "grader_tech_failed": 0})
+                # Mirrors real T-051 schema: all 100 author items share variant_id="author_transfer"
+                rows.append(
+                    {
+                        "source_id": f"src_{i}",
+                        "variant_id": "author_transfer",
+                        "line": "author",
+                        "k_samples": 16,
+                        "n_scored": 16,
+                        "student_calls": 16,
+                        "student_failed": 0,
+                        "grader_tech_failed": 0,
+                    }
+                )
             p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             sha = hashlib.sha256(p.read_bytes()).hexdigest()
 
             res = verify_frozen_dev100_pretest(p, expected_sha256=sha)
             self.assertTrue(res["ok"])
             self.assertEqual(res["total_keys"], 278)
+            self.assertEqual(res["selfbuilt_keys"], 178)
+            self.assertEqual(res["author_keys"], 100)
 
             # Missing SHA without stage0_collect_evidence must fail
             with self.assertRaises(AssertionError):
@@ -1073,6 +1098,13 @@ class TestT078Stage0(unittest.TestCase):
             # Wrong SHA must fail
             with self.assertRaises(AssertionError):
                 verify_frozen_dev100_pretest(p, expected_sha256="0" * 64)
+
+            # Duplicate (source_id, variant_id) must fail
+            rows_dup = json.loads(json.dumps(rows)) + [rows[0]]
+            pdup = Path(td) / "pretest_dup.jsonl"
+            pdup.write_text("\n".join(json.dumps(r) for r in rows_dup) + "\n", encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(pdup, stage0_collect_evidence=True)
 
             # 15 scored attempts on 1 key must fail
             rows_15 = json.loads(json.dumps(rows))

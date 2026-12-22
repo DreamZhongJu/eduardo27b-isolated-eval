@@ -260,10 +260,11 @@ def verify_frozen_dev100_pretest(
             f"HARD STOP: Frozen pretest SHA-256 mismatch: got {actual_sha}, expected {expected_sha256}"
         )
 
-    seen_keys: set[str] = set()
-    dup_keys: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    dup_keys: list[list[str]] = []
     sb_count = 0
     auth_count = 0
+    other_line_count = 0
     bad_records: list[str] = []
 
     for line_no, raw_line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
@@ -271,29 +272,28 @@ def verify_frozen_dev100_pretest(
         if not raw_line:
             continue
         rec = json.loads(raw_line)
-        key = str(rec.get("key") or rec.get("variant_key") or rec.get("variant_id") or "")
-        if not key:
-            bad_records.append(f"line_{line_no}:missing_key")
+        sid = str(rec.get("source_id", "")).strip()
+        vid = str(rec.get("variant_id", "")).strip()
+        if not sid or not vid:
+            bad_records.append(f"line_{line_no}:missing_source_or_variant_id")
             continue
+        key = (sid, vid)
         if key in seen_keys:
-            dup_keys.append(key)
+            dup_keys.append([sid, vid])
         seen_keys.add(key)
 
-        is_auth = bool(
-            rec.get("is_author")
-            or rec.get("line") == "author"
-            or key.startswith("auth::")
-            or key.startswith("author")
-        )
-        if is_auth:
+        line_val = str(rec.get("line", "")).strip().lower()
+        if line_val == "selfbuilt":
+            sb_count += 1
+        elif line_val == "author":
             auth_count += 1
         else:
-            sb_count += 1
+            other_line_count += 1
 
-        # Verify strict k=16 writer invariants
-        k_samples = int(rec.get("k_samples", EXPECTED_PRETEST_K_SAMPLES))
+        # Verify strict k=16 writer invariants (t049_test_sw/pretest.py)
+        k_samples = int(rec.get("k_samples", -1))
         n_scored = int(rec.get("n_scored", -1))
-        student_calls = int(rec.get("student_calls", n_scored))
+        student_calls = int(rec.get("student_calls", -1))
         student_failed = int(rec.get("student_failed", 0))
         grader_failed = int(rec.get("grader_tech_failed", 0))
         if (
@@ -304,14 +304,16 @@ def verify_frozen_dev100_pretest(
             or grader_failed != 0
         ):
             bad_records.append(
-                f"{key}:k={k_samples},scored={n_scored},calls={student_calls},"
+                f"{sid}::{vid}:k={k_samples},scored={n_scored},calls={student_calls},"
                 f"sfail={student_failed},gfail={grader_failed}"
             )
 
     if dup_keys:
-        raise AssertionError(f"HARD STOP: Duplicate keys in frozen pretest: {dup_keys[:5]}")
+        raise AssertionError(f"HARD STOP: Duplicate (source_id, variant_id) keys in frozen pretest: {dup_keys[:5]}")
     if bad_records:
         raise AssertionError(f"HARD STOP: Frozen pretest failed k=16 / zero-fail invariants: {bad_records[:5]}")
+    if other_line_count != 0:
+        raise AssertionError(f"HARD STOP: Frozen pretest has {other_line_count} records with unknown line label")
     if len(seen_keys) != EXPECTED_DEV100_PRETEST_TOTAL_KEYS:
         raise AssertionError(
             f"HARD STOP: Frozen pretest total keys={len(seen_keys)} != {EXPECTED_DEV100_PRETEST_TOTAL_KEYS}"
@@ -358,6 +360,40 @@ def check_storage_floor(base: Path) -> dict[str, Any]:
     }
 
 
+def verify_dev100_source_manifests() -> dict[str, Any]:
+    """Verify frozen Dev-100 source dataset manifest SHA-256 locks (T-023/T-026/T-031)."""
+    from training.cs_bsp_t051.dataset_and_pretest import (
+        DEFAULT_SOURCE_PRETEST_JSONL,
+        EXPECTED_SOURCE_PRETEST_SHA256,
+    )
+    from training.routeA_train.prepare_parquet import (
+        DEFAULT_T023_JSONL,
+        EXPECTED_T023_JSONL_SHA256,
+    )
+    from training.routeA2_train.prepare_parquet import (
+        DEFAULT_T026_VAL_PARQUET,
+        EXPECTED_T026_VAL_PARQUET_SHA256,
+    )
+
+    checks = (
+        ("dev100_val_parquet", Path(DEFAULT_T026_VAL_PARQUET), EXPECTED_T026_VAL_PARQUET_SHA256),
+        ("t023_variant_meta", Path(DEFAULT_T023_JSONL), EXPECTED_T023_JSONL_SHA256),
+        ("t031_source_pretest", Path(DEFAULT_SOURCE_PRETEST_JSONL), EXPECTED_SOURCE_PRETEST_SHA256),
+    )
+    out: dict[str, Any] = {}
+    for name, fpath, exp_sha in checks:
+        assert_no_forbidden_t078_path(fpath)
+        if not fpath.is_file():
+            raise FileNotFoundError(f"HARD STOP: Dev-100 manifest file missing: {name} -> {fpath}")
+        act = sha256_file(fpath)
+        if act != exp_sha.strip().lower():
+            raise AssertionError(
+                f"HARD STOP: Dev-100 manifest SHA-256 mismatch on {name}: got {act}, expected {exp_sha}"
+            )
+        out[name] = {"path": str(fpath), "sha256": act, "ok": True}
+    return {"ok": True, "files": out}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="T-078 CPU-only weight and frozen pretest lock verifier")
     parser.add_argument("--base", default=PRO5000_BASE)
@@ -380,6 +416,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     receipt = {
         "task": "T-078",
         "storage": check_storage_floor(base),
+        "dev100_manifests": verify_dev100_source_manifests(),
         "qwen36_27b": verify_qwen36_weight_lock(Path(args.qwen36_dir)),
         "qwen4_judge": verify_qwen4_weight_lock(qwen4_dir=Path(args.qwen4_dir)),
         "student_8b": verify_student_weight_lock(Path(args.student_dir)),
