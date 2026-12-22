@@ -355,6 +355,67 @@ class TestStage3ConfigParityAndGWParity(unittest.TestCase):
 
 
 class TestStage3ShellGuardsAndAntiTestLeak(unittest.TestCase):
+    def test_live_eval_imports_and_fair27b_spec_wiring(self) -> None:
+        from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+        from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader, load_verified_author_gate_prompts
+        from training.cs_bsp_t052.batch_n_clients import (
+            Qwen4BatchedGateJudge,
+            evaluate_student_variants_batched,
+            load_author_student_prompt_template,
+            to_visible_judge_messages,
+        )
+        from training.cs_bsp_t052.eval_dev100_4b import (
+            _seed_t051_author_lookup_cache,
+            attach_t051_pretest_strict,
+            score_dialogue_t051_parity,
+        )
+        from training.cs_bsp_t052.think_causal_normalizer import load_author_teacher_prompt_template
+        from training.cs_bsp_t053.eval_dev100_27b import Fair27BArmSpec, rollout_27b_dialogue
+        from training.routeA_reward.stage2_dev_sim import STUDENT_OPENING_TEMPLATE
+        from training.t070_csbsp_supplement.stats import ArmModeFailureTracker
+
+        tmpl, tsha = load_author_teacher_prompt_template()
+        stmpl, ssha = load_author_student_prompt_template()
+        spec = Fair27BArmSpec(
+            arm_id="A7",
+            display_name="A7",
+            model_path="/tmp/a7",
+            tokenizer_path="/tmp/base",
+            api_base="http://127.0.0.1:8001/v1",
+            served_model_name="tutor-a7",
+            tutor_family="qwen36_27b",
+            system_prompt_template=tmpl,
+            system_prompt_sha256=tsha,
+            student_prompt_template=stmpl,
+            student_prompt_sha256=ssha,
+            student_opening_template=STUDENT_OPENING_TEMPLATE,
+            history_think="keep",
+            enable_thinking=True,
+            temperature=0.6,
+            top_p=0.95,
+            max_user_turns=10,
+            max_tokens_per_turn=4192,
+            max_response_length=16384,
+            student_posttest_k=16,
+            student_posttest_chunk_n=8,
+            omit_teacher_turns=True,
+            gate_num_votes=3,
+            gate_batch_n=True,
+        )
+        self.assertEqual(spec.max_tokens_per_turn, 4192)
+        self.assertEqual(spec.max_response_length, 16384)
+        self.assertTrue(callable(load_t051_dev100_dataset))
+        self.assertTrue(callable(attach_t051_pretest_strict))
+        self.assertTrue(callable(score_dialogue_t051_parity))
+        self.assertTrue(callable(rollout_27b_dialogue))
+        self.assertTrue(callable(evaluate_student_variants_batched))
+        self.assertTrue(callable(to_visible_judge_messages))
+        self.assertTrue(callable(_seed_t051_author_lookup_cache))
+        self.assertIsNotNone(Qwen4HybridGrader)
+        self.assertIsNotNone(Qwen4BatchedGateJudge)
+        self.assertIsNotNone(load_verified_author_gate_prompts)
+        self.assertIsNotNone(ArmModeFailureTracker)
+
     def test_sanctioned_simple_reward_file_origin(self) -> None:
         fname = compute_weighted_norm_reward.__code__.co_filename.replace("\\", "/")
         self.assertTrue(

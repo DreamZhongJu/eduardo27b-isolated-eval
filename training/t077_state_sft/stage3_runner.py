@@ -609,28 +609,35 @@ def _count_turn_tokens(messages: Sequence[Mapping[str, Any]], tokenizer: Any) ->
 async def _run_live_eval_async(a: argparse.Namespace) -> int:
     from openai import AsyncOpenAI
     from transformers import AutoTokenizer
-    from training.cs_bsp_t051.dataset_and_pretest import (
-        attach_t051_pretest_strict,
-        load_t051_dev100_dataset,
+    from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+    from training.cs_bsp_t051.qwen4_judges import (
+        Qwen4HybridGrader,
+        load_verified_author_gate_prompts,
+    )
+    from training.cs_bsp_t052.batch_n_clients import (
+        Qwen4BatchedGateJudge,
+        evaluate_student_variants_batched,
+        load_author_student_prompt_template,
+        to_visible_judge_messages,
     )
     from training.cs_bsp_t052.eval_dev100_4b import (
-        evaluate_student_variants_batched,
+        _seed_t051_author_lookup_cache,
+        attach_t051_pretest_strict,
         score_dialogue_t051_parity,
-        to_visible_judge_messages,
     )
     from training.cs_bsp_t052.think_causal_normalizer import load_author_teacher_prompt_template
     from training.cs_bsp_t053.eval_dev100_27b import (
         Fair27BArmSpec,
         rollout_27b_dialogue,
     )
+    from training.routeA_reward.stage2_dev_sim import STUDENT_OPENING_TEMPLATE
     from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
-    from training.t048_qwen4_gate.qwen4_gate_judge import Qwen4GateJudge
     from training.t049_test_sw.pretest import load_pretest_ckpt
     from training.t070_csbsp_supplement.stats import ArmModeFailureTracker
-    from training.headroom_test.hybrid_grader import HybridGrader
 
     t0 = time.monotonic()
-    tmpl, _ = load_author_teacher_prompt_template()
+    tmpl, tmpl_sha256 = load_author_teacher_prompt_template()
+    stu_tmpl, stu_sha256 = load_author_student_prompt_template()
     cfgs = build_and_assert_a7_b3_arm_configs(
         teacher_prompt_template=tmpl,
         a7_model_path=a.a7_merged_dir,
@@ -641,13 +648,18 @@ async def _run_live_eval_async(a: argparse.Namespace) -> int:
         b3_weight_sha256=a.b3_weight_sha256,
     )
 
+    out_dir = Path(a.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     pretest_map = load_pretest_ckpt(Path(a.pretest_ckpt))
     if len(pretest_map) != int(a.expect_pretest_keys):
         raise ValueError(f"pretest_ckpt has {len(pretest_map)} keys, expected {a.expect_pretest_keys}")
 
+    _seed_t051_author_lookup_cache(Path(a.base), out_dir)
     ds = load_t051_dev100_dataset(
-        base_dir=Path(a.base),
+        base=Path(a.base),
+        run_dir=out_dir,
         val_parquet=DEFAULT_T026_VAL_PARQUET,
+        verify_sha256=True,
     )
     problems, _tier_counts = attach_t051_pretest_strict(ds["problems"], pretest_map)
     if a.mode == "smoke":
@@ -663,15 +675,15 @@ async def _run_live_eval_async(a: argparse.Namespace) -> int:
         arms=ARMS_T077,
     )
 
-    out_dir = Path(a.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     transcripts_path = out_dir / "transcripts" / "a7_b3_dev100.jsonl"
     transcripts_path.parent.mkdir(parents=True, exist_ok=True)
     sched_path = out_dir / "schedule.json"
     sched_path.write_text(json.dumps(schedule, indent=2), encoding="utf-8")
 
-    tok_a7 = AutoTokenizer.from_pretrained(a.a7_merged_dir, local_files_only=True, trust_remote_code=False)
-    tok_b3 = AutoTokenizer.from_pretrained(a.b3_merged_dir, local_files_only=True, trust_remote_code=False)
+    # Both A7 and B3 share the exact unmodified Qwen3.6-27B tokenizer & chat_template.jinja
+    shared_tok_dir = str(Path(a.base) / "weights" / "Qwen3.6-27B")
+    tok_a7 = AutoTokenizer.from_pretrained(shared_tok_dir, local_files_only=True, trust_remote_code=False)
+    tok_b3 = AutoTokenizer.from_pretrained(shared_tok_dir, local_files_only=True, trust_remote_code=False)
     tmpl_sha = sha256_text(str(getattr(tok_a7, "chat_template", "") or ""))
     prm_sha = sha256_text(tmpl)
     expected_ck = {
@@ -706,32 +718,53 @@ async def _run_live_eval_async(a: argparse.Namespace) -> int:
     ]
 
     tutor_clients = {
-        "A7": AsyncOpenAI(base_url=a.a7_api_base, api_key="EMPTY"),
-        "B3": AsyncOpenAI(base_url=a.b3_api_base, api_key="EMPTY"),
+        "A7": AsyncOpenAI(base_url=a.a7_api_base, api_key="EMPTY", timeout=600.0, max_retries=0),
+        "B3": AsyncOpenAI(base_url=a.b3_api_base, api_key="EMPTY", timeout=600.0, max_retries=0),
     }
     student_bases = [x.strip() for x in str(a.student_api_bases).split(",") if x.strip()]
-    student_clients = [AsyncOpenAI(base_url=u, api_key="EMPTY") for u in student_bases]
-    qwen4_client = AsyncOpenAI(base_url=a.qwen4_api_base, api_key="EMPTY")
-    grader = HybridGrader(llm_client=qwen4_client, llm_model=a.qwen4_model_name)
-    gate_judge = Qwen4GateJudge(client=qwen4_client, model=a.qwen4_model_name, num_votes=3)
+    student_clients = [
+        AsyncOpenAI(base_url=u, api_key="EMPTY", timeout=300.0, max_retries=0)
+        for u in student_bases
+    ]
+    qwen4_client = AsyncOpenAI(base_url=a.qwen4_api_base, api_key="EMPTY", timeout=300.0, max_retries=0)
+    grader = Qwen4HybridGrader(
+        client=qwen4_client, model=a.qwen4_model_name, semaphore=asyncio.Semaphore(24)
+    )
+    gate_judge = Qwen4BatchedGateJudge(
+        prompts=load_verified_author_gate_prompts(),
+        client=qwen4_client,
+        model=a.qwen4_model_name,
+        num_votes=3,
+        batch_n=True,
+        semaphore=asyncio.Semaphore(24),
+    )
 
     specs = {
         arm_id: Fair27BArmSpec(
             arm_id=arm_id,
-            model_name=cfgs[arm_id]["served_model_name"],
+            display_name=arm_id,
+            model_path=cfgs[arm_id]["model_path"],
+            tokenizer_path=shared_tok_dir,
             api_base=cfgs[arm_id]["endpoint"],
+            served_model_name=cfgs[arm_id]["served_model_name"],
+            tutor_family="qwen36_27b",
             system_prompt_template=tmpl,
+            system_prompt_sha256=tmpl_sha256,
+            student_prompt_template=stu_tmpl,
+            student_prompt_sha256=stu_sha256,
+            student_opening_template=STUDENT_OPENING_TEMPLATE,
             history_think="keep",
             enable_thinking=True,
             temperature=0.6,
             top_p=0.95,
-            max_turns=10,
-            turn_max_tokens=4192,
-            dialogue_token_budget=16384,
+            max_user_turns=10,
+            max_tokens_per_turn=4192,
+            max_response_length=16384,
             student_posttest_k=16,
             student_posttest_chunk_n=8,
             omit_teacher_turns=True,
             gate_num_votes=3,
+            gate_batch_n=True,
         )
         for arm_id in ARMS_T077
     }

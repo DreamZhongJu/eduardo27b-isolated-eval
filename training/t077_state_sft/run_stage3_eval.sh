@@ -50,7 +50,6 @@ done
 umask 077
 mkdir -p "${OUT_DIR}/logs"
 LOG="${OUT_DIR}/stage3_${MODE}.log"
-exec > >(tee -a "${LOG}") 2>&1
 
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -188,7 +187,7 @@ PID_S1=$!; PIDS+=("${PID_S1}")
 wait_health() {
   local port="$1" name="$2" pid="$3"
   for _ in $(seq 1 240); do
-    if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+    if curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
       echo "READY: ${name} (port ${port})"
       return 0
     fi
