@@ -1591,40 +1591,121 @@ def _render_qwen36_cpu_replay(
     *,
     enable_thinking: bool = True,
     add_generation_prompt: bool = True,
+    preserve_thinking: bool = True,
 ) -> tuple[str, str]:
-    """Render via exact bundled `qwen36_27b_chat_template.jinja` when transformers/jinja2 is available;
-    otherwise verify bundled jinja SHA-256 and use exact Qwen3.6 ChatML reference serializer for bare CPU Python.
-    NOTE: Live rollout (`run_t078_unified_dialogue_loop`) NEVER uses this helper; it strictly requires native
-    `tokenizer.apply_chat_template` with zero fallback.
+    """Render via exact unmodified `qwen36_27b_chat_template.jinja` forwarding `preserve_thinking`.
+
+    Uses HuggingFace `render_jinja_template` or `jinja2` when available (Pro 5000 `pro5000-fast`),
+    and falls back to an exact line-90..106 mirror serializer only on bare CPU Python without jinja2
+    (cu04 Python 3.8.2), while ALWAYS hard-checking bundled `qwen36_27b_chat_template.jinja` SHA-256.
+    NOTE: Live rollout (`run_t078_unified_dialogue_loop`) NEVER uses this helper; it strictly calls
+    `render_teacher_prompt(tokenizer, ..., enable_thinking=True, preserve_thinking=True)`.
     """
     from training.cs_bsp_t051.prompts_and_protocol import (
         BUNDLED_QWEN36_CHAT_TEMPLATE_PATH,
         EXPECTED_QWEN36_27B_CHAT_TEMPLATE_SHA256,
+        resolve_qwen36_chat_template_path,
     )
 
+    tpath = resolve_qwen36_chat_template_path(None)
+    tmpl_bytes = tpath.read_bytes()
+    got_sha = hashlib.sha256(tmpl_bytes).hexdigest()
+    if got_sha != EXPECTED_QWEN36_27B_CHAT_TEMPLATE_SHA256:
+        raise AssertionError(
+            f"Qwen3.6 chat_template.jinja SHA-256 mismatch: got {got_sha}, "
+            f"expected {EXPECTED_QWEN36_27B_CHAT_TEMPLATE_SHA256}"
+        )
     if BUNDLED_QWEN36_CHAT_TEMPLATE_PATH.is_file():
-        got_sha = hashlib.sha256(BUNDLED_QWEN36_CHAT_TEMPLATE_PATH.read_bytes()).hexdigest()
-        if got_sha != EXPECTED_QWEN36_27B_CHAT_TEMPLATE_SHA256:
-            raise AssertionError(
-                f"Bundled Qwen3.6 chat_template.jinja SHA-256 mismatch: {got_sha}"
-            )
+        b_sha = hashlib.sha256(BUNDLED_QWEN36_CHAT_TEMPLATE_PATH.read_bytes()).hexdigest()
+        if b_sha != EXPECTED_QWEN36_27B_CHAT_TEMPLATE_SHA256:
+            raise AssertionError(f"Bundled Qwen3.6 chat_template.jinja SHA-256 mismatch: {b_sha}")
+
+    tmpl_str = tmpl_bytes.decode("utf-8")
+    msg_list = [dict(m) for m in messages]
+
+    # 1. Prefer HuggingFace transformers' native render_jinja_template with preserve_thinking forwarded
     try:
-        rendered = render_qwen36_chat_template(
-            messages,
-            enable_thinking=enable_thinking,
+        from transformers.utils.chat_template_utils import render_jinja_template
+
+        rendered_list, _ = render_jinja_template(
+            conversations=[msg_list],
+            chat_template=tmpl_str,
             add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+            preserve_thinking=preserve_thinking,
+        )
+        return str(rendered_list[0]), "transformers_jinja_native"
+    except ImportError:
+        pass
+
+    # 2. Next prefer direct Jinja2 compilation of the exact unmodified template
+    try:
+        from jinja2 import ext, nodes
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        class _GenerationTagExtension(ext.Extension):
+            tags = {"generation"}
+
+            def parse(self, parser):
+                lineno = next(parser.stream).lineno
+                body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+                return nodes.Scope(body, lineno=lineno)
+
+        env = ImmutableSandboxedEnvironment(
+            trim_blocks=True,
+            lstrip_blocks=True,
+            extensions=[_GenerationTagExtension, "jinja2.ext.loopcontrols"],
+        )
+
+        def _raise_exception(msg: str) -> None:
+            raise ValueError(msg)
+
+        env.globals["raise_exception"] = _raise_exception
+        env.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False)
+        tmpl = env.from_string(tmpl_str)
+        rendered = str(
+            tmpl.render(
+                messages=msg_list,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+                preserve_thinking=preserve_thinking,
+            )
         )
         return rendered, "jinja2_native"
     except ImportError:
-        parts: list[str] = []
-        for m in messages:
-            parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
-        if add_generation_prompt:
-            if enable_thinking:
-                parts.append("<|im_start|>assistant\n<think>\n")
+        pass
+
+    # 3. Bare CPU Python fallback (cu04 Python 3.8.2) mirroring lines 90-106 of qwen36_27b_chat_template.jinja
+    last_query_idx = -1
+    for i, m in enumerate(msg_list):
+        if m.get("role") == "user":
+            last_query_idx = i
+
+    parts: list[str] = []
+    for i, m in enumerate(msg_list):
+        role = str(m.get("role", ""))
+        content = str(m.get("content", ""))
+        if role == "assistant":
+            reasoning = ""
+            if "</think>" in content:
+                reasoning = content.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n").strip()
+                vis = content.split("</think>")[-1].lstrip("\n")
             else:
-                parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-        return "".join(parts), "qwen36_chatml_cpu_ref"
+                vis = content
+            if preserve_thinking or (i > last_query_idx):
+                body = f"<think>\n{reasoning}\n</think>\n\n{vis}"
+            else:
+                body = vis
+            parts.append(f"<|im_start|>assistant\n{body}<|im_end|>\n")
+        else:
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+
+    if add_generation_prompt:
+        if enable_thinking:
+            parts.append("<|im_start|>assistant\n<think>\n")
+        else:
+            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    return "".join(parts), "qwen36_chatml_cpu_ref"
 
 
 def replay_b2_vs_b2m_synthetic_history(
@@ -1639,7 +1720,8 @@ def replay_b2_vs_b2m_synthetic_history(
 
     Verifies:
       - Turn 1 rendered prompt is byte-for-byte identical between t078_B2 and t078_B2M.
-      - Turn 2+ rendered prompt preserves ALL prior `<think>` tokens verbatim for BOTH arms.
+      - Turn 2+ rendered prompt preserves ALL prior `<think>` thoughts verbatim for BOTH arms
+        via `preserve_thinking=True`.
       - Turn 2+ rendered prompt differs strictly by trailing `<cs_bsp_memory>` on system prompt;
         stripping that block makes t078_B2M byte-for-byte identical to t078_B2.
       - t078_B2 actual_injected_turns == 0; t078_B2M records injectable/injected/missing/carried_over.
@@ -1671,16 +1753,17 @@ def replay_b2_vs_b2m_synthetic_history(
         msgs_b2m = [{"role": "system", "content": sys_b2m}, *transcript]
 
         rendered_b2, render_backend = _render_qwen36_cpu_replay(
-            msgs_b2, enable_thinking=True, add_generation_prompt=True
+            msgs_b2, enable_thinking=True, add_generation_prompt=True, preserve_thinking=True
         )
         rendered_b2m, _ = _render_qwen36_cpu_replay(
-            msgs_b2m, enable_thinking=True, add_generation_prompt=True
+            msgs_b2m, enable_thinking=True, add_generation_prompt=True, preserve_thinking=True
         )
         sys_b2m_stripped = strip_injected_memory_block(sys_b2m)
         rendered_b2m_stripped, _ = _render_qwen36_cpu_replay(
             [{"role": "system", "content": sys_b2m_stripped}, *transcript],
             enable_thinking=True,
             add_generation_prompt=True,
+            preserve_thinking=True,
         )
 
         if st_b2["actual_injected"]:
@@ -1697,13 +1780,16 @@ def replay_b2_vs_b2m_synthetic_history(
             if st_b2m["carried_over_any_field"]:
                 b2m_carried_any += 1
 
-        # Verify prior <think> preservation in Turn 2+ rendered prompts for BOTH arms
+        # Verify prior <think> thought body is preserved verbatim in Turn 2+ rendered prompts for BOTH arms
         prior_think_preserved = True
         if t_idx > 0:
             for prev_m in transcript:
-                if prev_m["role"] == "assistant" and "<think>" in prev_m["content"]:
-                    if prev_m["content"] not in rendered_b2 or prev_m["content"] not in rendered_b2m:
-                        prior_think_preserved = False
+                if prev_m["role"] == "assistant":
+                    prev_sp = split_teacher_thinking_and_visible(prev_m["content"], assume_thinking=True)
+                    thought_body = str(prev_sp["thinking"]).strip()
+                    if thought_body:
+                        if thought_body not in rendered_b2 or thought_body not in rendered_b2m:
+                            prior_think_preserved = False
 
         turn_reports.append(
             {

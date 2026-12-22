@@ -60,6 +60,9 @@ echo "=== WEIGHT & DEV-100 FROZEN PRETEST LOCKS ==="
   --stage0-collect-evidence \
   --out-json "${RUN_DIR}/stage0_precheck_receipt.json"
 
+echo "=== GPU SNAPSHOT (READ-ONLY) ==="
+nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits || true
+
 echo "status: STAGE0_PRECHECK_OK"
 echo "rc: 0"
 echo "calls: 0"

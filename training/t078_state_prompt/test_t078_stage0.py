@@ -163,6 +163,7 @@ class _FakeTokenizer:
             messages,
             enable_thinking=enable_thinking,
             add_generation_prompt=add_generation_prompt,
+            preserve_thinking=preserve_thinking,
         )
         return rendered
 
@@ -358,6 +359,20 @@ class TestT078Stage0(unittest.TestCase):
             turns_student_replies=turns_stu,
             student_opening="Please help me solve 2x + 6 = 90.",
         )
+        # Also verify negative control: preserve_thinking=False drops prior <think> whereas True keeps it
+        from training.t078_state_prompt.memory_and_rollout import _render_qwen36_cpu_replay
+
+        probe_msgs = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "U1"},
+            {"role": "assistant", "content": "<think>\nPRIOR_THOUGHT_SENTINEL\n</think>\nVisible1"},
+            {"role": "user", "content": "U2"},
+        ]
+        r_keep, _ = _render_qwen36_cpu_replay(probe_msgs, enable_thinking=True, preserve_thinking=True)
+        r_drop, _ = _render_qwen36_cpu_replay(probe_msgs, enable_thinking=True, preserve_thinking=False)
+        self.assertIn("PRIOR_THOUGHT_SENTINEL", r_keep)
+        self.assertNotIn("PRIOR_THOUGHT_SENTINEL", r_drop)
+
         self.assertTrue(res["turn1_byte_equal"])
         self.assertTrue(res["all_turns_stripped_byte_equal"])
         self.assertTrue(res["all_turns_prior_think_preserved"])
