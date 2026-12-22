@@ -1108,11 +1108,20 @@ class TestT078Stage0(unittest.TestCase):
             p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             sha = hashlib.sha256(p.read_bytes()).hexdigest()
 
-            res = verify_frozen_dev100_pretest(p, expected_sha256=sha)
+            # Without sibling provenance, Stage 0 evidence collection passes and lists missing provenance items
+            res = verify_frozen_dev100_pretest(p, expected_sha256=sha, stage0_collect_evidence=True)
             self.assertTrue(res["ok"])
             self.assertEqual(res["total_keys"], 278)
             self.assertEqual(res["selfbuilt_keys"], 178)
             self.assertEqual(res["author_keys"], 100)
+            self.assertEqual(
+                res["provenance_audit"]["same_source_status"],
+                "unverified_missing_pretest_provenance",
+            )
+
+            # Stage 1/2 default (stage0_collect_evidence=False) MUST hard-stop without verified provenance
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(p, expected_sha256=sha, stage0_collect_evidence=False)
 
             # Missing SHA without stage0_collect_evidence must fail
             with self.assertRaises(AssertionError):
@@ -1289,8 +1298,22 @@ class TestT078Stage0(unittest.TestCase):
             )
 
             with patch.dict(sys.modules, {"openai": fake_openai, "transformers": fake_tf}), \
-                patch("training.t078_state_prompt.runner.verify_student_weight_lock", return_value={"ok": True, "meta_hashes": {}}), \
-                patch("training.t078_state_prompt.runner.verify_frozen_dev100_pretest", return_value={"ok": True}), \
+                patch(
+                    "training.t078_state_prompt.runner.verify_student_weight_lock",
+                    return_value={
+                        "ok": True,
+                        "meta_hashes": {},
+                        "shard_sha256_verified": True,
+                        "shard_sha256": {"shard1": "a" * 64},
+                    },
+                ), \
+                patch(
+                    "training.t078_state_prompt.runner.verify_frozen_dev100_pretest",
+                    return_value={
+                        "ok": True,
+                        "provenance_audit": {"same_source_status": "verified_exact_hash"},
+                    },
+                ), \
                 patch("training.t078_state_prompt.runner.verify_qwen36_weight_lock", return_value={"weight_lock_sha256": "wsha", "template_sha256": "tsha"}), \
                 patch("training.t078_state_prompt.runner.verify_qwen4_weight_lock", return_value={"qwen4_ok": True}), \
                 patch("training.t078_state_prompt.runner.probe_qwen36_template_serialization", return_value={"ok": True}), \
@@ -1649,14 +1672,21 @@ class TestT078Stage0(unittest.TestCase):
             pt_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             pt_sha = hashlib.sha256(pt_file.read_bytes()).hexdigest()
 
-            # Without sibling metadata: explicitly marks partial_pending_pro5000_student_hash_receipt
-            res_partial = verify_frozen_dev100_pretest(pt_file, expected_sha256=pt_sha, student_lock=slock)
+            # Without sibling metadata: CPU precheck collects missing_items; Stage 1/2 default hard-stops
+            res_partial = verify_frozen_dev100_pretest(
+                pt_file, expected_sha256=pt_sha, stage0_collect_evidence=True, student_lock=slock
+            )
             self.assertEqual(
                 res_partial["provenance_audit"]["same_source_status"],
-                "partial_pending_pro5000_student_hash_receipt",
+                "unverified_missing_pretest_provenance",
             )
+            self.assertTrue(len(res_partial["provenance_audit"]["missing_items"]) > 0)
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(
+                    pt_file, expected_sha256=pt_sha, stage0_collect_evidence=False, student_lock=slock
+                )
 
-            # With matching sibling pretest_meta.json -> verified_exact_hash
+            # With matching sibling pretest_meta.json (including shard SHA-256) -> verified_exact_hash
             meta_doc = {
                 "student_model": "Meta-Llama-3.1-8B-Instruct",
                 "dtype": "bfloat16",
@@ -1668,11 +1698,13 @@ class TestT078Stage0(unittest.TestCase):
                 "student_tokenizer_config_sha256": slock["meta_hashes"]["tokenizer_config.json"],
                 "student_tokenizer_json_sha256": slock["meta_hashes"]["tokenizer.json"],
                 "student_index_sha256": slock["meta_hashes"]["model.safetensors.index.json"],
+                "student_shard_sha256": slock["shard_sha256"],
                 "student_fingerprint_sha256": slock["student_fingerprint_sha256"],
             }
             (pt_dir / "pretest_meta.json").write_text(json.dumps(meta_doc), encoding="utf-8")
             res_exact = verify_frozen_dev100_pretest(pt_file, expected_sha256=pt_sha, student_lock=slock)
             self.assertEqual(res_exact["provenance_audit"]["same_source_status"], "verified_exact_hash")
+            self.assertEqual(res_exact["provenance_audit"]["missing_items"], [])
 
             # Mismatched student tokenizer hash in pretest_meta.json -> hard-stop!
             meta_bad = dict(meta_doc, student_tokenizer_json_sha256="f" * 64)
@@ -1688,6 +1720,549 @@ class TestT078Stage0(unittest.TestCase):
             pt_bad_p.write_text("\n".join(json.dumps(r) for r in rows_bad_p) + "\n", encoding="utf-8")
             with self.assertRaises(AssertionError):
                 verify_frozen_dev100_pretest(pt_bad_p, stage0_collect_evidence=True)
+
+    def test_19_short_chunk_first_batch_7_of_8_aborts_and_persistent_short_returns(self) -> None:
+        """Inbox #5 #1 (Fixtures 1 & 2): short-chunk 7/8 on first batch aborts immediately (rc=2, uncomparable);
+        persistent 7/8 returns maintain exact monitor/summary/cache accounting parity with zero double counting."""
+        tok = _FakeTokenizer()
+        grader = _StubGrader("42")
+        probs3 = [_make_synthetic_problem(f"PS{i}") for i in range(3)]
+
+        async def _noop_sleep(_delay: float) -> None:
+            return None
+
+        t_outs = [
+            "<think>\nT1\n[Spine] 2x=84 -> x=42\n[State] turn=1/10 | step=1/2 | diag=NO_ATTEMPT | conf=VERIFIED\n[Phase] PHASE_1_ALIGN\n[Plan] Subtract 6\n</think>\nSubtract 6.",
+            "<think>\nT2\n[State] turn=2/10 | step=2/2 | diag=SOLVED_RAW | conf=VERIFIED\n[Phase] PHASE_2_SYNTHESIZE\n[Plan] Close\n</think>\nWrite 3-part solution.",
+            "<think>\nT3\n[State] turn=3/10 | step=2/2 | diag=CONSOLIDATED | conf=VERIFIED\n[Phase] PHASE_3_CLOSE\n[Plan] Close\n</think>\nGood.",
+            "<think>\nT4\n[State] turn=4/10 | step=2/2 | diag=CONSOLIDATED | conf=VERIFIED\n[Phase] PHASE_3_CLOSE\n[Plan] Close\n</think>\nDone.\n" + END_OF_CONVERSATION,
+        ]
+
+        class _CyclicTutor:
+            def __init__(self) -> None:
+                self.completions = self
+                self.calls = 0
+
+            async def create(self, **kwargs):
+                self.calls += 1
+                prompt = str(kwargs.get("prompt", ""))
+                n_asst = prompt.count("<|im_start|>assistant\n") - 1
+                out = t_outs[min(max(0, n_asst), len(t_outs) - 1)]
+                return _FakeResp([_FakeChoice(text=out, finish_reason="stop")])
+
+        # Fixture 1: Single concurrency, first batched request of 8 returns 7, next returns 8 -> MUST abort rc=2!
+        class _FirstShortStudent:
+            def __init__(self) -> None:
+                self.batched_calls = 0
+                self.interaction_calls = 0
+                self.chat = type("_Chat", (), {"completions": self})()
+
+            async def create(self, **kwargs):
+                n = int(kwargs.get("n", 1) or 1)
+                if n > 1:
+                    self.batched_calls += 1
+                    ret_n = 7 if self.batched_calls == 1 else n
+                    return _FakeResp([_FakeChoice(content="\\boxed{42}") for _ in range(ret_n)])
+                self.interaction_calls += 1
+                return _FakeResp([_FakeChoice(content="x = \\boxed{42}")])
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "short_first_abort"
+            stu1 = _FirstShortStudent()
+            tut1 = _CyclicTutor()
+            res1 = asyncio.run(
+                execute_t078_run(
+                    mode="smoke",
+                    run_dir=run_dir,
+                    problems=probs3,
+                    rollouts_per_prob=1,
+                    tokenizer=tok,
+                    weight_sha256="w",
+                    template_sha256="t",
+                    tutor_clients=[tut1],
+                    student_clients=[stu1],
+                    student_model_name="student-8b",
+                    grader=grader,
+                    concurrency=1,
+                    student_concurrency=1,
+                    n_bootstrap_draws=100,
+                    max_fail_rate=0.01,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res1["status"], "ABORTED_FAIL_RATE")
+            self.assertEqual(res1["rc"], 2)
+            self.assertFalse(res1["summary"]["comparable_results_valid"])
+            self.assertFalse(res1["summary"]["reconciliation"]["closed_ok"])
+            # Aborted immediately on the 1st batched request (ZERO retries masking the 7/8 short return!)
+            self.assertEqual(stu1.batched_calls, 1)
+            mon_a1 = res1["summary"]["monitor_snapshot"]["A1"]
+            rec_a1 = res1["summary"]["reconciliation"]["per_arm_tech_failure"]["A1"]
+            self.assertTrue(mon_a1["aborted"])
+            self.assertEqual(mon_a1["failures"], 8)
+            self.assertEqual(mon_a1["retries"], 0)
+            self.assertEqual(rec_a1["calls"], mon_a1["calls"])
+            self.assertEqual(rec_a1["failures"], 8)
+            self.assertTrue(rec_a1["exceeds_1pct"])
+
+            # Restarting on the aborted run_dir must stay aborted with 0 new requests
+            stu1_r = _FirstShortStudent()
+            tut1_r = _CyclicTutor()
+            res1_r = asyncio.run(
+                execute_t078_run(
+                    mode="smoke",
+                    run_dir=run_dir,
+                    problems=probs3,
+                    rollouts_per_prob=1,
+                    tokenizer=tok,
+                    weight_sha256="w",
+                    template_sha256="t",
+                    tutor_clients=[tut1_r],
+                    student_clients=[stu1_r],
+                    student_model_name="student-8b",
+                    grader=grader,
+                    concurrency=1,
+                    student_concurrency=1,
+                    n_bootstrap_draws=100,
+                    max_fail_rate=0.01,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res1_r["rc"], 2)
+            self.assertEqual(res1_r["status"], "ABORTED_FAIL_RATE")
+            self.assertFalse(res1_r["summary"]["comparable_results_valid"])
+            self.assertEqual(stu1_r.batched_calls, 0)
+            self.assertEqual(tut1_r.calls, 0)
+            self.assertEqual(res1_r["summary"]["monitor_snapshot"]["A1"]["calls"], mon_a1["calls"])
+            self.assertEqual(res1_r["summary"]["monitor_snapshot"]["A1"]["failures"], 8)
+
+            # Fixture 2: Persistent short returns (always returns 7 for n=8) with max_fail_rate=1.0 to verify full exhaustion
+            class _AlwaysShortStudent:
+                def __init__(self) -> None:
+                    self.batched_calls = 0
+                    self.chat = type("_Chat", (), {"completions": self})()
+
+                async def create(self, **kwargs):
+                    n = int(kwargs.get("n", 1) or 1)
+                    if n > 1:
+                        self.batched_calls += 1
+                        return _FakeResp([_FakeChoice(content="\\boxed{42}") for _ in range(n - 1)])
+                    return _FakeResp([_FakeChoice(content="x = \\boxed{42}")])
+
+            run_dir2 = Path(td) / "short_persistent"
+            stu2 = _AlwaysShortStudent()
+            res2 = asyncio.run(
+                execute_t078_run(
+                    mode="smoke",
+                    run_dir=run_dir2,
+                    problems=[probs3[0]],
+                    rollouts_per_prob=1,
+                    tokenizer=tok,
+                    weight_sha256="w",
+                    template_sha256="t",
+                    tutor_clients=[_CyclicTutor()],
+                    student_clients=[stu2],
+                    student_model_name="student-8b",
+                    grader=grader,
+                    arms=("A1",),
+                    concurrency=1,
+                    student_concurrency=1,
+                    n_bootstrap_draws=100,
+                    max_fail_rate=1.0,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res2["rc"], 2)
+            self.assertEqual(res2["status"], "INCOMPLETE_OR_FAILED")
+            self.assertFalse(res2["summary"]["comparable_results_valid"])
+            self.assertFalse(res2["summary"]["reconciliation"]["closed_ok"])
+
+            rows2 = [
+                json.loads(l)
+                for l in (run_dir2 / "transcripts" / "t078_dialogues.jsonl").read_text(encoding="utf-8").splitlines()
+                if l.strip()
+            ]
+            self.assertEqual(len(rows2), 1)
+            slot_rec = rows2[0]
+            # 3 hw items * 3 outer attempts (0..2) * 2 chunks/item * 4 HTTP attempts/chunk = 72 HTTP calls -> 576 attempt-calls
+            self.assertEqual(stu2.batched_calls, 72)
+            self.assertEqual(slot_rec["posttest_calls"], 576)
+            self.assertEqual(slot_rec["posttest_failures"], 576)
+            self.assertEqual(slot_rec["posttest_retries"], 528)  # 576 - 48 initial attempts
+            self.assertEqual(slot_rec["student_posttest_telemetry"]["n_requests"], 72)
+            self.assertEqual(slot_rec["student_posttest_telemetry"]["n_failed"], 72)
+            self.assertEqual(slot_rec["student_posttest_telemetry"]["n_ok"], 0)
+            self.assertFalse(slot_rec["final_valid"])
+            self.assertIsNone(slot_rec["tiered_gw"])
+            self.assertIsNone(slot_rec["eduardo_g"])
+
+            # Exact 3-way parity: monitor == summary reconciliation == cached slot
+            mon2 = res2["summary"]["monitor_snapshot"]["A1"]
+            rec2 = res2["summary"]["reconciliation"]["per_arm_tech_failure"]["A1"]
+            self.assertEqual(mon2["calls"], slot_rec["history_calls"])
+            self.assertEqual(mon2["failures"], slot_rec["history_failures"])
+            self.assertEqual(mon2["retries"], slot_rec["history_retries"])
+            self.assertEqual(rec2["calls"], mon2["calls"])
+            self.assertEqual(rec2["failures"], mon2["failures"])
+            self.assertEqual(rec2["retries"], mon2["retries"])
+            self.assertEqual(res2["summary"]["calls"], mon2["calls"])
+            self.assertEqual(res2["summary"]["failures"], mon2["failures"])
+
+    def test_20_short_chunk_below_1pct_retry_succeeds_exact_parity_across_restart(self) -> None:
+        """Inbox #5 #1 (Fixture 3): below-1%-threshold short-chunk retry succeeds cleanly with exact
+        monitor/summary/cache parity and zero drift or new requests on restart."""
+        tok = _FakeTokenizer()
+        grader = _StubGrader("42")
+        # 10 problems x 1 arm (A1): first 9 problems accumulate ~954 calls (0 failures), so on problem 10
+        # one 7/8 short return is 8 / ~972 = 0.82% <= 1.0%, retries cleanly and succeeds!
+        probs10 = [_make_synthetic_problem(f"PB{i:02d}") for i in range(10)]
+
+        async def _noop_sleep(_delay: float) -> None:
+            return None
+
+        t_outs = [
+            "<think>\nT1\n</think>\nTry step 1.",
+            "<think>\nT2\n</think>\nWrite 3-part solution.",
+            "<think>\nT3\n</think>\nGood.",
+            "<think>\nT4\n</think>\nDone.\n" + END_OF_CONVERSATION,
+        ]
+
+        class _CountingTutor:
+            def __init__(self) -> None:
+                self.completions = self
+                self.calls = 0
+
+            async def create(self, **kwargs):
+                self.calls += 1
+                prompt = str(kwargs.get("prompt", ""))
+                n_asst = prompt.count("<|im_start|>assistant\n") - 1
+                out = t_outs[min(max(0, n_asst), len(t_outs) - 1)]
+                return _FakeResp([_FakeChoice(text=out, finish_reason="stop")])
+
+        class _SingleLateShortStudent:
+            def __init__(self, fail_on_batched_call: int) -> None:
+                self.fail_on = fail_on_batched_call
+                self.batched_calls = 0
+                self.interaction_calls = 0
+                self.chat = type("_Chat", (), {"completions": self})()
+
+            async def create(self, **kwargs):
+                n = int(kwargs.get("n", 1) or 1)
+                if n > 1:
+                    self.batched_calls += 1
+                    ret_n = (n - 1) if self.batched_calls == self.fail_on else n
+                    return _FakeResp([_FakeChoice(content="\\boxed{42}") for _ in range(ret_n)])
+                self.interaction_calls += 1
+                return _FakeResp([_FakeChoice(content="x = \\boxed{42}")])
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "below_1pct_retry"
+            # Each problem has 3 hw items * 2 chunks = 6 batched calls -> 9 problems = 54 batched calls.
+            # Trigger 7/8 short return on batched call #55 (1st chunk of problem 10), retry #56 returns 8/8!
+            stu = _SingleLateShortStudent(fail_on_batched_call=55)
+            tut = _CountingTutor()
+            res1 = asyncio.run(
+                execute_t078_run(
+                    mode="smoke",
+                    run_dir=run_dir,
+                    problems=probs10,
+                    rollouts_per_prob=1,
+                    tokenizer=tok,
+                    weight_sha256="w",
+                    template_sha256="t",
+                    tutor_clients=[tut],
+                    student_clients=[stu],
+                    student_model_name="student-8b",
+                    grader=grader,
+                    arms=("A1",),
+                    concurrency=1,
+                    student_concurrency=1,
+                    n_bootstrap_draws=100,
+                    max_fail_rate=0.01,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res1["rc"], 0, res1["status"])
+            self.assertEqual(res1["status"], "OK")
+            self.assertTrue(res1["summary"]["reconciliation"]["closed_ok"])
+            self.assertTrue(res1["summary"]["comparable_results_valid"])
+            self.assertEqual(stu.batched_calls, 61)  # 60 normal + 1 retry
+
+            rows1 = [
+                json.loads(l)
+                for l in (run_dir / "transcripts" / "t078_dialogues.jsonl").read_text(encoding="utf-8").splitlines()
+                if l.strip()
+            ]
+            self.assertEqual(len(rows1), 10)
+            sum_hist_calls = sum(int(r["history_calls"]) for r in rows1)
+            sum_hist_fails = sum(int(r["history_failures"]) for r in rows1)
+            sum_hist_retries = sum(int(r["history_retries"]) for r in rows1)
+
+            mon1 = res1["summary"]["monitor_snapshot"]["A1"]
+            rec1 = res1["summary"]["reconciliation"]["per_arm_tech_failure"]["A1"]
+            self.assertEqual(mon1["failures"], 8)
+            self.assertEqual(mon1["retries"], 8)
+            self.assertFalse(mon1["aborted"])
+            self.assertLessEqual(mon1["fail_rate"], 0.01)
+            # Zero double counting & exact 3-way parity across monitor, summary, and cached slots
+            self.assertEqual(sum_hist_calls, mon1["calls"])
+            self.assertEqual(sum_hist_fails, 8)
+            self.assertEqual(sum_hist_retries, 8)
+            self.assertEqual(rec1["calls"], mon1["calls"])
+            self.assertEqual(rec1["failures"], 8)
+            self.assertEqual(rec1["retries"], 8)
+            self.assertEqual(res1["summary"]["calls"], mon1["calls"])
+            self.assertEqual(res1["summary"]["failures"], 8)
+
+            # Restart Run 2 on same run_dir: 0 new requests, 100% identical calls/failures/retries
+            stu_r2 = _SingleLateShortStudent(fail_on_batched_call=9999)
+            tut_r2 = _CountingTutor()
+            res2 = asyncio.run(
+                execute_t078_run(
+                    mode="smoke",
+                    run_dir=run_dir,
+                    problems=probs10,
+                    rollouts_per_prob=1,
+                    tokenizer=tok,
+                    weight_sha256="w",
+                    template_sha256="t",
+                    tutor_clients=[tut_r2],
+                    student_clients=[stu_r2],
+                    student_model_name="student-8b",
+                    grader=grader,
+                    arms=("A1",),
+                    concurrency=1,
+                    student_concurrency=1,
+                    n_bootstrap_draws=100,
+                    max_fail_rate=0.01,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res2["rc"], 0)
+            self.assertEqual(stu_r2.batched_calls, 0)
+            self.assertEqual(stu_r2.interaction_calls, 0)
+            self.assertEqual(tut_r2.calls, 0)
+            self.assertEqual(res2["summary"]["calls"], res1["summary"]["calls"])
+            self.assertEqual(res2["summary"]["failures"], res1["summary"]["failures"])
+            self.assertEqual(res2["summary"]["monitor_snapshot"]["A1"], mon1)
+            self.assertEqual(res2["summary"]["reconciliation"]["per_arm_tech_failure"]["A1"], rec1)
+
+            # Restart Run 3 even after removing monitor_history.json (relying solely on JSONL cache)
+            (run_dir / "monitor_history.json").unlink()
+            stu_r3 = _SingleLateShortStudent(fail_on_batched_call=9999)
+            tut_r3 = _CountingTutor()
+            res3 = asyncio.run(
+                execute_t078_run(
+                    mode="smoke",
+                    run_dir=run_dir,
+                    problems=probs10,
+                    rollouts_per_prob=1,
+                    tokenizer=tok,
+                    weight_sha256="w",
+                    template_sha256="t",
+                    tutor_clients=[tut_r3],
+                    student_clients=[stu_r3],
+                    student_model_name="student-8b",
+                    grader=grader,
+                    arms=("A1",),
+                    concurrency=1,
+                    student_concurrency=1,
+                    n_bootstrap_draws=100,
+                    max_fail_rate=0.01,
+                    sleep_fn=_noop_sleep,
+                )
+            )
+            self.assertEqual(res3["rc"], 0)
+            self.assertEqual(stu_r3.batched_calls, 0)
+            self.assertEqual(tut_r3.calls, 0)
+            self.assertEqual(res3["summary"]["calls"], res1["summary"]["calls"])
+            self.assertEqual(res3["summary"]["failures"], res1["summary"]["failures"])
+            self.assertEqual(res3["summary"]["monitor_snapshot"]["A1"], mon1)
+
+    def test_21_student_shard_1byte_tamper_sibling_conflict_missing_provenance_and_live_gate(self) -> None:
+        """Inbox #5 #2: equal-length 1-byte shard flip, conflicting sibling provenance, missing provenance
+        (precheck collects vs Stage 1/2 & direct `_run_live` hard-block), and complete exact match."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "Meta-Llama-3.1-8B-Instruct"
+            sdir.mkdir()
+            (sdir / "config.json").write_text(
+                json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "torch_dtype": "bfloat16"}),
+                encoding="utf-8",
+            )
+            (sdir / "tokenizer_config.json").write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}', encoding="utf-8")
+            (sdir / "tokenizer.json").write_text('{"version":"1.0"}', encoding="utf-8")
+            (sdir / "special_tokens_map.json").write_text('{"eos_token":"<|eot_id|>"}', encoding="utf-8")
+            shard1 = sdir / "model-00001-of-00002.safetensors"
+            shard2 = sdir / "model-00002-of-00002.safetensors"
+            shard1.write_bytes(b"SHARD1DATA")
+            shard2.write_bytes(b"SHARD2DATA!!")
+            (sdir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "w1": "model-00001-of-00002.safetensors",
+                            "w2": "model-00002-of-00002.safetensors",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            slock_orig = verify_student_weight_lock(sdir, verify_shard_sha256=True)
+            self.assertTrue(slock_orig["shard_sha256_verified"])
+            self.assertEqual(len(slock_orig["shard_sha256"]), 2)
+
+            pt_dir = root / "runs" / "t051_cs_bsp_dev100_v1" / "pretest"
+            pt_dir.mkdir(parents=True)
+            pt_file = pt_dir / "pretest_ckpt.jsonl"
+            rows = [
+                {
+                    "source_id": f"s{i // 2}",
+                    "variant_id": f"v{i}",
+                    "line": "selfbuilt",
+                    "k_samples": 16,
+                    "n_scored": 16,
+                    "n_correct": 8,
+                    "p_pre": 0.5,
+                    "student_calls": 16,
+                    "student_failed": 0,
+                    "grader_tech_failed": 0,
+                }
+                for i in range(178)
+            ] + [
+                {
+                    "source_id": f"s{i}",
+                    "variant_id": "author_transfer",
+                    "line": "author",
+                    "k_samples": 16,
+                    "n_scored": 16,
+                    "n_correct": 4,
+                    "p_pre": 0.25,
+                    "student_calls": 16,
+                    "student_failed": 0,
+                    "grader_tech_failed": 0,
+                }
+                for i in range(100)
+            ]
+            pt_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            pt_sha = hashlib.sha256(pt_file.read_bytes()).hexdigest()
+
+            full_meta = {
+                "student_model": "Meta-Llama-3.1-8B-Instruct",
+                "dtype": "bfloat16",
+                "judge_model": "Qwen4-35B-A3B",
+                "tokenizer": "Meta-Llama-3.1-8B-Instruct",
+                "math_verify_version": "0.8.0",
+                "latex2sympy2_extended_version": "1.10.2",
+                "student_config_sha256": slock_orig["meta_hashes"]["config.json"],
+                "student_tokenizer_config_sha256": slock_orig["meta_hashes"]["tokenizer_config.json"],
+                "student_tokenizer_json_sha256": slock_orig["meta_hashes"]["tokenizer.json"],
+                "student_index_sha256": slock_orig["meta_hashes"]["model.safetensors.index.json"],
+                "student_shard_sha256": slock_orig["shard_sha256"],
+                "student_fingerprint_sha256": slock_orig["student_fingerprint_sha256"],
+            }
+
+            # Fixture 4: Full exact match -> verified_exact_hash, zero missing items
+            (pt_dir / "pretest_meta.json").write_text(json.dumps(full_meta), encoding="utf-8")
+            res_match = verify_frozen_dev100_pretest(
+                pt_file, expected_sha256=pt_sha, stage0_collect_evidence=False, student_lock=slock_orig
+            )
+            self.assertEqual(res_match["provenance_audit"]["same_source_status"], "verified_exact_hash")
+            self.assertEqual(res_match["provenance_audit"]["missing_items"], [])
+
+            # Fixture 1: Equal-length 1-byte flip in shard1 -> shard_sha256 AND fingerprint BOTH change -> HARD STOP!
+            shard1.write_bytes(b"SHARD1DATB")
+            self.assertEqual(shard1.stat().st_size, 10)  # Exact same byte length!
+            slock_tampered = verify_student_weight_lock(sdir, verify_shard_sha256=True)
+            self.assertEqual(slock_tampered["total_shard_bytes"], slock_orig["total_shard_bytes"])
+            self.assertNotEqual(
+                slock_tampered["shard_sha256"]["model-00001-of-00002.safetensors"],
+                slock_orig["shard_sha256"]["model-00001-of-00002.safetensors"],
+            )
+            self.assertNotEqual(
+                slock_tampered["student_fingerprint_sha256"],
+                slock_orig["student_fingerprint_sha256"],
+            )
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(
+                    pt_file, expected_sha256=pt_sha, stage0_collect_evidence=False, student_lock=slock_tampered
+                )
+            # Even if only student_fingerprint_sha256 (without student_shard_sha256) was recorded, 1-byte flip MUST fail!
+            meta_fp_only = {k: v for k, v in full_meta.items() if k != "student_shard_sha256"}
+            (pt_dir / "pretest_meta.json").write_text(json.dumps(meta_fp_only), encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(
+                    pt_file, expected_sha256=pt_sha, stage0_collect_evidence=False, student_lock=slock_tampered
+                )
+            # Restore original shard1 and full_meta
+            shard1.write_bytes(b"SHARD1DATA")
+            (pt_dir / "pretest_meta.json").write_text(json.dumps(full_meta), encoding="utf-8")
+
+            # Fixture 2: Two sibling provenance files with conflicting same-name tokenizer hash -> HARD STOP (even in precheck!)
+            conflict_meta = dict(full_meta, student_tokenizer_json_sha256="e" * 64)
+            (pt_dir / "pretest_summary.json").write_text(json.dumps(conflict_meta), encoding="utf-8")
+            with self.assertRaises(AssertionError) as cm_conf1:
+                verify_frozen_dev100_pretest(
+                    pt_file, expected_sha256=pt_sha, stage0_collect_evidence=False, student_lock=slock_orig
+                )
+            self.assertIn("Conflicting sibling provenance", str(cm_conf1.exception))
+            with self.assertRaises(AssertionError) as cm_conf2:
+                verify_frozen_dev100_pretest(
+                    pt_file, expected_sha256=pt_sha, stage0_collect_evidence=True, student_lock=slock_orig
+                )
+            self.assertIn("Conflicting sibling provenance", str(cm_conf2.exception))
+            (pt_dir / "pretest_summary.json").unlink()
+
+            # Fixture 3: Missing sibling provenance -> precheck collects missing_items (no backfill);
+            # Stage 1/2 weight_locks AND direct `_run_live` BOTH hard-stop BEFORE loading dataset or starting rollout!
+            (pt_dir / "pretest_meta.json").unlink()
+            res_precheck = verify_frozen_dev100_pretest(
+                pt_file, expected_sha256=pt_sha, stage0_collect_evidence=True, student_lock=slock_orig
+            )
+            self.assertEqual(
+                res_precheck["provenance_audit"]["same_source_status"],
+                "unverified_missing_pretest_provenance",
+            )
+            self.assertIn("student_shard_sha256", res_precheck["provenance_audit"]["missing_items"])
+            self.assertIn("student_tokenizer_json_sha256", res_precheck["provenance_audit"]["missing_items"])
+            self.assertFalse((pt_dir / "pretest_meta.json").exists())  # Never back-filled!
+
+            # Stage 1/2 pre-server gate blocks unverified pretest
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(
+                    pt_file, expected_sha256=pt_sha, stage0_collect_evidence=False, student_lock=slock_orig
+                )
+
+            # Direct entry into `runner._run_live` MUST also hard-block before dataset loading or rollout!
+            fake_openai = types.ModuleType("openai")
+            fake_openai.AsyncOpenAI = object
+            fake_tf = types.ModuleType("transformers")
+            fake_tf.AutoTokenizer = object
+            live_args = types.SimpleNamespace(
+                mode="smoke",
+                confirm_stage1_passed=False,
+                base=str(root),
+                run_dir=str(root / "live_blocked_run"),
+                pretest_ckpt=str(pt_file),
+                expected_pretest_sha256=pt_sha,
+                qwen36_dir=str(root / "q36"),
+                qwen4_dir=str(root / "q4"),
+                student_dir=str(sdir),
+                qwen36_api_bases="http://127.0.0.1:18001/v1",
+                student_api_bases="http://127.0.0.1:18002/v1",
+                qwen4_api_base="http://127.0.0.1:18003/v1",
+                student_model_name="student-8b",
+                qwen4_model_name="qwen4-35b-a3b",
+                concurrency=1,
+                student_concurrency=1,
+            )
+            with patch.dict(sys.modules, {"openai": fake_openai, "transformers": fake_tf}), \
+                patch("training.cs_bsp_t051.dataset_and_pretest.load_t051_dev100_dataset") as mock_ds_load:
+                with self.assertRaises(AssertionError) as cm_live:
+                    asyncio.run(_run_live(live_args))
+                self.assertIn("Cannot reuse frozen Dev-100 pretest", str(cm_live.exception))
+                mock_ds_load.assert_not_called()
 
 
 if __name__ == "__main__":

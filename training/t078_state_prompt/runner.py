@@ -237,6 +237,9 @@ async def execute_t078_run(
     n_bootstrap_draws: int = 10000,
     bootstrap_seed: int = 42,
     run_version: str = T078_RUN_VERSION,
+    max_fail_rate: float = 0.01,
+    initial_monitor_history: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    sleep_fn: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Execute one T-078 run (smoke or full, or synthetic CPU test) with full isolation & resume."""
     assert_no_forbidden_t078_path(run_dir)
@@ -248,6 +251,7 @@ async def execute_t078_run(
     tx_dir.mkdir(parents=True, exist_ok=True)
     cache_jsonl = tx_dir / "t078_dialogues_raw.jsonl"
     final_jsonl = tx_dir / "t078_dialogues.jsonl"
+    monitor_hist_path = run_dir / "monitor_history.json"
 
     problems_by_id = {get_problem_key(p): p for p in problems}
     expected_hw_by_pid = {
@@ -269,13 +273,48 @@ async def execute_t078_run(
     )
     valid_slots: dict[tuple[str, str, int], dict[str, Any]] = dict(loaded["valid_slots"])
     partial_resumable: dict[tuple[str, str, int], dict[str, Any]] = dict(loaded["partial_resumable"])
-    monitor = LiveArmMonitor(arms, initial_history=loaded["arm_history"])
+
+    # Merge persisted monitor history (captures pre-seed / aborted-before-write history cleanly across restarts)
+    merged_hist: dict[str, dict[str, Any]] = {
+        a: dict(loaded["arm_history"].get(a, {"calls": 0, "failures": 0, "retries": 0}))
+        for a in arms
+    }
+    if monitor_hist_path.is_file():
+        try:
+            saved_mh = json.loads(monitor_hist_path.read_text(encoding="utf-8"))
+            if isinstance(saved_mh, Mapping):
+                for a in arms:
+                    st = saved_mh.get(a)
+                    if isinstance(st, Mapping):
+                        merged_hist[a]["calls"] = max(merged_hist[a]["calls"], int(st.get("calls", 0)))
+                        merged_hist[a]["failures"] = max(merged_hist[a]["failures"], int(st.get("failures", 0)))
+                        merged_hist[a]["retries"] = max(merged_hist[a]["retries"], int(st.get("retries", 0)))
+                        if st.get("aborted"):
+                            merged_hist[a]["aborted"] = True
+                            if st.get("abort_reason"):
+                                merged_hist[a]["abort_reason"] = st.get("abort_reason")
+        except Exception:
+            pass
+    if initial_monitor_history:
+        for a, st in initial_monitor_history.items():
+            if a in merged_hist and isinstance(st, Mapping):
+                merged_hist[a]["calls"] = max(merged_hist[a]["calls"], int(st.get("calls", 0)))
+                merged_hist[a]["failures"] = max(merged_hist[a]["failures"], int(st.get("failures", 0)))
+                merged_hist[a]["retries"] = max(merged_hist[a]["retries"], int(st.get("retries", 0)))
+                if st.get("aborted"):
+                    merged_hist[a]["aborted"] = True
+                    if st.get("abort_reason"):
+                        merged_hist[a]["abort_reason"] = st.get("abort_reason")
+
+    monitor = LiveArmMonitor(arms, max_fail_rate=max_fail_rate, initial_history=merged_hist)
 
     tutor_sem = asyncio.Semaphore(max(1, int(concurrency)))
     student_sem = asyncio.Semaphore(max(1, int(student_concurrency)))
     write_lock = asyncio.Lock()
     results_by_slot: dict[tuple[str, str, int], dict[str, Any]] = dict(valid_slots)
-    aborted_error: Optional[str] = None
+    aborted_error: Optional[str] = (
+        next(iter(monitor.aborted_arms.values())) if monitor.aborted_arms else None
+    )
     t_start = time.perf_counter()
 
     async def _run_slot(idx: int, item: Mapping[str, Any]) -> None:
@@ -301,6 +340,7 @@ async def execute_t078_run(
                 dlg = dict(prior)
                 dlg_calls = 0
                 dlg_fails = 0
+                dlg_retries = 0
             else:
                 t_client = tutor_clients[idx % len(tutor_clients)]
                 s_client = student_clients[idx % len(student_clients)]
@@ -324,6 +364,7 @@ async def execute_t078_run(
                 )
                 dlg_calls = int(dlg.get("calls", 0))
                 dlg_fails = int(dlg.get("failures", 0))
+                dlg_retries = int(dlg.get("dialogue_retries", 0))
 
             if bool(dlg.get("dialogue_tech_failed", False)):
                 final_rec = {
@@ -343,7 +384,7 @@ async def execute_t078_run(
                     "failures": dlg_fails,
                     "history_calls": prior_hist_calls + dlg_calls,
                     "history_failures": prior_hist_fails + dlg_fails,
-                    "history_retries": prior_hist_retries,
+                    "history_retries": prior_hist_retries + dlg_retries,
                 }
             else:
                 existing_pts = prior.get("posttest_samples") if prior else None
@@ -360,19 +401,20 @@ async def execute_t078_run(
                     rr_offset=idx,
                     existing_posttest_samples=existing_pts,
                     monitor=monitor,
+                    sleep_fn=sleep_fn,
                 )
                 cb = dict(dlg["cache_binding"])
                 cb["posttest_digest"] = pt["posttest_digest"]
                 slot_calls = dlg_calls + int(pt["posttest_calls"])
                 slot_fails = dlg_fails + int(pt["posttest_failures"])
-                slot_retries = int(pt["posttest_retries"])
+                slot_retries = dlg_retries + int(pt["posttest_retries"])
                 final_rec = {
                     **{k: v for k, v in dlg.items() if not k.startswith("_")},
                     "cache_binding": cb,
                     "posttest_samples": pt["posttest_samples"],
                     "posttest_calls": int(pt["posttest_calls"]),
                     "posttest_failures": int(pt["posttest_failures"]),
-                    "posttest_retries": slot_retries,
+                    "posttest_retries": int(pt["posttest_retries"]),
                     "student_posttest_telemetry": pt["student_posttest_telemetry"],
                     "judge_telemetry": pt["judge_telemetry"],
                     "tiered_gw": pt["tiered_gw"],
@@ -436,6 +478,9 @@ async def execute_t078_run(
     )
 
     mon_snap = monitor.snapshot()
+    monitor_hist_path.write_text(
+        json.dumps(mon_snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     report = compute_t078_full_report(
         ordered_records,
         expected_problem_ids=[get_problem_key(p) for p in problems],
@@ -525,13 +570,19 @@ async def _run_live(args: argparse.Namespace) -> int:
         if args.pretest_ckpt
         else base / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl"
     )
-    student_lock = verify_student_weight_lock(Path(args.student_dir))
-    verify_frozen_dev100_pretest(
+    student_lock = verify_student_weight_lock(Path(args.student_dir), verify_shard_sha256=True)
+    pretest_lock = verify_frozen_dev100_pretest(
         pretest_path,
         expected_sha256=args.expected_pretest_sha256,
         stage0_collect_evidence=False,
+        require_verified_same_source=True,
         student_lock=student_lock,
     )
+    if (pretest_lock.get("provenance_audit") or {}).get("same_source_status") != "verified_exact_hash":
+        raise AssertionError(
+            "HARD STOP: Frozen Dev-100 pretest same-source provenance is not verified: "
+            f"{pretest_lock.get('provenance_audit')}"
+        )
     q36_lock = verify_qwen36_weight_lock(Path(args.qwen36_dir))
     verify_qwen4_weight_lock(qwen4_dir=Path(args.qwen4_dir))
 

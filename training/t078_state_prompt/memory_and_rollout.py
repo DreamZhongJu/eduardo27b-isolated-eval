@@ -88,6 +88,17 @@ class LiveArmMonitor:
                     self.calls[a] = int(st.get("calls", 0))
                     self.failures[a] = int(st.get("failures", 0))
                     self.retries[a] = int(st.get("retries", 0))
+                    if bool(st.get("aborted", False)) or (
+                        self.calls[a] > 0
+                        and (self.failures[a] / float(self.calls[a])) > self.max_fail_rate
+                    ):
+                        self.aborted_arms[a] = str(
+                            st.get("abort_reason")
+                            or (
+                                f"HARD STOP: arm={a} restored technical fail rate "
+                                f"{self.failures[a]}/{self.calls[a]} > {self.max_fail_rate:.2%}"
+                            )
+                        )
 
     def check_not_aborted(self, arm_id: Optional[str] = None) -> None:
         """Immediately raise `AbortDueToFailRateError` if `arm_id` (or any arm) already exceeded 1%."""
@@ -222,11 +233,40 @@ class _TelemetryEndpointProxy:
 
         lat_ms = (time.perf_counter() - t0) * 1000.0
         pt, ct, cached, src = _extract_usage_dict(resp)
+        choices = list(getattr(resp, "choices", None) or [])
+        if len(choices) != n_req:
+            self._records.append(
+                {
+                    "role": self._role,
+                    "model": req_model,
+                    "n_req": n_req,
+                    "n_got": len(choices),
+                    "ok": False,
+                    "error_type": f"short_choices:{len(choices)}/{n_req}",
+                    "latency_ms": round(lat_ms, 3),
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "cached_tokens": cached,
+                    "token_source": src,
+                }
+            )
+            if self._monitor is not None and self._report_to_monitor:
+                self._monitor.record(
+                    self._arm_id,
+                    calls_delta=n_req,
+                    failures_delta=n_req,
+                    check_abort=True,
+                )
+            raise RuntimeError(
+                f"Short choices from {self._role} model={req_model!r}: got {len(choices)} != expected {n_req}"
+            )
+
         self._records.append(
             {
                 "role": self._role,
                 "model": req_model,
                 "n_req": n_req,
+                "n_got": len(choices),
                 "ok": True,
                 "error_type": None,
                 "latency_ms": round(lat_ms, 3),
@@ -1382,10 +1422,16 @@ async def run_t078_dialogue_with_telemetry(
                     post_req_correct_boxed = True
                     break
 
-    t_calls = len(t_proxy.records)
-    s_calls = len(s_proxy.records)
-    t_fails = sum(1 for r in t_proxy.records if not r.get("ok"))
-    s_fails = sum(1 for r in s_proxy.records if not r.get("ok"))
+    t_calls = sum(int(r.get("n_req", 1)) for r in t_proxy.records)
+    s_calls = sum(int(r.get("n_req", 1)) for r in s_proxy.records)
+    t_fails = sum(int(r.get("n_req", 1)) for r in t_proxy.records if not r.get("ok"))
+    s_fails = sum(int(r.get("n_req", 1)) for r in s_proxy.records if not r.get("ok"))
+    # Retries inside dialogue = failed transient calls that were subsequently retried
+    dlg_retries = max(0, t_fails - int(bool(roll["tutor_failed"]))) + max(
+        0, s_fails - int(bool(roll["student_interaction_failed"]))
+    )
+    if dlg_retries > 0 and monitor is not None:
+        monitor.record(spec.arm_id, retries_delta=dlg_retries, check_abort=False)
     if roll["finish_reason"] == "teacher_empty":
         t_fails += 1
 
@@ -1407,6 +1453,7 @@ async def run_t078_dialogue_with_telemetry(
         "messages": messages,
         "calls": exact_calls,
         "failures": exact_failures,
+        "dialogue_retries": dlg_retries,
         "ever_solved": ever_solved,
         "solved_turn": solved_turn,
         "phase2_request_turn": req_turn,
@@ -1444,6 +1491,7 @@ async def run_t078_posttest_standard_with_samples(
     existing_posttest_samples: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
     max_sample_retries: int = 2,
     monitor: Optional[LiveArmMonitor] = None,
+    sleep_fn: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Run standard omit-teacher posttest (k=16 per homework item) with strict anti-leakage assertion & resume."""
     from training.cs_bsp_t052.batch_n_clients import (
@@ -1527,7 +1575,7 @@ async def run_t078_posttest_standard_with_samples(
                     monitor.check_not_aborted(arm_id)
                 chunk_sidxs = missing_sidxs[start : start + int(student_posttest_chunk_n)]
                 n_chunk = len(chunk_sidxs)
-                var_calls += n_chunk
+                stu_rec_start = len(pt_stu_records)
                 try:
                     batch_res = await call_student_batched_n(
                         client=client,
@@ -1538,14 +1586,29 @@ async def run_t078_posttest_standard_with_samples(
                         temperature=STUDENT_FINAL_TEMP,
                         max_tokens=STUDENT_FINAL_MAX_TOKENS,
                         semaphore=student_semaphore,
+                        sleep_fn=sleep_fn if sleep_fn is not None else asyncio.sleep,
                     )
                     outs = list(batch_res.get("responses") or [])
                 except AbortDueToFailRateError:
                     raise
                 except Exception:
+                    chunk_recs = pt_stu_records[stu_rec_start:]
+                    c_calls = sum(int(r.get("n_req", n_chunk)) for r in chunk_recs)
+                    c_fails = sum(int(r.get("n_req", n_chunk)) for r in chunk_recs if not r.get("ok"))
+                    c_int_retries = sum(int(r.get("n_req", n_chunk)) for r in chunk_recs[1:])
+                    if c_calls == 0:
+                        c_calls = n_chunk
+                        c_fails = n_chunk
+                        if monitor is not None:
+                            monitor.record(arm_id, calls_delta=n_chunk, failures_delta=n_chunk, check_abort=True)
+                    var_calls += c_calls
+                    var_failures += c_fails
+                    if c_int_retries > 0:
+                        var_retries += c_int_retries
+                        if monitor is not None:
+                            monitor.record(arm_id, retries_delta=c_int_retries, check_abort=False)
                     if monitor is not None:
                         monitor.check_not_aborted(arm_id)
-                    var_failures += n_chunk
                     for si in chunk_sidxs:
                         sample_map[si] = {
                             "sample_idx": si,
@@ -1557,11 +1620,27 @@ async def run_t078_posttest_standard_with_samples(
                         next_missing.append(si)
                     continue
 
+                # Single source of truth for student calls/failures/internal retries from TelemetryClientProxy
+                chunk_recs = pt_stu_records[stu_rec_start:]
+                c_calls = sum(int(r.get("n_req", n_chunk)) for r in chunk_recs)
+                c_fails = sum(int(r.get("n_req", n_chunk)) for r in chunk_recs if not r.get("ok"))
+                c_int_retries = sum(int(r.get("n_req", n_chunk)) for r in chunk_recs[1:])
+                var_calls += c_calls
+                var_failures += c_fails
+                if c_int_retries > 0:
+                    var_retries += c_int_retries
+                    if monitor is not None:
+                        monitor.record(arm_id, retries_delta=c_int_retries, check_abort=False)
+
                 if monitor is not None:
                     monitor.check_not_aborted(arm_id)
 
                 if len(outs) != n_chunk:
-                    var_failures += n_chunk
+                    # Proxy already accounted every failed HTTP attempt in chunk_recs; only add fallback if 0 logged
+                    if c_fails == 0:
+                        var_failures += n_chunk
+                        if monitor is not None:
+                            monitor.record(arm_id, calls_delta=0, failures_delta=n_chunk, check_abort=True)
                     for si in chunk_sidxs:
                         sample_map[si] = {
                             "sample_idx": si,
