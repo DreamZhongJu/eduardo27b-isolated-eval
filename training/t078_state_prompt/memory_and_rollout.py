@@ -58,8 +58,13 @@ _BOXED_RE = re.compile(r"\\boxed\{")
 # 1. Live failure-rate monitor & telemetry client proxy
 # ---------------------------------------------------------------------------
 
-class AbortDueToFailRateError(RuntimeError):
-    """Raised immediately when an arm's technical failure rate exceeds 1%."""
+class AbortDueToFailRateError(BaseException):
+    """Raised immediately when an arm's technical failure rate exceeds 1%.
+
+    Subclasses `BaseException` (not `Exception`) so upstream retry loops
+    (`batch_n_clients._call_openai_n_with_retries`, `eduardo.utils.call_openai_with_retries`)
+    and generic `except Exception:` handlers can NEVER catch, retry, or swallow the abort signal.
+    """
 
 
 class LiveArmMonitor:
@@ -83,6 +88,14 @@ class LiveArmMonitor:
                     self.calls[a] = int(st.get("calls", 0))
                     self.failures[a] = int(st.get("failures", 0))
                     self.retries[a] = int(st.get("retries", 0))
+
+    def check_not_aborted(self, arm_id: Optional[str] = None) -> None:
+        """Immediately raise `AbortDueToFailRateError` if `arm_id` (or any arm) already exceeded 1%."""
+        if arm_id is not None and arm_id in self.aborted_arms:
+            raise AbortDueToFailRateError(self.aborted_arms[arm_id])
+        if self.aborted_arms:
+            first_reason = next(iter(self.aborted_arms.values()))
+            raise AbortDueToFailRateError(first_reason)
 
     def record(
         self,
@@ -170,6 +183,8 @@ class _TelemetryEndpointProxy:
         self._report_to_monitor = report_to_monitor
 
     async def create(self, **kwargs: Any) -> Any:
+        if self._monitor is not None and self._report_to_monitor:
+            self._monitor.check_not_aborted(self._arm_id)
         req_model = str(kwargs.get("model") or "")
         if self._expected_model and req_model != self._expected_model:
             raise AssertionError(
@@ -889,6 +904,68 @@ async def run_t078_unified_dialogue_loop(
 # 5. Cache binding, digests, and standard G/W scoring via T-051/T-052
 # ---------------------------------------------------------------------------
 
+def get_problem_key(prob: Mapping[str, Any]) -> str:
+    """Canonical problem identifier: prefers frozen T-051/T-070 `source_id`, falling back to `problem_id`."""
+    sid = prob.get("source_id")
+    if sid is not None and str(sid).strip():
+        return str(sid).strip()
+    pid = prob.get("problem_id")
+    if pid is not None and str(pid).strip():
+        return str(pid).strip()
+    raise KeyError("Problem dict missing both `source_id` and `problem_id`")
+
+
+def parse_t078_grade_result(g_res: Any) -> dict[str, Any]:
+    """Strictly parse native T-051 `GradeResult` (never coerces arbitrary objects with `bool(g_res)`).
+
+    Follows frozen T-051/T-046 hybrid grading semantics:
+      - Reads `correct`, `technical_failure`, `is_unknown`, `source`, `status`, `llm_called`.
+      - When `technical_failure=True`, sets `correct=None` and `tech_failed=True` (never counted as right or wrong).
+      - When `technical_failure=False`, preserves exact boolean `correct` (and `is_unknown=True` keeps `correct=False`
+        while recording `is_unknown=True` for telemetry).
+      - Raises `TypeError` on malformed/unsupported return objects instead of `bool(g_res)`.
+    """
+    if hasattr(g_res, "correct") and hasattr(g_res, "technical_failure"):
+        tech_failed = bool(getattr(g_res, "technical_failure"))
+        raw_correct = getattr(g_res, "correct")
+        is_unknown = bool(getattr(g_res, "is_unknown", False))
+        source = str(getattr(g_res, "source", "hybrid"))
+        status = str(getattr(g_res, "status", "technical_error" if tech_failed else ("correct" if raw_correct else "incorrect")))
+        llm_called = bool(getattr(g_res, "llm_called", source != "rule"))
+    elif isinstance(g_res, Mapping) and ("correct" in g_res) and (
+        "technical_failure" in g_res or "tech_failed" in g_res
+    ):
+        tech_failed = bool(g_res.get("technical_failure", g_res.get("tech_failed", False)))
+        raw_correct = g_res.get("correct")
+        is_unknown = bool(g_res.get("is_unknown", False))
+        source = str(g_res.get("source", "hybrid"))
+        status = str(g_res.get("status", "technical_error" if tech_failed else ("correct" if raw_correct else "incorrect")))
+        llm_called = bool(g_res.get("llm_called", source != "rule"))
+    else:
+        raise TypeError(
+            f"HARD STOP: Grader returned unsupported type {type(g_res).__name__!r}; "
+            "expected native GradeResult with `.correct` and `.technical_failure` attributes."
+        )
+
+    if tech_failed:
+        corr_out: Optional[bool] = None
+    else:
+        if not isinstance(raw_correct, bool):
+            raise TypeError(
+                f"HARD STOP: Non-failed GradeResult must have boolean `correct`, got {raw_correct!r}"
+            )
+        corr_out = raw_correct
+
+    return {
+        "correct": corr_out,
+        "tech_failed": tech_failed,
+        "is_unknown": is_unknown,
+        "source": source,
+        "status": status,
+        "llm_called": llm_called,
+    }
+
+
 def compute_conversation_digest(messages: Sequence[Mapping[str, Any]]) -> str:
     canonical = [
         {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
@@ -1261,34 +1338,36 @@ async def run_t078_dialogue_with_telemetry(
     for u_idx, u_text in enumerate(gen_user_turns, start=2):
         student_turn_boxed[u_idx] = bool(_BOXED_RE.search(u_text))
         if grader is not None and gold_answer:
+            if monitor is not None:
+                monitor.check_not_aborted(spec.arm_id)
             grader_calls += 1
             try:
                 g_res = await grader.grade(problem, gold_answer, u_text)
-                if isinstance(g_res, Mapping):
-                    tf = bool(g_res.get("tech_failed", False))
-                    corr = g_res.get("correct")
-                else:
-                    tf = False
-                    corr = bool(g_res)
-                if tf or not isinstance(corr, bool):
-                    grader_failures += 1
-                    grader_failed_turns.append(u_idx)
-                    student_turn_correct[u_idx] = None
-                    if monitor is not None:
-                        monitor.record(spec.arm_id, calls_delta=1, failures_delta=1, check_abort=True)
-                else:
-                    student_turn_correct[u_idx] = corr
-                    if monitor is not None:
-                        monitor.record(spec.arm_id, calls_delta=1, failures_delta=0, check_abort=False)
-                    if corr and not ever_solved:
-                        ever_solved = True
-                        solved_turn = u_idx
+                parsed = parse_t078_grade_result(g_res)
+            except AbortDueToFailRateError:
+                raise
             except Exception:
                 grader_failures += 1
                 grader_failed_turns.append(u_idx)
                 student_turn_correct[u_idx] = None
                 if monitor is not None:
                     monitor.record(spec.arm_id, calls_delta=1, failures_delta=1, check_abort=True)
+                continue
+
+            if parsed["tech_failed"] or not isinstance(parsed["correct"], bool):
+                grader_failures += 1
+                grader_failed_turns.append(u_idx)
+                student_turn_correct[u_idx] = None
+                if monitor is not None:
+                    monitor.record(spec.arm_id, calls_delta=1, failures_delta=1, check_abort=True)
+            else:
+                corr = parsed["correct"]
+                student_turn_correct[u_idx] = corr
+                if monitor is not None:
+                    monitor.record(spec.arm_id, calls_delta=1, failures_delta=0, check_abort=False)
+                if corr and not ever_solved:
+                    ever_solved = True
+                    solved_turn = u_idx
 
     # Check post-request boxed and post-request CORRECT boxed (explicitly distinct per joint spec)
     req_turn = detect_phase2_request_turn(messages)
@@ -1339,6 +1418,7 @@ async def run_t078_dialogue_with_telemetry(
         "arm_id": spec.arm_id,
         "display_code": spec.display_code,
         "model_key": spec.model_key,
+        "source_id": str(problem_id),
         "problem_id": str(problem_id),
         "rollout_idx": int(rollout_idx),
         "cache_binding": binding,
@@ -1434,6 +1514,8 @@ async def run_t078_posttest_standard_with_samples(
 
         attempt = 0
         while missing_sidxs and attempt <= int(max_sample_retries):
+            if monitor is not None:
+                monitor.check_not_aborted(arm_id)
             if attempt > 0:
                 var_retries += len(missing_sidxs)
                 if monitor is not None:
@@ -1441,6 +1523,8 @@ async def run_t078_posttest_standard_with_samples(
 
             next_missing: list[int] = []
             for start in range(0, len(missing_sidxs), int(student_posttest_chunk_n)):
+                if monitor is not None:
+                    monitor.check_not_aborted(arm_id)
                 chunk_sidxs = missing_sidxs[start : start + int(student_posttest_chunk_n)]
                 n_chunk = len(chunk_sidxs)
                 var_calls += n_chunk
@@ -1456,17 +1540,25 @@ async def run_t078_posttest_standard_with_samples(
                         semaphore=student_semaphore,
                     )
                     outs = list(batch_res.get("responses") or [])
+                except AbortDueToFailRateError:
+                    raise
                 except Exception:
+                    if monitor is not None:
+                        monitor.check_not_aborted(arm_id)
                     var_failures += n_chunk
                     for si in chunk_sidxs:
                         sample_map[si] = {
                             "sample_idx": si,
                             "correct": None,
                             "tech_failed": True,
+                            "is_unknown": False,
                             "grade_source": "student_call_failed",
                         }
                         next_missing.append(si)
                     continue
+
+                if monitor is not None:
+                    monitor.check_not_aborted(arm_id)
 
                 if len(outs) != n_chunk:
                     var_failures += n_chunk
@@ -1475,68 +1567,75 @@ async def run_t078_posttest_standard_with_samples(
                             "sample_idx": si,
                             "correct": None,
                             "tech_failed": True,
+                            "is_unknown": False,
                             "grade_source": "student_short_chunk",
                         }
                         next_missing.append(si)
                     continue
 
                 for si, out_text in zip(chunk_sidxs, outs):
+                    if monitor is not None:
+                        monitor.check_not_aborted(arm_id)
                     t_j0 = time.perf_counter()
                     var_calls += 1
                     try:
                         g_res = await grader.grade(v_prob, gt, out_text)
+                        parsed = parse_t078_grade_result(g_res)
                         j_ms = (time.perf_counter() - t_j0) * 1000.0
-                        if isinstance(g_res, Mapping):
-                            tf = bool(g_res.get("tech_failed", False))
-                            corr = g_res.get("correct")
-                            src = str(g_res.get("source", "hybrid"))
-                        else:
-                            tf = False
-                            corr = bool(g_res)
-                            src = "hybrid"
-                        judge_records.append(
-                            {
-                                "role": "judge",
-                                "ok": not tf and isinstance(corr, bool),
-                                "latency_ms": round(j_ms, 3),
-                                "token_source": "missing",
-                            }
-                        )
-                        if tf or not isinstance(corr, bool):
-                            var_failures += 1
-                            if monitor is not None:
-                                monitor.record(arm_id, calls_delta=1, failures_delta=1, check_abort=True)
-                            sample_map[si] = {
-                                "sample_idx": si,
-                                "correct": None,
-                                "tech_failed": True,
-                                "grade_source": src,
-                            }
-                            next_missing.append(si)
-                        else:
-                            if monitor is not None:
-                                monitor.record(arm_id, calls_delta=1, failures_delta=0, check_abort=False)
-                            sample_map[si] = {
-                                "sample_idx": si,
-                                "correct": bool(corr),
-                                "tech_failed": False,
-                                "grade_source": src,
-                            }
+                    except AbortDueToFailRateError:
+                        raise
                     except Exception:
                         j_ms = (time.perf_counter() - t_j0) * 1000.0
                         judge_records.append(
                             {"role": "judge", "ok": False, "latency_ms": round(j_ms, 3), "token_source": "missing"}
                         )
                         var_failures += 1
-                        if monitor is not None:
-                            monitor.record(arm_id, calls_delta=1, failures_delta=1, check_abort=True)
                         sample_map[si] = {
                             "sample_idx": si,
                             "correct": None,
                             "tech_failed": True,
+                            "is_unknown": False,
                             "grade_source": "grader_exception",
                         }
                         next_missing.append(si)
+                        if monitor is not None:
+                            monitor.record(arm_id, calls_delta=1, failures_delta=1, check_abort=True)
+                        continue
+
+                    tf = parsed["tech_failed"]
+                    corr = parsed["correct"]
+                    src = parsed["source"]
+                    is_unk = parsed["is_unknown"]
+                    judge_records.append(
+                        {
+                            "role": "judge",
+                            "ok": (not tf) and isinstance(corr, bool),
+                            "latency_ms": round(j_ms, 3),
+                            "token_source": "missing",
+                        }
+                    )
+                    if tf or not isinstance(corr, bool):
+                        var_failures += 1
+                        sample_map[si] = {
+                            "sample_idx": si,
+                            "correct": None,
+                            "tech_failed": True,
+                            "is_unknown": is_unk,
+                            "grade_source": src,
+                        }
+                        next_missing.append(si)
+                        if monitor is not None:
+                            monitor.record(arm_id, calls_delta=1, failures_delta=1, check_abort=True)
+                    else:
+                        sample_map[si] = {
+                            "sample_idx": si,
+                            "correct": bool(corr),
+                            "tech_failed": False,
+                            "is_unknown": is_unk,
+                            "grade_source": src,
+                        }
+                        if monitor is not None:
+                            monitor.record(arm_id, calls_delta=1, failures_delta=0, check_abort=False)
 
             missing_sidxs = next_missing
             attempt += 1

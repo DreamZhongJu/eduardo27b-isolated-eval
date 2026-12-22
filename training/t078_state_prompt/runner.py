@@ -33,6 +33,7 @@ from training.t078_state_prompt.memory_and_rollout import (
     build_expected_hw_keys_for_problem,
     build_t078_cache_binding,
     compute_scores_from_posttest_samples,
+    get_problem_key,
     run_t078_dialogue_with_telemetry,
     run_t078_posttest_standard_with_samples,
     validate_t078_cached_slot,
@@ -55,8 +56,8 @@ def select_fixed_smoke_problems(
     *,
     n_smoke: int = FIXED_SMOKE_N_PROBLEMS,
 ) -> list[Mapping[str, Any]]:
-    """Deterministically select the first `n_smoke` Dev-100 problems sorted by `problem_id`."""
-    ordered = sorted(problems, key=lambda p: str(p["problem_id"]))
+    """Deterministically select the first `n_smoke` Dev-100 problems sorted by canonical `source_id`."""
+    ordered = sorted(problems, key=get_problem_key)
     if len(ordered) < int(n_smoke):
         raise ValueError(f"Expected >= {n_smoke} problems for smoke, got {len(ordered)}")
     return list(ordered[: int(n_smoke)])
@@ -73,7 +74,7 @@ def build_t078_interleaved_schedule(
     n_arms = len(arm_list)
     schedule: list[dict[str, Any]] = []
     for p_idx, prob in enumerate(problems):
-        pid = str(prob["problem_id"])
+        pid = get_problem_key(prob)
         for r_idx in range(int(rollouts_per_problem)):
             rot = (p_idx + r_idx) % n_arms
             rotated_arms = arm_list[rot:] + arm_list[:rot]
@@ -81,6 +82,7 @@ def build_t078_interleaved_schedule(
                 schedule.append(
                     {
                         "problem_idx": p_idx,
+                        "source_id": pid,
                         "problem_id": pid,
                         "rollout_idx": r_idx,
                         "arm_id": arm_id,
@@ -122,7 +124,7 @@ def load_t078_cached_slots_state(
         if not line:
             continue
         rec = json.loads(line)
-        pid = str(rec.get("problem_id", ""))
+        pid = str(rec.get("source_id") or rec.get("problem_id") or "")
         arm = str(rec.get("arm_id", ""))
         ridx = int(rec.get("rollout_idx", -1))
         slot = (pid, arm, ridx)
@@ -202,9 +204,11 @@ def _strip_problem_text_for_manifest(problems: Sequence[Mapping[str, Any]]) -> l
                 "n_correct_hybrid": auth.get("n_correct_hybrid"),
                 "n_scored": auth.get("n_scored", 16),
             }
+        sid = get_problem_key(p)
         out.append(
             {
-                "problem_id": str(p["problem_id"]),
+                "source_id": sid,
+                "problem_id": sid,
                 "selfbuilt_variants": sb,
                 "author_variant": auth_clean,
             }
@@ -245,10 +249,11 @@ async def execute_t078_run(
     cache_jsonl = tx_dir / "t078_dialogues_raw.jsonl"
     final_jsonl = tx_dir / "t078_dialogues.jsonl"
 
-    problems_by_id = {str(p["problem_id"]): p for p in problems}
+    problems_by_id = {get_problem_key(p): p for p in problems}
     expected_hw_by_pid = {
         pid: build_expected_hw_keys_for_problem(p) for pid, p in problems_by_id.items()
     }
+    selected_hw_items_count = sum(len(v) for v in expected_hw_by_pid.values())
     schedule = build_t078_interleaved_schedule(
         problems, arms=arms, rollouts_per_problem=rollouts_per_prob
     )
@@ -433,7 +438,7 @@ async def execute_t078_run(
     mon_snap = monitor.snapshot()
     report = compute_t078_full_report(
         ordered_records,
-        expected_problem_ids=[str(p["problem_id"]) for p in problems],
+        expected_problem_ids=[get_problem_key(p) for p in problems],
         expected_arms=arms,
         rollouts_per_problem=rollouts_per_prob,
         expected_hw_keys_by_problem=expected_hw_by_pid,
@@ -459,6 +464,9 @@ async def execute_t078_run(
         "rc": rc,
         "aborted_error": aborted_error,
         "wall_seconds": wall_s,
+        "selected_problems_count": len(problems),
+        "selected_hw_items_count": selected_hw_items_count,
+        "planned_posttest_attempts": selected_hw_items_count * len(arms) * int(rollouts_per_prob) * int(k_samples),
         "calls": total_calls,
         "failures": total_failures,
         "manifest_sha256": manifest["manifest_sha256"],
@@ -517,25 +525,35 @@ async def _run_live(args: argparse.Namespace) -> int:
         if args.pretest_ckpt
         else base / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl"
     )
+    student_lock = verify_student_weight_lock(Path(args.student_dir))
     verify_frozen_dev100_pretest(
         pretest_path,
         expected_sha256=args.expected_pretest_sha256,
         stage0_collect_evidence=False,
+        student_lock=student_lock,
     )
     q36_lock = verify_qwen36_weight_lock(Path(args.qwen36_dir))
     verify_qwen4_weight_lock(qwen4_dir=Path(args.qwen4_dir))
-    verify_student_weight_lock(Path(args.student_dir))
 
-    _seed_t051_author_lookup_cache(DEFAULT_T026_VAL_PARQUET)
-    dev100 = load_t051_dev100_dataset(base=base)
+    # Align strictly with T-070 stage1_runner.py:234-246 & T-051 dataset_and_pretest.py
     pretest_map = load_pretest_ckpt(pretest_path)
-    problems_all = attach_t051_pretest_strict(dev100, pretest_map)
+    if len(pretest_map) != 278:
+        raise AssertionError(f"HARD STOP: Expected 278 pretest keys, got {len(pretest_map)}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _seed_t051_author_lookup_cache(base, run_dir)
+    ds = load_t051_dev100_dataset(
+        base=base,
+        run_dir=run_dir,
+        val_parquet=DEFAULT_T026_VAL_PARQUET,
+        verify_sha256=True,
+    )
+    problems_all, _pretest_attach_stats = attach_t051_pretest_strict(ds["problems"], pretest_map)
 
     if args.mode == "smoke":
         selected = select_fixed_smoke_problems(problems_all, n_smoke=FIXED_SMOKE_N_PROBLEMS)
         rollouts_per_prob = 1
     else:
-        selected = sorted(problems_all, key=lambda p: str(p["problem_id"]))
+        selected = sorted(problems_all, key=get_problem_key)
         rollouts_per_prob = 4
 
     tokenizer = AutoTokenizer.from_pretrained(str(args.qwen36_dir), trust_remote_code=True)

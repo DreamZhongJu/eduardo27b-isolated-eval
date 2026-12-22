@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 if "eduardo" not in sys.modules:
     try:
@@ -72,6 +74,7 @@ from training.cs_bsp_t051.prompts_and_protocol import (
     EXPECTED_QWEN36_27B_CHAT_TEMPLATE_SHA256,
 )
 from training.cs_bsp_t052.batch_n_clients import build_posttest_messages_omit_teacher
+from training.routeA_reward.hybrid_grader import GradeResult
 from training.routeA_reward.simple_reward import SimpleVariant, compute_weighted_norm_reward
 from training.t070_csbsp_supplement.arm_configs import (
     PHASE2_WRAPUP_APPENDIX,
@@ -101,13 +104,17 @@ from training.t078_state_prompt.memory_and_rollout import (
     compute_scores_from_posttest_samples,
     create_empty_t078_memory,
     inspect_memory_for_turn,
+    parse_t078_grade_result,
     replay_b2_vs_b2m_synthetic_history,
+    run_t078_dialogue_with_telemetry,
+    run_t078_posttest_standard_with_samples,
     run_t078_unified_dialogue_loop,
     update_t078_memory_turn,
     validate_t078_cached_slot,
 )
 from training.t078_state_prompt.recount import main as recount_main, recount_t078_artifacts
 from training.t078_state_prompt.runner import (
+    _run_live,
     build_t078_interleaved_schedule,
     execute_t078_run,
     main as runner_main,
@@ -119,7 +126,10 @@ from training.t078_state_prompt.stats import (
     compute_t078_paired_bootstrap,
     reconcile_t078_records,
 )
-from training.t078_state_prompt.weight_locks import verify_frozen_dev100_pretest
+from training.t078_state_prompt.weight_locks import (
+    verify_frozen_dev100_pretest,
+    verify_student_weight_lock,
+)
 
 
 class _FakeUsage:
@@ -210,11 +220,24 @@ class _ScriptedStudentClient:
 
 
 class _StubGrader:
+    """Native GradeResult stub matching `Qwen4HybridGrader.grade(...)` return type."""
+
     def __init__(self, correct_answer_token: str = "42") -> None:
         self.token = correct_answer_token
 
-    async def grade(self, problem: str, gold: str, pred: str) -> dict[str, object]:
-        return {"correct": (gold in pred or self.token in pred), "tech_failed": False, "source": "stub"}
+    async def grade(self, problem: str, gold: str, pred: str) -> GradeResult:
+        ok = bool(gold in pred or self.token in pred)
+        return GradeResult(
+            correct=ok,
+            status="correct" if ok else "incorrect",
+            source="rule" if ok else "llm",
+            rule_correct=ok,
+            incorrect_format=0,
+            llm_called=not ok,
+            is_unknown=False,
+            technical_failure=False,
+            attempts=0 if ok else 1,
+        )
 
 
 def _make_synthetic_problem(pid: str, *, p_pre_sb1: float = 0.25, p_pre_sb2: float = 0.5, p_pre_auth: float = 0.25) -> dict:
@@ -1134,6 +1157,537 @@ class TestT078Stage0(unittest.TestCase):
         self.assertEqual(bud["stage1_smoke"]["total_dialogues"], 18)
         self.assertEqual(bud["stage2_dev100"]["total_dialogues"], 2400)
         self.assertEqual(bud["stage2_dev100"]["planned_posttest_attempts"], 106752)
+
+    def test_15_frozen_interface_signatures_and_run_live_smoke_18_dialogues_source_id(self) -> None:
+        """Inbox #4 #1: verify frozen T-051/T-052 signatures and run 3x6=18 smoke directly via `_run_live`."""
+        from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+        from training.cs_bsp_t052.eval_dev100_4b import (
+            _seed_t051_author_lookup_cache,
+            attach_t051_pretest_strict,
+        )
+        from training.routeA2_train.prepare_parquet import DEFAULT_T026_VAL_PARQUET
+
+        # 1. Exact signature binding checks against frozen T-051 / T-052 functions
+        base_dummy = Path("/tmp/dummy_base")
+        run_dummy = Path("/tmp/dummy_run")
+        inspect.signature(_seed_t051_author_lookup_cache).bind(base_dummy, run_dummy)
+        inspect.signature(load_t051_dev100_dataset).bind(
+            base=base_dummy,
+            run_dir=run_dummy,
+            val_parquet=DEFAULT_T026_VAL_PARQUET,
+            verify_sha256=True,
+        )
+        inspect.signature(attach_t051_pretest_strict).bind([], {})
+
+        # 2. Full 3-problem x 6-arm = 18-dialogue synthetic run entering directly through `_run_live`
+        #    using ONLY `source_id` (no `problem_id`), exact `{"problems": ...}` return shape,
+        #    2-tuple `attach_t051_pretest_strict` return, and native `GradeResult`.
+        def _mk_source_prob(sid: str, n_sb: int) -> dict:
+            sb = [
+                {
+                    "variant_id": f"{sid}_sb{i}",
+                    "problem": f"SB {i} of {sid}",
+                    "answer": "42",
+                    "p_pre": 0.25,
+                    "n_correct_hybrid": 4,
+                    "n_scored": 16,
+                    "b": 0.5,
+                    "generation_tier": "same_tier",
+                }
+                for i in range(n_sb)
+            ]
+            return {
+                "row_idx": 0,
+                "source_id": sid,  # Notice: NO `problem_id` key!
+                "is_hard46": False,
+                "problem": f"Solve {sid}: 2x + 6 = 90.",
+                "answer": "42",
+                "selfbuilt_variants": sb,
+                "author_variant": {
+                    "variant_id": "author_transfer",
+                    "problem": f"Author {sid}",
+                    "answer": "42",
+                    "p_pre": 0.25,
+                    "n_correct_hybrid": 4,
+                    "n_scored": 16,
+                },
+            }
+
+        # 5 problems; sorted first 3 have (2+1) + (1+1) + (2+1) = 8 hw items -> 8 * 6 * 16 = 768 attempts
+        probs_5 = [
+            _mk_source_prob("S03", 2),
+            _mk_source_prob("S01", 2),
+            _mk_source_prob("S05", 2),
+            _mk_source_prob("S02", 1),
+            _mk_source_prob("S04", 1),
+        ]
+        pretest_278 = {(f"src_{i}", f"v{i}"): {"n_scored": 16} for i in range(278)}
+
+        t_outs = [
+            (
+                "<think>\nT1\n[Spine] 2x=84 -> x=42\n"
+                "[State] turn=1/10 | step=1/2 | diag=NO_ATTEMPT | conf=VERIFIED\n"
+                "[Phase] PHASE_1_ALIGN\n[Plan] Subtract 6\n</think>\nSubtract 6."
+            ),
+            (
+                "<think>\nT2\n[State] turn=2/10 | step=2/2 | diag=SOLVED_RAW | conf=VERIFIED\n"
+                "[Phase] PHASE_2_SYNTHESIZE\n[Plan] Wrap up\n</think>\nWrite 3-part solution."
+            ),
+            (
+                "<think>\nT3\n[State] turn=3/10 | step=2/2 | diag=CONSOLIDATED | conf=VERIFIED\n"
+                "[Phase] PHASE_3_CLOSE\n[Plan] Close\n</think>\nNice."
+            ),
+            (
+                "<think>\nT4\n[State] turn=4/10 | step=2/2 | diag=CONSOLIDATED | conf=VERIFIED\n"
+                "[Phase] PHASE_3_CLOSE\n[Plan] Close\n</think>\nDone.\n" + END_OF_CONVERSATION
+            ),
+        ]
+
+        class _LiveMockClient:
+            def __init__(self, base_url: str = "", api_key: str = "") -> None:
+                self.base_url = base_url
+                self.completions = self
+                self.chat = type("_Chat", (), {"completions": self})()
+
+            async def create(self, **kwargs):
+                if "prompt" in kwargs:
+                    prompt = str(kwargs["prompt"])
+                    n_asst = prompt.count("<|im_start|>assistant\n") - 1
+                    out = t_outs[min(max(0, n_asst), len(t_outs) - 1)]
+                    return _FakeResp([_FakeChoice(text=out, finish_reason="stop")])
+                n = int(kwargs.get("n", 1) or 1)
+                if n > 1:
+                    return _FakeResp([_FakeChoice(content="\\boxed{42}") for _ in range(n)])
+                return _FakeResp([_FakeChoice(content="x = \\boxed{42}")])
+
+        fake_openai = types.ModuleType("openai")
+        fake_openai.AsyncOpenAI = _LiveMockClient
+        fake_tf = types.ModuleType("transformers")
+        fake_tf.AutoTokenizer = type(
+            "_AT", (), {"from_pretrained": staticmethod(lambda *a, **kw: _FakeTokenizer())}
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "stage1_live_entry"
+            fake_args = types.SimpleNamespace(
+                mode="smoke",
+                confirm_stage1_passed=False,
+                base=str(Path(td) / "base"),
+                run_dir=str(run_dir),
+                pretest_ckpt=str(Path(td) / "pretest_ckpt.jsonl"),
+                expected_pretest_sha256="a" * 64,
+                qwen36_dir=str(Path(td) / "q36"),
+                qwen4_dir=str(Path(td) / "q4"),
+                student_dir=str(Path(td) / "stu"),
+                qwen36_api_bases="http://127.0.0.1:18001/v1,http://127.0.0.1:18002/v1",
+                student_api_bases="http://127.0.0.1:18003/v1",
+                qwen4_api_base="http://127.0.0.1:18004/v1",
+                student_model_name="student-8b",
+                qwen4_model_name="qwen4-35b-a3b",
+                concurrency=6,
+                student_concurrency=6,
+            )
+
+            with patch.dict(sys.modules, {"openai": fake_openai, "transformers": fake_tf}), \
+                patch("training.t078_state_prompt.runner.verify_student_weight_lock", return_value={"ok": True, "meta_hashes": {}}), \
+                patch("training.t078_state_prompt.runner.verify_frozen_dev100_pretest", return_value={"ok": True}), \
+                patch("training.t078_state_prompt.runner.verify_qwen36_weight_lock", return_value={"weight_lock_sha256": "wsha", "template_sha256": "tsha"}), \
+                patch("training.t078_state_prompt.runner.verify_qwen4_weight_lock", return_value={"qwen4_ok": True}), \
+                patch("training.t078_state_prompt.runner.probe_qwen36_template_serialization", return_value={"ok": True}), \
+                patch("training.t078_state_prompt.runner.verify_served_model_identity", return_value={"ok": True}), \
+                patch("training.t049_test_sw.pretest.load_pretest_ckpt", return_value=pretest_278), \
+                patch("training.cs_bsp_t052.eval_dev100_4b._seed_t051_author_lookup_cache") as mock_seed, \
+                patch("training.cs_bsp_t051.dataset_and_pretest.load_t051_dev100_dataset", return_value={"problems": probs_5}) as mock_load, \
+                patch("training.cs_bsp_t052.eval_dev100_4b.attach_t051_pretest_strict", return_value=(probs_5, {"attached": 5})) as mock_attach, \
+                patch("training.cs_bsp_t051.qwen4_judges.Qwen4HybridGrader", side_effect=lambda **kw: _StubGrader("42")):
+                rc = asyncio.run(_run_live(fake_args))
+
+            self.assertEqual(rc, 0)
+            mock_seed.assert_called_once_with(Path(fake_args.base), run_dir)
+            mock_load.assert_called_once_with(
+                base=Path(fake_args.base),
+                run_dir=run_dir,
+                val_parquet=DEFAULT_T026_VAL_PARQUET,
+                verify_sha256=True,
+            )
+            mock_attach.assert_called_once_with(probs_5, pretest_278)
+
+            summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "OK")
+            self.assertEqual(summary["selected_problems_count"], 3)
+            self.assertEqual(summary["selected_hw_items_count"], 8)
+            self.assertEqual(summary["planned_posttest_attempts"], 8 * 6 * 16)
+            self.assertEqual(summary["reconciliation"]["expected_slot_count"], 18)
+            self.assertEqual(summary["reconciliation"]["observed_valid_tiered_attempts"], 5 * 6 * 16)
+            self.assertEqual(summary["reconciliation"]["observed_valid_eduardo_attempts"], 3 * 6 * 16)
+            self.assertEqual(summary["reconciliation"]["observed_valid_total_posttest_attempts"], 768)
+            self.assertEqual(
+                summary["per_arm"]["t078_B2"]["state_and_memory"]["turn2plus_actual_injected_turns"], 0
+            )
+            self.assertEqual(
+                summary["per_arm"]["t078_B2M"]["state_and_memory"]["turn2plus_actual_injected_turns"], 9
+            )
+
+            # Independent recount on `_run_live` output must pass rc==0
+            mf = json.loads((run_dir / "problems_manifest_snapshot.json").read_text(encoding="utf-8"))["problems"]
+            rec_out = recount_t078_artifacts(
+                transcripts_path=run_dir / "transcripts" / "t078_dialogues.jsonl",
+                problems_manifest=mf,
+                summary_json_path=run_dir / "summary.json",
+                rollouts_per_problem=1,
+            )
+            self.assertTrue(rec_out["ok"], rec_out["failing_keys"])
+            self.assertEqual(rec_out["counts"]["total_attempts_ok"], 768)
+
+    def test_16_native_grade_result_all_correct_all_wrong_tech_fail_and_mixed(self) -> None:
+        """Inbox #4 #2: native GradeResult parsing — all-correct, all-wrong (0/48), tech_failure, mixed & type guard."""
+        specs = build_all_t078_arm_specs()
+        tok = _FakeTokenizer()
+        prob = _make_synthetic_problem("P_GR", p_pre_sb1=0.25, p_pre_sb2=0.5, p_pre_auth=0.25)
+
+        # Reject arbitrary non-GradeResult object (NEVER bool(obj) -> True!)
+        with self.assertRaises(TypeError):
+            parse_t078_grade_result(object())
+        with self.assertRaises(TypeError):
+            parse_t078_grade_result("false")
+
+        def _make_gr(correct: bool, *, tech_fail: bool = False, is_unk: bool = False, source: str = "llm") -> GradeResult:
+            st = "technical_error" if tech_fail else ("unknown" if is_unk else ("correct" if correct else "incorrect"))
+            return GradeResult(
+                correct=correct,
+                status=st,
+                source=source,
+                rule_correct=(source == "rule" and correct),
+                incorrect_format=0,
+                llm_called=(source != "rule"),
+                is_unknown=is_unk,
+                technical_failure=tech_fail,
+                attempts=0 if source == "rule" else 1,
+            )
+
+        class _FixedGrader:
+            def __init__(self, seq: list[GradeResult]) -> None:
+                self._seq = list(seq)
+                self._i = 0
+
+            async def grade(self, problem: str, gold: str, pred: str) -> GradeResult:
+                res = self._seq[min(self._i, len(self._seq) - 1)]
+                self._i += 1
+                return res
+
+        t_outs = [
+            "<think>\nT1\n</think>\nTry step 1.",
+            "<think>\nT2\n</think>\nWrite a 3-part worked solution with \\boxed{...}.",
+            "<think>\nT3\n</think>\nGood.",
+            "<think>\nT4\n</think>\nDone.\n" + END_OF_CONVERSATION,
+        ]
+
+        async def _eval_mode(gr: _FixedGrader, max_fail_rate: float = 1.0) -> tuple[dict, dict, LiveArmMonitor]:
+            mon = LiveArmMonitor(["A3"], max_fail_rate=max_fail_rate)
+            dlg = await run_t078_dialogue_with_telemetry(
+                spec=specs["A3"],
+                problem_id="P_GR",
+                rollout_idx=0,
+                problem=prob["problem"],
+                gold_answer=prob["answer"],
+                tutor_client=_ScriptedTutorClient(t_outs),
+                student_client=_ScriptedStudentClient(["step 1", "ans \\boxed{42}", "3-part \\boxed{42}"]),
+                student_model="student-8b",
+                grader=gr,
+                tokenizer=tok,
+                weight_sha256="w",
+                template_sha256="t",
+                monitor=mon,
+            )
+            pt = await run_t078_posttest_standard_with_samples(
+                prob=prob,
+                dialogue_messages=dlg["messages"],
+                student_clients=[_ScriptedStudentClient(["ok"], posttest_answer="\\boxed{42}")],
+                student_model="student-8b",
+                grader=gr,
+                arm_id="A3",
+                student_posttest_k=16,
+                student_posttest_chunk_n=8,
+                max_sample_retries=0,
+                monitor=mon,
+            )
+            return dlg, pt, mon
+
+        # 1) All correct -> 48/48 correct, 0 tech_failed, 100% acc, ever_solved=True, correct_boxed=True
+        dlg_c, pt_c, mon_c = asyncio.run(_eval_mode(_FixedGrader([_make_gr(True, source="rule")])))
+        self.assertTrue(dlg_c["ever_solved"])
+        self.assertTrue(dlg_c["post_request_correct_boxed"])
+        self.assertFalse(dlg_c["dialogue_grader_tech_failed"])
+        all_c = [x for items in pt_c["posttest_samples"].values() for x in items]
+        self.assertEqual(sum(1 for x in all_c if x["correct"] is True), 48)
+        self.assertEqual(sum(1 for x in all_c if x["tech_failed"]), 0)
+        self.assertAlmostEqual(pt_c["tiered_post_acc"], 1.0, places=9)
+        self.assertAlmostEqual(pt_c["eduardo_post_acc"], 1.0, places=9)
+        self.assertEqual(mon_c.failures["A3"], 0)
+
+        # 2) All wrong -> MUST be 0/48 correct (NOT 48/48!), 0 tech_failed, 0% acc, ever_solved=False
+        dlg_w, pt_w, mon_w = asyncio.run(_eval_mode(_FixedGrader([_make_gr(False, source="llm")])))
+        self.assertFalse(dlg_w["ever_solved"])
+        self.assertFalse(dlg_w["post_request_correct_boxed"])
+        self.assertFalse(dlg_w["dialogue_grader_tech_failed"])
+        all_w = [x for items in pt_w["posttest_samples"].values() for x in items]
+        self.assertEqual(sum(1 for x in all_w if x["correct"] is True), 0)
+        self.assertEqual(sum(1 for x in all_w if x["correct"] is False), 48)
+        self.assertEqual(sum(1 for x in all_w if x["tech_failed"]), 0)
+        self.assertAlmostEqual(pt_w["tiered_post_acc"], 0.0, places=9)
+        self.assertAlmostEqual(pt_w["eduardo_post_acc"], 0.0, places=9)
+        self.assertEqual(mon_w.failures["A3"], 0)
+
+        # 3) All technical_failure=True -> 0 correct, 0 wrong (all None), 48 tech_failed, scores None
+        dlg_f, pt_f, mon_f = asyncio.run(
+            _eval_mode(_FixedGrader([_make_gr(False, tech_fail=True, source="rule_then_llm_failed")]))
+        )
+        self.assertFalse(dlg_f["ever_solved"])
+        self.assertFalse(dlg_f["post_request_correct_boxed"])
+        self.assertTrue(dlg_f["dialogue_grader_tech_failed"])
+        all_f = [x for items in pt_f["posttest_samples"].values() for x in items]
+        self.assertEqual(sum(1 for x in all_f if x["correct"] is True), 0)
+        self.assertEqual(sum(1 for x in all_f if x["correct"] is False), 0)
+        self.assertEqual(sum(1 for x in all_f if x["correct"] is None and x["tech_failed"]), 48)
+        self.assertIsNone(pt_f["tiered_gw"])
+        self.assertIsNone(pt_f["eduardo_g"])
+        self.assertEqual(pt_f["posttest_failures"], 48)
+        # 3 classroom student turns + 48 posttest grader calls = 51 failures recorded on monitor
+        self.assertEqual(mon_f.failures["A3"], 51)
+
+        # 4) Mixed grading (classroom: wrong, unknown, rule-correct; posttest: 8 rule-correct + 4 llm-wrong + 4 unknown per item)
+        mix_seq = [
+            _make_gr(False, source="llm"),
+            _make_gr(False, is_unk=True, source="llm"),
+            _make_gr(True, source="rule"),
+        ]
+        for _item in range(3):
+            mix_seq.extend([_make_gr(True, source="rule")] * 8)
+            mix_seq.extend([_make_gr(False, source="llm")] * 4)
+            mix_seq.extend([_make_gr(False, is_unk=True, source="llm")] * 4)
+        dlg_m, pt_m, mon_m = asyncio.run(_eval_mode(_FixedGrader(mix_seq)))
+        self.assertTrue(dlg_m["ever_solved"])
+        self.assertEqual(dlg_m["solved_turn"], 4)
+        self.assertTrue(dlg_m["post_request_correct_boxed"])
+        all_m = [x for items in pt_m["posttest_samples"].values() for x in items]
+        self.assertEqual(sum(1 for x in all_m if x["correct"] is True and x["grade_source"] == "rule"), 24)
+        self.assertEqual(sum(1 for x in all_m if x["correct"] is False and x["is_unknown"]), 12)
+        self.assertEqual(sum(1 for x in all_m if x["correct"] is False and not x["is_unknown"]), 12)
+        self.assertAlmostEqual(pt_m["tiered_post_acc"], 0.5, places=9)
+        self.assertAlmostEqual(pt_m["eduardo_post_acc"], 0.5, places=9)
+        self.assertEqual(mon_m.failures["A3"], 0)
+
+    def test_17_abort_over_1pct_not_swallowed_by_retries_or_exception_handlers(self) -> None:
+        """Inbox #4 #2: >1% fail-rate abort MUST propagate immediately, never swallowed by retries/except."""
+        prob = _make_synthetic_problem("P_AB")
+        msgs = [
+            {"role": "user", "content": "help"},
+            {"role": "assistant", "content": "<think>\nx\n</think>\ntry"},
+            {"role": "user", "content": "42"},
+        ]
+
+        # A) Grader tech_failure > 1% inside posttest with max_sample_retries=2 must abort immediately (0 retries!)
+        class _AlwaysFailGrader:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def grade(self, problem: str, gold: str, pred: str) -> GradeResult:
+                self.calls += 1
+                return GradeResult(
+                    correct=False,
+                    status="technical_error",
+                    source="rule_then_llm_failed",
+                    rule_correct=False,
+                    incorrect_format=0,
+                    llm_called=True,
+                    is_unknown=False,
+                    technical_failure=True,
+                    attempts=3,
+                )
+
+        mon1 = LiveArmMonitor(["A1"], max_fail_rate=0.01)
+        fg = _AlwaysFailGrader()
+        with self.assertRaises(AbortDueToFailRateError):
+            asyncio.run(
+                run_t078_posttest_standard_with_samples(
+                    prob=prob,
+                    dialogue_messages=msgs,
+                    student_clients=[_ScriptedStudentClient(["ok"], posttest_answer="42")],
+                    student_model="student-8b",
+                    grader=fg,
+                    arm_id="A1",
+                    max_sample_retries=2,
+                    monitor=mon1,
+                )
+            )
+        # Aborted on the VERY FIRST failed grader call (1 / 9 = 11.1% > 1%), ZERO retries!
+        self.assertEqual(fg.calls, 1)
+        self.assertTrue(mon1.snapshot()["A1"]["aborted"])
+
+        # B) Student transport failure > 1% inside batch_n_clients._call_openai_n_with_retries MUST NOT be swallowed!
+        class _FailingStudentClient:
+            def __init__(self) -> None:
+                self.attempts = 0
+                self.chat = type("_Chat", (), {"completions": self})()
+
+            async def create(self, **kwargs):
+                self.attempts += 1
+                raise ConnectionError("simulated vllm down")
+
+        mon2 = LiveArmMonitor(["A3"], max_fail_rate=0.01)
+        fsc = _FailingStudentClient()
+        with self.assertRaises(AbortDueToFailRateError):
+            asyncio.run(
+                run_t078_posttest_standard_with_samples(
+                    prob=prob,
+                    dialogue_messages=msgs,
+                    student_clients=[fsc],
+                    student_model="student-8b",
+                    grader=_StubGrader("42"),
+                    arm_id="A3",
+                    max_sample_retries=2,
+                    monitor=mon2,
+                )
+            )
+        # Aborted on attempt 1 (NOT retried 3 times by _call_openai_n_with_retries!)
+        self.assertEqual(fsc.attempts, 1)
+
+        # C) End-to-end `execute_t078_run` reports ABORTED_FAIL_RATE, rc=2, comparable_results_valid=False
+        with tempfile.TemporaryDirectory() as td:
+            res = asyncio.run(
+                execute_t078_run(
+                    mode="smoke",
+                    run_dir=Path(td) / "aborted_run",
+                    problems=[prob],
+                    rollouts_per_prob=1,
+                    tokenizer=_FakeTokenizer(),
+                    weight_sha256="w",
+                    template_sha256="t",
+                    tutor_clients=[_ScriptedTutorClient(["<think>\nx\n</think>\nhi"])],
+                    student_clients=[_ScriptedStudentClient(["ok"], posttest_answer="42")],
+                    student_model_name="student-8b",
+                    grader=_AlwaysFailGrader(),
+                    arms=("A1",),
+                    concurrency=1,
+                    student_concurrency=1,
+                )
+            )
+            self.assertEqual(res["status"], "ABORTED_FAIL_RATE")
+            self.assertEqual(res["rc"], 2)
+            self.assertFalse(res["summary"]["comparable_results_valid"])
+
+    def test_18_student_weight_tokenizer_and_pretest_provenance_lock(self) -> None:
+        """Inbox #4 #3: student weights, tokenizer files, shard sizes & frozen pretest provenance checks."""
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td) / "Meta-Llama-3.1-8B-Instruct"
+            sdir.mkdir()
+            (sdir / "config.json").write_text(
+                json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "torch_dtype": "bfloat16"}),
+                encoding="utf-8",
+            )
+            (sdir / "tokenizer_config.json").write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}', encoding="utf-8")
+            (sdir / "tokenizer.json").write_text('{"version":"1.0"}', encoding="utf-8")
+            (sdir / "special_tokens_map.json").write_text('{"eos_token":"<|eot_id|>"}', encoding="utf-8")
+            (sdir / "model-00001-of-00002.safetensors").write_bytes(b"SHARD1DATA")
+            (sdir / "model-00002-of-00002.safetensors").write_bytes(b"SHARD2DATA!!")
+            (sdir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w1": "model-00001-of-00002.safetensors", "w2": "model-00002-of-00002.safetensors"}}),
+                encoding="utf-8",
+            )
+
+            slock = verify_student_weight_lock(sdir, verify_shard_sha256=True)
+            self.assertTrue(slock["ok"])
+            self.assertEqual(slock["shard_count"], 2)
+            self.assertEqual(slock["total_shard_bytes"], 22)
+            self.assertIn("tokenizer.json", slock["meta_hashes"])
+            self.assertIn("tokenizer_config.json", slock["meta_hashes"])
+            self.assertEqual(len(slock["student_fingerprint_sha256"]), 64)
+
+            # Negative: hash mismatch rejected
+            with self.assertRaises(AssertionError):
+                verify_student_weight_lock(sdir, expected_hashes={"tokenizer.json": "0" * 64})
+
+            # Negative: missing tokenizer.json rejected
+            (sdir / "tokenizer.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify_student_weight_lock(sdir)
+            (sdir / "tokenizer.json").write_text('{"version":"1.0"}', encoding="utf-8")
+
+            # Frozen pretest with matching sibling provenance -> verified_exact_hash
+            pt_dir = Path(td) / "pretest"
+            pt_dir.mkdir()
+            pt_file = pt_dir / "pretest_ckpt.jsonl"
+            rows = [
+                {
+                    "source_id": f"s{i // 2}",
+                    "variant_id": f"v{i}",
+                    "line": "selfbuilt",
+                    "k_samples": 16,
+                    "n_scored": 16,
+                    "n_correct": 8,
+                    "p_pre": 0.5,
+                    "student_calls": 16,
+                    "student_failed": 0,
+                    "grader_tech_failed": 0,
+                }
+                for i in range(178)
+            ] + [
+                {
+                    "source_id": f"s{i}",
+                    "variant_id": "author_transfer",
+                    "line": "author",
+                    "k_samples": 16,
+                    "n_scored": 16,
+                    "n_correct": 4,
+                    "p_pre": 0.25,
+                    "student_calls": 16,
+                    "student_failed": 0,
+                    "grader_tech_failed": 0,
+                }
+                for i in range(100)
+            ]
+            pt_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            pt_sha = hashlib.sha256(pt_file.read_bytes()).hexdigest()
+
+            # Without sibling metadata: explicitly marks partial_pending_pro5000_student_hash_receipt
+            res_partial = verify_frozen_dev100_pretest(pt_file, expected_sha256=pt_sha, student_lock=slock)
+            self.assertEqual(
+                res_partial["provenance_audit"]["same_source_status"],
+                "partial_pending_pro5000_student_hash_receipt",
+            )
+
+            # With matching sibling pretest_meta.json -> verified_exact_hash
+            meta_doc = {
+                "student_model": "Meta-Llama-3.1-8B-Instruct",
+                "dtype": "bfloat16",
+                "judge_model": "Qwen4-35B-A3B",
+                "tokenizer": "Meta-Llama-3.1-8B-Instruct",
+                "math_verify_version": "0.8.0",
+                "latex2sympy2_extended_version": "1.10.2",
+                "student_config_sha256": slock["meta_hashes"]["config.json"],
+                "student_tokenizer_config_sha256": slock["meta_hashes"]["tokenizer_config.json"],
+                "student_tokenizer_json_sha256": slock["meta_hashes"]["tokenizer.json"],
+                "student_index_sha256": slock["meta_hashes"]["model.safetensors.index.json"],
+                "student_fingerprint_sha256": slock["student_fingerprint_sha256"],
+            }
+            (pt_dir / "pretest_meta.json").write_text(json.dumps(meta_doc), encoding="utf-8")
+            res_exact = verify_frozen_dev100_pretest(pt_file, expected_sha256=pt_sha, student_lock=slock)
+            self.assertEqual(res_exact["provenance_audit"]["same_source_status"], "verified_exact_hash")
+
+            # Mismatched student tokenizer hash in pretest_meta.json -> hard-stop!
+            meta_bad = dict(meta_doc, student_tokenizer_json_sha256="f" * 64)
+            (pt_dir / "pretest_meta.json").write_text(json.dumps(meta_bad), encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(pt_file, expected_sha256=pt_sha, student_lock=slock)
+
+            # p_pre != n_correct/n_scored -> hard-stop!
+            (pt_dir / "pretest_meta.json").unlink()
+            rows_bad_p = json.loads(json.dumps(rows))
+            rows_bad_p[0]["p_pre"] = 0.75
+            pt_bad_p = Path(td) / "pretest_bad_p.jsonl"
+            pt_bad_p.write_text("\n".join(json.dumps(r) for r in rows_bad_p) + "\n", encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                verify_frozen_dev100_pretest(pt_bad_p, stage0_collect_evidence=True)
 
 
 if __name__ == "__main__":

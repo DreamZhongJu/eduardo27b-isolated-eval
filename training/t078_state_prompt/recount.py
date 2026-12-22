@@ -22,6 +22,7 @@ from training.t078_state_prompt.arm_configs import T078_ALL_ARMS, assert_no_forb
 from training.t078_state_prompt.memory_and_rollout import (
     build_expected_hw_keys_for_problem,
     compute_scores_from_posttest_samples,
+    get_problem_key,
 )
 from training.t078_state_prompt.stats import (
     BOOTSTRAP_DRAWS,
@@ -59,7 +60,7 @@ def recount_t078_artifacts(
         ]
         if isinstance(p.get("author_variant"), Mapping):
             p_norm["author_variant"] = {"problem": "", "answer": "", **dict(p["author_variant"])}
-        probs_by_id[str(p["problem_id"])] = p_norm
+        probs_by_id[get_problem_key(p_norm)] = p_norm
     expected_hw_by_pid = {
         pid: build_expected_hw_keys_for_problem(p) for pid, p in probs_by_id.items()
     }
@@ -91,7 +92,7 @@ def recount_t078_artifacts(
     auth_attempts_ok = 0
 
     for rec in records:
-        pid = str(rec.get("problem_id", ""))
+        pid = str(rec.get("source_id") or rec.get("problem_id") or "")
         arm = str(rec.get("arm_id", ""))
         ridx = int(rec.get("rollout_idx", -1))
         slot = (pid, arm, ridx)

@@ -162,13 +162,25 @@ def verify_qwen36_weight_lock(
     }
 
 
-def verify_student_weight_lock(student_dir: Path) -> dict[str, Any]:
-    """Verify Llama-3.1-8B-Instruct directory exists, is bf16, and is unquantized."""
+def verify_student_weight_lock(
+    student_dir: Path,
+    *,
+    expected_hashes: Optional[Mapping[str, str]] = None,
+    verify_shard_sizes: bool = True,
+    verify_shard_sha256: bool = False,
+) -> dict[str, Any]:
+    """Verify Meta-Llama-3.1-8B-Instruct weights, tokenizer files, and shard inventory (bf16, unquantized).
+
+    Collects SHA-256 of config, tokenizer_config, tokenizer.json, special_tokens_map, generation_config,
+    model.safetensors.index.json (or single safetensors), plus shard count/total bytes and a deterministic
+    `student_fingerprint_sha256` for same-source provenance verification against frozen Dev-100 pretest.
+    """
     assert_no_forbidden_t078_path(student_dir)
     sdir = Path(student_dir)
     realpath = str(Path(os.path.realpath(str(sdir))))
     if not sdir.exists():
         raise FileNotFoundError(f"HARD STOP: Student weight dir missing: {sdir}")
+
     cfg_path = sdir / "config.json"
     if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
         raise FileNotFoundError(f"HARD STOP: Student config.json missing/empty under {realpath}")
@@ -178,6 +190,71 @@ def verify_student_weight_lock(student_dir: Path) -> dict[str, Any]:
     dtype = cfg.get("torch_dtype") or cfg.get("dtype")
     if str(dtype).lower() not in ("bfloat16", "bf16"):
         raise AssertionError(f"HARD STOP: Student dtype must be bfloat16, got {dtype!r}")
+
+    # Mandatory tokenizer files for same-source provenance (Joint Spec §同一把尺子 #2)
+    meta_hashes: dict[str, str] = {"config.json": sha256_file(cfg_path)}
+    for req_tok in ("tokenizer_config.json", "tokenizer.json"):
+        tp = sdir / req_tok
+        if not tp.is_file() or tp.stat().st_size == 0:
+            raise FileNotFoundError(
+                f"HARD STOP: Student tokenizer file missing/empty: {req_tok} under {realpath}"
+            )
+        meta_hashes[req_tok] = sha256_file(tp)
+    for opt_meta in ("special_tokens_map.json", "generation_config.json"):
+        op = sdir / opt_meta
+        if op.is_file() and op.stat().st_size > 0:
+            meta_hashes[opt_meta] = sha256_file(op)
+
+    # Verify weight shard index and every safetensors shard
+    idx_path = sdir / "model.safetensors.index.json"
+    single_path = sdir / "model.safetensors"
+    shard_names: list[str] = []
+    if idx_path.is_file() and idx_path.stat().st_size > 0:
+        meta_hashes["model.safetensors.index.json"] = sha256_file(idx_path)
+        idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
+        shard_names = sorted(set((idx_obj.get("weight_map") or {}).values()))
+        if not shard_names:
+            raise AssertionError(f"HARD STOP: Student index has empty weight_map under {realpath}")
+    elif single_path.is_file() and single_path.stat().st_size > 0:
+        shard_names = ["model.safetensors"]
+    else:
+        raise FileNotFoundError(
+            f"HARD STOP: Student safetensors index/weights missing under {realpath}"
+        )
+
+    shard_bytes: dict[str, int] = {}
+    shard_sha256: dict[str, str] = {}
+    total_shard_bytes = 0
+    for sname in shard_names:
+        sp = sdir / sname
+        if not sp.is_file() or sp.stat().st_size == 0:
+            raise FileNotFoundError(f"HARD STOP: Student shard missing/empty: {sname} under {realpath}")
+        sz = int(sp.stat().st_size)
+        shard_bytes[sname] = sz
+        total_shard_bytes += sz
+        if verify_shard_sha256:
+            shard_sha256[sname] = sha256_file(sp)
+
+    if expected_hashes:
+        for k, exp_v in expected_hashes.items():
+            got_v = meta_hashes.get(k) or shard_sha256.get(k)
+            if got_v != str(exp_v).strip().lower():
+                raise AssertionError(
+                    f"HARD STOP: Student lock hash mismatch on {k}: got {got_v}, expected {exp_v}"
+                )
+
+    fp_payload = json.dumps(
+        {
+            "meta_hashes": meta_hashes,
+            "shard_bytes": shard_bytes,
+            "total_shard_bytes": total_shard_bytes,
+            "dtype": str(dtype).lower(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    student_fp = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+
     return {
         "model_key": "student_8b",
         "ok": True,
@@ -185,7 +262,15 @@ def verify_student_weight_lock(student_dir: Path) -> dict[str, Any]:
         "is_symlink": sdir.is_symlink(),
         "realpath": realpath,
         "dtype": str(dtype),
-        "config_sha256": sha256_file(cfg_path),
+        "model_type": cfg.get("model_type"),
+        "architectures": cfg.get("architectures"),
+        "config_sha256": meta_hashes["config.json"],
+        "meta_hashes": meta_hashes,
+        "shard_count": len(shard_names),
+        "shard_bytes": shard_bytes,
+        "total_shard_bytes": total_shard_bytes,
+        "shard_sha256": shard_sha256 if verify_shard_sha256 else None,
+        "student_fingerprint_sha256": student_fp,
     }
 
 
@@ -238,8 +323,11 @@ def verify_frozen_dev100_pretest(
     expected_sha256: Optional[str] = None,
     stage0_collect_evidence: bool = False,
     provenance_meta: Optional[Mapping[str, Any]] = None,
+    student_lock: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Verify frozen Dev-100 pretest (278 keys = 178 selfbuilt + 100 author, k=16, 0 failures, SHA-256)."""
+    """Verify frozen Dev-100 pretest (278 keys = 178 selfbuilt + 100 author, k=16, 0 failures, SHA-256)
+    and audit same-source student/tokenizer provenance against `student_lock` and sibling metadata.
+    """
     assert_no_forbidden_t078_path(pretest_ckpt_path)
     p = Path(pretest_ckpt_path)
     if not p.is_file() or p.stat().st_size == 0:
@@ -307,6 +395,11 @@ def verify_frozen_dev100_pretest(
                 f"{sid}::{vid}:k={k_samples},scored={n_scored},calls={student_calls},"
                 f"sfail={student_failed},gfail={grader_failed}"
             )
+        # Verify p_pre == n_correct / n_scored when both present
+        if rec.get("p_pre") is not None and rec.get("n_correct") is not None and n_scored > 0:
+            exp_p = float(rec["n_correct"]) / float(n_scored)
+            if abs(float(rec["p_pre"]) - exp_p) > 1e-9:
+                bad_records.append(f"{sid}::{vid}:p_pre_mismatch({rec['p_pre']}!={exp_p})")
 
     if dup_keys:
         raise AssertionError(f"HARD STOP: Duplicate (source_id, variant_id) keys in frozen pretest: {dup_keys[:5]}")
@@ -324,13 +417,66 @@ def verify_frozen_dev100_pretest(
             f"auth={auth_count} (exp {EXPECTED_DEV100_PRETEST_AUTH_KEYS})"
         )
 
+    # Collect sibling provenance metadata if present (pretest_meta.json / stage1_summary.json / weights_lock.json)
+    collected_meta: dict[str, Any] = {}
+    meta_sources: list[str] = []
+    for cand in (
+        p.parent / "pretest_meta.json",
+        p.parent / "pretest_summary.json",
+        p.parent.parent / "stage1_summary.json",
+        p.parent.parent / "weights_lock.json",
+    ):
+        if cand.is_file():
+            try:
+                obj = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(obj, Mapping):
+                    meta_sources.append(str(cand))
+                    for k, v in obj.items():
+                        if k not in collected_meta:
+                            collected_meta[k] = v
+            except Exception:
+                pass
     if provenance_meta is not None:
-        for field, allowed in EXPECTED_PRETEST_PROVENANCE.items():
-            val = str(provenance_meta.get(field) or "")
+        meta_sources.append("explicit_provenance_meta")
+        collected_meta.update(dict(provenance_meta))
+
+    verified_provenance: dict[str, Any] = {}
+    unrecorded_provenance: list[str] = []
+    for field, allowed in EXPECTED_PRETEST_PROVENANCE.items():
+        if field in collected_meta and collected_meta[field] is not None:
+            val = str(collected_meta[field])
             if val not in allowed:
                 raise AssertionError(
                     f"HARD STOP: Frozen pretest provenance mismatch on {field}: got {val!r}, allowed={allowed}"
                 )
+            verified_provenance[field] = val
+        else:
+            unrecorded_provenance.append(field)
+
+    # Cross-check student weight & tokenizer hashes against student_lock whenever recorded in pretest metadata
+    student_hash_checks: dict[str, str] = {}
+    if student_lock is not None:
+        s_meta = student_lock.get("meta_hashes") or {}
+        hash_pairs = (
+            ("student_config_sha256", s_meta.get("config.json")),
+            ("student_tokenizer_config_sha256", s_meta.get("tokenizer_config.json")),
+            ("student_tokenizer_json_sha256", s_meta.get("tokenizer.json")),
+            ("student_index_sha256", s_meta.get("model.safetensors.index.json")),
+            ("student_fingerprint_sha256", student_lock.get("student_fingerprint_sha256")),
+        )
+        for p_key, live_sha in hash_pairs:
+            if p_key in collected_meta and collected_meta[p_key] is not None:
+                if str(collected_meta[p_key]).strip().lower() != str(live_sha or "").strip().lower():
+                    raise AssertionError(
+                        f"HARD STOP: Frozen pretest {p_key}={collected_meta[p_key]} != live student {live_sha}"
+                    )
+                student_hash_checks[p_key] = "matched"
+            else:
+                student_hash_checks[p_key] = "unrecorded_in_pretest_artifact"
+
+    exact_student_hash_proven = bool(
+        student_hash_checks and all(v == "matched" for v in student_hash_checks.values())
+    )
 
     return {
         "ok": True,
@@ -341,6 +487,17 @@ def verify_frozen_dev100_pretest(
         "selfbuilt_keys": sb_count,
         "author_keys": auth_count,
         "k_samples": EXPECTED_PRETEST_K_SAMPLES,
+        "provenance_audit": {
+            "meta_sources": meta_sources,
+            "verified_fields": verified_provenance,
+            "unrecorded_in_pretest_artifact": unrecorded_provenance,
+            "student_hash_checks": student_hash_checks,
+            "same_source_status": (
+                "verified_exact_hash"
+                if exact_student_hash_proven
+                else "partial_pending_pro5000_student_hash_receipt"
+            ),
+        },
     }
 
 
@@ -413,17 +570,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else base / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl"
     )
 
+    student_lock = verify_student_weight_lock(Path(args.student_dir))
     receipt = {
         "task": "T-078",
         "storage": check_storage_floor(base),
         "dev100_manifests": verify_dev100_source_manifests(),
         "qwen36_27b": verify_qwen36_weight_lock(Path(args.qwen36_dir)),
         "qwen4_judge": verify_qwen4_weight_lock(qwen4_dir=Path(args.qwen4_dir)),
-        "student_8b": verify_student_weight_lock(Path(args.student_dir)),
+        "student_8b": student_lock,
         "frozen_pretest": verify_frozen_dev100_pretest(
             pretest_path,
             expected_sha256=args.expected_pretest_sha256,
             stage0_collect_evidence=bool(args.stage0_collect_evidence),
+            student_lock=student_lock,
         ),
     }
 

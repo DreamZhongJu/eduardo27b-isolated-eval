@@ -114,7 +114,7 @@ def reconcile_t078_records(
     arm_retries: dict[str, int] = {a: 0 for a in expected_arms}
 
     for rec in records:
-        pid = str(rec.get("problem_id", ""))
+        pid = str(rec.get("source_id") or rec.get("problem_id") or "")
         arm = str(rec.get("arm_id", ""))
         ridx = int(rec.get("rollout_idx", -1))
         slot = (pid, arm, ridx)
@@ -294,7 +294,7 @@ def _compute_problem_arm_means(
         val = rec.get(metric_key)
         if val is None:
             continue
-        pid = str(rec.get("problem_id", ""))
+        pid = str(rec.get("source_id") or rec.get("problem_id") or "")
         buckets[arm].setdefault(pid, []).append(float(val))
     return {
         arm: {pid: (sum(vs) / len(vs)) for pid, vs in pmap.items() if vs}
