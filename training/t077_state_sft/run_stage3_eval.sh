@@ -187,7 +187,7 @@ PID_S1=$!; PIDS+=("${PID_S1}")
 wait_health() {
   local port="$1" name="$2" pid="$3"
   for _ in $(seq 1 240); do
-    if curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+    if "${PY_EXE}" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${port}/health', timeout=3).read()" >/dev/null 2>&1; then
       echo "READY: ${name} (port ${port})"
       return 0
     fi

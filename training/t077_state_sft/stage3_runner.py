@@ -882,6 +882,7 @@ async def _run_live_eval_async(a: argparse.Namespace) -> int:
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 existing[(arm_id, sid, d_idx)] = rec
+                print(f"[t077_stage3] done={len(existing)}/{len(schedule)} arm={arm_id} sid={sid} d={d_idx} gw={rec.get('wnorm_g_over_w')} fails={fails_n} elapsed_s={time.monotonic()-t0:.1f}", flush=True)
 
     await asyncio.gather(*[_run_slot(i, s) for i, s in todo])
 
