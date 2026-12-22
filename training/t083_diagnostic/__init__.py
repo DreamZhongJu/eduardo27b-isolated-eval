@@ -1,0 +1,26 @@
+"""T-083: CS-BSP student diagnostic label intervention and cross-turn memory distance analysis.
+
+Stage 0 (CPU-only) implementation, synthetic verification, read-only inventory CLI,
+and resource budgeting. Read-only baseline: T-078 v6 (`314bdda`).
+"""
+from __future__ import annotations
+
+from .config import (
+    ACTION_LABELS,
+    ALL_BRANCHES,
+    NON_TERMINAL_DIAGS,
+    T083_BASELINE_T078_COMMIT,
+    T083_RUN_VERSION,
+    TERMINAL_DIAGS,
+    VALID_DIAGS,
+)
+
+__all__ = [
+    "ACTION_LABELS",
+    "ALL_BRANCHES",
+    "NON_TERMINAL_DIAGS",
+    "T083_BASELINE_T078_COMMIT",
+    "T083_RUN_VERSION",
+    "TERMINAL_DIAGS",
+    "VALID_DIAGS",
+]
