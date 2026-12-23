@@ -299,6 +299,7 @@ def load_problems_for_mode(
     mode: str,
     allow_red_zone_test: bool,
     base_dir: Optional[Path] = None,
+    run_dir: Optional[Path] = None,
     synthetic_problems: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Load authoritative problem list for dev_smoke (yellow Dev-100) or test_full (red Test-500)."""
@@ -309,9 +310,14 @@ def load_problems_for_mode(
         raise ValueError("base_dir is required when synthetic_problems is None")
 
     if mode == "dev_smoke":
-        from training.t075_student_family.stage1_runner import load_dev100_problems_for_t075
+        from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+        from training.cs_bsp_t052.eval_dev100_4b import _seed_t051_author_lookup_cache
 
-        all_dev = load_dev100_problems_for_t075(base_dir)
+        cache_dir = Path(run_dir) if run_dir is not None else Path("/dev/shm/zhujie_a_group/t080_work/dev100_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _seed_t051_author_lookup_cache(base_dir, cache_dir)
+        ds = load_t051_dev100_dataset(base=base_dir, run_dir=cache_dir)
+        all_dev = list(ds["problems"])
         smoke_ids = set(
             select_deterministic_smoke_problem_ids(
                 [str(p["source_id"]) for p in all_dev],
@@ -372,7 +378,38 @@ async def run_pretest_async(
             raise CacheIsolationError(f"Duplicate pretest checkpoint key: {k}")
         done_keys[k] = rec
 
-    items = build_pretest_items_500(problems)
+    items: list[dict[str, Any]] = []
+    seen_item_keys: set[tuple[str, str]] = set()
+    for p in problems:
+        sid = str(p["source_id"])
+        for v in p.get("selfbuilt_variants") or []:
+            vid = str(v["variant_id"])
+            if (sid, vid) in seen_item_keys:
+                raise ValueError(f"Duplicate pretest item key: {(sid, vid)}")
+            seen_item_keys.add((sid, vid))
+            items.append(
+                {
+                    "source_id": sid,
+                    "variant_id": vid,
+                    "line": "selfbuilt",
+                    "problem": str(v["problem"]),
+                    "answer": str(v["answer"]),
+                }
+            )
+        av = p.get("author_variant")
+        if av is not None:
+            if (sid, "author_transfer") in seen_item_keys:
+                raise ValueError(f"Duplicate pretest item key: {(sid, 'author_transfer')}")
+            seen_item_keys.add((sid, "author_transfer"))
+            items.append(
+                {
+                    "source_id": sid,
+                    "variant_id": "author_transfer",
+                    "line": "author",
+                    "problem": str(av["problem"]),
+                    "answer": str(av["answer"]),
+                }
+            )
     sem = asyncio.Semaphore(int(concurrency))
     write_lock = asyncio.Lock()
     total_calls = 0
@@ -1065,6 +1102,7 @@ def main() -> int:
             mode=args.mode,
             allow_red_zone_test=bool(args.allow_red_zone_test),
             base_dir=Path(args.base),
+            run_dir=Path(args.out_dir),
         )
         spec = build_t080_students()[args.student_slug]
         wdir = Path(args.student_weight_dir or spec.local_weight_dir)
@@ -1106,6 +1144,7 @@ def main() -> int:
             mode=args.mode,
             allow_red_zone_test=bool(args.allow_red_zone_test),
             base_dir=Path(args.base),
+            run_dir=Path(args.out_dir),
         )
         spec = build_t080_students()[args.student_slug]
         wdir = Path(args.student_weight_dir or spec.local_weight_dir)
