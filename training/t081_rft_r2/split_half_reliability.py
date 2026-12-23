@@ -88,9 +88,10 @@ def _coerce_binary_list(raw: Any) -> Optional[list[int]]:
 def extract_variant_halves(rec: Mapping[str, Any]) -> tuple[Optional[dict[str, tuple[float, float, Optional[float]]]], str]:
     """Extract per-variant (half_A_post_rate, half_B_post_rate, p_pre) from a transcript record.
 
-    Prefers explicit chunk_a / chunk_b (two independent n=8 requests) if present;
-    otherwise splits per-variant outcome lists of even length (e.g. 16 -> first 8 vs last 8).
-    Returns (mapping_or_None, mode_or_reason).
+    STRICT RULE (Inbox #6 Item 4):
+      ONLY accepts explicitly separated two-request records (``chunk_a`` and ``chunk_b``).
+      NEVER splits a single flat ``per_variant_outcomes`` array into first-8 vs last-8
+      (because reconstructed arrays like T-077 place 1s before 0s, creating artificial bias).
     """
     # Mode 1: explicit posttest_chunks: {vid: {"chunk_a": [...], "chunk_b": [...], "p_pre": ...}}
     chunks = rec.get("posttest_chunks")
@@ -111,29 +112,7 @@ def extract_variant_halves(rec: Mapping[str, Any]) -> tuple[Optional[dict[str, t
             )
         return out, "explicit_n8_chunks"
 
-    # Mode 2: per_variant_outcomes: {vid: [0,1,...]} (length 16 = chunk0[0:8] + chunk1[8:16])
-    pvo = rec.get("per_variant_outcomes")
-    if isinstance(pvo, Mapping) and pvo:
-        pre_map = rec.get("per_variant_pre") if isinstance(rec.get("per_variant_pre"), Mapping) else {}
-        out = {}
-        for vid, arr in pvo.items():
-            bits = _coerce_binary_list(arr)
-            if bits is None or len(bits) < 2:
-                return None, "invalid_per_variant_outcomes"
-            mid = len(bits) // 2
-            a_bits = bits[:mid]
-            b_bits = bits[mid : 2 * mid]
-            if not a_bits or not b_bits:
-                return None, "insufficient_attempts_per_half"
-            p_pre = pre_map.get(vid)
-            out[str(vid)] = (
-                sum(a_bits) / len(a_bits),
-                sum(b_bits) / len(b_bits),
-                float(p_pre) if p_pre is not None else None,
-            )
-        return out, "split_per_variant_outcomes_first_vs_second_half"
-
-    # Mode 3: variants list of dicts with outcomes or chunk_a/chunk_b
+    # Mode 2: variants list of dicts where EVERY variant has explicit chunk_a & chunk_b
     vlist = rec.get("variants")
     if isinstance(vlist, list) and vlist:
         out = {}
@@ -144,24 +123,17 @@ def extract_variant_halves(rec: Mapping[str, Any]) -> tuple[Optional[dict[str, t
             p_pre = v.get("p_pre")
             ca = _coerce_binary_list(v.get("chunk_a"))
             cb = _coerce_binary_list(v.get("chunk_b"))
-            if ca is not None and cb is not None:
-                out[vid] = (
-                    sum(ca) / len(ca),
-                    sum(cb) / len(cb),
-                    float(p_pre) if p_pre is not None else None,
-                )
-                continue
-            bits = _coerce_binary_list(v.get("outcomes"))
-            if bits is not None and len(bits) >= 2:
-                mid = len(bits) // 2
-                out[vid] = (
-                    sum(bits[:mid]) / mid,
-                    sum(bits[mid : 2 * mid]) / mid,
-                    float(p_pre) if p_pre is not None else None,
-                )
-                continue
-            return None, "variants_lack_per_attempt_outcomes"
-        return out, "variants_list_outcomes"
+            if ca is None or cb is None:
+                return None, "variants_lack_separate_chunks"
+            out[vid] = (
+                sum(ca) / len(ca),
+                sum(cb) / len(cb),
+                float(p_pre) if p_pre is not None else None,
+            )
+        return out, "variants_explicit_n8_chunks"
+
+    if rec.get("per_variant_outcomes") is not None:
+        return None, "no_separate_request_chunks"
 
     return None, "no_per_attempt_posttest_records"
 

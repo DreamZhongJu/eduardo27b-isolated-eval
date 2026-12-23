@@ -1,8 +1,9 @@
-"""T-081 Stage 1: A7 on-policy dialogue generation, batched posttest (with per-attempt logging),
-Qwen4 gate judging, hard filtering, and R2-sel / R2-rand dataset freezing.
+"""T-081 Stage 1: Complete runnable CLI for A7 on-policy generation, split-chunk posttest,
+Qwen4 gate judging, hard filtering, descriptive split-half check, and R2-sel / R2-rand freezing.
 
-Stage 0 note: This module is implemented and unit-tested on CPU in Stage 0; GPU execution is
-strictly gated behind Stage 0 dual review + user GPU handoff.
+Directly reuses T-077 Stage 3 A7 functions via ``a7_parity_slot.run_a7_parity_slot``.
+Supports ``--mode smoke`` (6 dialogues), ``--mode full`` (722 problems x K), and ``--mode filter-only``,
+with cache-key bound JSONL resume, full transcript storage (mode 0600), and runtime guards.
 """
 from __future__ import annotations
 
@@ -14,128 +15,11 @@ import os
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from training.cs_bsp_t051.prompts_and_protocol import split_teacher_thinking_and_visible
-from training.cs_bsp_t052.batch_n_clients import (
-    Qwen4BatchedGateJudge,
-    build_posttest_messages_omit_teacher,
-    call_student_batched_n,
-    load_author_student_prompt_template,
-    to_visible_judge_messages,
-)
-from training.cs_bsp_t053.author_render import visible_only
-from training.cs_bsp_t053.author_rollout import rollout_author_rerender_loop
-from training.t081_rft_r2.config import (
-    T081_A7_INFERENCE_PROTOCOL,
-    render_a7_system_prompt,
-    verify_a7_inference_parity,
-)
+from training.t081_rft_r2.a7_parity_slot import build_a7_parity_spec, run_a7_parity_slot
+from training.t081_rft_r2.config import verify_a7_inference_parity
 from training.t081_rft_r2.filter_and_select import select_r2_datasets
-
-
-async def evaluate_variants_with_per_attempt_log(
-    *,
-    student_clients: Sequence[Any],
-    student_model: str,
-    grader: Any,
-    dialogue_messages: Sequence[Mapping[str, Any]],
-    variants: Sequence[Mapping[str, Any]],
-    original_problem: str,
-    total_k: int = 16,
-    chunk_n: int = 8,
-    rr_offset: int = 0,
-) -> dict[str, Any]:
-    """Run two independent n=8 student posttest requests per variant and persist BOTH
-    per-attempt binary outcomes (length 16) and explicit chunk_a / chunk_b halves (Rule #20).
-    """
-    from training.routeA_reward.stage2_dev_sim import STUDENT_FINAL_MAX_TOKENS, STUDENT_FINAL_TEMP
-
-    if total_k != 16 or chunk_n != 8:
-        raise ValueError(f"T-081 requires total_k=16, chunk_n=8; got {total_k}/{chunk_n}")
-
-    per_variant_outcomes: dict[str, list[int]] = {}
-    posttest_chunks: dict[str, dict[str, Any]] = {}
-    deltas: list[float] = []
-    post_rates: list[float] = []
-    total_attempts = 0
-    total_failed = 0
-    grader_calls = 0
-    grader_failures = 0
-
-    for idx, v in enumerate(variants):
-        vid = str(v.get("variant_id", f"v{idx}"))
-        client = student_clients[(rr_offset + idx) % len(student_clients)]
-        msgs = build_posttest_messages_omit_teacher(
-            dialogue_messages, str(v["problem"]), original_problem=original_problem
-        )
-        # Two independent n=8 requests
-        res_a, res_b = await asyncio.gather(
-            call_student_batched_n(
-                client,
-                model=student_model,
-                messages=msgs,
-                total_k=chunk_n,
-                chunk_n=chunk_n,
-                temperature=STUDENT_FINAL_TEMP,
-                max_tokens=STUDENT_FINAL_MAX_TOKENS,
-            ),
-            call_student_batched_n(
-                client,
-                model=student_model,
-                messages=msgs,
-                total_k=chunk_n,
-                chunk_n=chunk_n,
-                temperature=STUDENT_FINAL_TEMP,
-                max_tokens=STUDENT_FINAL_MAX_TOKENS,
-            ),
-        )
-        total_attempts += int(res_a["total_attempts"]) + int(res_b["total_attempts"])
-        total_failed += int(res_a["failed_attempts"]) + int(res_b["failed_attempts"])
-
-        async def _grade_list(resps: Sequence[str]) -> list[int]:
-            nonlocal grader_calls, grader_failures
-            bits: list[int] = []
-            for resp_text in resps:
-                g = await grader.grade(str(v["problem"]), str(v["answer"]), resp_text)
-                used_llm = bool(getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False))
-                tech_fail = bool(getattr(g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False))
-                is_ok = bool(getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False))
-                if used_llm:
-                    grader_calls += 1
-                if tech_fail:
-                    grader_failures += 1
-                bits.append(1 if is_ok else 0)
-            return bits
-
-        bits_a = await _grade_list(res_a["responses"])
-        bits_b = await _grade_list(res_b["responses"])
-        all_bits = bits_a + bits_b
-        per_variant_outcomes[vid] = all_bits
-        p_pre = v.get("p_pre")
-        if p_pre is None and v.get("n_correct_hybrid") is not None:
-            p_pre = float(v["n_correct_hybrid"]) / float(v.get("n_scored", 16))
-        post_rate = (sum(all_bits) / len(all_bits)) if all_bits else 0.0
-        post_rates.append(post_rate)
-        delta = (post_rate - float(p_pre)) if p_pre is not None else None
-        if delta is not None:
-            deltas.append(delta)
-        posttest_chunks[vid] = {
-            "chunk_a": bits_a,
-            "chunk_b": bits_b,
-            "p_pre": float(p_pre) if p_pre is not None else None,
-            "post_rate": post_rate,
-            "delta_transfer": delta,
-        }
-
-    return {
-        "per_variant_outcomes": per_variant_outcomes,
-        "posttest_chunks": posttest_chunks,
-        "mean_post_rate": (sum(post_rates) / len(post_rates)) if post_rates else 0.0,
-        "mean_delta_transfer": (sum(deltas) / len(deltas)) if deltas else None,
-        "student_attempts": total_attempts,
-        "student_failed": total_failed,
-        "grader_calls": grader_calls,
-        "grader_failures": grader_failures,
-    }
+from training.t081_rft_r2.runtime_guards import TechFailureGuard, run_preflight_guards
+from training.t081_rft_r2.split_half_reliability import compute_split_half_reliability
 
 
 def write_jsonl_0600(path: Path, rows: Sequence[Mapping[str, Any]]) -> str:
@@ -148,16 +32,224 @@ def write_jsonl_0600(path: Path, rows: Sequence[Mapping[str, Any]]) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def append_jsonl_0600(path: Path, rec: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _stage1_cache_key(run_version: str, source_id: str, dialogue_idx: int) -> str:
+    return hashlib.sha256(f"{run_version}|A7|{source_id}|{int(dialogue_idx)}".encode("utf-8")).hexdigest()
+
+
+def _load_problems_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if s:
+                rows.append(json.loads(s))
+    return rows
+
+
+async def run_stage1_async(
+    args: argparse.Namespace,
+    *,
+    tutor_client: Optional[Any] = None,
+    student_clients: Optional[Sequence[Any]] = None,
+    qwen4_client: Optional[Any] = None,
+    tokenizer: Optional[Any] = None,
+    grader: Optional[Any] = None,
+    gate_judge: Optional[Any] = None,
+    preflight_fn: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Run Stage 1 smoke or full generation + scoring + filtering + descriptive split-half."""
+    parity = verify_a7_inference_parity()
+    if not parity["ok"]:
+        raise ValueError(f"A7 inference parity failed: {parity['errors']}")
+
+    if preflight_fn is not None:
+        pf = preflight_fn()
+    else:
+        pf = run_preflight_guards(required_gpus=8)
+    if not pf.get("ok"):
+        raise RuntimeError(f"STAGE1_PREFLIGHT_BLOCKED: {json.dumps(pf, sort_keys=True)}")
+
+    run_dir = Path(args.run_dir)
+    transcripts_path = run_dir / "transcripts" / "a7_r2_rollouts.jsonl"
+    problems = _load_problems_jsonl(Path(args.train_problems_jsonl))
+
+    if args.mode == "smoke":
+        # Pick deterministic subset so total slots == smoke_dialogues
+        k = int(args.k_per_problem)
+        n_probs_needed = max(1, (int(args.smoke_dialogues) + k - 1) // k)
+        problems = sorted(problems, key=lambda p: str(p["source_id"]))[:n_probs_needed]
+        slots: list[tuple[dict[str, Any], int]] = []
+        for p in problems:
+            for d_idx in range(k):
+                if len(slots) < int(args.smoke_dialogues):
+                    slots.append((p, d_idx))
+    else:
+        k = int(args.k_per_problem)
+        slots = [
+            (p, d_idx)
+            for p in sorted(problems, key=lambda x: str(x["source_id"]))
+            for d_idx in range(k)
+        ]
+
+    expected_ck = {
+        (str(p["source_id"]), int(d_idx)): _stage1_cache_key(str(args.run_version), str(p["source_id"]), d_idx)
+        for p, d_idx in slots
+    }
+
+    # Resume existing valid records bound to exact cache_key
+    existing: dict[tuple[str, int], dict[str, Any]] = {}
+    if transcripts_path.is_file():
+        for ln in transcripts_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            key = (str(r.get("source_id")), int(r.get("dialogue_idx", -1)))
+            if key in expected_ck and str(r.get("cache_key") or "") == expected_ck[key]:
+                existing[key] = r
+
+    todo = [
+        (i, p, d_idx)
+        for i, (p, d_idx) in enumerate(slots)
+        if (str(p["source_id"]), int(d_idx)) not in existing
+    ]
+
+    if todo:
+        from openai import AsyncOpenAI
+        from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader, load_verified_author_gate_prompts
+        from training.cs_bsp_t052.batch_n_clients import Qwen4BatchedGateJudge
+
+        if tutor_client is None:
+            tutor_client = AsyncOpenAI(base_url=args.tutor_api_base, api_key="EMPTY", timeout=600.0, max_retries=0)
+        if student_clients is None:
+            sbases = [x.strip() for x in str(args.student_api_bases).split(",") if x.strip()]
+            student_clients = [AsyncOpenAI(base_url=u, api_key="EMPTY", timeout=300.0, max_retries=0) for u in sbases]
+        if qwen4_client is None:
+            qwen4_client = AsyncOpenAI(base_url=args.qwen4_api_base, api_key="EMPTY", timeout=300.0, max_retries=0)
+        if grader is None:
+            grader = Qwen4HybridGrader(
+                client=qwen4_client, model=args.qwen4_model_name, semaphore=asyncio.Semaphore(24)
+            )
+        if gate_judge is None:
+            gate_judge = Qwen4BatchedGateJudge(
+                prompts=load_verified_author_gate_prompts(),
+                client=qwen4_client,
+                model=args.qwen4_model_name,
+                num_votes=3,
+                batch_n=True,
+                semaphore=asyncio.Semaphore(24),
+            )
+        if tokenizer is None:
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(
+                args.tokenizer_dir, local_files_only=True, trust_remote_code=False
+            )
+
+        spec = build_a7_parity_spec(
+            arm_id="A7",
+            model_path=str(args.model_path or args.tokenizer_dir),
+            tokenizer_path=str(args.tokenizer_dir),
+            api_base=str(args.tutor_api_base),
+            served_model_name=str(args.tutor_model_name),
+        )
+
+        sem = asyncio.Semaphore(int(args.concurrency))
+        write_lock = asyncio.Lock()
+        fail_guard = TechFailureGuard(max_rate=0.01)
+
+        async def _worker(slot_i: int, prob: Mapping[str, Any], d_idx: int) -> None:
+            async with sem:
+                fail_guard.assert_ok()
+                ck = expected_ck[(str(prob["source_id"]), int(d_idx))]
+                rec = await run_a7_parity_slot(
+                    arm_id="A7",
+                    spec=spec,
+                    prob=prob,
+                    dialogue_idx=d_idx,
+                    slot_idx=slot_i,
+                    tutor_client=tutor_client,
+                    student_clients=student_clients,
+                    student_model=str(args.student_model_name),
+                    grader=grader,
+                    gate_judge=gate_judge,
+                    tokenizer=tokenizer,
+                    cache_key=ck,
+                    include_author_track=False,
+                )
+                async with write_lock:
+                    fail_guard.record(rec["calls"], rec["failures"])
+                    append_jsonl_0600(transcripts_path, rec)
+                    existing[(str(prob["source_id"]), int(d_idx))] = rec
+                    fail_guard.assert_ok()
+
+        await asyncio.gather(*[_worker(i, p, d) for i, p, d in todo])
+
+    ordered_rows = [existing[(str(p["source_id"]), int(d))] for p, d in slots]
+    total_calls = sum(int(r.get("calls", 0)) for r in ordered_rows)
+    total_failures = sum(int(r.get("failures", 0)) for r in ordered_rows)
+    n_tech_failed_dlgs = sum(1 for r in ordered_rows if r.get("tech_failed"))
+
+    sel = select_r2_datasets(ordered_rows, seed=int(args.seed))
+    sel_sha = write_jsonl_0600(run_dir / "frozen" / "r2_sel_dialogues.jsonl", sel["r2_sel"])
+    rand_sha = write_jsonl_0600(run_dir / "frozen" / "r2_rand_dialogues.jsonl", sel["r2_rand"])
+
+    # Descriptive split-half reliability on A7 hard-qualified dialogues (Inbox #6 Item 4, no gate)
+    qual_rows = [
+        r for r in ordered_rows if not r.get("tech_failed")
+    ]
+    # Use first 2 qualified dialogues per problem for descriptive split-half
+    by_p: dict[str, list[dict[str, Any]]] = {}
+    for r in qual_rows:
+        by_p.setdefault(str(r["source_id"]), []).append(r)
+    pair_rows: list[dict[str, Any]] = []
+    for sid in sorted(by_p.keys()):
+        segs = sorted(by_p[sid], key=lambda x: int(x.get("dialogue_idx", 0)))
+        if len(segs) >= 2:
+            pair_rows.extend(segs[:2])
+    desc_split_half = compute_split_half_reliability(pair_rows, n_bootstrap=1000, seed=int(args.seed))
+    desc_split_half["descriptive_only"] = True
+
+    summary = {
+        "mode": str(args.mode),
+        "run_version": str(args.run_version),
+        "k_per_problem": int(args.k_per_problem),
+        "n_slots_planned": len(slots),
+        "n_slots_completed": len(ordered_rows),
+        "n_resumed_slots": len(slots) - len(todo),
+        "n_tech_failed_dialogues": n_tech_failed_dlgs,
+        "calls": total_calls,
+        "failures": total_failures,
+        "fail_rate": round(total_failures / total_calls, 6) if total_calls else 0.0,
+        "r2_sel_dialogues_sha256": sel_sha,
+        "r2_rand_dialogues_sha256": rand_sha,
+        "selection_summary": sel["summary"],
+        "a7_qualified_split_half_descriptive": desc_split_half,
+    }
+    sum_path = run_dir / "frozen" / f"stage1_{args.mode}_summary.json"
+    sum_path.parent.mkdir(parents=True, exist_ok=True)
+    sum_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+    return summary
+
+
 def build_stage1_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="T-081 Stage 1: A7 on-policy rollout + posttest + gate + R2-sel/R2-rand freeze"
+        description="T-081 Stage 1: A7 on-policy rollout + split-chunk posttest + gate + R2 freeze"
     )
     ap.add_argument("--mode", choices=("smoke", "full", "filter-only"), required=True)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--train-problems-jsonl", required=True)
+    ap.add_argument("--run-version", default="t081_stage1_v1")
     ap.add_argument("--k-per-problem", type=int, default=4, choices=(2, 4))
     ap.add_argument("--smoke-dialogues", type=int, default=6)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--model-path", default="")
     ap.add_argument("--tutor-api-base", default="")
     ap.add_argument("--tutor-model-name", default="tutor-a7-cs-bsp-27b-sft")
     ap.add_argument("--qwen4-api-base", default="")
@@ -181,7 +273,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir = Path(args.run_dir)
     if args.mode == "filter-only":
         src = run_dir / "transcripts" / "a7_r2_rollouts.jsonl"
-        rows = [json.loads(line) for line in src.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows = [json.loads(ln) for ln in src.read_text(encoding="utf-8").splitlines() if ln.strip()]
         sel = select_r2_datasets(rows, seed=int(args.seed))
         sel_sha = write_jsonl_0600(run_dir / "frozen" / "r2_sel_dialogues.jsonl", sel["r2_sel"])
         rand_sha = write_jsonl_0600(run_dir / "frozen" / "r2_rand_dialogues.jsonl", sel["r2_rand"])
@@ -202,9 +294,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"r2_rand_dialogues_sha256: {rand_sha}")
         return 0
 
-    raise NotImplementedError(
-        "GPU rollout execution is gated until Stage 0 dual review & user GPU handoff."
-    )
+    summary = asyncio.run(run_stage1_async(args))
+    print(f"status: STAGE1_{str(args.mode).upper()}_DONE")
+    print("rc: 0")
+    print(f"calls: {summary['calls']}")
+    print(f"failures: {summary['failures']}")
+    print(f"n_slots_completed: {summary['n_slots_completed']}")
+    print(f"n_selected_problems: {summary['selection_summary']['n_selected_problems']}")
+    print(f"r2_sel_dialogues_sha256: {summary['r2_sel_dialogues_sha256']}")
+    print(f"r2_rand_dialogues_sha256: {summary['r2_rand_dialogues_sha256']}")
+    return 0
 
 
 if __name__ == "__main__":

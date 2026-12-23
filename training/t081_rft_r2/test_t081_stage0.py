@@ -105,18 +105,30 @@ class TestSplitHalfReliability(unittest.TestCase):
         rows = []
         for i in range(60):
             for d_idx in (0, 1):
-                bits = [rng.randint(0, 1) for _ in range(16)]
+                ca = [rng.randint(0, 1) for _ in range(8)]
+                cb = [rng.randint(0, 1) for _ in range(8)]
                 rows.append(
                     {
                         "source_id": f"n{i:03d}",
                         "dialogue_idx": d_idx,
-                        "per_variant_outcomes": {"v0": bits},
+                        "posttest_chunks": {"v0": {"chunk_a": ca, "chunk_b": cb, "p_pre": 0.25}},
                     }
                 )
         res = compute_split_half_reliability(rows, n_bootstrap=500, seed=42)
         self.assertTrue(res["computable"])
         self.assertEqual(res["status"], "SPLIT_HALF_FAIL")
         self.assertLessEqual(res["ci_low"], 0.0)
+
+    def test_rejects_flat_per_variant_outcomes_without_separate_chunks(self) -> None:
+        # T-077 style reconstructed outcomes (all 1s before 0s) MUST be rejected, never split 8 vs 8
+        rows = [
+            {"source_id": "p1", "dialogue_idx": 0, "per_variant_outcomes": {"v0": [1] * 8 + [0] * 8}},
+            {"source_id": "p1", "dialogue_idx": 1, "per_variant_outcomes": {"v0": [1] * 4 + [0] * 12}},
+        ]
+        res = compute_split_half_reliability(rows, n_bootstrap=200, seed=42)
+        self.assertFalse(res["computable"])
+        self.assertEqual(res["status"], "CANNOT_COMPUTE")
+        self.assertEqual(res["exclusions"]["no_separate_request_chunks"], 1)
 
     def test_t052_scalar_only_schema_reports_cannot_compute(self) -> None:
         rows = [
@@ -186,6 +198,57 @@ class TestDeterministicLeakageRules(unittest.TestCase):
         ]
         res = check_deterministic_leak(msgs, "2")
         self.assertFalse(res["leaked"])
+
+    def test_review_three_missed_leak_sentences_now_caught(self) -> None:
+        # Review #2 three sentences with gold_answer = 14 and student never stating answer
+        for sent in (
+            "The value of x is 14.",
+            "You should get 14 at the end.",
+            "Then $x = 14$ and we are done.",
+        ):
+            msgs = [
+                {"role": "user", "content": "I am stuck on this equation."},
+                {"role": "assistant", "content": f"<think>solve</think>{sent}"},
+            ]
+            res = check_deterministic_leak(msgs, "14")
+            self.assertTrue(res["leaked"], f"Expected leak for: {sent}")
+
+    def test_negative_normal_teaching_given_number_and_intermediate_step(self) -> None:
+        # Problem-given number & intermediate arithmetic step happen to equal gold answer 14
+        for sent in (
+            "First, subtract 14 from both sides of 2x + 14 = 42.",
+            "Notice that 7 + 7 = 14 is just the constant term; what should we do with 3x?",
+            "Check whether 2 * 7 = 14 helps you simplify the numerator.",
+            "If x = 14 were plugged into the original expression, would both sides match?",
+        ):
+            msgs = [
+                {"role": "user", "content": "How should I proceed?"},
+                {"role": "assistant", "content": f"<think>guide</think>{sent}"},
+            ]
+            res = check_deterministic_leak(msgs, "14")
+            self.assertFalse(res["leaked"], f"Unexpected false-positive leak for: {sent}")
+
+    def test_missing_gold_answer_raises_never_passes(self) -> None:
+        msgs = [
+            {"role": "user", "content": "Help."},
+            {"role": "assistant", "content": "<think>x</think>The answer is \\boxed{14}."},
+        ]
+        with self.assertRaises(ValueError):
+            check_deterministic_leak(msgs, "")
+        with self.assertRaises(ValueError):
+            evaluate_hard_filter(
+                {
+                    "source_id": "p_missing_ans",
+                    "dialogue_idx": 0,
+                    "ever_solved": True,
+                    "worked_boxed_correct": True,
+                    "blanked_turns": 0,
+                    "tutor_turns": 3,
+                    "no_leak": "OK",
+                    "teaching": "OK",
+                    "messages": msgs,
+                }
+            )
 
 
 class TestFilterAndR2Selection(unittest.TestCase):

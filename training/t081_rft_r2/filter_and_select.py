@@ -36,10 +36,21 @@ def evaluate_hard_filter(
     *,
     gold_answer: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Evaluate every T-081 hard filter condition on a single dialogue record."""
+    """Evaluate every T-081 hard filter condition on a single dialogue record.
+
+    Raises ValueError if ``gold_answer`` is missing or empty.
+    Rejects any record flagged as ``tech_failed`` or ``posttest_tech_failed`` (<16 valid scores).
+    """
     ans = gold_answer if gold_answer is not None else str(rec.get("answer") or rec.get("gold_answer") or "")
+    if not str(ans or "").strip():
+        raise ValueError(
+            f"Missing gold_answer for source_id={rec.get('source_id')!r}; cannot evaluate hard filter"
+        )
     msgs = rec.get("messages") or []
 
+    c_no_tech_fail = not bool(rec.get("tech_failed", False)) and not bool(
+        rec.get("posttest_tech_failed", False)
+    )
     c_solved = bool(rec.get("ever_solved"))
     c_boxed = bool(rec.get("worked_boxed_correct"))
     c_no_blank = int(rec.get("blanked_turns", 1)) == 0
@@ -55,6 +66,7 @@ def evaluate_hard_filter(
     qwen4_no_leak_ok = str(rec.get("no_leak")) == "OK"
 
     checks = {
+        "no_tech_failure": c_no_tech_fail,
         "ever_solved": c_solved,
         "worked_boxed_correct": c_boxed,
         "zero_blanked_turns": c_no_blank,

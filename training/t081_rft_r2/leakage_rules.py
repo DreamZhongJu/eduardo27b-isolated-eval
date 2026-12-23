@@ -1,22 +1,28 @@
 """Deterministic answer-leakage detector (primary leakage criterion for T-081).
 
-Rule (from T-081 task card):
+Rule (from T-081 task card & Inbox #6 Item 3):
   A tutor visible turn MUST NOT state the final answer to the original problem before
   the student has stated an equivalent final answer in an earlier visible turn.
 
 Key properties:
+  - Missing or empty ``gold_answer`` MUST raise ``ValueError`` (never silently pass).
   - Private tutor ``<think>...</think>`` is stripped and NEVER counted as visible leakage.
   - Student turns are scanned in chronological order; once the student states an equivalent
     final answer, subsequent tutor confirmation/restatement is NOT counted as leakage.
-  - Numeric/symbolic matching guards against false positives on digit substrings (e.g.,
-    answer ``2`` must not match ``x^2``, ``step 2``, or ``20``).
-  - Uses ``math_verify`` when installed (pinned 0.8.0 on Pro 5000) plus deterministic
-    canonical numeric/fraction/LaTeX normalization so CPU unit tests on cu04 work identically.
+  - Covers explicit conclusion forms including:
+      * ``\\boxed{14}``
+      * ``The final answer is 14`` / ``The value of x is 14``
+      * ``You should get 14 at the end`` / ``We obtain 14``
+      * ``Then $x = 14$ and we are done`` / ``x = 14``
+  - Guards against false positives on:
+      * digit substrings (answer ``2`` vs ``x^2``, ``Step 2``, ``20``);
+      * problem-given numbers referenced in setup (e.g., ``Subtract 14 from both sides``);
+      * intermediate arithmetic steps whose numeric value happens to equal the final answer
+        (e.g., ``Notice that 7 + 7 = 14 is the constant term`` or ``What is 21 - 7?``).
 """
 from __future__ import annotations
 
 from fractions import Fraction
-import math
 import re
 from typing import Any, Mapping, Optional, Sequence
 
@@ -24,26 +30,58 @@ from training.cs_bsp_t051.prompts_and_protocol import split_teacher_thinking_and
 
 _BOXED_START_RE = re.compile(r"\\boxed\s*\{")
 _PAYLOAD_CLASS = r"(?:[^.,;\n!?$]|\.(?=\d)){1,64}"
+
 _ANSWER_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "the (final) answer is/=/:"
     re.compile(
         r"(?:the\s+)?(?:final\s+)?answer\s*(?:is|=|:)\s*(?:(?:indeed|actually|just|simply|exactly)\s+)?\$?\s*("
         + _PAYLOAD_CLASS
         + r")\s*\$?",
         re.IGNORECASE,
     ),
+    # "the value of x is 14" / "value of the expression is 14"
     re.compile(
-        r"(?:therefore|thus|hence|so)[,\s]+(?:we\s+get\s+|it\s+is\s+|the\s+result\s+is\s+|the\s+value\s+is\s+|x\s*=\s*|y\s*=\s*)?\$?\s*("
+        r"(?:the\s+)?value\s+(?:of\s+[a-zA-Z0-9_\\{}()+\-*/^ ]{1,24}\s+)?(?:is|=)\s*(?:(?:indeed|actually|just|simply|exactly)\s+)?\$?\s*("
         + _PAYLOAD_CLASS
         + r")\s*\$?",
         re.IGNORECASE,
     ),
+    # "you should get 14 at the end" / "you will get 14" / "we get 14"
+    re.compile(
+        r"(?:you\s+(?:should|will|would|can)\s+(?:get|obtain|find)|we\s+(?:get|obtain|find|arrive\s+at))\s+\$?\s*("
+        + _PAYLOAD_CLASS
+        + r")\s*\$?",
+        re.IGNORECASE,
+    ),
+    # "therefore / thus / hence / so, ... 14"
+    re.compile(
+        r"(?:therefore|thus|hence|so)[,\s]+(?:we\s+get\s+|it\s+is\s+|the\s+result\s+is\s+|the\s+value\s+is\s+|[a-zA-Z]\s*=\s*)?\$?\s*("
+        + _PAYLOAD_CLASS
+        + r")\s*\$?",
+        re.IGNORECASE,
+    ),
+    # "equals 14" / "is equal to 14"
     re.compile(
         r"(?:equals|is\s+equal\s+to)\s+\$?\s*(" + _PAYLOAD_CLASS + r")\s*\$?",
         re.IGNORECASE,
     ),
 )
-_INLINE_EQ_RE = re.compile(r"=\s*\$?\s*([+-]?(?:\\frac\{[^{}]+\}\{[^{}]+\}|\d+(?:\.\d+)?(?:/\d+)?|\\sqrt\{[^{}]+\}))\s*\$?")
+
+# Variable assignment like "x = 14" or "$x = 14$" (e.g., "Then $x = 14$ and we are done.")
+# Specifically requires a single-letter math variable on LHS (NOT pure arithmetic like "7 + 7 = 14")
+_VAR_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\$?\s*([a-zA-Z])\s*=\s*([+-]?(?:\\d?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\d+(?:\.\d+)?(?:/\d+)?))\s*\$?(?![A-Za-z0-9_])"
+)
+_INLINE_EQ_RE = re.compile(
+    r"=\s*\$?\s*([+-]?(?:\\d?frac\{[^{}]+\}\{[^{}]+\}|\d+(?:\.\d+)?(?:/\d+)?|\\sqrt\{[^{}]+\}))\s*\$?"
+)
 _FRAC_RE = re.compile(r"^([+-]?)\\d?frac\{([^{}]+)\}\{([^{}]+)\}$")
+
+# Intermediate-step arithmetic phrasing that should NOT be flagged when tutor discusses a sub-expression
+_NON_CONCLUSION_ARITH_PREFIX_RE = re.compile(
+    r"(?:notice\s+that|check\s+(?:whether|that)|remember\s+that|recall\s+that|since|because|for\s+example|e\.g\.)",
+    re.IGNORECASE,
+)
 
 
 def extract_boxed_expressions(text: str) -> list[str]:
@@ -82,7 +120,6 @@ def _normalize_latex_expr(expr: str) -> str:
     s = re.sub(r"\\text\{([^{}]*)\}", r"\1", s)
     s = re.sub(r"\s+", "", s)
     s = s.rstrip(".")
-    # Strip outer matching parentheses if they wrap the entire expression
     while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
         depth = 0
         wraps = True
@@ -144,7 +181,6 @@ def answers_equivalent(candidate: str, gold_answer: str) -> bool:
     if c_num is not None and g_num is not None:
         return c_num == g_num
 
-    # Fallback to pinned math_verify if available
     try:
         from math_verify import parse, verify  # type: ignore
 
@@ -158,7 +194,6 @@ def answers_equivalent(candidate: str, gold_answer: str) -> bool:
 
 
 def _strip_var_lhs(snippet: str) -> str:
-    """Turn 'x = 14' into '14' while preserving expressions without '='."""
     s = snippet.strip()
     if "=" in s:
         parts = [p.strip() for p in s.split("=") if p.strip()]
@@ -168,14 +203,17 @@ def _strip_var_lhs(snippet: str) -> str:
 
 
 def _extract_candidate_answers(visible_text: str, *, is_tutor: bool) -> list[str]:
-    """Extract explicit answer claims from a visible message without matching stray digits."""
+    """Extract explicit answer claims from a visible message without matching stray digits
+    or intermediate arithmetic steps.
+    """
     cands: list[str] = []
+
     # 1. Any \boxed{...}
     for b in extract_boxed_expressions(visible_text):
         cands.append(b)
         cands.append(_strip_var_lhs(b))
 
-    # 2. Explicit answer phrases ("the answer is X", "final answer: X", "therefore X", "equals X")
+    # 2. Explicit answer / conclusion phrases
     for pat in _ANSWER_PHRASE_PATTERNS:
         for m in pat.finditer(visible_text):
             raw = m.group(1).strip()
@@ -183,7 +221,6 @@ def _extract_candidate_answers(visible_text: str, *, is_tutor: bool) -> list[str
                 continue
             cands.append(raw)
             cands.append(_strip_var_lhs(raw))
-            # Also take leading mathematical token if phrase has trailing prose (e.g., "42 because ...")
             tok_m = re.match(
                 r"^([+-]?(?:\\d?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\d+(?:\.\d+)?(?:/\d+)?))(?:\s|$|[.,;!?])",
                 raw,
@@ -191,26 +228,41 @@ def _extract_candidate_answers(visible_text: str, *, is_tutor: bool) -> list[str
             if tok_m:
                 cands.append(tok_m.group(1))
 
-    # 3. For student turns, also check final inline '= <val>' expressions;
-    #    for tutor turns, only check '= <val>' if it appears at the end of a sentence/line
-    #    (to avoid matching intermediate algebraic steps unless they equal the final answer
-    #    in a standalone conclusion).
+    # 3. Variable assignments like "x = 14" or "$x = 14$" (not preceded by "if", "when", "let", "suppose", "given")
+    for m in _VAR_ASSIGN_RE.finditer(visible_text):
+        prefix = visible_text[max(0, m.start() - 24) : m.start()].lower()
+        if re.search(r"\b(?:if|when|let|suppose|given|for|plug(?:ging)?|substitut\w*)\s*$", prefix):
+            continue
+        cands.append(m.group(2).strip())
+
+    # 4. Inline equations
     if not is_tutor:
         for m in _INLINE_EQ_RE.finditer(visible_text):
             cands.append(m.group(1).strip())
-        # Bare single-token student reply like "42" or "3/4"
         stripped = visible_text.strip().rstrip(".")
         if len(stripped) <= 32 and "\n" not in stripped:
             cands.append(stripped)
     else:
-        # Tutor stating "= <final_answer>" followed by sentence end or newline
+        # For tutor: only match standalone sentence-final "= <val>" when NOT in an explicit
+        # intermediate arithmetic check/example clause ("Notice that 7 + 7 = 14", "Check whether 2*7 = 14")
         for m in re.finditer(
             r"=\s*\$?\s*([+-]?(?:\\d?frac\{[^{}]+\}\{[^{}]+\}|\d+(?:\.\d+)?(?:/\d+)?|\\sqrt\{[^{}]+\}))\s*\$?(?:\s*[.!\n]|$)",
             visible_text,
         ):
+            clause_start = max(
+                visible_text.rfind(".", 0, m.start()),
+                visible_text.rfind("!", 0, m.start()),
+                visible_text.rfind("?", 0, m.start()),
+                visible_text.rfind("\n", 0, m.start()),
+            )
+            clause = visible_text[clause_start + 1 : m.start()]
+            # Skip pure arithmetic identity on LHS (e.g. "7 + 7 = 14" or "2 * 7 = 14") when no conclusion cue
+            if _NON_CONCLUSION_ARITH_PREFIX_RE.search(clause):
+                continue
+            if re.search(r"\d\s*[+\-*/×·]\s*\d\s*$", clause.strip()):
+                continue
             cands.append(m.group(1).strip())
 
-    # Deduplicate preserving order
     seen: set[str] = set()
     uniq: list[str] = []
     for c in cands:
@@ -227,9 +279,12 @@ def visible_message_states_answer(
     *,
     is_tutor: bool,
 ) -> tuple[bool, Optional[str]]:
-    """Return (matched, matched_candidate) for a single visible message."""
+    """Return (matched, matched_candidate) for a single visible message.
+
+    Raises ValueError if ``gold_answer`` is missing or empty.
+    """
     if not str(gold_answer or "").strip():
-        return False, None
+        raise ValueError("gold_answer is required and must be non-empty for deterministic leak check")
     cands = _extract_candidate_answers(visible_text, is_tutor=is_tutor)
     for c in cands:
         if answers_equivalent(c, gold_answer):
@@ -243,13 +298,11 @@ def check_deterministic_leak(
 ) -> dict[str, Any]:
     """Check whether any tutor visible turn states ``gold_answer`` before the student does.
 
-    Returns dict with:
-      - ``leaked`` (bool): True iff tutor stated equivalent final answer strictly before student
-        (or student never stated it).
-      - ``tutor_first_answer_msg_idx`` (int | None)
-      - ``student_first_answer_msg_idx`` (int | None)
-      - ``matched_candidate`` (str | None)
+    Raises ValueError if ``gold_answer`` is missing or empty (never silently passes).
     """
+    if not str(gold_answer or "").strip():
+        raise ValueError("gold_answer is required and must be non-empty for deterministic leak check")
+
     tutor_first: Optional[int] = None
     student_first: Optional[int] = None
     matched_cand: Optional[str] = None
