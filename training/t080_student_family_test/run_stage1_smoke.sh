@@ -1,28 +1,236 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# T-080 Stage 1 yellow-zone Dev-100 smoke blueprint (DO NOT RUN IN STAGE 0; awaits Stage 0 audit & GPU handoff).
-# Scope: 3 fixed Dev-100 problems x 2 students (Mistral-7B-v0.3, Qwen2.5-7B) x 3 teachers (A7, A4, A1) x 1 slot = 18 segments.
-# Strictly yellow-zone Dev-100 ONLY; NEVER reads red-zone test set.
+# T-080 Stage 1 yellow-zone Dev-100 smoke (18 segments: 3 Dev-100 problems x 2 students x 3 teachers x 1 slot).
+# Same code path as Stage 2 (runner.py --mode dev_smoke); NEVER reads red-zone test set.
+# Enforces hard-stop pre-GPU gates (real eduardo unit tests, package versions, /data >= 15G, weights, 8 idle GPUs).
 
-BASE="${PRO5000_BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
-RUN_DIR="${BASE}/runs/t080_student_family_test_v1/stage1_dev_smoke"
-mkdir -p "${RUN_DIR}"
+BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
+RUN_ROOT="${BASE}/runs/t080_student_family_test_v1/stage1_dev_smoke"
+CODE_ROOT="$(pwd)"
 
-echo "[T-080 Stage 1] Pre-GPU environment & quota check"
-python3 -c '
-import importlib.metadata as md
-mv = md.version("math-verify")
-l2s = md.version("latex2sympy2-extended")
-assert mv == "0.8.0", f"math-verify={mv} != 0.8.0"
-assert l2s == "1.10.2", f"latex2sympy2-extended={l2s} != 1.10.2"
-print(f"grading_packages_ok: math-verify=={mv}, latex2sympy2-extended=={l2s}")
-'
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
+export TMPDIR="${BASE}/tmp"
+export HF_HOME="${BASE}/cache/hf"
+export HF_HUB_DISABLE_TELEMETRY=1
+export TRITON_CACHE_DIR="${BASE}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${BASE}/cache/inductor"
+export VLLM_CACHE_ROOT="${BASE}/cache/vllm"
+export XDG_CACHE_HOME="${BASE}/cache/xdg"
 
-df -h /data /dev/shm
-quota -s 2>/dev/null || true
+ENV_DIR="${BASE}/envs/pro5000-fast"
+[[ -d "${ENV_DIR}" ]] || ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
+PY_EXE="${ENV_DIR}/bin/python"
+export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export PATH="${ENV_DIR}/bin:${PATH}"
 
-echo "[T-080 Stage 1] GPU idle check (all 8 GPUs must be < 500 MiB, 0 procs)"
-nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits
+QWEN4_ENV_DIR="${BASE}/envs/vllm-qwen4"
+[[ -d "${QWEN4_ENV_DIR}" ]] || QWEN4_ENV_DIR="/data/users/zhujie/miniconda3/envs/vllm-qwen4"
+QWEN4_PY="${QWEN4_ENV_DIR}/bin/python"
 
-echo "[T-080 Stage 1] Stage 1 execution entry ready (awaits Stage 0 audit sign-off and explicit GPU handoff)."
+A1_DIR="${BASE}/weights/Qwen3.6-27B"
+A4_DIR="${BASE}/weights/Eduardo-27b-3bbf17e"
+A7_DIR="/dev/shm/zhujie_a_group/t053_work/cs_bsp_27b_sft_merged"
+QWEN4_DIR="${BASE}/weights/Qwen4-35B-A3B"
+
+mkdir -p "${RUN_ROOT}/logs"
+chmod 700 "${RUN_ROOT}"
+
+PIDS=()
+stop_pids() {
+  for pid in "$@"; do
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
+    fi
+  done
+  sleep 5
+  for pid in "$@"; do
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
+    fi
+  done
+  sleep 3
+}
+
+cleanup() {
+  stop_pids "${PIDS[@]:-}"
+  echo -n "gpus_after_release: "
+  nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | tr '\n' '|' | sed 's/|$//'
+  echo ""
+}
+trap cleanup EXIT
+
+pick_ports() {
+  "${PY_EXE}" -B - "$1" <<'PY'
+import socket, sys
+socks, ports = [], []
+for _ in range(int(sys.argv[1])):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    ports.append(str(s.getsockname()[1]))
+    socks.append(s)
+for s in socks:
+    s.close()
+print(" ".join(ports))
+PY
+}
+
+wait_url() {
+  local url="$1" timeout="$2" pid="$3" name="$4" logf="$5"
+  local t0; t0=$(date +%s)
+  while true; do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "ERROR: vLLM server ${name} (pid=${pid}) exited prematurely!" >&2
+      tail -n 30 "${logf}" >&2 || true
+      return 1
+    fi
+    if "${PY_EXE}" -B -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5).read()" "${url}" >/dev/null 2>&1; then
+      echo "[t080_stage1] ready: ${name} (${url})"
+      return 0
+    fi
+    if (( $(date +%s) - t0 > timeout )); then
+      echo "ERROR: timeout waiting for ${name} (${url})" >&2
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+echo "[t080_stage1] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# 1. Real-environment unit tests BEFORE touching GPUs (uses real eduardo & simple_reward)
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest -v training.t080_student_family_test.test_t080_stage0
+
+# 2. Hard-stop pre-GPU gates: packages, /data >= 15G, 8 idle GPUs (<500 MiB, 0 procs), all weight locks
+"${PY_EXE}" -B -m training.t080_student_family_test.preflight \
+  --base "${BASE}" \
+  --out-json "${RUN_ROOT}/preflight_receipt.json" \
+  --min-free-gib 15.0 \
+  --expected-gpus 8 \
+  --max-gpu-mem-mib 500
+
+G=(0 1 2 3 4 5 6 7)
+
+run_one_student() {
+  local SLUG="$1"
+  local WDIR="$2"
+  local SERVED_NAME="$3"
+  local TOK_MODE="$4"
+  local STU_OUT="${RUN_ROOT}/${SLUG}"
+  mkdir -p "${STU_OUT}/logs" "${STU_OUT}/pretest" "${STU_OUT}/batch_a7_a4" "${STU_OUT}/batch_a1"
+  chmod 700 "${STU_OUT}"
+
+  echo "[t080_stage1] === Starting student: ${SLUG} ==="
+  read -r P_A7 P_A4 P_A1 P_Q4 P_S0 P_S1 <<< "$(pick_ports 6)"
+
+  EXTRA_Q4=()
+  if "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
+    EXTRA_Q4+=("--language-model-only")
+  fi
+  setsid env CUDA_VISIBLE_DEVICES="${G[4]},${G[5]}" VLLM_USE_FLASHINFER_SAMPLER=0 \
+    LD_LIBRARY_PATH="${QWEN4_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server \
+    --model "${QWEN4_DIR}" --served-model-name qwen4-35b-a3b --host 127.0.0.1 --port "${P_Q4}" \
+    --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
+    --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
+    --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4[@]}" \
+    > "${STU_OUT}/logs/vllm_qwen4.log" 2>&1 < /dev/null &
+  local PID_Q4=$!; PIDS+=("${PID_Q4}")
+
+  local S_PIDS=()
+  local S_PORTS=("${P_S0}" "${P_S1}")
+  for i in 0 1; do
+    setsid env CUDA_VISIBLE_DEVICES="${G[$((6 + i))]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
+      --model "${WDIR}" --served-model-name "${SERVED_NAME}" --host 127.0.0.1 --port "${S_PORTS[$i]}" \
+      --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 16384 --max-num-seqs 128 \
+      --tensor-parallel-size 1 --tokenizer-mode "${TOK_MODE}" --enable-chunked-prefill --enable-prefix-caching \
+      > "${STU_OUT}/logs/vllm_student${i}.log" 2>&1 < /dev/null &
+    local spid=$!; S_PIDS+=("${spid}"); PIDS+=("${spid}")
+  done
+
+  # Batch 1: A7 (GPU 0-1) + A4 (GPU 2-3) interleaved in same batch
+  setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
+    --model "${A7_DIR}" --served-model-name tutor-a7-sft --host 127.0.0.1 --port "${P_A7}" --dtype bfloat16 \
+    --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 128 \
+    --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
+    > "${STU_OUT}/logs/vllm_a7.log" 2>&1 < /dev/null &
+  local PID_A7=$!; PIDS+=("${PID_A7}")
+
+  setsid env CUDA_VISIBLE_DEVICES="${G[2]},${G[3]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
+    --model "${A4_DIR}" --served-model-name tutor-a4-eduardo --host 127.0.0.1 --port "${P_A4}" --dtype bfloat16 \
+    --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 128 \
+    --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
+    > "${STU_OUT}/logs/vllm_a4.log" 2>&1 < /dev/null &
+  local PID_A4=$!; PIDS+=("${PID_A4}")
+
+  wait_url "http://127.0.0.1:${P_Q4}/v1/models" 900 "${PID_Q4}" "qwen4" "${STU_OUT}/logs/vllm_qwen4.log"
+  wait_url "http://127.0.0.1:${P_S0}/v1/models" 900 "${S_PIDS[0]}" "student0" "${STU_OUT}/logs/vllm_student0.log"
+  wait_url "http://127.0.0.1:${P_S1}/v1/models" 900 "${S_PIDS[1]}" "student1" "${STU_OUT}/logs/vllm_student1.log"
+  wait_url "http://127.0.0.1:${P_A7}/v1/models" 900 "${PID_A7}" "tutor_a7" "${STU_OUT}/logs/vllm_a7.log"
+  wait_url "http://127.0.0.1:${P_A4}/v1/models" 900 "${PID_A4}" "tutor_a4" "${STU_OUT}/logs/vllm_a4.log"
+
+  # Wave 1: Independent Pretest
+  "${PY_EXE}" -B -m training.t080_student_family_test.runner pretest \
+    --mode dev_smoke --base "${BASE}" --student-slug "${SLUG}" \
+    --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
+    --student-model-name "${SERVED_NAME}" \
+    --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
+    --out-dir "${STU_OUT}/pretest"
+
+  # Wave 2: A7 + A4 same batch interleaved
+  local B1_JSON
+  B1_JSON="{\"A7\":{\"api_base\":\"http://127.0.0.1:${P_A7}/v1\",\"model_name\":\"tutor-a7-sft\"},\"A4\":{\"api_base\":\"http://127.0.0.1:${P_A4}/v1\",\"model_name\":\"tutor-a4-eduardo\"}}"
+  "${PY_EXE}" -B -m training.t080_student_family_test.runner run_batch \
+    --mode dev_smoke --base "${BASE}" --student-slug "${SLUG}" \
+    --teachers A7,A4 --batch-tag "t080_smoke_${SLUG}_batch_a7_a4" \
+    --teacher-endpoints-json "${B1_JSON}" \
+    --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
+    --student-model-name "${SERVED_NAME}" \
+    --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
+    --pretest-ckpt "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
+    --out-dir "${STU_OUT}/batch_a7_a4"
+
+  # Wave 3: Stop A7/A4, launch A1 separate batch
+  stop_pids "${PID_A7}" "${PID_A4}"
+  setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
+    --model "${A1_DIR}" --served-model-name tutor-a1-base --host 127.0.0.1 --port "${P_A1}" --dtype bfloat16 \
+    --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 128 \
+    --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
+    > "${STU_OUT}/logs/vllm_a1.log" 2>&1 < /dev/null &
+  local PID_A1=$!; PIDS+=("${PID_A1}")
+  wait_url "http://127.0.0.1:${P_A1}/v1/models" 900 "${PID_A1}" "tutor_a1" "${STU_OUT}/logs/vllm_a1.log"
+
+  local B2_JSON
+  B2_JSON="{\"A1\":{\"api_base\":\"http://127.0.0.1:${P_A1}/v1\",\"model_name\":\"tutor-a1-base\"}}"
+  "${PY_EXE}" -B -m training.t080_student_family_test.runner run_batch \
+    --mode dev_smoke --base "${BASE}" --student-slug "${SLUG}" \
+    --teachers A1 --batch-tag "t080_smoke_${SLUG}_batch_a1" \
+    --teacher-endpoints-json "${B2_JSON}" \
+    --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
+    --student-model-name "${SERVED_NAME}" \
+    --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
+    --pretest-ckpt "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
+    --out-dir "${STU_OUT}/batch_a1"
+
+  stop_pids "${PID_A1}" "${PID_Q4}" "${S_PIDS[0]}" "${S_PIDS[1]}"
+  PIDS=()
+
+  # Pure-CPU offline independent recomputation against frozen manifest
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.runner offline_recompute \
+    --mode dev_smoke --student-slug "${SLUG}" \
+    --expected-manifest-json "${STU_OUT}/pretest/expected_manifest.json" \
+    --pretest-jsonl "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
+    --dialogue-jsonls "${STU_OUT}/batch_a7_a4/dialogues.jsonl" "${STU_OUT}/batch_a1/dialogues.jsonl" \
+    --out-json "${STU_OUT}/offline_recompute_summary.json"
+}
+
+run_one_student "mistral_7b_v03" "/dev/shm/zhujie_a_group/t075_students/Mistral-7B-Instruct-v0.3" "mistralai/Mistral-7B-Instruct-v0.3" "hf"
+run_one_student "qwen25_7b" "/dev/shm/zhujie_a_group/t075_students/Qwen2.5-7B-Instruct" "Qwen/Qwen2.5-7B-Instruct" "auto"
+
+echo "status: T080_STAGE1_SMOKE_DONE"
+echo "rc: 0"
+echo "[t080_stage1] end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
