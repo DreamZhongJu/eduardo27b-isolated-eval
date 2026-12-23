@@ -11,7 +11,9 @@ if [[ "${T080_CONFIRM_STAGE2_RED_ZONE:-}" != "YES" ]]; then
 fi
 
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
-RUN_ROOT="${BASE}/runs/t080_student_family_test_v1/stage2_test"
+SHM_WORK_ROOT="/dev/shm/zhujie_a_group/t080_work"
+RUN_ROOT="${SHM_WORK_ROOT}/stage2_test"
+ARCHIVE_ROOT="${BASE}/runs/t080_student_family_test_v1/stage2_test"
 CODE_ROOT="$(pwd)"
 
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
@@ -19,9 +21,15 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
-export TMPDIR="${BASE}/tmp"
+export TMPDIR="${SHM_WORK_ROOT}/tmp"
 export HF_HOME="${BASE}/cache/hf"
 export HF_HUB_DISABLE_TELEMETRY=1
+export TRITON_CACHE_DIR="${SHM_WORK_ROOT}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${SHM_WORK_ROOT}/cache/inductor"
+export VLLM_CACHE_ROOT="${SHM_WORK_ROOT}/cache/vllm"
+export XDG_CACHE_HOME="${SHM_WORK_ROOT}/cache/xdg"
+mkdir -p "${SHM_WORK_ROOT}" "${TMPDIR}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${VLLM_CACHE_ROOT}" "${XDG_CACHE_HOME}"
+chmod 700 "${SHM_WORK_ROOT}"
 
 ENV_DIR="${BASE}/envs/pro5000-fast"
 [[ -d "${ENV_DIR}" ]] || ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
@@ -106,7 +114,9 @@ CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest -v training.t080_student_fami
 "${PY_EXE}" -B -m training.t080_student_family_test.preflight \
   --base "${BASE}" \
   --out-json "${RUN_ROOT}/preflight_receipt.json" \
-  --min-free-gib 15.0 \
+  --min-shm-free-gib 20.0 \
+  --min-data-fs-free-gib 15.0 \
+  --min-data-quota-free-gib 2.0 \
   --expected-gpus 8 \
   --max-gpu-mem-mib 500
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.parity_check \
@@ -121,8 +131,11 @@ run_student_full() {
   local SERVED_NAME="$3"
   local TOK_MODE="$4"
   local STU_OUT="${RUN_ROOT}/${SLUG}"
+  local STU_ARC="${ARCHIVE_ROOT}/${SLUG}"
   mkdir -p "${STU_OUT}/logs" "${STU_OUT}/pretest" "${STU_OUT}/batch_a7_a4" "${STU_OUT}/batch_a1"
   chmod 700 "${STU_OUT}"
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync restore \
+    --shm "${STU_OUT}" --archive "${STU_ARC}"
 
   read -r P_A7 P_A4 P_A1A P_A1B P_Q4 P_S0 P_S1 <<< "$(pick_ports 7)"
 
@@ -179,6 +192,8 @@ run_student_full() {
     --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
     --concurrency 24 \
     --out-dir "${STU_OUT}/pretest"
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
+    --src "${STU_OUT}" --dst "${STU_ARC}"
 
   # Wave 2/5: A7 + A4 same batch interleaved (3,992 classrooms)
   local B1_JSON
@@ -193,6 +208,8 @@ run_student_full() {
     --concurrency 24 \
     --pretest-ckpt "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
     --out-dir "${STU_OUT}/batch_a7_a4"
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
+    --src "${STU_OUT}" --dst "${STU_ARC}"
 
   # Wave 3/6: 2x A1 separate batch (1,996 classrooms)
   stop_pids "${PID_A7}" "${PID_A4}"
@@ -235,6 +252,8 @@ run_student_full() {
     --pretest-jsonl "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
     --dialogue-jsonls "${STU_OUT}/batch_a7_a4/dialogues.jsonl" "${STU_OUT}/batch_a1/dialogues.jsonl" \
     --out-json "${STU_OUT}/offline_recompute_summary.json"
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
+    --src "${STU_OUT}" --dst "${STU_ARC}"
 }
 
 run_student_full "mistral_7b_v03" "/dev/shm/zhujie_a_group/t075_students/Mistral-7B-Instruct-v0.3" "mistralai/Mistral-7B-Instruct-v0.3" "hf"

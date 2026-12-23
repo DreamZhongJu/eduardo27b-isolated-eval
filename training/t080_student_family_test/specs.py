@@ -55,7 +55,9 @@ from training.t075_student_family.specs import (
 
 T080_TASK_ID = "T-080"
 T080_CARD_VERSION = 1
-T080_RUN_ROOT = f"{PRO5000_BASE}/runs/t080_student_family_test_v1"
+T080_SHM_WORK_ROOT = "/dev/shm/zhujie_a_group/t080_work"
+T080_ARCHIVE_ROOT = f"{PRO5000_BASE}/runs/t080_student_family_test_v1"
+T080_RUN_ROOT = T080_SHM_WORK_ROOT
 T080_SHM_STUDENT_ROOT = T075_SHM_STUDENT_ROOT  # reuse verified T-075 student weights in /dev/shm (read-only)
 
 DATASET_VERSION_DEV100_YELLOW = "dev100_t051_v1"
@@ -244,7 +246,11 @@ def estimate_t080_resources() -> dict[str, Any]:
                 "total_mib": 760.0,
                 "total_gib": 0.74,
             },
-            "data_quota_floor_gib": 15.0,
+            "archive_root": T080_ARCHIVE_ROOT,
+            "shm_min_free_gib": 20.0,
+            "shm_extra_if_a7_remerge_gib": 51.0,
+            "data_fs_floor_gib": 15.0,
+            "data_personal_quota_floor_gib": 2.0,
             "workers_guide_transcript_warn_gib": 3.0,
             "exceeds_3gib_warn": False,
             "pro5000_live_quota_verified": False,

@@ -6,7 +6,9 @@ set -euo pipefail
 # Enforces hard-stop pre-GPU gates (real eduardo unit tests, package versions, /data >= 15G, weights, 8 idle GPUs).
 
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
-RUN_ROOT="${BASE}/runs/t080_student_family_test_v1/stage1_dev_smoke"
+SHM_WORK_ROOT="/dev/shm/zhujie_a_group/t080_work"
+RUN_ROOT="${SHM_WORK_ROOT}/stage1_dev_smoke"
+ARCHIVE_ROOT="${BASE}/runs/t080_student_family_test_v1/stage1_dev_smoke"
 CODE_ROOT="$(pwd)"
 
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
@@ -14,13 +16,15 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
-export TMPDIR="${BASE}/tmp"
+export TMPDIR="${SHM_WORK_ROOT}/tmp"
 export HF_HOME="${BASE}/cache/hf"
 export HF_HUB_DISABLE_TELEMETRY=1
-export TRITON_CACHE_DIR="${BASE}/cache/triton"
-export TORCHINDUCTOR_CACHE_DIR="${BASE}/cache/inductor"
-export VLLM_CACHE_ROOT="${BASE}/cache/vllm"
-export XDG_CACHE_HOME="${BASE}/cache/xdg"
+export TRITON_CACHE_DIR="${SHM_WORK_ROOT}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${SHM_WORK_ROOT}/cache/inductor"
+export VLLM_CACHE_ROOT="${SHM_WORK_ROOT}/cache/vllm"
+export XDG_CACHE_HOME="${SHM_WORK_ROOT}/cache/xdg"
+mkdir -p "${SHM_WORK_ROOT}" "${TMPDIR}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${VLLM_CACHE_ROOT}" "${XDG_CACHE_HOME}"
+chmod 700 "${SHM_WORK_ROOT}"
 
 ENV_DIR="${BASE}/envs/pro5000-fast"
 [[ -d "${ENV_DIR}" ]] || ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
@@ -105,11 +109,13 @@ echo "[t080_stage1] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # 1. Real-environment unit tests + real-tokenizer byte-for-byte parity BEFORE touching GPUs
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest -v training.t080_student_family_test.test_t080_stage0
 
-# 2. Hard-stop pre-GPU gates: packages, /data fs + personal quota >= 15G, 8 idle GPUs, weights, constructors & tokenizers
+# 2. Hard-stop pre-GPU gates: packages, /dev/shm >= 20G (+51G if A7 remerge), /data fs>=15G & quota>=2G, 8 idle GPUs, weights, constructors
 "${PY_EXE}" -B -m training.t080_student_family_test.preflight \
   --base "${BASE}" \
   --out-json "${RUN_ROOT}/preflight_receipt.json" \
-  --min-free-gib 15.0 \
+  --min-shm-free-gib 20.0 \
+  --min-data-fs-free-gib 15.0 \
+  --min-data-quota-free-gib 2.0 \
   --expected-gpus 8 \
   --max-gpu-mem-mib 500
 
@@ -126,8 +132,13 @@ run_one_student() {
   local SERVED_NAME="$3"
   local TOK_MODE="$4"
   local STU_OUT="${RUN_ROOT}/${SLUG}"
+  local STU_ARC="${ARCHIVE_ROOT}/${SLUG}"
   mkdir -p "${STU_OUT}/logs" "${STU_OUT}/pretest" "${STU_OUT}/batch_a7_a4" "${STU_OUT}/batch_a1"
   chmod 700 "${STU_OUT}"
+
+  # Restore from /data verified archive only if /dev/shm was cleared by reboot
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync restore \
+    --shm "${STU_OUT}" --archive "${STU_ARC}"
 
   echo "[t080_stage1] === Starting student: ${SLUG} ==="
   read -r P_A7 P_A4 P_A1 P_Q4 P_S0 P_S1 <<< "$(pick_ports 6)"
@@ -178,7 +189,7 @@ run_one_student() {
   wait_url "http://127.0.0.1:${P_A7}/v1/models" 900 "${PID_A7}" "tutor_a7" "${STU_OUT}/logs/vllm_a7.log"
   wait_url "http://127.0.0.1:${P_A4}/v1/models" 900 "${PID_A4}" "tutor_a4" "${STU_OUT}/logs/vllm_a4.log"
 
-  # Wave 1: Independent Pretest
+  # Wave 1: Independent Pretest + verified archive to /data
   "${PY_EXE}" -B -m training.t080_student_family_test.runner pretest \
     --mode dev_smoke --base "${BASE}" --student-slug "${SLUG}" --student-weight-dir "${WDIR}" \
     --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
@@ -186,8 +197,10 @@ run_one_student() {
     --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
     --concurrency 24 \
     --out-dir "${STU_OUT}/pretest"
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
+    --src "${STU_OUT}" --dst "${STU_ARC}"
 
-  # Wave 2: A7 + A4 same batch interleaved
+  # Wave 2: A7 + A4 same batch interleaved + verified archive to /data
   local B1_JSON
   B1_JSON="{\"A7\":{\"api_base\":\"http://127.0.0.1:${P_A7}/v1\",\"model_name\":\"tutor-a7-sft\",\"weight_path\":\"${A7_DIR}\"},\"A4\":{\"api_base\":\"http://127.0.0.1:${P_A4}/v1\",\"model_name\":\"tutor-a4-eduardo\",\"weight_path\":\"${A4_DIR}\"}}"
   "${PY_EXE}" -B -m training.t080_student_family_test.runner run_batch \
@@ -200,6 +213,8 @@ run_one_student() {
     --concurrency 24 \
     --pretest-ckpt "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
     --out-dir "${STU_OUT}/batch_a7_a4"
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
+    --src "${STU_OUT}" --dst "${STU_ARC}"
 
   # Wave 3: Stop A7/A4, launch A1 separate batch
   stop_pids "${PID_A7}" "${PID_A4}"
@@ -227,13 +242,15 @@ run_one_student() {
   stop_pids "${PID_A1}" "${PID_Q4}" "${S_PIDS[0]}" "${S_PIDS[1]}"
   PIDS=()
 
-  # Pure-CPU offline independent recomputation against frozen manifest
+  # Pure-CPU offline independent recomputation against frozen manifest + final verified archive to /data
   CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.runner offline_recompute \
     --mode dev_smoke --student-slug "${SLUG}" \
     --expected-manifest-json "${STU_OUT}/pretest/expected_manifest.json" \
     --pretest-jsonl "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
     --dialogue-jsonls "${STU_OUT}/batch_a7_a4/dialogues.jsonl" "${STU_OUT}/batch_a1/dialogues.jsonl" \
     --out-json "${STU_OUT}/offline_recompute_summary.json"
+  CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
+    --src "${STU_OUT}" --dst "${STU_ARC}"
 }
 
 run_one_student "mistral_7b_v03" "/dev/shm/zhujie_a_group/t075_students/Mistral-7B-Instruct-v0.3" "mistralai/Mistral-7B-Instruct-v0.3" "hf"

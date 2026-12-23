@@ -115,19 +115,45 @@ def _default_quota_s_fn() -> str:
     return res.stdout
 
 
+def check_shm_free_gib(
+    shm_path: Path = Path("/dev/shm"),
+    *,
+    min_free_gib: float = 20.0,
+    a7_merged_dir: Optional[Path] = Path("/dev/shm/zhujie_a_group/t053_work/cs_bsp_27b_sft_merged"),
+    a7_extra_gib: float = 51.0,
+    disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+) -> dict[str, Any]:
+    """Inbox #8 item 2: /dev/shm free >= 20 GiB (+ 51 GiB if A7 merged weights are missing and need remerge)."""
+    usage = disk_usage_fn(shm_path)
+    shm_free_gib = float(usage.free) / float(1024 ** 3)
+    needs_a7_remerge = (a7_merged_dir is not None and not a7_merged_dir.is_dir())
+    required_gib = float(min_free_gib) + (float(a7_extra_gib) if needs_a7_remerge else 0.0)
+    if shm_free_gib < required_gib:
+        raise PreflightGateError(
+            f"Insufficient /dev/shm free space: {shm_free_gib:.2f} < {required_gib:.2f} GiB "
+            f"(base={min_free_gib:.1f}G, needs_a7_remerge={needs_a7_remerge})"
+        )
+    return {
+        "shm_free_gib": round(shm_free_gib, 3),
+        "required_gib": round(required_gib, 3),
+        "needs_a7_remerge": needs_a7_remerge,
+    }
+
+
 def check_disk_free_gib(
     target_path: Path,
     *,
-    min_free_gib: float = 15.0,
+    min_fs_free_gib: float = 15.0,
+    min_quota_free_gib: float = 2.0,
     disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
     quota_s_fn: Optional[Callable[[], str]] = _default_quota_s_fn,
 ) -> dict[str, float]:
-    """Check BOTH whole-filesystem free space AND personal quota (`quota -s`); fail if either < min_free_gib or quota unreadable."""
+    """Inbox #8 item 2: /data whole-filesystem free >= 15 GiB AND personal quota readable & >= 2 GiB."""
     usage = disk_usage_fn(target_path)
     fs_free_gib = float(usage.free) / float(1024 ** 3)
-    if fs_free_gib < float(min_free_gib):
+    if fs_free_gib < float(min_fs_free_gib):
         raise PreflightGateError(
-            f"Insufficient /data filesystem free space: {fs_free_gib:.2f} < {min_free_gib:.2f} GiB"
+            f"Insufficient /data filesystem free space: {fs_free_gib:.2f} < {min_fs_free_gib:.2f} GiB"
         )
 
     if quota_s_fn is None:
@@ -140,16 +166,16 @@ def check_disk_free_gib(
         raise PreflightGateError(f"Failed to read personal quota via `quota -s`: {exc}") from exc
 
     quota_free_gib = parse_quota_s_free_gib(q_out)
-    if quota_free_gib < float(min_free_gib):
+    if quota_free_gib < float(min_quota_free_gib):
         raise PreflightGateError(
-            f"Insufficient personal /data quota remaining: {quota_free_gib:.2f} < {min_free_gib:.2f} GiB"
+            f"Insufficient personal /data quota remaining: {quota_free_gib:.2f} < {min_quota_free_gib:.2f} GiB"
         )
 
     return {
         "fs_free_gib": round(fs_free_gib, 3),
         "quota_free_gib": round(quota_free_gib, 3),
-        "effective_free_gib": round(min(fs_free_gib, quota_free_gib), 3),
-        "min_free_gib": float(min_free_gib),
+        "min_fs_free_gib": float(min_fs_free_gib),
+        "min_quota_free_gib": float(min_quota_free_gib),
     }
 
 
@@ -291,13 +317,20 @@ def run_all_pre_gpu_gates(
     *,
     base_dir: Path,
     out_json: Optional[Path] = None,
-    min_free_gib: float = 15.0,
+    min_shm_free_gib: float = 20.0,
+    min_data_fs_free_gib: float = 15.0,
+    min_data_quota_free_gib: float = 2.0,
     expected_gpu_count: int = 8,
     max_mem_mib: int = 500,
     check_weights: bool = True,
 ) -> dict[str, Any]:
     pkgs = check_grading_packages()
-    disk = check_disk_free_gib(base_dir, min_free_gib=min_free_gib)
+    shm = check_shm_free_gib(min_free_gib=min_shm_free_gib)
+    disk = check_disk_free_gib(
+        base_dir,
+        min_fs_free_gib=min_data_fs_free_gib,
+        min_quota_free_gib=min_data_quota_free_gib,
+    )
     gpus = check_gpus_idle(expected_gpu_count=expected_gpu_count, max_mem_mib=max_mem_mib)
     weights: dict[str, Any] = {}
     if check_weights:
@@ -311,6 +344,7 @@ def run_all_pre_gpu_gates(
         "status": "OK",
         "rc": 0,
         "grading_packages": pkgs,
+        "shm": shm,
         "disk": disk,
         "gpus": gpus,
         "weights": weights,
@@ -326,7 +360,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="T-080 hard-stop pre-GPU preflight gate")
     parser.add_argument("--base", default=PRO5000_BASE)
     parser.add_argument("--out-json", default="")
-    parser.add_argument("--min-free-gib", type=float, default=15.0)
+    parser.add_argument("--min-shm-free-gib", type=float, default=20.0)
+    parser.add_argument("--min-data-fs-free-gib", type=float, default=15.0)
+    parser.add_argument("--min-data-quota-free-gib", type=float, default=2.0)
     parser.add_argument("--expected-gpus", type=int, default=8)
     parser.add_argument("--max-gpu-mem-mib", type=int, default=500)
     args = parser.parse_args()
@@ -335,7 +371,9 @@ def main() -> int:
         receipt = run_all_pre_gpu_gates(
             base_dir=Path(args.base),
             out_json=Path(args.out_json) if args.out_json else None,
-            min_free_gib=args.min_free_gib,
+            min_shm_free_gib=args.min_shm_free_gib,
+            min_data_fs_free_gib=args.min_data_fs_free_gib,
+            min_data_quota_free_gib=args.min_data_quota_free_gib,
             expected_gpu_count=args.expected_gpus,
             max_mem_mib=args.max_gpu_mem_mib,
             check_weights=True,
@@ -348,6 +386,7 @@ def main() -> int:
 
     print("status: PREFLIGHT_OK")
     print("rc: 0")
+    print(f"shm_free_gib: {receipt['shm']['shm_free_gib']}")
     print(f"fs_free_gib: {receipt['disk']['fs_free_gib']}")
     print(f"quota_free_gib: {receipt['disk']['quota_free_gib']}")
     print(f"gpus_idle: {receipt['gpus']['gpu_count']} (max_mib={receipt['gpus']['max_used_mib']})")

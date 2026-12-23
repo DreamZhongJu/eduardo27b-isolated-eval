@@ -106,6 +106,28 @@ from training.t080_student_family_test.visibility import (
 )
 
 DEFAULT_CONCURRENCY = 24
+MIN_TECH_FAILURE_STOP_COUNT = 10
+MAX_TECH_FAILURE_RATE = 0.01
+
+
+def check_t080_tech_failure_guardrail(
+    total_attempts: int,
+    failed_attempts: int,
+    *,
+    min_failures_threshold: int = MIN_TECH_FAILURE_STOP_COUNT,
+    max_rate: float = MAX_TECH_FAILURE_RATE,
+) -> float:
+    """Inbox #7 item 1: stop ONLY when cumulative failed_attempts > max(10, total_attempts * 1%)."""
+    if total_attempts < 0 or failed_attempts < 0:
+        raise ValueError(f"Negative counts: failed={failed_attempts}, total={total_attempts}")
+    limit = max(float(min_failures_threshold), float(total_attempts) * float(max_rate))
+    rate = (float(failed_attempts) / float(total_attempts)) if total_attempts > 0 else 0.0
+    if float(failed_attempts) > limit:
+        raise RuntimeError(
+            f"Technical failures {failed_attempts}/{total_attempts} ({rate * 100.0:.2f}%) "
+            f"exceed stop threshold max({min_failures_threshold}, 1%={total_attempts * max_rate:.2f})"
+        )
+    return rate
 
 
 def _render_author_final_prompt(problem_text: str) -> str:
@@ -540,8 +562,8 @@ async def run_batch_async(
             arm_attempts[tid] += sum(int(v.get("n_scored", 0)) for v in pv.values())
             arm_failures[tid] += int(rec.get("failures", 0))
     for tid in teacher_ids:
-        if arm_attempts[tid] > 0:
-            check_tech_failure_guardrail(arm_attempts[tid], arm_failures[tid])
+        if enforce_tech_failure_guardrail and arm_attempts[tid] > 0:
+            check_t080_tech_failure_guardrail(arm_attempts[tid], arm_failures[tid])
 
     probs_by_sid = {str(p["source_id"]): p for p in problems}
     full_schedule = build_interleaved_dialogue_schedule(
@@ -878,9 +900,9 @@ async def run_batch_async(
                 total_regrades += slot_regrades
                 arm_attempts[tid] += sum(v["n_scored"] for v in per_variant_posttest.values())
                 arm_failures[tid] += slot_failures
-                # Live cumulative 1% stop guardrail (Inbox #6 item 5, includes resumed records!)
+                # Live cumulative stop guardrail with min denominator (Inbox #7 item 1, includes resumed records)
                 if enforce_tech_failure_guardrail and arm_attempts[tid] > 0:
-                    check_tech_failure_guardrail(arm_attempts[tid], arm_failures[tid])
+                    check_t080_tech_failure_guardrail(arm_attempts[tid], arm_failures[tid])
 
     await asyncio.gather(*[_run_slot(i, it) for i, it in enumerate(pending)])
 
@@ -895,6 +917,8 @@ async def run_batch_async(
         "calls": total_calls,
         "failures": total_failures,
         "regrade_attempts": total_regrades,
+        "arm_attempts": dict(arm_attempts),
+        "arm_failures": dict(arm_failures),
         "dialogues_jsonl": str(dlg_path),
     }
 
@@ -1134,6 +1158,8 @@ def main() -> int:
         )
         for k in ("status", "rc", "concurrency", "calls", "failures", "regrade_attempts", "completed_total", "scheduled_total"):
             print(f"{k}: {res[k]}")
+        print(f"arm_attempts: {json.dumps(res['arm_attempts'], sort_keys=True)}")
+        print(f"arm_failures: {json.dumps(res['arm_failures'], sort_keys=True)}")
         return 0
 
     if args.cmd == "offline_recompute":

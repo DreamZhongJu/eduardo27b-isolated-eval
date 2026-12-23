@@ -78,12 +78,18 @@ from training.t080_student_family_test.parity_check import (
     RecordingFakeOpenAIClient,
     run_byte_for_byte_parity_matrix,
 )
+from training.t080_student_family_test.archive_sync import (
+    ArchiveSyncError,
+    archive_dir_with_sha256,
+    restore_dir_from_archive_if_missing,
+)
 from training.t080_student_family_test.preflight import (
     PreflightGateError,
     check_disk_free_gib,
     check_gpus_idle,
     check_grading_packages,
     check_official_constructors_and_tokenizers,
+    check_shm_free_gib,
     check_student_weight_hashes,
     parse_quota_s_free_gib,
 )
@@ -91,6 +97,7 @@ from training.t080_student_family_test.runner import (
     DEFAULT_CONCURRENCY,
     build_frozen_expected_manifest,
     build_official_qwen4_judges,
+    check_t080_tech_failure_guardrail,
     resolve_mode_metadata,
     run_batch_async,
     run_offline_recompute_from_manifest,
@@ -123,17 +130,116 @@ from training.t080_student_family_test.visibility import (
 
 
 class TestT080ByteForByteParity(unittest.TestCase):
-    """Inbox #6 item 3 PASS CONDITION: byte-for-byte T-075 vs T-080 request parity across 3x2x4=24 cells."""
+    """Inbox #7 item 2: byte-for-byte parity calling REAL T-075 _run_rollout_phase_async across 3x2x6=36 cells."""
 
-    def test_byte_for_byte_t075_vs_t080_matrix_with_official_judges(self) -> None:
+    def test_byte_for_byte_real_t075_vs_t080_36_cells(self) -> None:
         res = asyncio.run(run_byte_for_byte_parity_matrix())
         self.assertEqual(res["status"], "PARITY_OK")
+        self.assertEqual(res["reference"], "t075_student_family.stage2_runner._run_rollout_phase_async")
         self.assertEqual(res["mismatches"], 0)
         self.assertEqual(res["pairs_covered"], 6)
-        self.assertEqual(res["scenarios_covered"], 4)
-        self.assertEqual(res["matrix_cells_verified"], 24)
-        self.assertGreater(res["requests_compared"], 300)
+        self.assertEqual(res["scenarios_covered"], 6)
+        self.assertEqual(res["matrix_cells_verified"], 36)
+        self.assertGreater(res["requests_compared"], 600)
         self.assertEqual(res["ref_matrix_sha256"], res["t080_matrix_sha256"])
+
+    def test_min_denominator_stop_guardrail_three_cases(self) -> None:
+        """Inbox #7 item 1: (1) 1 fail in seg 1 does not stop; (2) resume continues; (3) >1% & >10 stops."""
+        # Direct boundary checks: max(10, total * 1%)
+        self.assertAlmostEqual(check_t080_tech_failure_guardrail(32, 1), 1 / 32)
+        self.assertAlmostEqual(check_t080_tech_failure_guardrail(1000, 10), 0.01)
+        with self.assertRaises(RuntimeError):
+            check_t080_tech_failure_guardrail(1000, 11)
+        with self.assertRaises(RuntimeError):
+            check_t080_tech_failure_guardrail(2000, 21)
+
+        # End-to-end check: seg 1 has 1 empty_reply failure -> does NOT stop; resume finishes remaining 2 segs
+        probs = [
+            {
+                "source_id": f"g_p{i}",
+                "problem": "Solve 2x = 84",
+                "answer": "42",
+                "selfbuilt_variants": [
+                    {"variant_id": "easy", "tier": "easy", "problem": "e", "answer": "42", "old_p_pre": 0.5, "old_n_correct": 8}
+                ],
+                "author_variant": {"problem": "a", "answer": "42", "old_p_pre": 0.25},
+            }
+            for i in range(3)
+        ]
+        tok = DeterministicPassthroughTokenizer("g")
+        s_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="student")
+        q_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="qwen4")
+        grader, gate_judge = build_official_qwen4_judges(
+            qwen4_client=q_cli, qwen4_model_name="qwen4-35b-a3b", semaphore_size=DEFAULT_CONCURRENCY
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            asyncio.run(
+                run_pretest_async(
+                    mode="dev_smoke",
+                    allow_red_zone_test=False,
+                    student_slug="qwen25_7b",
+                    problems=probs,
+                    out_dir=d / "pre",
+                    student_clients=[s_cli],
+                    student_model_name="Qwen/Qwen2.5-7B-Instruct",
+                    grader=grader,
+                    concurrency=1,
+                )
+            )
+            # Run 1: slot 0 fails with empty_reply (1 failure / 32 attempts) -> MUST NOT STOP!
+            t_fail = RecordingFakeOpenAIClient(scenario="empty_reply", role="tutor")
+            r1 = asyncio.run(
+                run_batch_async(
+                    mode="dev_smoke",
+                    allow_red_zone_test=False,
+                    student_slug="qwen25_7b",
+                    teacher_ids=("A7",),
+                    batch_tag="guard_b",
+                    problems=probs,
+                    pretest_ckpt_path=d / "pre/pretest_ckpt.jsonl",
+                    out_dir=d / "bat",
+                    teacher_clients_by_id={"A7": [(t_fail, "m")]},
+                    teacher_tokenizers_by_id={"A7": tok},
+                    student_clients=[s_cli],
+                    student_tokenizer=tok,
+                    student_model_name="Qwen/Qwen2.5-7B-Instruct",
+                    grader=grader,
+                    gate_judge=gate_judge,
+                    concurrency=1,
+                    max_slots=1,
+                )
+            )
+            self.assertEqual(r1["completed_total"], 1)
+            self.assertEqual(r1["arm_failures"]["A7"], 1)
+            self.assertEqual(r1["arm_attempts"]["A7"], 32)
+
+            # Run 2: resume with healthy tutor -> MUST continue and complete all 3 slots!
+            t_ok = RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor")
+            r2 = asyncio.run(
+                run_batch_async(
+                    mode="dev_smoke",
+                    allow_red_zone_test=False,
+                    student_slug="qwen25_7b",
+                    teacher_ids=("A7",),
+                    batch_tag="guard_b",
+                    problems=probs,
+                    pretest_ckpt_path=d / "pre/pretest_ckpt.jsonl",
+                    out_dir=d / "bat",
+                    teacher_clients_by_id={"A7": [(t_ok, "m")]},
+                    teacher_tokenizers_by_id={"A7": tok},
+                    student_clients=[s_cli],
+                    student_tokenizer=tok,
+                    student_model_name="Qwen/Qwen2.5-7B-Instruct",
+                    grader=grader,
+                    gate_judge=gate_judge,
+                    concurrency=1,
+                )
+            )
+            self.assertEqual(r2["completed_total"], 3)
+            self.assertEqual(r2["new_completed"], 2)
+            self.assertEqual(r2["arm_failures"]["A7"], 1)
+            self.assertEqual(r2["arm_attempts"]["A7"], 96)
 
 
 class TestT080ScoringParity(unittest.TestCase):
@@ -331,12 +437,13 @@ class TestT080FrozenCompletenessAndPreflightGates(unittest.TestCase):
         class _Usage:
             free: int
 
-        # Personal quota < 15G fails even when fs free = 100G
-        quota_low = "Disk quotas for user u:\nFilesystem space quota limit\n/dev/sdb 290G 300G 350G 0 0 0\n"
+        # Personal quota < 2G fails even when fs free = 100G (Inbox #8)
+        quota_low = "Disk quotas for user u:\nFilesystem space quota limit\n/dev/sdb 299G 300G 350G 0 0 0\n"
         with self.assertRaises(PreflightGateError):
             check_disk_free_gib(
                 Path("."),
-                min_free_gib=15.0,
+                min_fs_free_gib=15.0,
+                min_quota_free_gib=2.0,
                 disk_usage_fn=lambda _: _Usage(free=100 * 1024 ** 3),
                 quota_s_fn=lambda: quota_low,
             )
@@ -344,20 +451,70 @@ class TestT080FrozenCompletenessAndPreflightGates(unittest.TestCase):
         with self.assertRaises(PreflightGateError):
             check_disk_free_gib(
                 Path("."),
-                min_free_gib=15.0,
+                min_fs_free_gib=15.0,
+                min_quota_free_gib=2.0,
                 disk_usage_fn=lambda _: _Usage(free=100 * 1024 ** 3),
                 quota_s_fn=lambda: "quota: command not found",
             )
-        # Both fs and personal quota >= 15G passes
-        quota_ok = "Disk quotas for user u:\nFilesystem space quota limit\n/dev/sdb 268G 300G 350G 0 0 0\n"
-        self.assertAlmostEqual(parse_quota_s_free_gib(quota_ok), 32.0, places=2)
+        # fs >= 15G AND personal quota 11G >= 2G passes (Inbox #8)
+        quota_ok = "Disk quotas for user u:\nFilesystem space quota limit\n/dev/sdb 289G 300G 350G 0 0 0\n"
+        self.assertAlmostEqual(parse_quota_s_free_gib(quota_ok), 11.0, places=2)
         disk_ok = check_disk_free_gib(
             Path("."),
-            min_free_gib=15.0,
+            min_fs_free_gib=15.0,
+            min_quota_free_gib=2.0,
             disk_usage_fn=lambda _: _Usage(free=100 * 1024 ** 3),
             quota_s_fn=lambda: quota_ok,
         )
-        self.assertEqual(disk_ok["quota_free_gib"], 32.0)
+        self.assertEqual(disk_ok["quota_free_gib"], 11.0)
+
+        # Inbox #8 test 1: /dev/shm < 20G fails; missing A7 needs 20+51=71G
+        with tempfile.TemporaryDirectory() as existing_a7:
+            with self.assertRaises(PreflightGateError):
+                check_shm_free_gib(
+                    min_free_gib=20.0,
+                    a7_merged_dir=Path(existing_a7),
+                    disk_usage_fn=lambda _: _Usage(free=19 * 1024 ** 3),
+                )
+            ok_shm = check_shm_free_gib(
+                min_free_gib=20.0,
+                a7_merged_dir=Path(existing_a7),
+                disk_usage_fn=lambda _: _Usage(free=25 * 1024 ** 3),
+            )
+            self.assertFalse(ok_shm["needs_a7_remerge"])
+            # Missing A7 dir -> 60G < 71G MUST fail
+            with self.assertRaises(PreflightGateError):
+                check_shm_free_gib(
+                    min_free_gib=20.0,
+                    a7_merged_dir=Path(existing_a7) / "missing_a7",
+                    disk_usage_fn=lambda _: _Usage(free=60 * 1024 ** 3),
+                )
+
+        # Inbox #8 test 2 & 3: archive hash mismatch fails (preserving src), and reboot restore resumes cleanly
+        with tempfile.TemporaryDirectory() as td:
+            shm_d = Path(td) / "shm_work"
+            arc_d = Path(td) / "data_arc"
+            (shm_d / "pretest").mkdir(parents=True)
+            src_f = shm_d / "pretest/pretest_ckpt.jsonl"
+            src_f.write_text('{"k": 1}\n', encoding="utf-8")
+
+            # Corrupted copy must raise ArchiveSyncError and preserve shm source
+            def _corrupt_copy(src: Path, dst: Path):
+                dst.write_text('{"k": 999}\n', encoding="utf-8")
+
+            with self.assertRaises(ArchiveSyncError):
+                archive_dir_with_sha256(shm_d, arc_d, copy_fn=_corrupt_copy)
+            self.assertTrue(src_f.is_file())
+
+            # Good archive -> simulate reboot wiping shm_d -> restore verifies hashes & recovers files
+            mf = archive_dir_with_sha256(shm_d, arc_d)
+            self.assertEqual(mf["file_count"], 1)
+            import shutil
+            shutil.rmtree(shm_d)
+            rest = restore_dir_from_archive_if_missing(shm_d, arc_d)
+            self.assertEqual(rest["action"], "restored_from_archive")
+            self.assertEqual(rest["files_restored"], 1)
+            self.assertEqual(src_f.read_text(encoding="utf-8"), '{"k": 1}\n')
 
         # Official Qwen4HybridGrader & Qwen4GateJudge constructor check (Inbox #6 item 2 & 6)
         dummy_q4 = RecordingFakeOpenAIClient(scenario="early_eoc", role="qwen4")
