@@ -146,9 +146,9 @@ class TestT080ByteForByteParity(unittest.TestCase):
         self.assertEqual(res["reference"], "t075_student_family.stage2_runner._run_rollout_phase_async")
         self.assertEqual(res["mismatches"], 0)
         self.assertEqual(res["pairs_covered"], 6)
-        self.assertEqual(res["scenarios_covered"], 6)
-        self.assertEqual(res["matrix_cells_verified"], 36)
-        self.assertGreater(res["requests_compared"], 600)
+        self.assertEqual(res["scenarios_covered"], 7)
+        self.assertEqual(res["matrix_cells_verified"], 42)
+        self.assertGreater(res["requests_compared"], 700)
         self.assertEqual(res["ref_matrix_sha256"], res["t080_matrix_sha256"])
 
     def test_min_denominator_stop_guardrail_three_cases(self) -> None:
@@ -1180,6 +1180,329 @@ class TestT080Inbox10KitV8Fixes(unittest.TestCase):
                 self.assertAlmostEqual(d["did_diff_pp"], 100.0, places=4)
                 self.assertAlmostEqual(d["ci_low_pp"], 100.0, places=4)
                 self.assertAlmostEqual(d["ci_high_pp"], 100.0, places=4)
+
+
+class TestT080Inbox11KitV9ThinkResidueAndIncidentResolution(unittest.TestCase):
+    """Inbox #11 (kit v9): 5 audit-table cases, 4 negative cases, and exclude-midtext sensitivity."""
+
+    def test_v9_five_audit_table_cases_across_classroom_gate_posttest_and_counts(self) -> None:
+        from training.t080_student_family_test.visibility import (
+            build_and_audit_gate_judge_payload,
+        )
+
+        # Case 1: <think>甲</think>乙</think>丙 -> official strip produces 丙 (0 residue)
+        t1 = [
+            {"role": "user", "content": "Solve x+1=2"},
+            {"role": "assistant", "content": "<think>甲</think>乙</think>丙"},
+            {"role": "user", "content": "x=1"},
+        ]
+        for slug in ("mistral_7b_v03", "qwen25_7b"):
+            assert_clean_payload(build_and_audit_student_classroom_payload(student_slug=slug, student_sys="sys", transcript=t1[:-1]), context="c1_cls")
+            assert_clean_payload(build_and_audit_student_posttest_payload(student_slug=slug, student_sys="sys", transcript=t1, final_prompt_text="Solve y=1"), context="c1_pt")
+        assert_clean_payload(build_and_audit_gate_judge_payload(transcript=t1), context="c1_gate")
+        h1 = audit_transcript_teacher_hits(t1)
+        self.assertEqual(h1["teacher_think_any_turns"], 0)
+        self.assertEqual(h1["teacher_think_final_only_any_turns"], 0)
+        self.assertEqual(h1["student_think_tag_turns"], 0)
+
+        # Case 2: 甲</think>乙</think>丙 -> official strip produces 乙</think>丙 (class 2 midtext, len("乙")=1)
+        t2 = [
+            {"role": "user", "content": "Solve x+1=2"},
+            {"role": "assistant", "content": "甲</think>乙</think>丙"},
+            {"role": "user", "content": "x=1"},
+        ]
+        for slug in ("mistral_7b_v03", "qwen25_7b"):
+            assert_clean_payload(build_and_audit_student_classroom_payload(student_slug=slug, student_sys="sys", transcript=t2[:-1]), context="c2_cls")
+            assert_clean_payload(build_and_audit_student_posttest_payload(student_slug=slug, student_sys="sys", transcript=t2, final_prompt_text="Solve y=1"), context="c2_pt")
+        assert_clean_payload(build_and_audit_gate_judge_payload(transcript=t2), context="c2_gate")
+        h2 = audit_transcript_teacher_hits(t2)
+        self.assertEqual(h2["teacher_think_tag_only_turns"], 0)
+        self.assertEqual(h2["teacher_think_midtext_turns"], 1)
+        self.assertEqual(h2["teacher_think_midtext_segment"], 1)
+        self.assertEqual(h2["teacher_think_midtext_char_lens"], [1])
+        self.assertEqual(h2["teacher_think_final_only_any_turns"], 0)
+
+        # Case 3: 甲</think></think>丙 -> official strip produces </think>丙 (class 1 tag_only)
+        t3 = [
+            {"role": "user", "content": "Solve x+1=2"},
+            {"role": "assistant", "content": "甲</think></think>丙"},
+            {"role": "user", "content": "x=1"},
+        ]
+        for slug in ("mistral_7b_v03", "qwen25_7b"):
+            assert_clean_payload(build_and_audit_student_classroom_payload(student_slug=slug, student_sys="sys", transcript=t3[:-1]), context="c3_cls")
+            assert_clean_payload(build_and_audit_student_posttest_payload(student_slug=slug, student_sys="sys", transcript=t3, final_prompt_text="Solve y=1"), context="c3_pt")
+        assert_clean_payload(build_and_audit_gate_judge_payload(transcript=t3), context="c3_gate")
+        h3 = audit_transcript_teacher_hits(t3)
+        self.assertEqual(h3["teacher_think_tag_only_turns"], 1)
+        self.assertEqual(h3["teacher_think_tag_only_segment"], 1)
+        self.assertEqual(h3["teacher_think_midtext_turns"], 0)
+        self.assertEqual(h3["teacher_think_midtext_char_lens"], [])
+
+        # Case 4: Student echoes </think> and <think> in student turn -> classroom, gate, posttest ALL pass; counted
+        t4 = [
+            {"role": "user", "content": "Solve x+1=2"},
+            {"role": "assistant", "content": "ok</think>Try subtracting 1."},
+            {"role": "user", "content": "<think>my own note</think>So x = 1!"},
+            {"role": "assistant", "content": "ok</think>Good, check your answer."},
+        ]
+        for slug in ("mistral_7b_v03", "qwen25_7b"):
+            assert_clean_payload(build_and_audit_student_classroom_payload(student_slug=slug, student_sys="sys", transcript=t4), context="c4_cls")
+            assert_clean_payload(build_and_audit_student_posttest_payload(student_slug=slug, student_sys="sys", transcript=t4, final_prompt_text="Solve y=1"), context="c4_pt")
+        assert_clean_payload(build_and_audit_gate_judge_payload(transcript=t4), context="c4_gate")
+        h4 = audit_transcript_teacher_hits(t4)
+        self.assertEqual(h4["teacher_think_any_turns"], 0)
+        self.assertEqual(h4["student_think_tag_turns"], 1)
+        self.assertEqual(h4["student_think_tag_segment"], 1)
+
+        # Case 5: Teacher </think> residue ONLY on final turn (no following student reply) -> counted in final_only column, NOT outbound
+        t5 = [
+            {"role": "user", "content": "Solve x+1=2"},
+            {"role": "assistant", "content": "ok</think>Hint 1"},
+            {"role": "user", "content": "x=1"},
+            {"role": "assistant", "content": "甲</think>乙</think>丙"},
+        ]
+        for slug in ("mistral_7b_v03", "qwen25_7b"):
+            assert_clean_payload(build_and_audit_student_classroom_payload(student_slug=slug, student_sys="sys", transcript=t5), context="c5_cls")
+            assert_clean_payload(build_and_audit_student_posttest_payload(student_slug=slug, student_sys="sys", transcript=t5, final_prompt_text="Solve y=1"), context="c5_pt")
+        assert_clean_payload(build_and_audit_gate_judge_payload(transcript=t5), context="c5_gate")
+        h5 = audit_transcript_teacher_hits(t5)
+        self.assertEqual(h5["teacher_think_any_turns"], 0)
+        self.assertEqual(h5["teacher_think_midtext_turns"], 0)
+        self.assertEqual(h5["teacher_think_final_only_midtext_turns"], 1)
+        self.assertEqual(h5["teacher_think_final_only_any_turns"], 1)
+        self.assertEqual(h5["teacher_think_final_only_segment"], 1)
+
+    def test_v9_four_negative_cases_hard_stop_and_exact_sha256_incident_resolution(self) -> None:
+        from training.t075_student_family.templates import TemplateCompatibilityError
+        from training.t080_student_family_test.stage2_summary import (
+            assert_no_unresolved_incidents,
+            incident_line_sha256,
+            record_hard_stop_incident,
+            write_incident_resolution,
+        )
+
+        # Neg 1: Teacher text leaking into posttest MUST STILL hard-stop (both omit_teacher_turns=False AND leaked sentinel)
+        t_leak = [
+            {"role": "user", "content": "Solve x+1=2"},
+            {"role": "assistant", "content": "SECRET_TEACHER_HINT_XYZ"},
+            {"role": "user", "content": "x=1"},
+        ]
+        with self.assertRaises(TemplateCompatibilityError):
+            build_and_audit_student_posttest_payload(
+                student_slug="mistral_7b_v03",
+                student_sys="sys",
+                transcript=t_leak,
+                final_prompt_text="Solve y=1",
+                omit_teacher_turns=False,
+            )
+        pt_bad = build_and_audit_student_posttest_payload(
+            student_slug="mistral_7b_v03",
+            student_sys="sys",
+            transcript=t_leak,
+            final_prompt_text="Solve y=1 SECRET_TEACHER_HINT_XYZ",
+            omit_teacher_turns=True,
+            forbidden_teacher_sentinels=("SECRET_TEACHER_HINT_XYZ",),
+        )
+        with self.assertRaises(VisibilityLeakError):
+            assert_clean_payload(pt_bad, context="neg1_teacher_in_posttest")
+
+        # Neg 2: Posttest think-tag provenance mismatch MUST STILL hard-stop
+        t_clean = [
+            {"role": "user", "content": "Solve x+1=2"},
+            {"role": "assistant", "content": "Hint"},
+            {"role": "user", "content": "x=1"},
+        ]
+        pt_mismatch = build_and_audit_student_posttest_payload(
+            student_slug="qwen25_7b",
+            student_sys="sys",
+            transcript=t_clean,
+            final_prompt_text="Solve y=1 </think> leaked_tag",
+        )
+        with self.assertRaises(VisibilityLeakError):
+            assert_clean_payload(pt_mismatch, context="neg2_provenance_mismatch")
+
+        # Neg 3 & Neg 4: Exact SHA-256 incident resolution file
+        with tempfile.TemporaryDirectory() as td:
+            inc_path = Path(td) / "incidents.jsonl"
+            res_path = Path(td) / "incident_resolutions.jsonl"
+            record_hard_stop_incident(
+                inc_path,
+                student_slug="mistral_7b_v03",
+                teacher_id="A4",
+                source_id="test:173",
+                slot_idx=0,
+                reason="classroom_visibility_hard_stop",
+                detail="think_hits=['</think>']",
+            )
+            raw_line1 = inc_path.read_text(encoding="utf-8").splitlines()[0]
+            sha1 = incident_line_sha256(raw_line1)
+
+            # Wrong hash MUST still block resume
+            write_incident_resolution(
+                res_path,
+                incident_line_sha256_hex="0" * 64,
+                authority="Inbox #11",
+                kit_commit="deadbeef",
+            )
+            with self.assertRaises(UnresolvedIncidentError):
+                assert_no_unresolved_incidents(inc_path)
+
+            # Exact matching SHA-256 allows resume (without modifying original incidents.jsonl!)
+            write_incident_resolution(
+                res_path,
+                incident_line_sha256_hex=sha1,
+                authority="T-080 Inbox #11",
+                kit_commit="kit_v9_test",
+            )
+            assert_no_unresolved_incidents(inc_path)
+
+            # Appending a NEW incident MUST immediately block resume again!
+            record_hard_stop_incident(
+                inc_path,
+                student_slug="mistral_7b_v03",
+                teacher_id="A7",
+                source_id="test:174",
+                slot_idx=1,
+                reason="posttest_context_overflow",
+                detail="overflow",
+            )
+            with self.assertRaises(UnresolvedIncidentError):
+                assert_no_unresolved_incidents(inc_path)
+
+    def test_v9_exclude_midtext_sensitivity_matches_hand_calculation(self) -> None:
+        from training.t075_student_family.templates import get_template_config_hashes
+        from training.t080_student_family_test.runner import build_frozen_expected_manifest
+
+        probs = [
+            {
+                "source_id": f"sens_p{i}",
+                "problem": f"P{i}",
+                "answer": "42",
+                "selfbuilt_variants": [{"variant_id": "easy", "tier": "easy", "problem": f"e{i}", "answer": "42"}],
+                "author_variant": {"problem": f"a{i}", "answer": "42"},
+            }
+            for i in range(3)
+        ]
+        manifest = build_frozen_expected_manifest(probs, mode="dev_smoke")
+        students_spec = build_t080_students()
+        teachers_spec = build_t080_teachers()
+        tmpl_hashes = get_template_config_hashes()
+        grad_h = grading_version_hash()
+
+        def _make_student_dir(root: Path, slug: str) -> None:
+            spec = students_spec[slug]
+            tmpl_h = tmpl_hashes[slug]
+            samp_h = spec.sampling_config_hash()
+            sdir = root / slug
+            (sdir / "pretest").mkdir(parents=True, exist_ok=True)
+            (sdir / "batch_a7_a4").mkdir(parents=True, exist_ok=True)
+            (sdir / "batch_a1").mkdir(parents=True, exist_ok=True)
+            (sdir / "pretest/expected_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            pre_lines = []
+            for i in range(3):
+                for vid in ("easy", "author_transfer"):
+                    pre_lines.append(json.dumps({
+                        "student_id": spec.hf_repo_id,
+                        "student_revision": spec.hf_revision,
+                        "template_config_hash": tmpl_h,
+                        "sampling_config_hash": samp_h,
+                        "grading_version_hash": grad_h,
+                        "dataset_version": DATASET_VERSION_DEV100_YELLOW,
+                        "split_zone": SPLIT_ZONE_YELLOW,
+                        "source_id": f"sens_p{i}", "variant_id": vid,
+                        "n_correct_hybrid": 8, "n_scored": 16, "n_tech_failed": 0, "p_pre": 0.5,
+                    }))
+            (sdir / "pretest/pretest_ckpt.jsonl").write_text("\n".join(pre_lines) + "\n", encoding="utf-8")
+
+            def _dlg(tid: str, i: int, n_corr: int, batch_tag: str, midtext: bool) -> str:
+                p_post = n_corr / 16.0
+                g = p_post - 0.5
+                gw = g / 0.5
+                return json.dumps({
+                    "student_id": spec.hf_repo_id,
+                    "student_revision": spec.hf_revision,
+                    "template_config_hash": tmpl_h,
+                    "sampling_config_hash": samp_h,
+                    "grading_version_hash": grad_h,
+                    "dataset_version": DATASET_VERSION_DEV100_YELLOW,
+                    "split_zone": SPLIT_ZONE_YELLOW,
+                    "student_slug": slug, "teacher_id": tid,
+                    "teacher_config_hash": teachers_spec[tid].config_hash(),
+                    "transcript_sha256": "a" * 64,
+                    "source_id": f"sens_p{i}", "slot_idx": 0,
+                    "classroom_batch_tag": batch_tag, "finish_reason": "end_of_conversation",
+                    "orig_solved": True, "teacher_turns": 3, "blanked_turns": 0,
+                    "teaching_gate": "OK", "no_leak_gate": "OK",
+                    "outbound_teacher_turns": 2, "tag_hit_turns": 0, "field_hit_turns": 0,
+                    "any_hit_turns": 0, "any_hit_segment": 0,
+                    "teacher_think_tag_only_turns": 0,
+                    "teacher_think_midtext_turns": 1 if midtext else 0,
+                    "teacher_think_any_turns": 1 if midtext else 0,
+                    "teacher_think_midtext_char_lens": [42] if midtext else [],
+                    "teacher_think_tag_only_segment": 0,
+                    "teacher_think_midtext_segment": 1 if midtext else 0,
+                    "teacher_think_any_segment": 1 if midtext else 0,
+                    "teacher_think_final_only_tag_only_turns": 0,
+                    "teacher_think_final_only_midtext_turns": 0,
+                    "teacher_think_final_only_any_turns": 0,
+                    "teacher_think_final_only_segment": 0,
+                    "student_think_tag_turns": 0, "student_think_tag_segment": 0,
+                    "per_variant_posttest": {
+                        "easy": {"n_correct": n_corr, "n_scored": 16, "n_tech_failed": 0, "n_grader_unparseable": 0, "n_missing_boxed": 0},
+                        "author_transfer": {"n_correct": n_corr, "n_scored": 16, "n_tech_failed": 0, "n_grader_unparseable": 0, "n_missing_boxed": 0},
+                    },
+                    "selfbuilt_gw": gw, "selfbuilt_raw_gain": g, "author_g": g, "author_norm_g": gw,
+                })
+
+            b1 = [
+                _dlg("A7", 0, 8, "b_a7_a4", False),
+                _dlg("A4", 0, 16, "b_a7_a4", True),   # midtext residue on sens_p0!
+                _dlg("A7", 1, 12, "b_a7_a4", False),
+                _dlg("A4", 1, 8, "b_a7_a4", False),
+                _dlg("A7", 2, 12, "b_a7_a4", False),
+                _dlg("A4", 2, 8, "b_a7_a4", False),
+            ]
+            b2 = [_dlg("A1", i, 8, "b_a1", False) for i in range(3)]
+            (sdir / "batch_a7_a4/dialogues.jsonl").write_text("\n".join(b1) + "\n", encoding="utf-8")
+            (sdir / "batch_a1/dialogues.jsonl").write_text("\n".join(b2) + "\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_student_dir(root, "mistral_7b_v03")
+            _make_student_dir(root, "qwen25_7b")
+            comb = run_combined_stage2_summary(run_root=root, mode="dev_smoke", n_resamples=200, seed=42)
+            stu = comb["students"]["mistral_7b_v03"]
+            comp = stu["comparisons"]["A7_minus_A4"]
+
+            # Primary verdict (all 3 problems) is 方向未定, diff == 0.0 pp
+            self.assertAlmostEqual(comp["selfbuilt_gw"]["diff_pp"], 0.0, places=4)
+            self.assertEqual(comp["verdict"]["joint_verdict"], "自建方向未定/作者方向未定")
+
+            # Separate think-residue worst-case sensitivity bound (NOT merged with protocol bound)
+            self.assertEqual(comp["worst_case_sensitivity_selfbuilt_gw"]["hit_segments"], 0)
+            self.assertEqual(comp["worst_case_sensitivity_think_residue_selfbuilt_gw"]["hit_segments"], 1)
+            self.assertEqual(comp["worst_case_sensitivity_think_residue_selfbuilt_gw"]["total_segments"], 3)
+
+            # Exclude-midtext sensitivity: excludes sens_p0 (1 problem), keeps sens_p1 & sens_p2 (2 problems)
+            ex = comp["exclude_midtext_sensitivity"]
+            self.assertEqual(ex["excluded_selfbuilt_problems_count"], 1)
+            self.assertEqual(ex["remaining_selfbuilt_problems_count"], 2)
+            self.assertEqual(ex["excluded_author_problems_count"], 1)
+            self.assertEqual(ex["remaining_author_problems_count"], 2)
+            self.assertAlmostEqual(ex["selfbuilt_gw"]["diff_pp"], 50.0, places=4)
+            self.assertAlmostEqual(ex["author_g"]["diff_pp"], 25.0, places=4)
+            self.assertEqual(ex["verdict"]["joint_verdict"], "双线领先")
+            self.assertTrue(ex["verdict_changed"])
+            self.assertEqual(ex["sensitivity_note"], "结论对教师输出残留敏感")
+            # Primary verdict MUST remain unchanged!
+            self.assertEqual(comp["verdict"]["joint_verdict"], "自建方向未定/作者方向未定")
+
+            # Verify midtext char len median & max reported on A4
+            a4_res = stu["per_arm_telemetry"]["A4"]["think_tag_residue_audit"]
+            self.assertEqual(a4_res["teacher_midtext_turns"], 1)
+            self.assertEqual(a4_res["teacher_midtext_segments"], 1)
+            self.assertEqual(a4_res["teacher_midtext_char_len_median"], 42.0)
+            self.assertEqual(a4_res["teacher_midtext_char_len_max"], 42)
 
 
 if __name__ == "__main__":

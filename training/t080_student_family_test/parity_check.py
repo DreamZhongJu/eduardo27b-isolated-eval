@@ -93,6 +93,7 @@ PARITY_SCENARIOS: tuple[str, ...] = (
     "empty_reply",
     "unclosed_think",
     "field_hit",
+    "double_close_think",
 )
 
 PARITY_SUMMARY_KEYS: tuple[str, ...] = (
@@ -182,6 +183,10 @@ class RecordingFakeOpenAIClient:
             if self._turn == 5:
                 return SimpleNamespace(choices=[SimpleNamespace(text=f"ok</think>Done {END_OF_CONVERSATION}", finish_reason="stop")])
             return SimpleNamespace(choices=[SimpleNamespace(text=f"r{self._turn}</think>Hint diag=SIGN_ERR conf=0.8", finish_reason="stop")])
+        if self.scenario == "double_close_think":
+            if self._turn == 5:
+                return SimpleNamespace(choices=[SimpleNamespace(text=f"ok</think>Done {END_OF_CONVERSATION}", finish_reason="stop")])
+            return SimpleNamespace(choices=[SimpleNamespace(text=f"p1_{self._turn}</think>mid_{self._turn}</think>Hint turn {self._turn}", finish_reason="stop")])
         if self.scenario == "early_eoc" and self._turn == 4:
             return SimpleNamespace(choices=[SimpleNamespace(text=f"done</think>Great work! {END_OF_CONVERSATION}<|im_end|>", finish_reason="stop")])
         return SimpleNamespace(choices=[SimpleNamespace(text=f"step_{self._turn}</think>Hint turn {self._turn}: check the equation.<|im_end|>", finish_reason="stop")])

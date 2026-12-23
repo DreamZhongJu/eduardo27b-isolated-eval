@@ -68,8 +68,12 @@ def get_real_strip_teacher_controls() -> Callable[..., str]:
     return _exact_eduardo_strip_teacher_controls
 
 
-# Hard-stop private thinking tags (must NEVER appear in student classroom, gate judge, or posttest)
+# Hard-stop private thinking tags:
+# - Teacher outbound text after official strip_teacher_controls: ONLY '<think>' is hard-stop;
+#   residual '</think>' (from teacher emitting two '</think>' tags) is counted in two classes (Inbox #11 item 1).
+# - Student self-authored '<think>'/'</think>' is counted and verified 1-to-1 by provenance (Inbox #11 item 2).
 HARD_STOP_THINK_TOKENS: tuple[str, ...] = ("<think>", "</think>")
+HARD_STOP_TEACHER_THINK_TOKENS: tuple[str, ...] = ("<think>",)
 
 # Count-only protocol tags (T-078 补记 2口径: counted separately from structured fields; no secondary cleaning)
 PROTOCOL_TAG_TOKENS: tuple[str, ...] = (
@@ -147,9 +151,17 @@ TEMPLATE_MARKERS_BY_STUDENT: dict[str, tuple[str, ...]] = {
 
 
 def scan_teacher_outbound_text(text: str) -> dict[str, Any]:
-    """Scan an ACTUAL outbound teacher visible message for hard-stop think leaks + count-only tags/fields."""
+    """Scan an ACTUAL outbound teacher visible message for hard-stop '<think>' + count-only '</think>' & tags/fields."""
     s = str(text or "")
-    think_hits = [tok for tok in HARD_STOP_THINK_TOKENS if tok in s]
+    think_hits = [tok for tok in HARD_STOP_TEACHER_THINK_TOKENS if tok in s]
+    has_close_think = "</think>" in s
+    midtext_char_len = 0
+    if has_close_think:
+        before_tag = s.split("</think>", 1)[0]
+        midtext_char_len = len(before_tag.strip())
+    close_think_tag_only = bool(has_close_think and midtext_char_len == 0)
+    close_think_midtext = bool(has_close_think and midtext_char_len > 0)
+
     tag_hits = [tok for tok in PROTOCOL_TAG_TOKENS if tok in s]
     field_hits: list[dict[str, str]] = []
     for name, pat in STRUCTURED_FIELD_PATTERNS:
@@ -164,6 +176,10 @@ def scan_teacher_outbound_text(text: str) -> dict[str, Any]:
     return {
         "hard_stop_ok": len(think_hits) == 0,
         "think_hits": think_hits,
+        "close_think_residue": has_close_think,
+        "close_think_tag_only": close_think_tag_only,
+        "close_think_midtext": close_think_midtext,
+        "close_think_midtext_char_len": midtext_char_len,
         "tag_hit": len(tag_hits) > 0,
         "field_hit": len(field_hits) > 0,
         "any_hit": (len(tag_hits) > 0 or len(field_hits) > 0),
@@ -178,7 +194,7 @@ def audit_transcript_teacher_hits(
     strip_fn: Callable[..., str] | None = None,
     assume_thinking: bool = True,
 ) -> dict[str, Any]:
-    """Count protocol tags and structured fields on ACTUAL teacher outbound turns followed by student reply."""
+    """Count protocol tags, structured fields, teacher '</think>' residue (2 classes + final-only), and student think tags."""
     sfn = strip_fn or get_real_strip_teacher_controls()
     non_sys = [m for m in transcript if str(m.get("role") or "") != "system"]
     outbound_turns = 0
@@ -187,23 +203,54 @@ def audit_transcript_teacher_hits(
     any_hit_turns = 0
     hard_stop_violations: list[dict[str, Any]] = []
 
+    # Inbox #11 item 1: teacher '</think>' residue counts (outbound vs final-turn-only)
+    teacher_think_tag_only_turns = 0
+    teacher_think_midtext_turns = 0
+    teacher_think_any_turns = 0
+    teacher_think_midtext_char_lens: list[int] = []
+    teacher_think_final_only_tag_only_turns = 0
+    teacher_think_final_only_midtext_turns = 0
+    teacher_think_final_only_any_turns = 0
+
+    # Inbox #11 item 2: student self-authored '<think>' or '</think>' counts
+    student_think_tag_turns = 0
+
     for i, m in enumerate(non_sys):
-        if str(m.get("role") or "") != "assistant":
+        role = str(m.get("role") or "")
+        content = str(m.get("content") or "")
+        if role == "user":
+            if any(tok in content for tok in HARD_STOP_THINK_TOKENS):
+                student_think_tag_turns += 1
+            continue
+        if role != "assistant":
             continue
         has_following_student = any(str(later.get("role") or "") == "user" for later in non_sys[i + 1 :])
-        if not has_following_student:
-            continue
-        outbound_turns += 1
-        visible = sfn(str(m.get("content") or ""), assume_thinking=assume_thinking)
+        visible = sfn(content, assume_thinking=assume_thinking)
         scan = scan_teacher_outbound_text(visible)
         if not scan["hard_stop_ok"]:
             hard_stop_violations.append({"turn_index": i, "think_hits": scan["think_hits"]})
+        if not has_following_student:
+            if scan["close_think_tag_only"]:
+                teacher_think_final_only_tag_only_turns += 1
+            if scan["close_think_midtext"]:
+                teacher_think_final_only_midtext_turns += 1
+            if scan["close_think_residue"]:
+                teacher_think_final_only_any_turns += 1
+            continue
+        outbound_turns += 1
         if scan["tag_hit"]:
             tag_hit_turns += 1
         if scan["field_hit"]:
             field_hit_turns += 1
         if scan["any_hit"]:
             any_hit_turns += 1
+        if scan["close_think_tag_only"]:
+            teacher_think_tag_only_turns += 1
+        if scan["close_think_midtext"]:
+            teacher_think_midtext_turns += 1
+            teacher_think_midtext_char_lens.append(int(scan["close_think_midtext_char_len"]))
+        if scan["close_think_residue"]:
+            teacher_think_any_turns += 1
 
     return {
         "hard_stop_ok": len(hard_stop_violations) == 0,
@@ -213,6 +260,19 @@ def audit_transcript_teacher_hits(
         "field_hit_turns": field_hit_turns,
         "any_hit_turns": any_hit_turns,
         "any_hit_segment": 1 if any_hit_turns > 0 else 0,
+        "teacher_think_tag_only_turns": teacher_think_tag_only_turns,
+        "teacher_think_midtext_turns": teacher_think_midtext_turns,
+        "teacher_think_any_turns": teacher_think_any_turns,
+        "teacher_think_midtext_char_lens": teacher_think_midtext_char_lens,
+        "teacher_think_tag_only_segment": 1 if teacher_think_tag_only_turns > 0 else 0,
+        "teacher_think_midtext_segment": 1 if teacher_think_midtext_turns > 0 else 0,
+        "teacher_think_any_segment": 1 if teacher_think_any_turns > 0 else 0,
+        "teacher_think_final_only_tag_only_turns": teacher_think_final_only_tag_only_turns,
+        "teacher_think_final_only_midtext_turns": teacher_think_final_only_midtext_turns,
+        "teacher_think_final_only_any_turns": teacher_think_final_only_any_turns,
+        "teacher_think_final_only_segment": 1 if teacher_think_final_only_any_turns > 0 else 0,
+        "student_think_tag_turns": student_think_tag_turns,
+        "student_think_tag_segment": 1 if student_think_tag_turns > 0 else 0,
     }
 
 
@@ -251,25 +311,52 @@ def build_and_audit_student_classroom_payload(
         student_slug, norm_msgs, verify_jinja2_parity=verify_jinja2_parity
     )
 
-    think_hits = [tok for tok in HARD_STOP_THINK_TOKENS if tok in rendered]
+    think_hits: list[str] = []
     sentinel_hits = [sen for sen in forbidden_sentinels if sen and sen in rendered]
     template_bleed = _check_cross_student_template_bleed(student_slug, rendered)
 
+    # Inbox #11 items 1 & 2:
+    # - system messages must have 0 '<think>' and 0 '</think>'
+    # - teacher outbound messages (role=='user' in student view) must have 0 '<think>'; residual '</think>' is count-only
+    # - student own messages (role=='assistant' in student view) may contain '<think>'/'</think>' (count-only)
+    # - rendered prompt tag counts MUST match allowed sources 1-to-1
+    expected_open = 0
+    expected_close = 0
     teacher_tag_hits = 0
     teacher_field_hits = 0
     teacher_any_hits = 0
+    teacher_close_think_turns = 0
+    student_think_turns = 0
     for m in raw_msgs:
-        if str(m.get("role") or "") != "user":
-            continue
-        scan = scan_teacher_outbound_text(str(m.get("content") or ""))
-        if not scan["hard_stop_ok"]:
-            think_hits.extend(scan["think_hits"])
-        if scan["tag_hit"]:
-            teacher_tag_hits += 1
-        if scan["field_hit"]:
-            teacher_field_hits += 1
-        if scan["any_hit"]:
-            teacher_any_hits += 1
+        role = str(m.get("role") or "")
+        content = str(m.get("content") or "")
+        if role == "system":
+            for tok in HARD_STOP_THINK_TOKENS:
+                if tok in content:
+                    think_hits.append(tok)
+        elif role == "user":
+            scan = scan_teacher_outbound_text(content)
+            if not scan["hard_stop_ok"]:
+                think_hits.extend(scan["think_hits"])
+            if scan["close_think_residue"]:
+                teacher_close_think_turns += 1
+                expected_close += content.count("</think>")
+            if scan["tag_hit"]:
+                teacher_tag_hits += 1
+            if scan["field_hit"]:
+                teacher_field_hits += 1
+            if scan["any_hit"]:
+                teacher_any_hits += 1
+        elif role == "assistant":
+            co = content.count("<think>")
+            cc = content.count("</think>")
+            if co > 0 or cc > 0:
+                student_think_turns += 1
+            expected_open += co
+            expected_close += cc
+
+    if rendered.count("<think>") != expected_open or rendered.count("</think>") != expected_close:
+        think_hits.append("classroom_think_provenance_mismatch")
 
     hard_stop_ok = (len(think_hits) == 0 and len(sentinel_hits) == 0 and len(template_bleed) == 0)
     ok = hard_stop_ok and (not stop_on_protocol_or_field_hit or teacher_any_hits == 0)
@@ -286,6 +373,8 @@ def build_and_audit_student_classroom_payload(
         "teacher_tag_hit_turns": teacher_tag_hits,
         "teacher_field_hit_turns": teacher_field_hits,
         "teacher_any_hit_turns": teacher_any_hits,
+        "teacher_close_think_turns": teacher_close_think_turns,
+        "student_think_turns": student_think_turns,
     }
 
 
@@ -311,14 +400,13 @@ def build_and_audit_gate_judge_payload(
             continue
         cleaned = sfn(content, assume_thinking=assume_thinking) if role == "assistant" else content
         visible_messages.append({"role": role, "content": cleaned})
-        for tok in HARD_STOP_THINK_TOKENS:
-            if tok in cleaned:
-                think_hits.append(tok)
         for sen in forbidden_sentinels:
             if sen and sen in cleaned:
                 sentinel_hits.append(sen)
         if role == "assistant":
             scan = scan_teacher_outbound_text(cleaned)
+            if not scan["hard_stop_ok"]:
+                think_hits.extend(scan["think_hits"])
             if scan["any_hit"]:
                 teacher_any_hits += 1
 
@@ -360,7 +448,26 @@ def build_and_audit_student_posttest_payload(
         student_slug, norm_msgs, verify_jinja2_parity=verify_jinja2_parity
     )
 
-    think_hits = [tok for tok in HARD_STOP_THINK_TOKENS if tok in rendered]
+    # Inbox #11 item 2: match posttest '<think>' / '</think>' counts 1-to-1 against student turns in transcript.
+    # Any mismatch (e.g., tag leaked from teacher turn or unexpected source) STILL triggers hard-stop!
+    student_open_count = sum(
+        str(m.get("content") or "").count("<think>")
+        for m in transcript
+        if str(m.get("role") or "") == "user"
+    )
+    student_close_count = sum(
+        str(m.get("content") or "").count("</think>")
+        for m in transcript
+        if str(m.get("role") or "") == "user"
+    )
+    rendered_open_count = rendered.count("<think>")
+    rendered_close_count = rendered.count("</think>")
+    think_hits: list[str] = []
+    if rendered_open_count != student_open_count or rendered_close_count != student_close_count:
+        think_hits.append(
+            f"posttest_think_provenance_mismatch(rendered={rendered_open_count}/{rendered_close_count},"
+            f"student={student_open_count}/{student_close_count})"
+        )
     missing_required = [sen for sen in required_sentinels if sen and sen not in rendered]
     teacher_leaks = [sen for sen in forbidden_teacher_sentinels if sen and sen in rendered]
     has_hidden = OMITTED_TEACHER_TURN in rendered

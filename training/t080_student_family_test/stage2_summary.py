@@ -6,9 +6,11 @@ Pure CPU; NEVER modifies classroom, prompt, grading, scoring, or sampling logic.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import statistics
 import time
 from typing import Any, Mapping, Optional, Sequence
 
@@ -16,6 +18,12 @@ from training.t075_student_family.stats import (
     BOOTSTRAP_RESAMPLES,
     BOOTSTRAP_SEED,
     cross_student_difference_in_differences,
+    paired_problem_bootstrap,
+)
+from training.t080_student_family_test.scoring import (
+    _to_pp_summary,
+    classify_student_joint_verdict,
+    compute_worst_case_sensitivity_bound,
 )
 from training.t080_student_family_test.specs import (
     FULL_TEST_COUNTS,
@@ -73,18 +81,80 @@ def record_hard_stop_incident(
     return rec
 
 
-def load_unresolved_incidents(incident_file: Path) -> list[dict[str, Any]]:
-    if not incident_file.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    with incident_file.open("r", encoding="utf-8") as f:
+def incident_line_sha256(raw_line: str) -> str:
+    """Exact SHA-256 of an incident JSONL line (UTF-8, without trailing CR/LF)."""
+    return hashlib.sha256(raw_line.rstrip("\r\n").encode("utf-8")).hexdigest()
+
+
+def write_incident_resolution(
+    resolution_file: Path,
+    *,
+    incident_line_sha256_hex: str,
+    authority: str,
+    kit_commit: str,
+    note: str = "",
+) -> dict[str, Any]:
+    """Append an audited incident resolution referencing the exact SHA-256 of the original incident line."""
+    rec = {
+        "incident_line_sha256": str(incident_line_sha256_hex).strip().lower(),
+        "authority": str(authority).strip(),
+        "kit_commit": str(kit_commit).strip(),
+        "note": str(note).strip(),
+        "resolved_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    resolution_file.parent.mkdir(parents=True, exist_ok=True)
+    with resolution_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    try:
+        os.chmod(resolution_file, 0o600)
+    except OSError:
+        pass
+    return rec
+
+
+def load_incident_resolutions(resolution_file: Path) -> dict[str, dict[str, Any]]:
+    """Load audited incident resolutions keyed by exact 64-hex incident_line_sha256."""
+    if not resolution_file.is_file():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    with resolution_file.open("r", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
             if not s:
                 continue
             rec = json.loads(s)
-            if str(rec.get("status", "UNRESOLVED")).upper() != "RESOLVED":
-                out.append(rec)
+            sha = str(rec.get("incident_line_sha256") or "").strip().lower()
+            auth = str(rec.get("authority") or "").strip()
+            commit = str(rec.get("kit_commit") or "").strip()
+            if len(sha) == 64 and all(c in "0123456789abcdef" for c in sha) and auth and commit:
+                out[sha] = rec
+    return out
+
+
+def load_unresolved_incidents(
+    incident_file: Path,
+    resolution_file: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Return incident lines not resolved by status=='RESOLVED' OR exact SHA-256 in incident_resolutions.jsonl."""
+    if not incident_file.is_file():
+        return []
+    res_path = resolution_file if resolution_file is not None else (incident_file.parent / "incident_resolutions.jsonl")
+    resolutions = load_incident_resolutions(res_path)
+    out: list[dict[str, Any]] = []
+    with incident_file.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            s = raw_line.strip()
+            if not s:
+                continue
+            rec = json.loads(s)
+            if str(rec.get("status", "UNRESOLVED")).upper() == "RESOLVED":
+                continue
+            line_sha = incident_line_sha256(raw_line)
+            if line_sha in resolutions:
+                continue
+            rec_with_sha = dict(rec)
+            rec_with_sha["line_sha256"] = line_sha
+            out.append(rec_with_sha)
     return out
 
 
@@ -226,6 +296,8 @@ def _compute_student_detailed_telemetry(
     au_raw_post_by_arm_prob: dict[str, dict[str, list[float]]] = {}
     sb_raw_gain_by_arm_prob: dict[str, dict[str, list[float]]] = {}
     au_raw_gain_by_arm_prob: dict[str, dict[str, list[float]]] = {}
+    sb_gw_by_arm_prob: dict[str, dict[str, list[float]]] = {}
+    midtext_source_ids_by_arm: dict[str, set[str]] = {}
 
     for tid in TEACHER_ORDER:
         rows = by_tid.get(tid, [])
@@ -266,8 +338,25 @@ def _compute_student_detailed_telemetry(
         sb_post_prob: dict[str, list[float]] = {}
         au_post_prob: dict[str, list[float]] = {}
         sb_gain_prob: dict[str, list[float]] = {}
+        sb_gw_prob: dict[str, list[float]] = {}
         au_gain_prob: dict[str, list[float]] = {}
         au_norm_prob: dict[str, list[float]] = {}
+
+        # Inbox #11 items 1 & 2: think-tag residue telemetry (numbers only, NEVER raw text)
+        t_res_tag_only_turns = 0
+        t_res_tag_only_segs = 0
+        t_res_midtext_turns = 0
+        t_res_midtext_segs = 0
+        t_res_midtext_lens: list[int] = []
+        t_res_any_turns = 0
+        t_res_any_segs = 0
+        t_res_final_tag_only_turns = 0
+        t_res_final_midtext_turns = 0
+        t_res_final_any_turns = 0
+        t_res_final_segs = 0
+        s_think_turns = 0
+        s_think_segs = 0
+        midtext_sids: set[str] = set()
 
         for r in rows:
             sid = str(r["source_id"])
@@ -287,15 +376,45 @@ def _compute_student_detailed_telemetry(
                 sb_post_prob.setdefault(sid, []).append(sum(sb_vals) / len(sb_vals))
             if r.get("selfbuilt_raw_gain") is not None:
                 sb_gain_prob.setdefault(sid, []).append(float(r["selfbuilt_raw_gain"]))
+            if r.get("selfbuilt_gw") is not None:
+                sb_gw_prob.setdefault(sid, []).append(float(r["selfbuilt_gw"]))
             if r.get("author_g") is not None:
                 au_gain_prob.setdefault(sid, []).append(float(r["author_g"]))
             if r.get("author_norm_g") is not None:
                 au_norm_prob.setdefault(sid, []).append(float(r["author_norm_g"]))
 
+            to_t = int(r.get("teacher_think_tag_only_turns", 0))
+            mt_t = int(r.get("teacher_think_midtext_turns", 0))
+            an_t = int(r.get("teacher_think_any_turns", to_t + mt_t))
+            t_res_tag_only_turns += to_t
+            t_res_tag_only_segs += int(r.get("teacher_think_tag_only_segment", 1 if to_t > 0 else 0))
+            t_res_midtext_turns += mt_t
+            if mt_t > 0 or int(r.get("teacher_think_midtext_segment", 0)) > 0:
+                t_res_midtext_segs += 1
+                midtext_sids.add(sid)
+            for ln in r.get("teacher_think_midtext_char_lens") or []:
+                t_res_midtext_lens.append(int(ln))
+            t_res_any_turns += an_t
+            t_res_any_segs += int(r.get("teacher_think_any_segment", 1 if an_t > 0 else 0))
+
+            fo_to = int(r.get("teacher_think_final_only_tag_only_turns", 0))
+            fo_mt = int(r.get("teacher_think_final_only_midtext_turns", 0))
+            fo_an = int(r.get("teacher_think_final_only_any_turns", fo_to + fo_mt))
+            t_res_final_tag_only_turns += fo_to
+            t_res_final_midtext_turns += fo_mt
+            t_res_final_any_turns += fo_an
+            t_res_final_segs += int(r.get("teacher_think_final_only_segment", 1 if fo_an > 0 else 0))
+
+            st_t = int(r.get("student_think_tag_turns", 0))
+            s_think_turns += st_t
+            s_think_segs += int(r.get("student_think_tag_segment", 1 if st_t > 0 else 0))
+
         sb_raw_post_by_arm_prob[tid] = sb_post_prob
         au_raw_post_by_arm_prob[tid] = au_post_prob
         sb_raw_gain_by_arm_prob[tid] = sb_gain_prob
+        sb_gw_by_arm_prob[tid] = sb_gw_prob
         au_raw_gain_by_arm_prob[tid] = au_gain_prob
+        midtext_source_ids_by_arm[tid] = midtext_sids
 
         per_arm[tid] = {
             "n_dialogues": n_dlg,
@@ -340,13 +459,32 @@ def _compute_student_detailed_telemetry(
                 "no_leak_missing": leak_missing,
                 "no_leak_missing_rate_pct": round(100.0 * leak_missing / n_dlg, 4),
             },
+            "think_tag_residue_audit": {
+                "total_segments": n_dlg,
+                "teacher_tag_only_turns": t_res_tag_only_turns,
+                "teacher_tag_only_segments": t_res_tag_only_segs,
+                "teacher_midtext_turns": t_res_midtext_turns,
+                "teacher_midtext_segments": t_res_midtext_segs,
+                "teacher_midtext_char_len_median": float(statistics.median(t_res_midtext_lens)) if t_res_midtext_lens else None,
+                "teacher_midtext_char_len_max": int(max(t_res_midtext_lens)) if t_res_midtext_lens else None,
+                "teacher_any_residue_turns": t_res_any_turns,
+                "teacher_any_residue_segments": t_res_any_segs,
+                "teacher_final_only_tag_only_turns": t_res_final_tag_only_turns,
+                "teacher_final_only_midtext_turns": t_res_final_midtext_turns,
+                "teacher_final_only_any_turns": t_res_final_any_turns,
+                "teacher_final_only_segments": t_res_final_segs,
+                "student_think_tag_turns": s_think_turns,
+                "student_think_tag_segments": s_think_segs,
+            },
         }
 
     return {
         "pretest_summary": pretest_summary,
         "per_arm_telemetry": per_arm,
         "sb_raw_gain_by_arm_prob": sb_raw_gain_by_arm_prob,
+        "sb_gw_by_arm_prob": sb_gw_by_arm_prob,
         "au_raw_gain_by_arm_prob": au_raw_gain_by_arm_prob,
+        "midtext_source_ids_by_arm": midtext_source_ids_by_arm,
     }
 
 
@@ -401,11 +539,102 @@ def run_combined_stage2_summary(
         tel = _compute_student_detailed_telemetry(pre_rows=pre_rows, dlg_rows=dlg_rows)
         telemetry_by_student[slug] = tel
 
-        # Annotate A7_minus_A1 explicitly as cross_batch_reference
+        # Annotate A7_minus_A1 explicitly as cross_batch_reference & attach Inbox #11 item 3 sensitivity analyses
         if "A7_minus_A1" in recomp["comparisons"]:
             recomp["comparisons"]["A7_minus_A1"]["batch_note"] = "cross_batch_reference_only"
         if "A7_minus_A4" in recomp["comparisons"]:
             recomp["comparisons"]["A7_minus_A4"]["batch_note"] = "same_batch_primary"
+
+        expected_slots_stu = 4 if mode == "test_full" else 1
+        for pair_name, a_id, b_id in (("A7_minus_A4", "A7", "A4"), ("A7_minus_A1", "A7", "A1")):
+            comp = recomp["comparisons"].get(pair_name)
+            if not comp:
+                continue
+            res_a = tel["per_arm_telemetry"][a_id]["think_tag_residue_audit"]
+            res_b = tel["per_arm_telemetry"][b_id]["think_tag_residue_audit"]
+            combined_res_segs = int(res_a["teacher_any_residue_segments"]) + int(res_b["teacher_any_residue_segments"])
+            total_sb_segs = int(res_a["total_segments"])
+            comp["worst_case_sensitivity_think_residue_selfbuilt_gw"] = compute_worst_case_sensitivity_bound(
+                ci_low_pp=comp["selfbuilt_gw"]["ci_low_pp"],
+                hit_segments=combined_res_segs,
+                total_segments=total_sb_segs,
+                max_shift_per_segment=2.0,
+            )
+            if "author_g" in comp and comp["author_g"] is not None:
+                total_au_segs = int(comp["author_g"]["n_problems"]) * expected_slots_stu
+                comp["worst_case_sensitivity_think_residue_author_g"] = compute_worst_case_sensitivity_bound(
+                    ci_low_pp=comp["author_g"]["ci_low_pp"],
+                    hit_segments=min(combined_res_segs, total_au_segs),
+                    total_segments=total_au_segs,
+                    max_shift_per_segment=1.0,
+                )
+
+            # Inbox #11 item 3: exclude any problem where EITHER arm had class-2 (midtext) teacher '</think>' residue
+            excl_sids = tel["midtext_source_ids_by_arm"].get(a_id, set()) | tel["midtext_source_ids_by_arm"].get(b_id, set())
+            sb_a_all = tel["sb_gw_by_arm_prob"].get(a_id, {})
+            sb_b_all = tel["sb_gw_by_arm_prob"].get(b_id, {})
+            au_a_all = tel["au_raw_gain_by_arm_prob"].get(a_id, {})
+            au_b_all = tel["au_raw_gain_by_arm_prob"].get(b_id, {})
+            sb_a_rem = {k: v for k, v in sb_a_all.items() if k not in excl_sids}
+            sb_b_rem = {k: v for k, v in sb_b_all.items() if k not in excl_sids}
+            au_a_rem = {k: v for k, v in au_a_all.items() if k not in excl_sids}
+            au_b_rem = {k: v for k, v in au_b_all.items() if k not in excl_sids}
+
+            excl_sb_cnt = len(set(sb_a_all.keys()) & excl_sids)
+            excl_au_cnt = len(set(au_a_all.keys()) & excl_sids)
+            sb_excl_pp = (
+                _to_pp_summary(
+                    paired_problem_bootstrap(
+                        sb_a_rem,
+                        sb_b_rem,
+                        expected_slots_per_problem=expected_slots_stu,
+                        n_resamples=n_resamples,
+                        seed=seed,
+                    )
+                )
+                if sb_a_rem and sb_b_rem
+                else None
+            )
+            au_excl_pp = (
+                _to_pp_summary(
+                    paired_problem_bootstrap(
+                        au_a_rem,
+                        au_b_rem,
+                        expected_slots_per_problem=expected_slots_stu,
+                        n_resamples=n_resamples,
+                        seed=seed,
+                    )
+                )
+                if au_a_rem and au_b_rem
+                else None
+            )
+            verdict_excl = (
+                classify_student_joint_verdict(
+                    selfbuilt_ci_low_pp=sb_excl_pp["ci_low_pp"],
+                    selfbuilt_ci_high_pp=sb_excl_pp["ci_high_pp"],
+                    author_ci_low_pp=au_excl_pp["ci_low_pp"],
+                    author_ci_high_pp=au_excl_pp["ci_high_pp"],
+                )
+                if sb_excl_pp is not None and au_excl_pp is not None
+                else None
+            )
+            primary_verdict = comp.get("verdict")
+            verdict_changed = bool(
+                primary_verdict is not None
+                and verdict_excl is not None
+                and verdict_excl != primary_verdict
+            )
+            comp["exclude_midtext_sensitivity"] = {
+                "excluded_selfbuilt_problems_count": excl_sb_cnt,
+                "remaining_selfbuilt_problems_count": len(sb_a_rem),
+                "excluded_author_problems_count": excl_au_cnt,
+                "remaining_author_problems_count": len(au_a_rem),
+                "selfbuilt_gw": sb_excl_pp,
+                "author_g": au_excl_pp,
+                "verdict": verdict_excl,
+                "verdict_changed": verdict_changed,
+                "sensitivity_note": "结论对教师输出残留敏感" if verdict_changed else "主判读在剔除中段残留例题后不变",
+            }
 
         per_student_results[slug] = {
             **recomp,
