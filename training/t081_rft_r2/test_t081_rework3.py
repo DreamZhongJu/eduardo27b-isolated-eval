@@ -34,7 +34,6 @@ from training.t081_rft_r2.test_t081_e2e_parity import (
 from training.t081_rft_r2.train_r2_27b import (
     main as train_main,
     plan_paired_three_epoch_steps,
-    select_best_epoch_from_val_losses,
 )
 
 
@@ -103,6 +102,7 @@ class TestRework3All11Items(unittest.TestCase):
                         "--run-dir", str(root / "run_s1"),
                         "--train-problems-jsonl", str(probs_p),
                         "--problem-ids-json", str(ids_p),
+                        "--a7-weight-sha256", "a" * 64,
                         "--k-per-problem", "2",
                         "--smoke-dialogues", "2",
                         "--tutor-api-base", "http://127.0.0.1:18001/v1",
@@ -129,24 +129,37 @@ class TestRework3All11Items(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_stage1_problem_ids(["p1", "v1"], a7_val_ids=["v1"], dev100_ids=[], dev500_ids=[])
 
-        # Stage 3 Dev-500 verifier checks exact 500 IDs, 903 SB variants, 500 Author variants
+        # Stage 3 Dev-500 verifier checks exact 500 IDs, 903 SB variants, and locked paper_transfer author count
+        sb_v = {
+            "variant_id": "v0",
+            "problem": "Solve 2x=8.",
+            "answer": "4",
+            "p_pre": 0.25,
+            "b": 1.0,
+            "n_correct_hybrid": 4,
+        }
+        au_v = {"variant_id": "author_transfer", "problem": "Solve 3x=12.", "answer": "4", "p_pre": 0.25}
         probs = [
             {
                 "source_id": f"d{i:03d}",
-                "selfbuilt_variants": [{"variant_id": "v0"}] * (2 if i < 403 else 1),
-                "author_variant": {"variant_id": f"a{i}"},
+                "selfbuilt_variants": [dict(sb_v, variant_id=f"v{j}") for j in range(2 if i < 403 else 1)],
+                "author_variant": dict(au_v) if i < 400 else None,
             }
             for i in range(500)
         ]
-        # 403*2 + 97*1 = 903 selfbuilt variants
-        ok = verify_stage3_problem_ids(probs, mode="full", dev500_ids=[p["source_id"] for p in probs])
+        # 403*2 + 97*1 = 903 selfbuilt variants; 400 paper_transfer author problems
+        ok = verify_stage3_problem_ids(
+            probs, mode="full", dev500_ids=[p["source_id"] for p in probs], expect_dev500_author_problems=400
+        )
         self.assertEqual(ok["n_selfbuilt_variants"], 903)
-        self.assertEqual(ok["n_author_variants"], 500)
-        # Missing 1 author variant must raise
+        self.assertEqual(ok["n_author_problems"], 400)
+        # Missing 1 author problem must raise
         bad_probs = list(probs)
         bad_probs[0] = dict(bad_probs[0], author_variant=None)
         with self.assertRaises(ValueError):
-            verify_stage3_problem_ids(bad_probs, mode="full", dev500_ids=[p["source_id"] for p in probs])
+            verify_stage3_problem_ids(
+                bad_probs, mode="full", dev500_ids=[p["source_id"] for p in probs], expect_dev500_author_problems=400
+            )
 
         # Stage 2 data_builder CLI main()
         with tempfile.TemporaryDirectory() as td:
@@ -200,7 +213,7 @@ class TestRework3All11Items(unittest.TestCase):
                         "finish_reason": "end_of_conversation",
                     }
                 )
-        res = summarize_stage3_records(recs, mode="full", n_bootstrap=100, seed=42)
+        res = summarize_stage3_records(recs, mode="full", min_author_paired_problems=400, n_bootstrap=100, seed=42)
         self.assertFalse(res["criteria"]["complete"])
         self.assertEqual(res["criteria"]["verdict"], "INCOMPLETE_DATA_NO_VERDICT")
         self.assertIsNone(res["criteria"]["criterion2_sota"]["is_new_sota"])
@@ -339,17 +352,14 @@ class TestRework3All11Items(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             p_obj = json.loads(plan_out.read_text(encoding="utf-8"))
-            self.assertFalse(p_obj["is_smoke"])
             self.assertEqual(p_obj["epochs"], 3)
             self.assertEqual(p_obj["length_key"], "n_total_tokens")
-            self.assertEqual(p_obj["sel_raw_steps_per_epoch"], [3, 3, 3])
-            self.assertEqual(p_obj["rand_raw_steps_per_epoch"], [4, 4, 4])
+            self.assertEqual(p_obj["r2_sel_raw_per_epoch_steps"], [3, 3, 3])
+            self.assertEqual(p_obj["r2_rand_raw_per_epoch_steps"], [4, 4, 4])
             self.assertEqual(p_obj["per_epoch_step_caps"], [3, 3, 3])
-            self.assertEqual(p_obj["sel_capped_steps_per_epoch"], p_obj["rand_capped_steps_per_epoch"])
             self.assertEqual(p_obj["total_opt_steps"], 9)
-            self.assertTrue(p_obj["val_selection_every_epoch"])
-            self.assertGreater(p_obj["lr_first_step"], 0.0)
-            self.assertEqual(select_best_epoch_from_val_losses([0.40, 0.25, 0.28])["best_epoch"], 2)
+            self.assertTrue(all(u["n_dups"] == 0 for u in p_obj["r2_sel_epoch_usage"]))
+            self.assertTrue(all(u["n_dups"] == 0 for u in p_obj["r2_rand_epoch_usage"]))
 
 
 if __name__ == "__main__":

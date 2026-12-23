@@ -41,6 +41,17 @@ from training.t081_rft_r2.prepare_problem_lists import verify_stage3_problem_ids
 from training.t081_rft_r2.runtime_guards import TechFailureGuard, run_runner_preflight_guards
 
 LEAK_RATE_TOLERANCE_PP = 2.0
+# Unlocked until Pro 5000 read-only count (audit_dev500_paper_transfer.py) is run & locked (Inbox #8 Item 6).
+LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS: Optional[int] = None
+
+
+def _validate_weight_sha256(arm_id: str, raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if len(s) != 64 or any(c not in "0123456789abcdef" for c in s):
+        raise ValueError(
+            f"MISSING_OR_INVALID_WEIGHT_SHA256 for arm {arm_id!r}: got {raw!r} (must be real 64-hex SHA-256)"
+        )
+    return s
 
 
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
@@ -121,6 +132,7 @@ def evaluate_stage3_criteria(
     min_total_dialogues: Optional[int] = None,
     paired_counts: Optional[Mapping[str, int]] = None,
     min_paired_problems: Optional[int] = None,
+    min_author_paired_problems: Optional[int] = None,
 ) -> dict[str, Any]:
     """Evaluate T-081 v2 Criterion 2/3/4. Refuses to emit a verdict when data are incomplete."""
     missing_gaps: list[str] = []
@@ -128,10 +140,11 @@ def evaluate_stage3_criteria(
         missing_gaps.append(
             f"total_dialogues_insufficient: got {n_total_dialogues}, required {min_total_dialogues}"
         )
-    if min_paired_problems is not None and paired_counts is not None:
+    if paired_counts is not None:
         for k, cnt in sorted(paired_counts.items()):
-            if int(cnt) < int(min_paired_problems):
-                missing_gaps.append(f"paired_problems_insufficient:{k}:{cnt}<{min_paired_problems}")
+            req = min_author_paired_problems if "author" in k else min_paired_problems
+            if req is not None and int(cnt) < int(req):
+                missing_gaps.append(f"paired_problems_insufficient:{k}:{cnt}<{req}")
     for name, val in (
         ("sel_minus_a7_gw_ci_low_pp", sel_minus_a7_gw_ci_low_pp),
         ("sel_minus_a7_author_g_point_pp", sel_minus_a7_author_g_point_pp),
@@ -183,6 +196,8 @@ def evaluate_stage3_criteria(
             "sel_minus_rand_gw_point_pp": round(float(sel_minus_rand_gw_point_pp), 2),
             "gain_from_selection": gain_from_selection,
             "attribution": attribution,
+            "cross_wave_comparison": True,
+            "wave_note": "Wave 1: A7 + R2-sel interleaved; Wave 2: R2-rand with unchanged student/judge servers",
         },
         "verdict": verdict,
     }
@@ -199,6 +214,7 @@ def summarize_stage3_records(
     records: Sequence[Mapping[str, Any]],
     *,
     mode: str = "full",
+    min_author_paired_problems: Optional[int] = None,
     n_bootstrap: int = 10000,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -281,6 +297,15 @@ def summarize_stage3_records(
     }
 
     if mode == "full":
+        eff_au_min = (
+            int(min_author_paired_problems)
+            if min_author_paired_problems is not None
+            else LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS
+        )
+        if eff_au_min is None or int(eff_au_min) <= 0:
+            raise ValueError(
+                "STAGE3_AUTHOR_COVERAGE_NOT_LOCKED: paper_transfer coverage count must be locked before formal verdict"
+            )
         criteria = evaluate_stage3_criteria(
             sel_minus_a7_gw_ci_low_pp=sel_vs_a7_gw["ci_low_pp"],
             sel_minus_a7_author_g_point_pp=sel_vs_a7_au["point_pp"],
@@ -292,6 +317,7 @@ def summarize_stage3_records(
             min_total_dialogues=6000,
             paired_counts=paired_counts,
             min_paired_problems=500,
+            min_author_paired_problems=int(eff_au_min),
         )
     else:
         # Smoke mode: engineering check only, never emits SOTA verdict
@@ -371,11 +397,37 @@ async def run_stage3_eval_async(
         d500_obj = json.loads(Path(args.dev500_ids_json).read_text(encoding="utf-8"))
         dev500_ids = list(d500_obj.get("dev500_ids") or d500_obj.get("problem_ids") or [])
 
+    # Inbox #8 Item 6: formal Stage 3 MUST refuse to start until paper_transfer coverage count is locked
+    raw_exp_au = int(getattr(args, "expected_author_problems", 0) or 0)
+    expected_author_problems: Optional[int] = (
+        raw_exp_au if raw_exp_au > 0 else LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS
+    )
+    if str(args.mode) == "full" and (expected_author_problems is None or expected_author_problems <= 0):
+        raise ValueError(
+            "STAGE3_AUTHOR_COVERAGE_NOT_LOCKED: Dev-500 paper_transfer coverage count is not locked yet; "
+            "run audit_dev500_paper_transfer.py on Pro 5000 and lock the count before starting formal Stage 3."
+        )
+
+    # Inbox #8 Item 5: require real measured 64-hex weight SHA-256 for every active arm (all 3 in full mode)
+    raw_weight_shas = {
+        "A7": str(getattr(args, "a7_weight_sha256", "") or ""),
+        "R2-sel": str(getattr(args, "r2_sel_weight_sha256", "") or ""),
+        "R2-rand": str(getattr(args, "r2_rand_weight_sha256", "") or ""),
+    }
+    arms_needing_sha = ARMS_T081 if str(args.mode) == "full" else tuple(active_arms)
+    arm_weight_shas: dict[str, str] = {}
+    for arm_id in ARMS_T081:
+        if arm_id in arms_needing_sha or raw_weight_shas[arm_id].strip():
+            arm_weight_shas[arm_id] = _validate_weight_sha256(arm_id, raw_weight_shas[arm_id])
+        else:
+            arm_weight_shas[arm_id] = ""
+
     verify_stage3_problem_ids(
         problems,
         mode=str(args.mode),
         dev100_ids=dev100_ids,
         dev500_ids=dev500_ids,
+        expect_dev500_author_problems=expected_author_problems,
     )
 
     out_dir = Path(args.out_dir)
@@ -407,11 +459,6 @@ async def run_stage3_eval_async(
 
     tmpl_sha = sha256_text(str(getattr(tokenizer, "chat_template", "") or "custom_tok"))
     prm_sha = LOCKED_TEACHER_PROMPT_SHA256
-    arm_weight_shas = {
-        "A7": str(getattr(args, "a7_weight_sha256", "") or A7_LOCKED_MERGED_MANIFEST_SHA256),
-        "R2-sel": str(getattr(args, "r2_sel_weight_sha256", "") or "r2_sel_weight_unset"),
-        "R2-rand": str(getattr(args, "r2_rand_weight_sha256", "") or "r2_rand_weight_unset"),
-    }
 
     expected_ck = {
         (s["arm_id"], s["source_id"], int(s["dialogue_idx"])): build_cache_key(
@@ -538,6 +585,7 @@ async def run_stage3_eval_async(
     eval_summary = summarize_stage3_records(
         ordered,
         mode=str(args.mode),
+        min_author_paired_problems=expected_author_problems,
         n_bootstrap=int(args.n_bootstrap),
         seed=int(args.seed),
     )
@@ -567,9 +615,10 @@ def build_stage3_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-problems-jsonl", required=True)
     ap.add_argument("--dev100-ids-json", default="")
     ap.add_argument("--dev500-ids-json", default="")
+    ap.add_argument("--expected-author-problems", type=int, default=0)
     ap.add_argument("--arms", default="A7,R2-sel,R2-rand")
     ap.add_argument("--run-version", default="t081_stage3_v1")
-    ap.add_argument("--a7-weight-sha256", default=A7_LOCKED_MERGED_MANIFEST_SHA256)
+    ap.add_argument("--a7-weight-sha256", default="")
     ap.add_argument("--r2-sel-weight-sha256", default="")
     ap.add_argument("--r2-rand-weight-sha256", default="")
     ap.add_argument("--dialogues-per-problem", type=int, default=4)

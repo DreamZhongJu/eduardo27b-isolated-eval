@@ -1,18 +1,18 @@
-"""T-081 Stage 2 standalone 8-GPU 27B FSDP LoRA trainer & paired per-epoch step planner.
+"""T-081 Stage 2 8-GPU 27B FSDP fp32-master LoRA SFT trainer & CPU merger for R2-sel / R2-rand.
 
-Fixes (Inbox #7 Items 9, 11):
-  - Lives strictly inside ``training/t081_rft_r2/`` (zero edits to any T-077 file).
-  - NEVER borrows T-077's ``--max-opt-steps`` smoke flag!
-  - Uses length key ``n_total_tokens`` (matching T-081 ``data_builder.py`` output).
-  - Paired step alignment:
-      1. Plans 3 epochs of batches for R2-sel and R2-rand independently using the same
-         dynamic token-budget micro-batching (world_size=8, GBS=32, max_tokens_per_micro=9216,
-         max_micro_bs=4, seed=42).
-      2. Truncates EACH epoch ``ep`` to ``cap_ep = min(len(sel_plan[ep]), len(rand_plan[ep]))``.
-      3. Schedules cosine LR + 10% warmup over the truncated ``total_opt_steps = sum(cap_ep)``.
-      4. Runs in FORMAL mode (``is_smoke=False``) for all 3 epochs, evaluates validation loss
-         after EVERY epoch, and selects ``best_epoch`` strictly by lowest validation loss.
-  - CPU merge hard-asserts output path is NOT under ``/data`` (must be under ``/dev/shm``).
+Inbox #8 Items 1 & 2:
+  - ``run_r2_sft`` is a verbatim port of ``training.t077_state_sft.train_b3_27b.run_b3_sft``
+    with ONLY four targeted changes + isolated ``--smoke`` mode:
+      1. Step-plan length key defaults to ``n_total_tokens`` (using T-077's
+         ``build_epoch_step_plan_with_length_key`` directly — no rewritten batch packer).
+      2. Optional ``--per-epoch-step-caps`` truncates each of the 3 epochs to ``min(sel, rand)``
+         BEFORE computing ``total_opt_steps`` and ``warmup_steps`` (cosine LR over truncated total).
+      3. Formal mode disables smoke (``is_smoke=False``); explicit ``--smoke`` runs 2 steps,
+         saves 1 adapter into a strictly isolated smoke directory, marks ``smoke_only=True``,
+         and is refused by formal merge/evaluation.
+      4. Arm name (``R2-sel`` / ``R2-rand``), T-081 work root (``/dev/shm/zhujie_a_group/t081_work``),
+         and output paths (LoRA adapters allowed in ``RUN_DIR``; merged weights strictly ``/dev/shm``).
+  - Never modifies any T-077 or T-053 files.
 """
 from __future__ import annotations
 
@@ -20,126 +20,124 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
-import random
+import shutil
 import time
+from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from training.t081_rft_r2.config import T081_LORA_SFT_HYPERPARAMS
+from training.cs_bsp_t053.sft_smoke_27b import (
+    LORA_TARGET_MODULES,
+    _decoder_layer_classes,
+    _load_27b_model,
+    _load_examples,
+    _make_fsdp_lora_wrap_policy,
+    build_input_and_labels,
+    select_lm_lora_target_modules,
+)
+from training.cs_bsp_t053.sft_train_27b import (
+    _collate_padded,
+    _compute_batch_fp32_ce_sum_and_count,
+    _save_fsdp_lora_adapter,
+    build_val_micro_plan,
+    check_early_step_health,
+    compute_cosine_lr,
+)
+from training.cs_bsp_t053.stage2_merge_gates import verify_merged_safetensors_static
+from training.t077_state_sft.data_builder import build_epoch_step_plan_with_length_key
+from training.t077_state_sft.train_b3_27b import sha256_dir_manifest, verify_supervision_masks
 from training.t081_rft_r2.runtime_guards import assert_merged_weight_not_on_data
 
-
-def build_epoch_step_plan_t081(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    length_key: str = "n_total_tokens",
-    world_size: int = 8,
-    global_batch_size: int = 32,
-    max_tokens_per_micro: int = 9216,
-    max_micro_bs: int = 4,
-    seed: int = 42,
-    epoch: int = 0,
-) -> list[list[list[int]]]:
-    """Deterministic per-epoch optimizer step plan grouped by ``n_total_tokens``.
-
-    Returns a list of optimizer steps; each step is a list of micro-batches across ranks.
-    """
-    n = len(rows)
-    if n == 0:
-        return []
-    for i, r in enumerate(rows):
-        if length_key not in r:
-            raise KeyError(f"Row {i} missing required length_key={length_key!r}")
-
-    idxs = list(range(n))
-    rng = random.Random(int(seed) + 1009 * int(epoch))
-    rng.shuffle(idxs)
-
-    gbs = max(int(world_size), int(global_batch_size))
-    steps: list[list[list[int]]] = []
-    for start in range(0, n, gbs):
-        chunk = idxs[start : start + gbs]
-        if len(chunk) < int(world_size):
-            # Pad small tail to world_size by wrapping deterministically so all ranks stay synced
-            while len(chunk) < int(world_size):
-                chunk.append(chunk[len(chunk) % len(chunk)])
-        # Pack chunk into micro-batches respecting max_tokens_per_micro and max_micro_bs per rank
-        per_rank_chunks = [chunk[r :: int(world_size)] for r in range(int(world_size))]
-        max_len_rank = max(len(c) for c in per_rank_chunks)
-        for c in per_rank_chunks:
-            while len(c) < max_len_rank:
-                c.append(c[-1])
-
-        micros_per_rank: list[list[list[int]]] = []
-        for r_items in per_rank_chunks:
-            r_micros: list[list[int]] = []
-            cur: list[int] = []
-            cur_max_len = 0
-            for idx in r_items:
-                L = int(rows[idx][length_key])
-                cand_max = max(cur_max_len, L)
-                if cur and (len(cur) >= int(max_micro_bs) or cand_max * (len(cur) + 1) > int(max_tokens_per_micro)):
-                    r_micros.append(cur)
-                    cur = [idx]
-                    cur_max_len = L
-                else:
-                    cur.append(idx)
-                    cur_max_len = cand_max
-            if cur:
-                r_micros.append(cur)
-            micros_per_rank.append(r_micros)
-
-        n_micro = max(len(m) for m in micros_per_rank)
-        for m in micros_per_rank:
-            while len(m) < n_micro:
-                m.append([m[-1][-1]])
-        # Transpose to step[micro_idx][rank] = list[row_idx]
-        step_micros = [[micros_per_rank[r][mi] for r in range(int(world_size))] for mi in range(n_micro)]
-        steps.append(step_micros)
-    return steps
+T081_WORK_ROOT = Path("/dev/shm/zhujie_a_group/t081_work")
+SMOKE_MAX_OPT_STEPS = 2
 
 
-def cosine_warmup_lr(
-    step_1based: int,
-    *,
-    total_steps: int,
-    base_lr: float,
-    warmup_ratio: float = 0.10,
-) -> float:
-    """Cosine decay with linear warmup over truncated total_steps."""
-    tot = max(1, int(total_steps))
-    w = max(1, int(round(tot * float(warmup_ratio))))
-    s = max(1, min(int(step_1based), tot))
-    if s <= w:
-        return float(base_lr) * (s / w)
-    progress = (s - w) / max(1, tot - w)
-    return float(base_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
+def assert_inside_t081_work(path: Path, work_root: Path = T081_WORK_ROOT) -> None:
+    assert_merged_weight_not_on_data(path)
+    rp = Path(path).resolve()
+    root = work_root.resolve() if work_root.exists() else work_root
+    if not str(rp).startswith(str(root)):
+        raise ValueError(f"refusing to write {rp}: outside T-081 isolated work root {root}")
+
+
+def assert_smoke_output_isolated(best_adapter_dir: Path, history_json: Path) -> None:
+    """Ensure ``--smoke`` outputs live in an isolated smoke directory and cannot pollute formal outputs."""
+    ad_str = str(best_adapter_dir).replace("\\", "/").lower()
+    hi_str = str(history_json).replace("\\", "/").lower()
+    if "smoke" not in ad_str:
+        raise ValueError(
+            f"SMOKE_ISOLATION_ERROR: --smoke best_adapter_dir must be in a smoke-isolated path, got {best_adapter_dir}"
+        )
+    if "smoke" not in hi_str:
+        raise ValueError(
+            f"SMOKE_ISOLATION_ERROR: --smoke history_json must be in a smoke-isolated path, got {history_json}"
+        )
+
+
+def assert_not_smoke_adapter(adapter_dir: Path) -> None:
+    """Refuse to merge or promote an adapter produced by ``--smoke``."""
+    ad_str = str(adapter_dir).replace("\\", "/").lower()
+    if "smoke" in ad_str:
+        raise ValueError(f"FORMAL_MERGE_REFUSED_SMOKE_ADAPTER: {adapter_dir}")
+    marker = Path(adapter_dir) / "SMOKE_ONLY_DO_NOT_USE"
+    if marker.exists():
+        raise ValueError(f"FORMAL_MERGE_REFUSED_SMOKE_MARKER: {marker}")
+
+
+def parse_per_epoch_step_caps(raw: str, epochs: int) -> Optional[list[int]]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    caps = [int(x.strip()) for x in s.split(",") if x.strip()]
+    if len(caps) != int(epochs):
+        raise ValueError(f"per_epoch_step_caps length {len(caps)} != epochs {epochs}: {caps}")
+    if any(c <= 0 for c in caps):
+        raise ValueError(f"per_epoch_step_caps must be positive integers, got {caps}")
+    return caps
+
+
+def verify_epoch_plan_no_duplicate_examples(
+    epoch_plan: Sequence[Sequence[Sequence[Sequence[int]]]],
+) -> dict[str, int]:
+    """Assert each example index is used AT MOST ONCE within an epoch plan."""
+    seen: set[int] = set()
+    n_dups = 0
+    total_refs = 0
+    for step_micros in epoch_plan:
+        for micro in step_micros:
+            for rank_indices in micro:
+                for idx in rank_indices:
+                    total_refs += 1
+                    if idx in seen:
+                        n_dups += 1
+                    else:
+                        seen.add(idx)
+    if n_dups > 0:
+        raise AssertionError(f"Duplicate example usage inside epoch plan: n_dups={n_dups}")
+    return {"unique_examples_used": len(seen), "total_refs": total_refs, "n_dups": n_dups}
 
 
 def plan_paired_three_epoch_steps(
-    sel_rows: Sequence[Mapping[str, Any]],
-    rand_rows: Sequence[Mapping[str, Any]],
+    r2_sel_rows: Sequence[Mapping[str, Any]],
+    r2_rand_rows: Sequence[Mapping[str, Any]],
     *,
     length_key: str = "n_total_tokens",
+    epochs: int = 3,
     world_size: int = 8,
     global_batch_size: int = 32,
     max_tokens_per_micro: int = 9216,
     max_micro_bs: int = 4,
-    epochs: int = 3,
-    seed: int = 42,
-    lr: float = 2e-5,
     warmup_ratio: float = 0.10,
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Build 3-epoch plans for both arms and truncate EACH epoch to min(sel_steps, rand_steps).
+    """Build paired 3-epoch plans using T-077's ``build_epoch_step_plan_with_length_key``.
 
-    Guarantees:
-      - ``is_smoke = False`` (formal mode, all 3 epochs with per-epoch val loss selection)
-      - ``sel_steps[ep] == rand_steps[ep] == per_epoch_step_caps[ep]`` for every epoch
-      - LR schedule computed strictly over truncated ``total_opt_steps = sum(per_epoch_step_caps)``
+    Each epoch is truncated to ``min(len(sel_plan), len(rand_plan))`` so R2-sel and R2-rand
+    execute the exact same number of optimizer steps per epoch and total, with every example
+    used at most once per epoch.
     """
-    sel_raw = [
-        build_epoch_step_plan_t081(
-            sel_rows,
+    sel_raw_plans = [
+        build_epoch_step_plan_with_length_key(
+            r2_sel_rows,
             length_key=length_key,
             world_size=world_size,
             global_batch_size=global_batch_size,
@@ -150,9 +148,9 @@ def plan_paired_three_epoch_steps(
         )
         for ep in range(int(epochs))
     ]
-    rand_raw = [
-        build_epoch_step_plan_t081(
-            rand_rows,
+    rand_raw_plans = [
+        build_epoch_step_plan_with_length_key(
+            r2_rand_rows,
             length_key=length_key,
             world_size=world_size,
             global_batch_size=global_batch_size,
@@ -163,136 +161,125 @@ def plan_paired_three_epoch_steps(
         )
         for ep in range(int(epochs))
     ]
+    per_epoch_caps = [min(len(sel_raw_plans[ep]), len(rand_raw_plans[ep])) for ep in range(int(epochs))]
+    sel_trunc = [sel_raw_plans[ep][: per_epoch_caps[ep]] for ep in range(int(epochs))]
+    rand_trunc = [rand_raw_plans[ep][: per_epoch_caps[ep]] for ep in range(int(epochs))]
 
-    per_epoch_caps = [min(len(sel_raw[ep]), len(rand_raw[ep])) for ep in range(int(epochs))]
-    sel_capped = [sel_raw[ep][: per_epoch_caps[ep]] for ep in range(int(epochs))]
-    rand_capped = [rand_raw[ep][: per_epoch_caps[ep]] for ep in range(int(epochs))]
-    total_opt_steps = sum(per_epoch_caps)
+    sel_usage = [verify_epoch_plan_no_duplicate_examples(pl) for pl in sel_trunc]
+    rand_usage = [verify_epoch_plan_no_duplicate_examples(pl) for pl in rand_trunc]
+
+    total_opt_steps = int(sum(per_epoch_caps))
     warmup_steps = max(1, int(round(total_opt_steps * float(warmup_ratio)))) if total_opt_steps > 0 else 0
-
-    lr_schedule = [
-        cosine_warmup_lr(s, total_steps=total_opt_steps, base_lr=lr, warmup_ratio=warmup_ratio)
-        for s in range(1, total_opt_steps + 1)
-    ]
-
     return {
-        "is_smoke": False,
-        "epochs": int(epochs),
         "length_key": length_key,
-        "sel_raw_steps_per_epoch": [len(p) for p in sel_raw],
-        "rand_raw_steps_per_epoch": [len(p) for p in rand_raw],
+        "epochs": int(epochs),
+        "world_size": int(world_size),
+        "global_batch_size": int(global_batch_size),
+        "seed": int(seed),
+        "r2_sel_raw_per_epoch_steps": [len(p) for p in sel_raw_plans],
+        "r2_rand_raw_per_epoch_steps": [len(p) for p in rand_raw_plans],
         "per_epoch_step_caps": per_epoch_caps,
-        "sel_capped_steps_per_epoch": [len(p) for p in sel_capped],
-        "rand_capped_steps_per_epoch": [len(p) for p in rand_capped],
         "total_opt_steps": total_opt_steps,
         "warmup_steps": warmup_steps,
-        "lr_first_step": lr_schedule[0] if lr_schedule else 0.0,
-        "lr_last_step": lr_schedule[-1] if lr_schedule else 0.0,
-        "val_selection_every_epoch": True,
-        "sel_plans": sel_capped,
-        "rand_plans": rand_capped,
+        "r2_sel_epoch_usage": sel_usage,
+        "r2_rand_epoch_usage": rand_usage,
+        "r2_sel_plans_truncated": sel_trunc,
+        "r2_rand_plans_truncated": rand_trunc,
     }
 
 
-def select_best_epoch_from_val_losses(val_losses: Sequence[float]) -> dict[str, Any]:
-    """Select best 1-based epoch strictly by lowest finite validation loss."""
-    best_ep = 0
-    best_val = float("inf")
-    records = []
-    for idx, vl in enumerate(val_losses):
-        v = float(vl)
-        is_best = bool(math.isfinite(v) and v < best_val)
-        if is_best:
-            best_val = v
-            best_ep = idx + 1
-        records.append({"epoch": idx + 1, "val_loss": round(v, 6), "is_best": is_best})
-    if best_ep == 0:
-        raise ValueError("No finite validation loss observed across epochs")
-    return {"best_epoch": best_ep, "best_val_loss": round(best_val, 6), "epochs": records}
-
-
-def run_formal_r2_sft(args: argparse.Namespace) -> int:
-    """Standalone formal 8-GPU 27B FSDP LoRA training for R2-sel or R2-rand with per-epoch step cap.
-
-    Runs strictly in formal mode (3 epochs, per-epoch val loss selection, cosine LR over
-    truncated total_opt_steps, length_key='n_total_tokens').
-    """
+def run_r2_sft(a: argparse.Namespace) -> int:
     import torch
     import torch.distributed as dist
-    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    from training.cs_bsp_t053.sft_train_27b import (
-        _collate_padded,
-        _compute_batch_fp32_ce_sum_and_count,
-        _decoder_layer_classes,
-        _find_lora_targets,
-        _make_fsdp_lora_wrap_policy,
-        _save_fsdp_lora_adapter,
-        _tokenize_examples,
-        build_val_micro_plan,
+    from torch.distributed.fsdp import (
+        FullyShardedDataParallel as FSDP,
+        MixedPrecision,
+        ShardingStrategy,
     )
+    from transformers import AutoTokenizer
 
-    dist.init_process_group(backend="nccl")
+    arm = str(a.arm)
+    arm_tag = arm.upper().replace("-", "_")
+    is_smoke = bool(getattr(a, "smoke", False))
+    max_opt_steps = SMOKE_MAX_OPT_STEPS if is_smoke else 0
+    best_adapter_dir = Path(a.best_adapter_dir)
+    if is_smoke:
+        assert_smoke_output_isolated(best_adapter_dir, Path(a.history_json))
+
+    if not dist.is_initialized():
+        dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     world = dist.get_world_size()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
-    torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
+    torch.cuda.set_device(local_rank)
+    torch.manual_seed(int(a.seed) + rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
 
-    train_rows = [json.loads(ln) for ln in Path(args.train_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
-    val_rows = [json.loads(ln) for ln in Path(args.val_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    t_start = time.monotonic()
+    tok = AutoTokenizer.from_pretrained(a.base_model, local_files_only=True, trust_remote_code=False)
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    if pad_id is None:
+        pad_id = 0
 
-    caps = [int(x) for x in str(args.per_epoch_step_caps).split(",") if x.strip()]
-    epochs = int(args.epochs)
-    if len(caps) != epochs:
-        raise ValueError(f"per_epoch_step_caps length {len(caps)} != epochs {epochs}")
+    train_rows = _load_examples(Path(a.train_jsonl))
+    val_rows = _load_examples(Path(a.val_jsonl))
 
-    epoch_plans = [
-        build_epoch_step_plan_t081(
-            train_rows,
-            length_key="n_total_tokens",
-            world_size=world,
-            global_batch_size=int(args.global_batch_size),
-            max_tokens_per_micro=int(args.max_tokens_per_micro),
-            max_micro_bs=int(args.max_micro_bs),
-            seed=int(args.seed),
-            epoch=ep,
-        )[: caps[ep]]
-        for ep in range(epochs)
-    ]
-    total_opt_steps = sum(len(pl) for pl in epoch_plans)
+    train_tok = [build_input_and_labels(tok, r["prompt_text"], r["completion_text"]) for r in train_rows]
+    val_tok = [build_input_and_labels(tok, r["prompt_text"], r["completion_text"]) for r in val_rows]
+    val_lens = [len(ids) for ids, _ in val_tok]
 
-    tok = AutoTokenizer.from_pretrained(args.base_model, local_files_only=True, trust_remote_code=False)
-    pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id)
-    train_tok = _tokenize_examples(train_rows, tok, max_seq_len=int(args.max_seq_len))
-    val_tok = _tokenize_examples(val_rows, tok, max_seq_len=int(args.max_seq_len))
-    val_lens = [int(r["n_total_tokens"]) for r in val_rows]
+    train_mask_audit = verify_supervision_masks(train_tok, train_rows)
+    val_mask_audit = verify_supervision_masks(val_tok, val_rows)
+    if train_mask_audit["n_prompt_leak"] > 0 or train_mask_audit["n_target_masked"] > 0:
+        raise RuntimeError(f"train supervision mask violation: {train_mask_audit}")
+    if val_mask_audit["n_prompt_leak"] > 0 or val_mask_audit["n_target_masked"] > 0:
+        raise RuntimeError(f"val supervision mask violation: {val_mask_audit}")
 
-    base = AutoModelForCausalLM.from_pretrained(
-        args.base_model,
-        torch_dtype=torch.bfloat16,
-        local_files_only=True,
-        trust_remote_code=False,
-    )
-    target_names = _find_lora_targets(base)
-    lora_cfg = LoraConfig(
-        r=int(args.lora_r),
-        lora_alpha=int(args.lora_alpha),
-        lora_dropout=float(args.lora_dropout),
-        target_modules=target_names,
+    model = _load_27b_model(a.base_model, dtype=torch.bfloat16)
+    if hasattr(model.config, "use_cache"):
+        model.config.use_cache = False
+    if hasattr(model.config, "text_config") and hasattr(model.config.text_config, "use_cache"):
+        model.config.text_config.use_cache = False
+    for p in model.parameters():
+        p.requires_grad = False
+
+    target_names = select_lm_lora_target_modules(model, LORA_TARGET_MODULES)
+    if not target_names:
+        raise RuntimeError("select_lm_lora_target_modules matched 0 linear layers")
+    lcfg = LoraConfig(
+        r=int(a.lora_r),
+        lora_alpha=int(a.lora_alpha),
+        lora_dropout=float(a.lora_dropout),
         bias="none",
         task_type="CAUSAL_LM",
+        target_modules=target_names,
     )
-    model = get_peft_model(base, lora_cfg)
-    model.gradient_checkpointing_enable()
+    model = get_peft_model(model, lcfg)
+    for n, p in model.named_parameters():
+        if "lora_" in n:
+            p.data = p.data.to(torch.float32)
+            p.requires_grad = True
+        else:
+            p.requires_grad = False
+
+    if hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            model.gradient_checkpointing_enable()
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
 
     dec_classes = _decoder_layer_classes(model)
     wrap_policy = _make_fsdp_lora_wrap_policy(dec_classes)
-    mp = MixedPrecision(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, buffer_dtype=torch.bfloat16)
+    mp = MixedPrecision(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        buffer_dtype=torch.bfloat16,
+    )
     model = FSDP(
         model,
         sharding_strategy=ShardingStrategy.FULL_SHARD,
@@ -301,209 +288,424 @@ def run_formal_r2_sft(args: argparse.Namespace) -> int:
         device_id=device,
         use_orig_params=True,
     )
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable, lr=float(args.lr), betas=(0.9, 0.95), eps=1e-8, weight_decay=float(args.weight_decay))
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    trainable_count = sum(p.numel() for p in trainable_params)
+    opt = torch.optim.AdamW(
+        trainable_params,
+        lr=float(a.lr),
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        weight_decay=float(a.weight_decay),
+    )
+
+    epochs = int(a.epochs)
+    length_key = str(a.step_plan_length_key)
+    epoch_plans = [
+        build_epoch_step_plan_with_length_key(
+            train_rows,
+            length_key=length_key,
+            world_size=world,
+            global_batch_size=int(a.global_batch_size),
+            max_tokens_per_micro=int(a.max_tokens_per_micro),
+            max_micro_bs=int(a.max_micro_bs),
+            seed=int(a.seed),
+            epoch=ep,
+        )
+        for ep in range(epochs)
+    ]
+    step_caps = parse_per_epoch_step_caps(getattr(a, "per_epoch_step_caps", ""), epochs)
+    if step_caps is not None:
+        epoch_plans = [epoch_plans[ep][: step_caps[ep]] for ep in range(epochs)]
+    for pl in epoch_plans:
+        verify_epoch_plan_no_duplicate_examples(pl)
+
+    total_opt_steps = sum(len(pl) for pl in epoch_plans)
+    warmup_steps = max(1, int(round(total_opt_steps * float(a.warmup_ratio))))
 
     val_plan = build_val_micro_plan(
         len(val_tok),
         world_size=world,
         lengths=val_lens,
-        max_tokens_per_micro=int(args.max_tokens_per_micro),
-        max_micro_bs=int(args.max_micro_bs),
+        max_tokens_per_micro=int(a.max_tokens_per_micro),
+        max_micro_bs=int(a.max_micro_bs),
     )
 
-    def _eval_val_loss() -> float:
+    def _eval_val_loss() -> tuple[float, int]:
         model.eval()
-        loss_sum, tok_cnt = 0.0, 0
+        loss_sum = 0.0
+        tok_cnt = 0
         with torch.no_grad():
             for micro in val_plan:
                 items = micro[rank]
                 tok_batch = [val_tok[idx] for idx, _ in items]
                 real_mask = [is_real for _, is_real in items]
-                inp, lbl, msk = _collate_padded(tok_batch, pad_id=pad_id, device=device, max_seq_len=int(args.max_seq_len))
-                ls, nv = _compute_batch_fp32_ce_sum_and_count(model, inp, lbl, msk, real_mask=real_mask)
+                inp, lbl, msk = _collate_padded(
+                    tok_batch, pad_id=pad_id, device=device, max_seq_len=int(a.max_seq_len)
+                )
+                ls, nv = _compute_batch_fp32_ce_sum_and_count(
+                    model, inp, lbl, msk, real_mask=real_mask
+                )
                 loss_sum += float(ls.item())
                 tok_cnt += int(nv)
         buf = torch.tensor([loss_sum, float(tok_cnt)], dtype=torch.float64, device=device)
         dist.all_reduce(buf, op=dist.ReduceOp.SUM)
+        tot_loss = float(buf[0].item())
+        tot_tok = int(buf[1].item())
         model.train()
-        return float(buf[0].item()) / max(1, int(buf[1].item()))
+        return (tot_loss / max(1, tot_tok)), tot_tok
 
-    t0 = time.monotonic()
-    val0 = _eval_val_loss()
-    best_val = float("inf")
+    torch.cuda.reset_peak_memory_stats(device)
+    val0, val_toks = (0.0, 0) if is_smoke else _eval_val_loss()
+
+    history: dict[str, Any] = {
+        "arm": arm,
+        "is_smoke": is_smoke,
+        "smoke_only": is_smoke,
+        "max_opt_steps": max_opt_steps,
+        "per_epoch_step_caps": step_caps,
+        "step_plan_length_key": length_key,
+        "base_model": str(a.base_model),
+        "n_train": len(train_rows),
+        "n_val": len(val_rows),
+        "val_supervised_tokens": val_toks,
+        "train_mask_audit": train_mask_audit,
+        "val_mask_audit": val_mask_audit,
+        "world_size": world,
+        "lora_r": int(a.lora_r),
+        "lora_alpha": int(a.lora_alpha),
+        "lora_target_layers": len(target_names),
+        "trainable_params_per_rank": trainable_count,
+        "lr": float(a.lr),
+        "warmup_ratio": float(a.warmup_ratio),
+        "warmup_steps": warmup_steps,
+        "total_opt_steps": total_opt_steps,
+        "per_epoch_steps": [len(pl) for pl in epoch_plans],
+        "global_batch_size": int(a.global_batch_size),
+        "max_seq_len": int(a.max_seq_len),
+        "seed": int(a.seed),
+        "val_loss_epoch0": round(val0, 6),
+        "epochs": [],
+        "smoke_steps": [],
+    }
+
+    best_val_loss = float("inf")
     best_epoch = 0
-    best_adapter_dir = Path(args.best_adapter_dir)
+    best_adapter_bytes = 0
     global_step = 0
-    epoch_records = []
+    stop_early = False
+
+    if rank == 0:
+        print(
+            f"[t081_r2_sft:{arm}] mode={'SMOKE' if is_smoke else 'FORMAL'} train={len(train_rows)} val={len(val_rows)} "
+            f"total_opt_steps={total_opt_steps} warmup={warmup_steps} length_key={length_key} "
+            f"per_epoch={[len(p) for p in epoch_plans]} val0={val0:.6f}",
+            flush=True,
+        )
 
     for ep in range(epochs):
+        if stop_early:
+            break
+        ep_t0 = time.monotonic()
+        ep_loss_sum = 0.0
+        ep_tok_cnt = 0
+        ep_steps_done = 0
         plan = epoch_plans[ep]
-        ep_loss_sum, ep_tok_cnt = 0.0, 0
+        model.train()
+
         for step_micros in plan:
-            global_step += 1
-            lr_now = cosine_warmup_lr(
-                global_step,
-                total_steps=total_opt_steps,
-                base_lr=float(args.lr),
-                warmup_ratio=float(args.warmup_ratio),
-            )
+            step_t0 = time.monotonic()
+            lr_now = compute_cosine_lr(global_step, total_opt_steps, warmup_steps, float(a.lr))
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
             opt.zero_grad(set_to_none=True)
 
-            # Count active supervised tokens across all micro-batches in this step
-            step_toks_local = 0
+            local_toks = 0
             for micro in step_micros:
                 for idx in micro[rank]:
-                    step_toks_local += int(train_rows[idx]["n_supervised_tokens"])
-            tbuf = torch.tensor([float(step_toks_local)], dtype=torch.float64, device=device)
-            dist.all_reduce(tbuf, op=dist.ReduceOp.SUM)
-            step_global_toks = max(1, int(tbuf.item()))
+                    _, lbl = train_tok[idx]
+                    local_toks += sum(1 for x in lbl[1:] if x != -100)
+            tok_buf = torch.tensor([float(local_toks)], dtype=torch.float64, device=device)
+            dist.all_reduce(tok_buf, op=dist.ReduceOp.SUM)
+            step_tot_toks = max(1, int(tok_buf.item()))
 
-            step_loss_local = 0.0
+            step_loss_sum = 0.0
             for micro in step_micros:
                 tok_batch = [train_tok[idx] for idx in micro[rank]]
-                real_mask = [True] * len(tok_batch)
-                inp, lbl, msk = _collate_padded(tok_batch, pad_id=pad_id, device=device, max_seq_len=int(args.max_seq_len))
-                ls, nv = _compute_batch_fp32_ce_sum_and_count(model, inp, lbl, msk, real_mask=real_mask)
-                (ls / float(step_global_toks)).backward()
-                step_loss_local += float(ls.item())
-                ep_tok_cnt += int(nv)
-            ep_loss_sum += step_loss_local
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                inp, lbl, msk = _collate_padded(
+                    tok_batch, pad_id=pad_id, device=device, max_seq_len=int(a.max_seq_len)
+                )
+                ls, _nv = _compute_batch_fp32_ce_sum_and_count(model, inp, lbl, msk)
+                scaled = ls * (float(world) / float(step_tot_toks))
+                scaled.backward()
+                step_loss_sum += float(ls.item())
+
+            grad_norm_t = model.clip_grad_norm_(1.0)
+            grad_norm = float(grad_norm_t.item()) if hasattr(grad_norm_t, "item") else float(grad_norm_t)
+
+            lbuf = torch.tensor([step_loss_sum], dtype=torch.float64, device=device)
+            dist.all_reduce(lbuf, op=dist.ReduceOp.SUM)
+            step_loss = float(lbuf.item()) / float(step_tot_toks)
+
+            global_step += 1
+            ep_steps_done += 1
+            check_early_step_health(
+                opt_step=global_step,
+                loss=step_loss,
+                grad_norm=grad_norm,
+                max_loss=float(a.failfast_max_loss),
+                max_grad_norm=float(a.failfast_max_grad_norm),
+                check_steps=2,
+            )
+            if is_smoke and grad_norm <= 0.0:
+                raise RuntimeError(f"Smoke abort at step {global_step}: zero grad_norm={grad_norm}")
             opt.step()
 
-        val_loss = _eval_val_loss()
-        is_best = bool(math.isfinite(val_loss) and val_loss < best_val)
+            ep_loss_sum += float(lbuf.item())
+            ep_tok_cnt += step_tot_toks
+            step_s = time.monotonic() - step_t0
+            if is_smoke:
+                history["smoke_steps"].append(
+                    {
+                        "step": global_step,
+                        "loss": round(step_loss, 6),
+                        "grad_norm": round(grad_norm, 6),
+                        "lr": lr_now,
+                        "supervised_tokens": step_tot_toks,
+                        "step_seconds": round(step_s, 2),
+                    }
+                )
+            if rank == 0 and (global_step <= 3 or global_step % 25 == 0 or global_step == total_opt_steps):
+                print(
+                    f"[t081_r2_sft:{arm}] ep={ep + 1}/{epochs} step={global_step}/{total_opt_steps} "
+                    f"loss={step_loss:.6f} grad_norm={grad_norm:.4f} lr={lr_now:.2e} "
+                    f"sup_toks={step_tot_toks} step_s={step_s:.2f}",
+                    flush=True,
+                )
+            if is_smoke and global_step >= max_opt_steps:
+                stop_early = True
+                break
+
+        ep_train_loss = ep_loss_sum / max(1, ep_tok_cnt)
+        if is_smoke:
+            best_adapter_bytes = _save_fsdp_lora_adapter(
+                model, adapter_dir=best_adapter_dir, rank=rank
+            )
+            if rank == 0:
+                (best_adapter_dir / "SMOKE_ONLY_DO_NOT_USE").write_text(
+                    "smoke_only=true\n", encoding="utf-8"
+                )
+            best_epoch = 1
+            dist.barrier()
+            break
+
+        val_loss, _ = _eval_val_loss()
+        ep_s = time.monotonic() - ep_t0
+        is_best = bool(math.isfinite(val_loss) and val_loss < best_val_loss)
         if is_best:
-            best_val = val_loss
+            best_val_loss = val_loss
             best_epoch = ep + 1
-            _save_fsdp_lora_adapter(model, adapter_dir=best_adapter_dir, rank=rank)
+            best_adapter_bytes = _save_fsdp_lora_adapter(
+                model, adapter_dir=best_adapter_dir, rank=rank
+            )
         dist.barrier()
-        epoch_records.append(
-            {
-                "epoch": ep + 1,
-                "steps": len(plan),
-                "train_loss": round(ep_loss_sum / max(1, ep_tok_cnt), 6),
-                "val_loss": round(val_loss, 6),
-                "is_best": is_best,
-            }
-        )
+
+        ep_rec = {
+            "epoch": ep + 1,
+            "opt_steps": ep_steps_done,
+            "supervised_tokens": ep_tok_cnt,
+            "train_loss": round(ep_train_loss, 6),
+            "val_loss": round(val_loss, 6),
+            "is_best": is_best,
+            "epoch_seconds": round(ep_s, 2),
+        }
+        history["epochs"].append(ep_rec)
+        if rank == 0:
+            print(
+                f"[t081_r2_sft:{arm}] epoch_done={ep + 1}/{epochs} steps={ep_steps_done} "
+                f"sup_toks={ep_tok_cnt} train_loss={ep_train_loss:.6f} "
+                f"val_loss={val_loss:.6f} is_best={is_best} epoch_s={ep_s:.1f}",
+                flush=True,
+            )
+
+    peak_alloc = int(torch.cuda.max_memory_allocated())
+    peak_reserved = int(torch.cuda.max_memory_reserved())
+    pbuf = torch.tensor([peak_alloc, peak_reserved], dtype=torch.float64, device=device)
+    dist.all_reduce(pbuf, op=dist.ReduceOp.MAX)
+    peak_alloc_max = int(pbuf[0].item())
+    peak_reserved_max = int(pbuf[1].item())
+    total_s = time.monotonic() - t_start
+
+    history["best_epoch"] = best_epoch
+    history["best_val_loss"] = None if is_smoke else round(best_val_loss, 6)
+    history["best_adapter_dir"] = str(best_adapter_dir)
+    history["best_adapter_bytes"] = int(best_adapter_bytes)
+    history["peak_alloc_bytes_max"] = peak_alloc_max
+    history["peak_reserved_bytes_max"] = peak_reserved_max
+    history["total_seconds"] = round(total_s, 2)
+    history["steps_executed"] = global_step
 
     if rank == 0:
-        hist = {
-            "arm": str(args.arm),
-            "is_smoke": False,
-            "epochs": epochs,
-            "per_epoch_step_caps": caps,
-            "total_opt_steps": total_opt_steps,
-            "val_loss_epoch0": round(val0, 6),
-            "best_epoch": best_epoch,
-            "best_val_loss": round(best_val, 6),
-            "epoch_records": epoch_records,
-            "elapsed_seconds": round(time.monotonic() - t0, 2),
-        }
-        hp = Path(args.history_json)
-        hp.parent.mkdir(parents=True, exist_ok=True)
-        hp.write_text(json.dumps(hist, indent=2, sort_keys=True), encoding="utf-8")
-        print("status: T081_SFT_TRAIN_DONE")
+        hist_path = Path(a.history_json)
+        hist_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(hist_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
+        print(f"status: {'T081_' + arm_tag + '_SMOKE_DONE' if is_smoke else 'T081_' + arm_tag + '_SFT_DONE'}")
         print("rc: 0")
-        print(f"arm: {args.arm}")
+        print("calls: 0")
+        print("failures: 0")
+        print(f"steps_executed: {global_step}")
+        print(f"total_opt_steps_plan: {total_opt_steps}")
+        print(f"warmup_steps: {warmup_steps}")
         print(f"best_epoch: {best_epoch}")
-        print(f"best_val_loss: {best_val:.6f}")
-        print(f"total_opt_steps: {total_opt_steps}")
-
+        print(f"val_loss_epoch0: {val0:.6f}")
+        print(f"best_val_loss: {0.0 if is_smoke else best_val_loss:.6f}")
+        print(f"best_adapter_bytes: {best_adapter_bytes}")
+        print(f"train_seconds: {total_s:.2f}")
+        print(f"peak_alloc_bytes_max: {peak_alloc_max}")
+        print(f"peak_reserved_bytes_max: {peak_reserved_max}")
     dist.barrier()
     dist.destroy_process_group()
     return 0
 
 
-def build_train_parser() -> argparse.ArgumentParser:
-    hp = T081_LORA_SFT_HYPERPARAMS
-    ap = argparse.ArgumentParser(description="T-081 Stage 2 paired formal 3-epoch LoRA trainer & planner")
+def run_r2_merge(a: argparse.Namespace) -> int:
+    import torch
+    from peft import PeftModel
+    from transformers import AutoTokenizer
+
+    adapter_dir = Path(a.adapter_dir)
+    assert_not_smoke_adapter(adapter_dir)
+    out_dir = Path(a.merged_dir)
+    assert_inside_t081_work(out_dir, Path(a.work_root))
+    t0 = time.monotonic()
+
+    base = _load_27b_model(a.base_model, dtype=torch.bfloat16)
+    peft_m = PeftModel.from_pretrained(base, str(adapter_dir), is_trainable=False)
+    merged = peft_m.merge_and_unload()
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    merged.save_pretrained(str(out_dir), safe_serialization=True)
+    tok = AutoTokenizer.from_pretrained(a.base_model, local_files_only=True, trust_remote_code=False)
+    tok.save_pretrained(str(out_dir))
+    merge_s = time.monotonic() - t0
+    del merged, peft_m, base
+
+    gate_a = verify_merged_safetensors_static(
+        base_dir=Path(a.base_model),
+        merged_dir=out_dir,
+        adapter_dir=adapter_dir,
+    )
+    adapter_manifest = sha256_dir_manifest(adapter_dir)
+    merged_manifest = sha256_dir_manifest(out_dir)
+
+    report = {
+        "merge_seconds": round(merge_s, 2),
+        "gate_a": gate_a,
+        "adapter_manifest": adapter_manifest,
+        "merged_manifest": merged_manifest,
+    }
+    if a.out_json:
+        p = Path(a.out_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+
+    ok = bool(gate_a.get("gate_a_pass"))
+    rc = 0 if ok else 2
+    print(f"status: {'T081_R2_MERGE_PASS' if ok else 'T081_R2_MERGE_FAIL'}")
+    print(f"rc: {rc}")
+    print("calls: 0")
+    print(f"failures: {0 if ok else 1}")
+    print(f"merge_seconds: {merge_s:.2f}")
+    print(f"gate_a_pass: {ok}")
+    print(f"merged_bytes: {merged_manifest['total_bytes']}")
+    print(f"adapter_manifest_sha256: {adapter_manifest['manifest_sha256']}")
+    print(f"merged_manifest_sha256: {merged_manifest['manifest_sha256']}")
+    return rc
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="T-081 R2-sel/R2-rand 27B FSDP LoRA SFT trainer & CPU merger")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    pl = sub.add_parser("plan", help="Compute matched per-epoch step caps for R2-sel & R2-rand (CPU)")
+    pl = sub.add_parser("plan", help="Compute paired 3-epoch step caps on CPU")
     pl.add_argument("--r2-sel-train-jsonl", required=True)
     pl.add_argument("--r2-rand-train-jsonl", required=True)
     pl.add_argument("--out-plan-json", required=True)
+    pl.add_argument("--length-key", default="n_total_tokens")
+    pl.add_argument("--epochs", type=int, default=3)
     pl.add_argument("--world-size", type=int, default=8)
-    pl.add_argument("--global-batch-size", type=int, default=hp["global_batch_size"])
-    pl.add_argument("--max-tokens-per-micro", type=int, default=hp["max_tokens_per_micro"])
-    pl.add_argument("--max-micro-bs", type=int, default=hp["max_micro_bs"])
-    pl.add_argument("--epochs", type=int, default=hp["epochs"])
-    pl.add_argument("--lr", type=float, default=hp["lr"])
-    pl.add_argument("--warmup-ratio", type=float, default=hp["warmup_ratio"])
-    pl.add_argument("--seed", type=int, default=hp["seed"])
+    pl.add_argument("--global-batch-size", type=int, default=32)
+    pl.add_argument("--max-tokens-per-micro", type=int, default=9216)
+    pl.add_argument("--max-micro-bs", type=int, default=4)
+    pl.add_argument("--warmup-ratio", type=float, default=0.10)
+    pl.add_argument("--seed", type=int, default=42)
 
-    tr = sub.add_parser("train", help="Run formal 3-epoch 8-GPU FSDP LoRA training for one arm")
+    tr = sub.add_parser("train", help="Run formal 3-epoch or 2-step isolated --smoke 8-GPU FSDP LoRA SFT")
     tr.add_argument("--arm", choices=("R2-sel", "R2-rand"), required=True)
     tr.add_argument("--base-model", required=True)
     tr.add_argument("--train-jsonl", required=True)
     tr.add_argument("--val-jsonl", required=True)
     tr.add_argument("--best-adapter-dir", required=True)
     tr.add_argument("--history-json", required=True)
-    tr.add_argument("--per-epoch-step-caps", required=True, help="Comma-separated caps e.g. 95,95,95")
-    tr.add_argument("--epochs", type=int, default=hp["epochs"])
-    tr.add_argument("--lr", type=float, default=hp["lr"])
-    tr.add_argument("--weight-decay", type=float, default=hp["weight_decay"])
-    tr.add_argument("--warmup-ratio", type=float, default=hp["warmup_ratio"])
-    tr.add_argument("--global-batch-size", type=int, default=hp["global_batch_size"])
-    tr.add_argument("--max-tokens-per-micro", type=int, default=hp["max_tokens_per_micro"])
-    tr.add_argument("--max-micro-bs", type=int, default=hp["max_micro_bs"])
-    tr.add_argument("--max-seq-len", type=int, default=hp["max_seq_len"])
-    tr.add_argument("--lora-r", type=int, default=hp["lora_r"])
-    tr.add_argument("--lora-alpha", type=int, default=hp["lora_alpha"])
-    tr.add_argument("--lora-dropout", type=float, default=hp["lora_dropout"])
-    tr.add_argument("--seed", type=int, default=hp["seed"])
+    tr.add_argument("--work-root", default=str(T081_WORK_ROOT))
+    tr.add_argument("--step-plan-length-key", default="n_total_tokens")
+    tr.add_argument("--per-epoch-step-caps", default="")
+    tr.add_argument("--smoke", action="store_true", help="Isolated 2-step smoke test (never promoted to formal)")
+    tr.add_argument("--epochs", type=int, default=3)
+    tr.add_argument("--lr", type=float, default=2e-5)
+    tr.add_argument("--weight-decay", type=float, default=0.0)
+    tr.add_argument("--warmup-ratio", type=float, default=0.10)
+    tr.add_argument("--global-batch-size", type=int, default=32)
+    tr.add_argument("--max-tokens-per-micro", type=int, default=9216)
+    tr.add_argument("--max-micro-bs", type=int, default=4)
+    tr.add_argument("--max-seq-len", type=int, default=14080)
+    tr.add_argument("--lora-r", type=int, default=64)
+    tr.add_argument("--lora-alpha", type=int, default=128)
+    tr.add_argument("--lora-dropout", type=float, default=0.0)
+    tr.add_argument("--failfast-max-loss", type=float, default=10.0)
+    tr.add_argument("--failfast-max-grad-norm", type=float, default=100.0)
+    tr.add_argument("--seed", type=int, default=42)
 
-    mg = sub.add_parser("merge", help="Merge LoRA adapter onto A7 base strictly into /dev/shm")
+    mg = sub.add_parser("merge", help="CPU merge formal LoRA adapter onto /dev/shm ONLY")
     mg.add_argument("--base-model", required=True)
     mg.add_argument("--adapter-dir", required=True)
     mg.add_argument("--merged-dir", required=True)
-    mg.add_argument("--work-root", required=True)
+    mg.add_argument("--work-root", default=str(T081_WORK_ROOT))
     mg.add_argument("--out-json", default="")
-    return ap
 
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = build_train_parser()
     args = ap.parse_args(argv)
-
     if args.cmd == "plan":
-        sel_rows = [json.loads(ln) for ln in Path(args.r2_sel_train_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
-        rand_rows = [json.loads(ln) for ln in Path(args.r2_rand_train_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        sel_rows = _load_examples(Path(args.r2_sel_train_jsonl))
+        rand_rows = _load_examples(Path(args.r2_rand_train_jsonl))
         plan = plan_paired_three_epoch_steps(
             sel_rows,
             rand_rows,
-            length_key="n_total_tokens",
+            length_key=str(args.length_key),
+            epochs=int(args.epochs),
             world_size=int(args.world_size),
             global_batch_size=int(args.global_batch_size),
             max_tokens_per_micro=int(args.max_tokens_per_micro),
             max_micro_bs=int(args.max_micro_bs),
-            epochs=int(args.epochs),
-            seed=int(args.seed),
-            lr=float(args.lr),
             warmup_ratio=float(args.warmup_ratio),
+            seed=int(args.seed),
         )
-        summary = {k: v for k, v in plan.items() if k not in ("sel_plans", "rand_plans")}
+        summary = {k: v for k, v in plan.items() if not k.endswith("_plans_truncated")}
         out_p = Path(args.out_plan_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
         print("status: STAGE2_PLAN_READY")
         print("rc: 0")
-        print(f"per_epoch_step_caps: {','.join(str(x) for x in summary['per_epoch_step_caps'])}")
-        print(f"total_opt_steps: {summary['total_opt_steps']}")
+        print("per_epoch_step_caps:", ",".join(str(x) for x in summary["per_epoch_step_caps"]))
+        print("total_opt_steps:", summary["total_opt_steps"])
         return 0
-
-    if args.cmd == "merge":
-        assert_merged_weight_not_on_data(args.merged_dir)
-        from training.t077_state_sft.train_b3_27b import run_b3_merge
-
-        return int(run_b3_merge(args))
-
-    return run_formal_r2_sft(args)
+    if args.cmd == "train":
+        return run_r2_sft(args)
+    return run_r2_merge(args)
 
 
 if __name__ == "__main__":

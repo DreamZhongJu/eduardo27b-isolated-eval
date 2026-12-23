@@ -29,7 +29,7 @@ from training.t081_rft_r2.eval_r2_dev500 import (
 from training.t081_rft_r2.filter_and_select import evaluate_hard_filter, select_r2_datasets
 from training.t081_rft_r2.leakage_rules import check_deterministic_leak
 from training.t081_rft_r2.split_half_reliability import compute_split_half_reliability
-from training.t081_rft_r2.train_r2_27b import plan_paired_three_epoch_steps, select_best_epoch_from_val_losses
+from training.t081_rft_r2.train_r2_27b import plan_paired_three_epoch_steps
 
 
 class _MockTokenizer:
@@ -397,13 +397,15 @@ class TestCurrentTurnSupervisionOnly(unittest.TestCase):
         sel_rows = [{"n_total_tokens": 500} for _ in range(100)]
         rand_rows = [{"n_total_tokens": 500} for _ in range(130)]
         plan = plan_paired_three_epoch_steps(sel_rows, rand_rows, global_batch_size=32, epochs=3)
-        self.assertFalse(plan["is_smoke"])
         self.assertEqual(plan["epochs"], 3)
-        self.assertEqual(plan["sel_capped_steps_per_epoch"], plan["rand_capped_steps_per_epoch"])
-        self.assertEqual(plan["per_epoch_step_caps"], [4, 4, 4])
-        self.assertEqual(plan["total_opt_steps"], 12)
-        sel_ep = select_best_epoch_from_val_losses([0.32, 0.21, 0.25])
-        self.assertEqual(sel_ep["best_epoch"], 2)
+        self.assertEqual(plan["per_epoch_step_caps"], [3, 3, 3])
+        self.assertEqual(plan["total_opt_steps"], 9)
+        self.assertEqual(
+            [len(p) for p in plan["r2_sel_plans_truncated"]],
+            [len(p) for p in plan["r2_rand_plans_truncated"]],
+        )
+        self.assertTrue(all(u["n_dups"] == 0 for u in plan["r2_sel_epoch_usage"]))
+        self.assertTrue(all(u["n_dups"] == 0 for u in plan["r2_rand_epoch_usage"]))
 
 
 class TestAntiCopyParityWithT070(unittest.TestCase):

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# T-081 Stage 1 launcher (Inbox #7 Item 1): checks 8 idle GPUs BEFORE launching vLLM servers,
-# starts 2x A7 (GPU 0-3, TP=2 each) + Qwen4 (GPU 4-5, TP=2) + 2x Llama-8B (GPU 6,7),
-# builds Stage 1 problem list, runs generate_and_score.py, and releases all GPUs on exit.
+# T-081 Stage 1 launcher (Inbox #7 Item 1 + Inbox #8 Items 4, 5):
+#   - Verifies 8 idle GPUs + storage/quota BEFORE launching vLLM servers.
+#   - Verifies/auto-remerges A7 merged weights on /dev/shm via T-077 and measures real A7 SHA-256.
+#   - Rebuilds Stage 1 problem list via T-053 build_examples -> split_train_val (722 probs / 1,226 segs).
+#   - Checks server process liveness (kill -0) while polling /health.
 set -euo pipefail
 
 MODE=""
@@ -32,7 +34,9 @@ SHM="${T081_SHM_ROOT:-/dev/shm/zhujie_a_group}"
 QWEN_BASE="${T081_QWEN_DIR:-${BASE}/weights/Qwen3.6-27B}"
 STUDENT_DIR="${T081_STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
 QWEN4_DIR="${T081_QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
+A7_ADAPTER_DIR="${T081_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 A7_MERGED_DIR="${T081_A7_MERGED_DIR:-${SHM}/t053_work/cs_bsp_27b_sft_merged}"
+T053_VAL_JSONL="${T081_T053_VAL_JSONL:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_data/val_full.jsonl}"
 RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${BASE}/runs/t081_rft_r2_v1}}"
 OUT_DIR="${RUN_DIR}/stage1_${MODE}"
 
@@ -51,7 +55,7 @@ export PYTHONUNBUFFERED=1
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
 export HF_HUB_DISABLE_TELEMETRY=1
 
-echo "=== [1/4] Verify grader versions & 8 idle GPUs + storage/quota BEFORE launching services ==="
+echo "=== [1/5] Verify grader versions & 8 idle GPUs + storage/quota BEFORE launching services ==="
 "${PY_EXE}" -c '
 import importlib.metadata as md, json, sys
 from training.t081_rft_r2.runtime_guards import run_preflight_guards
@@ -62,12 +66,25 @@ print(json.dumps(res, indent=2, sort_keys=True))
 sys.exit(0 if res["ok"] else 2)
 '
 
-echo "=== [2/4] Build & verify Stage 1 problem list (zero overlap with A7 val / Dev-100 / Dev-500) ==="
+echo "=== [2/5] Verify / auto-remerge A7 on /dev/shm & measure real SHA-256 ==="
+WEIGHT_JSON="${OUT_DIR}/stage1_weight_preflight.json"
+"${PY_EXE}" -m training.t081_rft_r2.weight_preflight \
+  --base-model "${QWEN_BASE}" \
+  --a7-merged-dir "${A7_MERGED_DIR}" \
+  --a7-adapter-dir "${A7_ADAPTER_DIR}" \
+  --allow-a7-remerge \
+  --out-json "${WEIGHT_JSON}"
+A7_SHA="$("${PY_EXE}" -c "import json; print(json.load(open('${WEIGHT_JSON}'))['a7_weight_sha256'])")"
+[ -n "${A7_SHA}" ] || { echo "ERROR empty A7_SHA" >&2; exit 2; }
+
+echo "=== [3/5] Rebuild Stage 1 problem list via T-053 build_examples -> split_train_val ==="
 PROBS_JSONL="${OUT_DIR}/stage1_train_problems.jsonl"
 IDS_JSON="${OUT_DIR}/stage1_problem_ids.json"
 "${PY_EXE}" -m training.t081_rft_r2.prepare_problem_lists stage1 \
   --t052-synth-jsonl "${BASE}/runs/t052_cs_bsp_4b_v1/transcripts/train_synth_b1.jsonl" \
+  --tokenizer-dir "${QWEN_BASE}" \
   --dev500-jsonl "${BASE}/runs/t054_w2_inventory_v1/dev500_ids.jsonl" \
+  --t053-val-jsonl "${T053_VAL_JSONL}" \
   --out-jsonl "${PROBS_JSONL}" \
   --out-ids-json "${IDS_JSON}"
 
@@ -94,7 +111,24 @@ for s in socks: s.close()
 print(" ".join(ports))
 ')"
 
-echo "=== [3/4] Launch vLLM servers (A7:0-3 TP=4 or 0-1 TP=2, Qwen4:4-5 TP=2, Student:6,7) ==="
+wait_health() {
+  local port="$1" name="$2" pid="$3"
+  for _ in $(seq 1 240); do
+    if "${PY_EXE}" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${port}/health', timeout=3).read()" >/dev/null 2>&1; then
+      echo "READY: ${name} (port ${port})"
+      return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "ERROR: ${name} (pid=${pid}) exited before becoming healthy" >&2
+      return 2
+    fi
+    sleep 3
+  done
+  echo "ERROR: timeout waiting for ${name} on port ${port}" >&2
+  return 2
+}
+
+echo "=== [4/5] Launch vLLM servers (A7:0-1 TP=2, Qwen4:4-5 TP=2, Student:6,7) ==="
 EXTRA_27B=()
 if "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
   EXTRA_27B+=("--language-model-only")
@@ -104,7 +138,7 @@ setsid env CUDA_VISIBLE_DEVICES=0,1 "${PY_EXE}" -B -m vllm.entrypoints.openai.ap
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
   --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching "${EXTRA_27B[@]}" \
   > "${OUT_DIR}/logs/vllm_a7.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_A7=$!; PIDS+=("${PID_A7}")
 
 EXTRA_Q4=()
 if "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
@@ -118,36 +152,32 @@ setsid env CUDA_VISIBLE_DEVICES=4,5 VLLM_USE_FLASHINFER_SAMPLER=0 \
   --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
   --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4[@]}" \
   > "${OUT_DIR}/logs/vllm_qwen4.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_Q4=$!; PIDS+=("${PID_Q4}")
 
 setsid env CUDA_VISIBLE_DEVICES=6 "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${STUDENT_DIR}" --served-model-name Meta-Llama-3.1-8B-Instruct --host 127.0.0.1 --port "${P_S0}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 16384 --max-num-seqs 256 \
   --enable-chunked-prefill --enable-prefix-caching > "${OUT_DIR}/logs/vllm_s0.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_S0=$!; PIDS+=("${PID_S0}")
 
 setsid env CUDA_VISIBLE_DEVICES=7 "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${STUDENT_DIR}" --served-model-name Meta-Llama-3.1-8B-Instruct --host 127.0.0.1 --port "${P_S1}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 16384 --max-num-seqs 256 \
   --enable-chunked-prefill --enable-prefix-caching > "${OUT_DIR}/logs/vllm_s1.log" 2>&1 < /dev/null &
-PIDS+=("$!")
+PID_S1=$!; PIDS+=("${PID_S1}")
 
-for pair in "${P_A7}:a7" "${P_Q4}:qwen4" "${P_S0}:s0" "${P_S1}:s1"; do
-  PORT="${pair%%:*}"; NAME="${pair##*:}"
-  for _ in $(seq 1 240); do
-    if "${PY_EXE}" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/health', timeout=3).read()" >/dev/null 2>&1; then
-      echo "READY: ${NAME} (port ${PORT})"; break
-    fi
-    sleep 3
-  done
-done
+wait_health "${P_S0}" "student_0" "${PID_S0}"
+wait_health "${P_S1}" "student_1" "${PID_S1}"
+wait_health "${P_A7}" "tutor_a7" "${PID_A7}"
+wait_health "${P_Q4}" "qwen4_judge" "${PID_Q4}"
 
-echo "=== [4/4] Run Stage 1 generate_and_score.py (${MODE}, K=${K_PER_PROB}) ==="
+echo "=== [5/5] Run Stage 1 generate_and_score.py (${MODE}, K=${K_PER_PROB}) ==="
 "${PY_EXE}" -m training.t081_rft_r2.generate_and_score \
   --mode "${MODE}" \
   --run-dir "${OUT_DIR}" \
   --train-problems-jsonl "${PROBS_JSONL}" \
   --problem-ids-json "${IDS_JSON}" \
+  --a7-weight-sha256 "${A7_SHA}" \
   --k-per-problem "${K_PER_PROB}" \
   --model-path "${A7_MERGED_DIR}" \
   --tokenizer-dir "${QWEN_BASE}" \

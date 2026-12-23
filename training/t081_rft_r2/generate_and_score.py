@@ -125,7 +125,11 @@ async def run_stage1_async(
             args.tokenizer_dir, local_files_only=True, trust_remote_code=False
         )
 
-    weight_sha = str(getattr(args, "a7_weight_sha256", "") or A7_LOCKED_MERGED_MANIFEST_SHA256)
+    weight_sha = str(getattr(args, "a7_weight_sha256", "") or "").strip().lower()
+    if len(weight_sha) != 64 or any(c not in "0123456789abcdef" for c in weight_sha):
+        raise ValueError(
+            f"MISSING_OR_INVALID_A7_WEIGHT_SHA256: got {weight_sha!r} (must be real measured 64-hex SHA-256)"
+        )
     tmpl_sha = sha256_text(str(getattr(tokenizer, "chat_template", "") or "custom_tok"))
     prm_sha = LOCKED_TEACHER_PROMPT_SHA256
 
@@ -282,7 +286,7 @@ def build_stage1_parser() -> argparse.ArgumentParser:
     ap.add_argument("--train-problems-jsonl", required=True)
     ap.add_argument("--problem-ids-json", default="")
     ap.add_argument("--run-version", default="t081_stage1_v1")
-    ap.add_argument("--a7-weight-sha256", default=A7_LOCKED_MERGED_MANIFEST_SHA256)
+    ap.add_argument("--a7-weight-sha256", default="")
     ap.add_argument("--k-per-problem", type=int, default=4, choices=(2, 4))
     ap.add_argument("--smoke-dialogues", type=int, default=6)
     ap.add_argument("--seed", type=int, default=42)

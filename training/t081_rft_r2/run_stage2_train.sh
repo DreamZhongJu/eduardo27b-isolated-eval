@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# T-081 Stage 2 paired formal 3-epoch 8-GPU FSDP LoRA training for R2-sel & R2-rand (Inbox #7 Item 9).
-# Checks 8 idle GPUs BEFORE launching torchrun; saves ONLY LoRA adapters (~1.2G/arm) to RUN_DIR;
-# merges weights ONLY into /dev/shm (never /data). Supports --run-dir override.
+# T-081 Stage 2 paired 8-GPU FSDP LoRA training for R2-sel & R2-rand (Inbox #8 Items 1, 2, 5).
+# Supports --mode smoke (2 steps/arm, isolated stage2_smoke/ dir, never merged) | full (3 epochs + /dev/shm merge)
+# and --run-dir override. Verifies/auto-remerges A7 base on /dev/shm BEFORE launching torchrun.
 set -euo pipefail
 
+MODE="full"
 RUN_DIR_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --mode) MODE="${2:-}"; shift 2;;
     --run-dir) RUN_DIR_ARG="${2:-}"; shift 2;;
     *) echo "ERROR unknown arg: $1" >&2; exit 2;;
   esac
 done
+if [ "${MODE}" != "smoke" ] && [ "${MODE}" != "full" ]; then
+  echo "ERROR must pass --mode smoke or --mode full" >&2
+  exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -21,9 +27,15 @@ SHM="${T081_SHM_ROOT:-/dev/shm/zhujie_a_group}"
 
 RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${BASE}/runs/t081_rft_r2_v1}}"
 WORK="${T081_WORK_ROOT:-${SHM}/t081_work}"
+QWEN_BASE="${T081_QWEN_DIR:-${BASE}/weights/Qwen3.6-27B}"
+A7_ADAPTER_DIR="${T081_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 A7_MERGED_DIR="${T081_A7_MERGED_DIR:-${SHM}/t053_work/cs_bsp_27b_sft_merged}"
 SFT_DIR="${RUN_DIR}/stage2_sft_data"
-OUT_DIR="${RUN_DIR}/stage2_train"
+if [ "${MODE}" = "smoke" ]; then
+  OUT_DIR="${RUN_DIR}/stage2_smoke"
+else
+  OUT_DIR="${RUN_DIR}/stage2_train"
+fi
 
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
 export PYTHONDONTWRITEBYTECODE=1
@@ -36,7 +48,7 @@ export HF_HUB_DISABLE_TELEMETRY=1
 umask 077
 mkdir -p "${OUT_DIR}" "${WORK}"
 
-echo "=== [1/4] Pre-launch idle GPU + storage + quota check (BEFORE torchrun) ==="
+echo "=== [1/5] Pre-launch idle GPU + storage + quota check (BEFORE torchrun) ==="
 "${PY_EXE}" -c "
 import json, sys
 from training.t081_rft_r2.runtime_guards import run_preflight_guards
@@ -49,11 +61,19 @@ print(json.dumps(res, indent=2, sort_keys=True))
 sys.exit(0 if res['ok'] else 2)
 "
 
-echo "=== [2/4] Build paired SFT data & matched 3-epoch step plan (CPU) ==="
+echo "=== [2/5] Verify / auto-remerge A7 base on /dev/shm ==="
+"${PY_EXE}" -m training.t081_rft_r2.weight_preflight \
+  --base-model "${QWEN_BASE}" \
+  --a7-merged-dir "${A7_MERGED_DIR}" \
+  --a7-adapter-dir "${A7_ADAPTER_DIR}" \
+  --allow-a7-remerge \
+  --out-json "${OUT_DIR}/a7_base_preflight.json"
+
+echo "=== [3/5] Build paired SFT data & matched 3-epoch step plan (CPU) ==="
 "${PY_EXE}" -m training.t081_rft_r2.data_builder \
   --r2-sel-dialogues "${RUN_DIR}/frozen/r2_sel_dialogues.jsonl" \
   --r2-rand-dialogues "${RUN_DIR}/frozen/r2_rand_dialogues.jsonl" \
-  --tokenizer-dir "${BASE}/weights/Qwen3.6-27B" \
+  --tokenizer-dir "${QWEN_BASE}" \
   --out-dir "${SFT_DIR}"
 
 PLAN_JSON="${OUT_DIR}/paired_step_plan.json"
@@ -65,7 +85,29 @@ PLAN_JSON="${OUT_DIR}/paired_step_plan.json"
 CAPS="$("${PY_EXE}" -c "import json; d=json.load(open('${PLAN_JSON}')); print(','.join(str(x) for x in d['per_epoch_step_caps']))")"
 echo "matched_per_epoch_step_caps: ${CAPS}"
 
-echo "=== [3/4] Formal 3-epoch 8-GPU FSDP LoRA training: R2-sel then R2-rand ==="
+if [ "${MODE}" = "smoke" ]; then
+  echo "=== [4/5] Isolated 2-step SMOKE 8-GPU FSDP LoRA training (R2-sel then R2-rand) ==="
+  for ARM in R2-sel R2-rand; do
+    TAG="$(echo "${ARM}" | tr '[:upper:]-' '[:lower:]_')"
+    torchrun --standalone --nproc_per_node=8 -m training.t081_rft_r2.train_r2_27b train \
+      --arm "${ARM}" \
+      --smoke \
+      --base-model "${A7_MERGED_DIR}" \
+      --train-jsonl "${SFT_DIR}/${TAG}_train.jsonl" \
+      --val-jsonl "${SFT_DIR}/${TAG}_val.jsonl" \
+      --best-adapter-dir "${OUT_DIR}/${TAG}_smoke_adapter" \
+      --history-json "${OUT_DIR}/${TAG}_smoke_history.json" \
+      --per-epoch-step-caps "${CAPS}" \
+      --epochs 3 --lr 2e-5 --warmup-ratio 0.10 \
+      --global-batch-size 32 --max-tokens-per-micro 9216 --max-micro-bs 4 --max-seq-len 14080 \
+      --lora-r 64 --lora-alpha 128 --seed 42
+  done
+  echo "status: T081_STAGE2_SMOKE_DONE"
+  echo "rc: 0"
+  exit 0
+fi
+
+echo "=== [4/5] Formal 3-epoch 8-GPU FSDP LoRA training: R2-sel then R2-rand ==="
 for ARM in R2-sel R2-rand; do
   TAG="$(echo "${ARM}" | tr '[:upper:]-' '[:lower:]_')"
   torchrun --standalone --nproc_per_node=8 -m training.t081_rft_r2.train_r2_27b train \
@@ -88,7 +130,7 @@ for ARM in R2-sel R2-rand; do
     --seed 42
 done
 
-echo "=== [4/4] CPU merge onto /dev/shm ONLY (never /data) ==="
+echo "=== [5/5] CPU merge onto /dev/shm ONLY (never /data) ==="
 for ARM in r2_sel r2_rand; do
   "${PY_EXE}" -m training.t081_rft_r2.train_r2_27b merge \
     --base-model "${A7_MERGED_DIR}" \
