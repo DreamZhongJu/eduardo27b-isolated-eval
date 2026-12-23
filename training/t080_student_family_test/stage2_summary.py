@@ -239,9 +239,26 @@ def _compute_student_detailed_telemetry(
         blanked_t_turns = sum(int(r.get("blanked_turns", 0)) for r in rows)
 
         teach_ok = sum(1 for r in rows if str(r.get("teaching_gate")) == "OK")
-        teach_rej = sum(1 for r in rows if str(r.get("teaching_gate")) != "OK")
+        teach_rej = sum(1 for r in rows if str(r.get("teaching_gate")) == "REJECT")
+        teach_missing = sum(1 for r in rows if str(r.get("teaching_gate")) == "MISSING")
         leak_ok = sum(1 for r in rows if str(r.get("no_leak_gate")) == "OK")
-        leak_rej = sum(1 for r in rows if str(r.get("no_leak_gate")) != "OK")
+        leak_rej = sum(1 for r in rows if str(r.get("no_leak_gate")) == "REJECT")
+        leak_missing = sum(1 for r in rows if str(r.get("no_leak_gate")) == "MISSING")
+
+        finish_reason_counts: dict[str, int] = {
+            "end_of_conversation": 0,
+            "max_teacher_turns": 0,
+            "token_budget": 0,
+            "teacher_empty": 0,
+            "student_context_overflow": 0,
+        }
+        for r in rows:
+            fr = str(r.get("finish_reason") or "unknown")
+            finish_reason_counts[fr] = finish_reason_counts.get(fr, 0) + 1
+        if sum(finish_reason_counts.values()) != n_dlg:
+            raise AssertionError(
+                f"finish_reason_counts sum {sum(finish_reason_counts.values())} != n_dialogues {n_dlg} on {tid}"
+            )
 
         pt_total = 0
         pt_unp = 0
@@ -303,6 +320,7 @@ def _compute_student_detailed_telemetry(
             "hit_max_turns_rate_pct": round(100.0 * hit_max_turns_cnt / n_dlg, 4),
             "token_budget_stop_count": tok_budget_cnt,
             "token_budget_stop_rate_pct": round(100.0 * tok_budget_cnt / n_dlg, 4),
+            "finish_reason_counts": finish_reason_counts,
             "blanked_turns": blanked_t_turns,
             "total_teacher_turns": total_t_turns,
             "blanked_turn_rate_pct": round(100.0 * blanked_t_turns / max(1, total_t_turns), 4),
@@ -314,9 +332,13 @@ def _compute_student_detailed_telemetry(
                 "teaching_ok": teach_ok,
                 "teaching_rej": teach_rej,
                 "teaching_rej_rate_pct": round(100.0 * teach_rej / n_dlg, 4),
+                "teaching_missing": teach_missing,
+                "teaching_missing_rate_pct": round(100.0 * teach_missing / n_dlg, 4),
                 "no_leak_ok": leak_ok,
                 "no_leak_rej": leak_rej,
                 "no_leak_rej_rate_pct": round(100.0 * leak_rej / n_dlg, 4),
+                "no_leak_missing": leak_missing,
+                "no_leak_missing_rate_pct": round(100.0 * leak_missing / n_dlg, 4),
             },
         }
 
@@ -417,6 +439,18 @@ def run_combined_stage2_summary(
         seed=seed,
     )
 
+    def _did_to_pp(raw_did: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "n_common_problems": int(raw_did["n_common_problems"]),
+            "student1_gap_pp": round(float(raw_did["student1_gap"]) * 100.0, 6),
+            "student2_gap_pp": round(float(raw_did["student2_gap"]) * 100.0, 6),
+            "did_diff_pp": round(float(raw_did["did_diff"]) * 100.0, 6),
+            "ci_low_pp": round(float(raw_did["ci_low"]) * 100.0, 6),
+            "ci_high_pp": round(float(raw_did["ci_high"]) * 100.0, 6),
+            "n_resamples": int(raw_did["n_resamples"]),
+            "seed": int(raw_did["seed"]),
+        }
+
     combined = {
         "status": "COMBINED_SUMMARY_OK",
         "rc": 0,
@@ -426,9 +460,9 @@ def run_combined_stage2_summary(
         "bootstrap_seed": int(seed),
         "students": per_student_results,
         "cross_student_did_raw_accuracy_a7_minus_a4": {
-            "metric_note": "Paired difference-in-differences (Mistral - Qwen2.5) on common problems using raw accuracy gain",
-            "selfbuilt_raw_gain_did": did_selfbuilt,
-            "author_raw_g_did": did_author,
+            "metric_note": "Paired difference-in-differences (Mistral - Qwen2.5) on common problems using raw accuracy gain (percentage points)",
+            "selfbuilt_raw_gain_did_pp": _did_to_pp(did_selfbuilt),
+            "author_raw_g_did_pp": _did_to_pp(did_author),
         },
     }
     if out_json is not None:

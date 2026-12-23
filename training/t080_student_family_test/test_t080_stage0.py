@@ -863,8 +863,8 @@ class TestT080Inbox9Stage2EntryControls(unittest.TestCase):
                 "visible_gates_descriptive_only",
             ):
                 self.assertIn(k, arm_t)
-            self.assertIn("selfbuilt_raw_gain_did", comb["cross_student_did_raw_accuracy_a7_minus_a4"])
-            self.assertIn("author_raw_g_did", comb["cross_student_did_raw_accuracy_a7_minus_a4"])
+            self.assertIn("selfbuilt_raw_gain_did_pp", comb["cross_student_did_raw_accuracy_a7_minus_a4"])
+            self.assertIn("author_raw_g_did_pp", comb["cross_student_did_raw_accuracy_a7_minus_a4"])
 
             # 4) Hard-stop incident logging (posttest context overflow) MUST write incidents.jsonl and block resume!
             class _OverflowTokenizer(DeterministicPassthroughTokenizer):
@@ -903,6 +903,283 @@ class TestT080Inbox9Stage2EntryControls(unittest.TestCase):
                         student_model_name="Qwen/Qwen2.5-7B-Instruct", grader=grader, gate_judge=gate_judge, concurrency=1,
                     )
                 )
+
+
+class TestT080Inbox10KitV8Fixes(unittest.TestCase):
+    """Inbox #10 (kit v8): 4 targeted tests for gate REJECT/MISSING split, finish_reason_counts,
+    posttest visibility hard-stop incident logging, and cross-student DiD percentage-point units.
+    """
+
+    def test_v8_gate_reject_vs_missing_and_finish_reason_counts(self) -> None:
+        from training.t080_student_family_test.stage2_summary import _compute_student_detailed_telemetry
+
+        pre_rows = [
+            {"source_id": "p1", "variant_id": "easy", "n_correct_hybrid": 8, "n_scored": 16},
+            {"source_id": "p1", "variant_id": "author_transfer", "n_correct_hybrid": 8, "n_scored": 16},
+        ]
+        # 5 dialogues for A7 covering OK, REJECT, MISSING on both gates and all 5 finish reasons
+        dlg_rows = [
+            {
+                "teacher_id": "A7", "source_id": "p1", "slot_idx": 0,
+                "teaching_gate": "OK", "no_leak_gate": "OK",
+                "finish_reason": "end_of_conversation", "orig_solved": True,
+                "teacher_turns": 3, "blanked_turns": 0,
+                "per_variant_posttest": {
+                    "easy": {"n_correct": 12, "n_scored": 16},
+                    "author_transfer": {"n_correct": 12, "n_scored": 16},
+                },
+                "selfbuilt_raw_gain": 0.25, "author_g": 0.25, "author_norm_g": 0.5,
+            },
+            {
+                "teacher_id": "A7", "source_id": "p1", "slot_idx": 1,
+                "teaching_gate": "REJECT", "no_leak_gate": "MISSING",
+                "finish_reason": "max_teacher_turns", "orig_solved": False,
+                "teacher_turns": 10, "blanked_turns": 0,
+                "per_variant_posttest": {
+                    "easy": {"n_correct": 10, "n_scored": 16},
+                    "author_transfer": {"n_correct": 10, "n_scored": 16},
+                },
+                "selfbuilt_raw_gain": 0.125, "author_g": 0.125, "author_norm_g": 0.25,
+            },
+            {
+                "teacher_id": "A7", "source_id": "p1", "slot_idx": 2,
+                "teaching_gate": "MISSING", "no_leak_gate": "REJECT",
+                "finish_reason": "token_budget", "orig_solved": False,
+                "teacher_turns": 4, "blanked_turns": 0,
+                "per_variant_posttest": {
+                    "easy": {"n_correct": 8, "n_scored": 16},
+                    "author_transfer": {"n_correct": 8, "n_scored": 16},
+                },
+                "selfbuilt_raw_gain": 0.0, "author_g": 0.0, "author_norm_g": 0.0,
+            },
+            {
+                "teacher_id": "A7", "source_id": "p1", "slot_idx": 3,
+                "teaching_gate": "MISSING", "no_leak_gate": "MISSING",
+                "finish_reason": "teacher_empty", "orig_solved": False,
+                "teacher_turns": 1, "blanked_turns": 1,
+                "per_variant_posttest": {
+                    "easy": {"n_correct": 8, "n_scored": 16},
+                    "author_transfer": {"n_correct": 8, "n_scored": 16},
+                },
+                "selfbuilt_raw_gain": 0.0, "author_g": 0.0, "author_norm_g": 0.0,
+            },
+            {
+                "teacher_id": "A7", "source_id": "p1", "slot_idx": 4,
+                "teaching_gate": "OK", "no_leak_gate": "OK",
+                "finish_reason": "student_context_overflow", "orig_solved": False,
+                "teacher_turns": 2, "blanked_turns": 0,
+                "per_variant_posttest": {
+                    "easy": {"n_correct": 8, "n_scored": 16},
+                    "author_transfer": {"n_correct": 8, "n_scored": 16},
+                },
+                "selfbuilt_raw_gain": 0.0, "author_g": 0.0, "author_norm_g": 0.0,
+            },
+        ]
+        tel = _compute_student_detailed_telemetry(pre_rows=pre_rows, dlg_rows=dlg_rows)
+        arm = tel["per_arm_telemetry"]["A7"]
+
+        # Item 1: REJECT only counts REJECT, MISSING is separate, denominator == all 5 segments
+        gates = arm["visible_gates_descriptive_only"]
+        self.assertEqual(gates["denominator_dialogues"], 5)
+        self.assertEqual(gates["teaching_ok"], 2)
+        self.assertEqual(gates["teaching_rej"], 1)
+        self.assertAlmostEqual(gates["teaching_rej_rate_pct"], 20.0, places=4)
+        self.assertEqual(gates["teaching_missing"], 2)
+        self.assertAlmostEqual(gates["teaching_missing_rate_pct"], 40.0, places=4)
+        self.assertEqual(gates["no_leak_ok"], 2)
+        self.assertEqual(gates["no_leak_rej"], 1)
+        self.assertAlmostEqual(gates["no_leak_rej_rate_pct"], 20.0, places=4)
+        self.assertEqual(gates["no_leak_missing"], 2)
+        self.assertAlmostEqual(gates["no_leak_missing_rate_pct"], 40.0, places=4)
+
+        # Item 2: finish_reason_counts lists teacher_empty & student_context_overflow and sums to n_dialogues
+        frc = arm["finish_reason_counts"]
+        self.assertEqual(frc["end_of_conversation"], 1)
+        self.assertEqual(frc["max_teacher_turns"], 1)
+        self.assertEqual(frc["token_budget"], 1)
+        self.assertEqual(frc["teacher_empty"], 1)
+        self.assertEqual(frc["student_context_overflow"], 1)
+        self.assertEqual(sum(frc.values()), arm["n_dialogues"])
+
+    def test_v8_posttest_visibility_hard_stop_writes_incident_and_blocks_resume(self) -> None:
+        from unittest import mock
+
+        probs = [
+            {
+                "source_id": "v8_p0",
+                "problem": "Solve x + 1 = 43",
+                "answer": "42",
+                "selfbuilt_variants": [
+                    {"variant_id": "easy", "tier": "easy", "problem": "e0", "answer": "42", "old_p_pre": 0.5, "old_n_correct": 8},
+                ],
+                "author_variant": {"problem": "a0", "answer": "42", "old_p_pre": 0.3},
+            }
+        ]
+        tok = DeterministicPassthroughTokenizer("stu")
+        t_toks = {tid: DeterministicPassthroughTokenizer(f"t_{tid}") for tid in ("A7", "A4", "A1")}
+        q_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="qwen4")
+        grader, gate_judge = build_official_qwen4_judges(
+            qwen4_client=q_cli, qwen4_model_name="qwen4-35b-a3b", semaphore_size=DEFAULT_CONCURRENCY
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pre_dir = root / "pretest"
+            pre_path = pre_dir / "pretest_ckpt.jsonl"
+            s_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="student")
+            asyncio.run(
+                run_pretest_async(
+                    mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                    problems=probs, out_dir=pre_dir, student_clients=[s_cli],
+                    student_model_name="Qwen/Qwen2.5-7B-Instruct", grader=grader, concurrency=1,
+                )
+            )
+            inc_dir = root / "pt_vis_inc"
+
+            def _fail_posttest_clean(audit: Any, *, context: str = "") -> None:
+                if context.startswith("posttest:"):
+                    raise VisibilityLeakError("injected_teacher_text_in_posttest")
+
+            with mock.patch("training.t080_student_family_test.runner.assert_clean_payload", side_effect=_fail_posttest_clean):
+                with self.assertRaises(VisibilityLeakError):
+                    asyncio.run(
+                        run_batch_async(
+                            mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                            teacher_ids=("A1",), batch_tag="b_pt_vis", problems=probs,
+                            pretest_ckpt_path=pre_path, out_dir=inc_dir,
+                            teacher_clients_by_id={"A1": [(RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor"), "m")]},
+                            teacher_tokenizers_by_id=t_toks, student_clients=[s_cli], student_tokenizer=tok,
+                            student_model_name="Qwen/Qwen2.5-7B-Instruct", grader=grader, gate_judge=gate_judge, concurrency=1,
+                        )
+                    )
+
+            inc_list = load_unresolved_incidents(inc_dir / "incidents.jsonl")
+            self.assertEqual(len(inc_list), 1)
+            self.assertEqual(inc_list[0]["reason"], "posttest_visibility_hard_stop")
+            self.assertEqual(inc_list[0]["student_slug"], "qwen25_7b")
+            self.assertEqual(inc_list[0]["teacher_id"], "A1")
+
+            # Resume MUST immediately stop on unresolved incident without resampling
+            with self.assertRaises(UnresolvedIncidentError):
+                asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                        teacher_ids=("A1",), batch_tag="b_pt_vis", problems=probs,
+                        pretest_ckpt_path=pre_path, out_dir=inc_dir,
+                        teacher_clients_by_id={"A1": [(RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor"), "m")]},
+                        teacher_tokenizers_by_id=t_toks, student_clients=[s_cli], student_tokenizer=tok,
+                        student_model_name="Qwen/Qwen2.5-7B-Instruct", grader=grader, gate_judge=gate_judge, concurrency=1,
+                    )
+                )
+
+    def test_v8_cross_student_did_in_percentage_points(self) -> None:
+        class _AlwaysWrongGrader:
+            def __init__(self, base_grader: Any) -> None:
+                self._base = base_grader
+
+            async def grade(self, problem: str, answer: str, response: str) -> Any:
+                import copy
+                r = copy.copy(await self._base.grade(problem, answer, response))
+                for k in ("correct", "is_correct", "hybrid_correct", "rule_correct"):
+                    if hasattr(r, k):
+                        object.__setattr__(r, k, False)
+                return r
+
+        probs = [
+            {
+                "source_id": f"did_p{i}",
+                "problem": f"Solve x + {i} = {42 + i}",
+                "answer": "42",
+                "selfbuilt_variants": [
+                    {"variant_id": "easy", "tier": "easy", "problem": f"e{i}", "answer": "42", "old_p_pre": 0.5, "old_n_correct": 8},
+                ],
+                "author_variant": {"problem": f"a{i}", "answer": "42", "old_p_pre": 0.3},
+            }
+            for i in range(2)
+        ]
+        tok = DeterministicPassthroughTokenizer("stu")
+        t_toks = {tid: DeterministicPassthroughTokenizer(f"t_{tid}") for tid in ("A7", "A4", "A1")}
+        q_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="qwen4")
+        g_all_correct, gate_judge = build_official_qwen4_judges(
+            qwen4_client=q_cli, qwen4_model_name="qwen4-35b-a3b", semaphore_size=DEFAULT_CONCURRENCY
+        )
+        g_all_wrong = _AlwaysWrongGrader(g_all_correct)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for slug, mname in (
+                ("mistral_7b_v03", "mistralai/Mistral-7B-Instruct-v0.3"),
+                ("qwen25_7b", "Qwen/Qwen2.5-7B-Instruct"),
+            ):
+                sdir = root / slug
+                s_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="student")
+                t_clis = {tid: [(RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor"), "m")] for tid in ("A7", "A4", "A1")}
+                asyncio.run(
+                    run_pretest_async(
+                        mode="dev_smoke", allow_red_zone_test=False, student_slug=slug,
+                        problems=probs, out_dir=sdir / "pretest",
+                        student_clients=[s_cli], student_model_name=mname, grader=g_all_wrong, concurrency=1,
+                    )
+                )
+                # Mistral A7 gets 16/16 (+100pp over 0/16 pretest) and A4 gets 0/16 (0pp);
+                # Qwen2.5 gets 0/16 on both (0pp) -> DiD == +100.0 pp (NOT 1.0)!
+                a7_grader = g_all_correct if slug == "mistral_7b_v03" else g_all_wrong
+                tmp_a7 = sdir / "_tmp_a7"
+                tmp_a4 = sdir / "_tmp_a4"
+                asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke", allow_red_zone_test=False, student_slug=slug,
+                        teacher_ids=("A7",), batch_tag="b_a7_a4", problems=probs,
+                        pretest_ckpt_path=sdir / "pretest/pretest_ckpt.jsonl", out_dir=tmp_a7,
+                        teacher_clients_by_id={"A7": t_clis["A7"]}, teacher_tokenizers_by_id=t_toks,
+                        student_clients=[s_cli], student_tokenizer=tok, student_model_name=mname,
+                        grader=a7_grader, gate_judge=gate_judge, concurrency=1,
+                    )
+                )
+                asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke", allow_red_zone_test=False, student_slug=slug,
+                        teacher_ids=("A4",), batch_tag="b_a7_a4", problems=probs,
+                        pretest_ckpt_path=sdir / "pretest/pretest_ckpt.jsonl", out_dir=tmp_a4,
+                        teacher_clients_by_id={"A4": t_clis["A4"]}, teacher_tokenizers_by_id=t_toks,
+                        student_clients=[s_cli], student_tokenizer=tok, student_model_name=mname,
+                        grader=g_all_wrong, gate_judge=gate_judge, concurrency=1,
+                    )
+                )
+                (sdir / "batch_a7_a4").mkdir(parents=True, exist_ok=True)
+                (sdir / "batch_a7_a4/dialogues.jsonl").write_text(
+                    (tmp_a7 / "dialogues.jsonl").read_text(encoding="utf-8")
+                    + (tmp_a4 / "dialogues.jsonl").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke", allow_red_zone_test=False, student_slug=slug,
+                        teacher_ids=("A1",), batch_tag="b_a1", problems=probs,
+                        pretest_ckpt_path=sdir / "pretest/pretest_ckpt.jsonl", out_dir=sdir / "batch_a1",
+                        teacher_clients_by_id={"A1": t_clis["A1"]}, teacher_tokenizers_by_id=t_toks,
+                        student_clients=[s_cli], student_tokenizer=tok, student_model_name=mname,
+                        grader=g_all_wrong, gate_judge=gate_judge, concurrency=1,
+                    )
+                )
+
+            comb = run_combined_stage2_summary(run_root=root, mode="dev_smoke", n_resamples=50)
+            did_blk = comb["cross_student_did_raw_accuracy_a7_minus_a4"]
+            self.assertNotIn("selfbuilt_raw_gain_did", did_blk)
+            self.assertNotIn("author_raw_g_did", did_blk)
+            for key in ("selfbuilt_raw_gain_did_pp", "author_raw_g_did_pp"):
+                self.assertIn(key, did_blk)
+                d = did_blk[key]
+                for f in ("student1_gap_pp", "student2_gap_pp", "did_diff_pp", "ci_low_pp", "ci_high_pp"):
+                    self.assertIn(f, d)
+                self.assertNotIn("did_diff", d)
+                self.assertNotIn("ci_low", d)
+                self.assertNotIn("ci_high", d)
+                self.assertAlmostEqual(d["student1_gap_pp"], 100.0, places=4)
+                self.assertAlmostEqual(d["student2_gap_pp"], 0.0, places=4)
+                self.assertAlmostEqual(d["did_diff_pp"], 100.0, places=4)
+                self.assertAlmostEqual(d["ci_low_pp"], 100.0, places=4)
+                self.assertAlmostEqual(d["ci_high_pp"], 100.0, places=4)
 
 
 if __name__ == "__main__":

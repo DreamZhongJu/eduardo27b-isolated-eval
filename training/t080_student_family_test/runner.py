@@ -859,16 +859,28 @@ async def run_batch_async(
             for line_name, v in all_vars:
                 vid = "author_transfer" if line_name == "author" else str(v["variant_id"])
                 final_prompt = _render_author_final_prompt(str(v["problem"]))
-                pt_audit = build_and_audit_student_posttest_payload(
-                    student_slug=student_slug,
-                    student_sys=student_sys,
-                    transcript=transcript,
-                    final_prompt_text=final_prompt,
-                    omit_teacher_turns=True,
-                    verify_jinja2_parity=verify_jinja2_parity,
-                    expect_hidden_placeholder=True,
-                )
-                assert_clean_payload(pt_audit, context=f"posttest:{student_slug}:{tid}:{sid}:{slot_idx}:{vid}")
+                try:
+                    pt_audit = build_and_audit_student_posttest_payload(
+                        student_slug=student_slug,
+                        student_sys=student_sys,
+                        transcript=transcript,
+                        final_prompt_text=final_prompt,
+                        omit_teacher_turns=True,
+                        verify_jinja2_parity=verify_jinja2_parity,
+                        expect_hidden_placeholder=True,
+                    )
+                    assert_clean_payload(pt_audit, context=f"posttest:{student_slug}:{tid}:{sid}:{slot_idx}:{vid}")
+                except VisibilityLeakError as exc:
+                    record_hard_stop_incident(
+                        incident_path,
+                        student_slug=student_slug,
+                        teacher_id=tid,
+                        source_id=sid,
+                        slot_idx=slot_idx,
+                        reason="posttest_visibility_hard_stop",
+                        detail=str(exc),
+                    )
+                    raise
                 norm_pt = pt_audit["normalized_messages"]
 
                 # T-075 v11 reeval policy (Inbox #6 item 2 + Inbox #9 item 4): posttest overflow hard-stops & logs incident
