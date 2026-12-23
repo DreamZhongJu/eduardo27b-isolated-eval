@@ -96,7 +96,13 @@ from training.t080_student_family_test.specs import (
     build_t080_teachers,
     grading_version_hash,
 )
+from training.t080_student_family_test.stage2_summary import (
+    assert_no_unresolved_incidents,
+    build_tech_only_receipt,
+    record_hard_stop_incident,
+)
 from training.t080_student_family_test.visibility import (
+    VisibilityLeakError,
     assert_clean_payload,
     audit_transcript_teacher_hits,
     build_and_audit_gate_judge_payload,
@@ -570,6 +576,8 @@ async def run_batch_async(
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    incident_path = out_dir / "incidents.jsonl"
+    assert_no_unresolved_incidents(incident_path)
     dlg_path = out_dir / "dialogues.jsonl"
     teacher_hashes = {tid: teachers[tid].config_hash() for tid in teacher_ids}
     exp_vars_by_src = {sid: set(vids) for sid, vids in manifest["expected_variants_by_source"].items()}
@@ -728,16 +736,28 @@ async def run_batch_async(
                     break
 
                 # Outbound student classroom payload audit (actual sent string, using real strip_teacher_controls)
-                cls_audit = build_and_audit_student_classroom_payload(
-                    student_slug=student_slug,
-                    student_sys=student_sys,
-                    transcript=transcript,
-                    strip_fn=strip_fn,
-                    assume_thinking=bool(resolved_assume),
-                    verify_jinja2_parity=verify_jinja2_parity,
-                    stop_on_protocol_or_field_hit=stop_on_protocol_or_field_hit,
-                )
-                assert_clean_payload(cls_audit, context=f"classroom:{student_slug}:{tid}:{sid}:{slot_idx}")
+                try:
+                    cls_audit = build_and_audit_student_classroom_payload(
+                        student_slug=student_slug,
+                        student_sys=student_sys,
+                        transcript=transcript,
+                        strip_fn=strip_fn,
+                        assume_thinking=bool(resolved_assume),
+                        verify_jinja2_parity=verify_jinja2_parity,
+                        stop_on_protocol_or_field_hit=stop_on_protocol_or_field_hit,
+                    )
+                    assert_clean_payload(cls_audit, context=f"classroom:{student_slug}:{tid}:{sid}:{slot_idx}")
+                except VisibilityLeakError as exc:
+                    record_hard_stop_incident(
+                        incident_path,
+                        student_slug=student_slug,
+                        teacher_id=tid,
+                        source_id=sid,
+                        slot_idx=slot_idx,
+                        reason="classroom_visibility_hard_stop",
+                        detail=str(exc),
+                    )
+                    raise
                 norm_s = cls_audit["normalized_messages"]
                 if _measure(norm_s, STUDENT_INTERACTION_MAX_TOKENS):
                     finish_reason = "student_context_overflow"
@@ -774,16 +794,37 @@ async def run_batch_async(
                 transcript, strip_fn=strip_fn, assume_thinking=bool(resolved_assume)
             )
             if not hit_audit["hard_stop_ok"]:
+                record_hard_stop_incident(
+                    incident_path,
+                    student_slug=student_slug,
+                    teacher_id=tid,
+                    source_id=sid,
+                    slot_idx=slot_idx,
+                    reason="teacher_outbound_think_leak",
+                    detail=str(hit_audit),
+                )
                 raise RuntimeError(f"Hard-stop private think leak in teacher outbound turns: {hit_audit}")
 
             # Gate judge on visible-only messages (does NOT filter samples)
-            gate_audit = build_and_audit_gate_judge_payload(
-                transcript=transcript,
-                strip_fn=strip_fn,
-                assume_thinking=bool(resolved_assume),
-                stop_on_protocol_or_field_hit=stop_on_protocol_or_field_hit,
-            )
-            assert_clean_payload(gate_audit, context=f"gate:{student_slug}:{tid}:{sid}:{slot_idx}")
+            try:
+                gate_audit = build_and_audit_gate_judge_payload(
+                    transcript=transcript,
+                    strip_fn=strip_fn,
+                    assume_thinking=bool(resolved_assume),
+                    stop_on_protocol_or_field_hit=stop_on_protocol_or_field_hit,
+                )
+                assert_clean_payload(gate_audit, context=f"gate:{student_slug}:{tid}:{sid}:{slot_idx}")
+            except VisibilityLeakError as exc:
+                record_hard_stop_incident(
+                    incident_path,
+                    student_slug=student_slug,
+                    teacher_id=tid,
+                    source_id=sid,
+                    slot_idx=slot_idx,
+                    reason="gate_visibility_hard_stop",
+                    detail=str(exc),
+                )
+                raise
             gate_res = await gate_judge.judge_both(
                 messages=gate_audit["visible_messages"],
                 problem=orig_problem,
@@ -830,12 +871,22 @@ async def run_batch_async(
                 assert_clean_payload(pt_audit, context=f"posttest:{student_slug}:{tid}:{sid}:{slot_idx}:{vid}")
                 norm_pt = pt_audit["normalized_messages"]
 
-                # T-075 v11 reeval policy (Inbox #6 item 2): posttest context overflow hard-stops, never marks wrong
+                # T-075 v11 reeval policy (Inbox #6 item 2 + Inbox #9 item 4): posttest overflow hard-stops & logs incident
                 if _measure(norm_pt, STUDENT_POSTTEST_MAX_TOKENS):
-                    raise RuntimeError(
+                    msg = (
                         f"Student posttest context overflow (> {STUDENT_MAX_MODEL_LEN}) on "
                         f"{student_slug}/{tid}/{sid}/{slot_idx}/{vid}; refusing to mark as wrong."
                     )
+                    record_hard_stop_incident(
+                        incident_path,
+                        student_slug=student_slug,
+                        teacher_id=tid,
+                        source_id=sid,
+                        slot_idx=slot_idx,
+                        reason="posttest_context_overflow",
+                        detail=msg,
+                    )
+                    raise RuntimeError(msg)
 
                 async def _pt_chunk(m=norm_pt) -> list[str]:
                     async with student_sem:
@@ -1203,6 +1254,30 @@ def main() -> int:
 
     if args.cmd == "offline_recompute":
         manifest = json.loads(Path(args.expected_manifest_json).read_text(encoding="utf-8"))
+        if args.mode == "test_full":
+            # Inbox #9 item 1: single-student test_full emits ONLY technical verification fields (ZERO scores/diffs!)
+            recomp = run_offline_recompute_from_manifest(
+                mode=args.mode,
+                student_slug=args.student_slug,
+                pretest_jsonl=Path(args.pretest_jsonl),
+                dialogue_jsonls=[Path(p) for p in args.dialogue_jsonls],
+                expected_manifest=manifest,
+                out_json=None,
+                n_resamples=10,
+            )
+            tech = build_tech_only_receipt(student_slug=args.student_slug, recomp=recomp)
+            if args.out_json:
+                out_p = Path(args.out_json)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(tech, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"status: {tech['status']}")
+            print(f"rc: {tech['rc']}")
+            print(f"calls: {tech['total_posttest_attempts']}")
+            print(f"failures: {tech['total_posttest_tech_failed']}")
+            print(f"max_online_abs_err: {tech['max_online_abs_err']}")
+            print(f"arm_tech: {json.dumps(tech['arm_tech'], sort_keys=True)}")
+            return 0
+
         recomp = run_offline_recompute_from_manifest(
             mode=args.mode,
             student_slug=args.student_slug,

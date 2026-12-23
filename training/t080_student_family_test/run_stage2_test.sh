@@ -123,6 +123,11 @@ CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.pari
   --base "${BASE}" \
   --require-real-tokenizers
 
+# 2. CPU-only pre-GPU Test-500 dataset load & exact count verification (Inbox #9 item 3: 499 / 493 / 1,982 / 126,848)
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.stage2_summary verify_test_dataset \
+  --base "${BASE}" \
+  --allow-red-zone-test
+
 G=(0 1 2 3 4 5 6 7)
 
 run_student_full() {
@@ -246,18 +251,27 @@ run_student_full() {
   stop_pids "${PID_A1A}" "${PID_A1B}" "${PID_Q4}" "${S_PIDS[0]}" "${S_PIDS[1]}"
   PIDS=()
 
+  # Inbox #9 item 1: single-student test_full prints & writes ONLY technical receipt (ZERO scores/diffs!)
   CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.runner offline_recompute \
     --mode test_full --student-slug "${SLUG}" \
     --expected-manifest-json "${STU_OUT}/pretest/expected_manifest.json" \
     --pretest-jsonl "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
     --dialogue-jsonls "${STU_OUT}/batch_a7_a4/dialogues.jsonl" "${STU_OUT}/batch_a1/dialogues.jsonl" \
-    --out-json "${STU_OUT}/offline_recompute_summary.json"
+    --out-json "${STU_OUT}/tech_verify_receipt.json"
   CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
     --src "${STU_OUT}" --dst "${STU_ARC}"
 }
 
 run_student_full "mistral_7b_v03" "/dev/shm/zhujie_a_group/t075_students/Mistral-7B-Instruct-v0.3" "mistralai/Mistral-7B-Instruct-v0.3" "hf"
 run_student_full "qwen25_7b" "/dev/shm/zhujie_a_group/t075_students/Qwen2.5-7B-Instruct" "Qwen/Qwen2.5-7B-Instruct" "auto"
+
+# Inbox #9 item 1 & 2: Compute full Section 3.3 summary ONCE only after BOTH students finish
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.stage2_summary combine_all \
+  --run-root "${RUN_ROOT}" \
+  --mode test_full \
+  --out-json "${RUN_ROOT}/stage2_final_summary.json"
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.archive_sync archive \
+  --src "${RUN_ROOT}" --dst "${ARCHIVE_ROOT}"
 
 echo "status: T080_STAGE2_TEST_DONE"
 echo "rc: 0"

@@ -108,6 +108,14 @@ from training.t080_student_family_test.scoring import (
     compute_dialogue_metrics_from_counts,
     compute_worst_case_sensitivity_bound,
 )
+from training.t080_student_family_test.stage2_summary import (
+    FORBIDDEN_SINGLE_STUDENT_SCORE_KEYS,
+    UnresolvedIncidentError,
+    build_tech_only_receipt,
+    load_unresolved_incidents,
+    run_combined_stage2_summary,
+    verify_test500_dataset_pre_gpu,
+)
 from training.t080_student_family_test.specs import (
     DATASET_VERSION_DEV100_YELLOW,
     FULL_TEST_COUNTS,
@@ -719,6 +727,182 @@ class TestT080FrozenManifestAndBudgets(unittest.TestCase):
             export_t080_locked_manifest(th)["config_sha256"],
         )
         self.assertEqual(len(build_t080_batching_plan()), 6)
+
+
+class TestT080Inbox9Stage2EntryControls(unittest.TestCase):
+    """Inbox #9 four required unit tests: no early score leak, 1-student refuse, pre-GPU count mismatch, incident stop."""
+
+    def test_inbox9_four_required_guards_and_full_combined_summary(self) -> None:
+        # 1) Pre-GPU Test-500 dataset count mismatch MUST fail before starting any server
+        bad_probs = [
+            {
+                "source_id": f"t_{i}",
+                "problem": "P",
+                "answer": "1",
+                "selfbuilt_variants": [{"variant_id": "easy", "problem": "e", "answer": "1"}],
+                "author_variant": {"problem": "a", "answer": "1"},
+            }
+            for i in range(498)  # 498 != 499
+        ]
+        with self.assertRaises(ValueError):
+            verify_test500_dataset_pre_gpu(base_dir=Path("."), loader_fn=lambda: bad_probs)
+
+        # Build a clean 2-student synthetic run_root via actual runner.py
+        probs = [
+            {
+                "source_id": f"s2_p{i}",
+                "problem": f"Solve x + {i} = {42 + i}",
+                "answer": "42",
+                "selfbuilt_variants": [
+                    {"variant_id": "easy", "tier": "easy", "problem": f"e{i}", "answer": "42", "old_p_pre": 0.5, "old_n_correct": 8},
+                    {"variant_id": "hard", "tier": "hard", "problem": f"h{i}", "answer": "42", "old_p_pre": 0.25, "old_n_correct": 4},
+                ],
+                "author_variant": {"problem": f"a{i}", "answer": "42", "old_p_pre": 0.3},
+            }
+            for i in range(3)
+        ]
+        tok = DeterministicPassthroughTokenizer("s2")
+        q_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="qwen4")
+        grader, gate_judge = build_official_qwen4_judges(
+            qwen4_client=q_cli, qwen4_model_name="qwen4-35b-a3b", semaphore_size=DEFAULT_CONCURRENCY
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Run ONLY mistral_7b_v03 first
+            s_m = RecordingFakeOpenAIClient(scenario="early_eoc", role="student")
+            t_m = {tid: [(RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor"), "m")] for tid in ("A7", "A4", "A1")}
+            t_toks = {tid: tok for tid in ("A7", "A4", "A1")}
+            m_dir = root / "mistral_7b_v03"
+            asyncio.run(
+                run_pretest_async(
+                    mode="dev_smoke", allow_red_zone_test=False, student_slug="mistral_7b_v03",
+                    problems=probs, out_dir=m_dir / "pretest", student_clients=[s_m],
+                    student_model_name="mistralai/Mistral-7B-Instruct-v0.3", grader=grader, concurrency=1,
+                )
+            )
+            asyncio.run(
+                run_batch_async(
+                    mode="dev_smoke", allow_red_zone_test=False, student_slug="mistral_7b_v03",
+                    teacher_ids=("A7", "A4"), batch_tag="b_a7_a4", problems=probs,
+                    pretest_ckpt_path=m_dir / "pretest/pretest_ckpt.jsonl", out_dir=m_dir / "batch_a7_a4",
+                    teacher_clients_by_id={"A7": t_m["A7"], "A4": t_m["A4"]}, teacher_tokenizers_by_id=t_toks,
+                    student_clients=[s_m], student_tokenizer=tok, student_model_name="mistralai/Mistral-7B-Instruct-v0.3",
+                    grader=grader, gate_judge=gate_judge, concurrency=1,
+                )
+            )
+            asyncio.run(
+                run_batch_async(
+                    mode="dev_smoke", allow_red_zone_test=False, student_slug="mistral_7b_v03",
+                    teacher_ids=("A1",), batch_tag="b_a1", problems=probs,
+                    pretest_ckpt_path=m_dir / "pretest/pretest_ckpt.jsonl", out_dir=m_dir / "batch_a1",
+                    teacher_clients_by_id={"A1": t_m["A1"]}, teacher_tokenizers_by_id=t_toks,
+                    student_clients=[s_m], student_tokenizer=tok, student_model_name="mistralai/Mistral-7B-Instruct-v0.3",
+                    grader=grader, gate_judge=gate_judge, concurrency=1,
+                )
+            )
+
+            # 2) Single-student tech-only receipt MUST contain ZERO score/diff/CI/verdict fields
+            mf_m = json.loads((m_dir / "pretest/expected_manifest.json").read_text(encoding="utf-8"))
+            recomp_m = run_offline_recompute_from_manifest(
+                mode="dev_smoke", student_slug="mistral_7b_v03",
+                pretest_jsonl=m_dir / "pretest/pretest_ckpt.jsonl",
+                dialogue_jsonls=[m_dir / "batch_a7_a4/dialogues.jsonl", m_dir / "batch_a1/dialogues.jsonl"],
+                expected_manifest=mf_m, n_resamples=20,
+            )
+            tech = build_tech_only_receipt(student_slug="mistral_7b_v03", recomp=recomp_m)
+            tech_str = json.dumps(tech)
+            for forbidden in FORBIDDEN_SINGLE_STUDENT_SCORE_KEYS:
+                self.assertNotIn(forbidden, tech_str, f"Score key {forbidden!r} leaked into single-student receipt!")
+
+            # 3) Combined summary MUST refuse when only 1 student is present
+            with self.assertRaises(ValueError):
+                run_combined_stage2_summary(run_root=root, mode="dev_smoke", n_resamples=50)
+
+            # Now run qwen25_7b so BOTH students are complete -> combined summary MUST succeed with full Section 3.3 fields
+            s_q = RecordingFakeOpenAIClient(scenario="early_eoc", role="student")
+            t_q = {tid: [(RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor"), "m")] for tid in ("A7", "A4", "A1")}
+            q_dir = root / "qwen25_7b"
+            asyncio.run(
+                run_pretest_async(
+                    mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                    problems=probs, out_dir=q_dir / "pretest", student_clients=[s_q],
+                    student_model_name="Qwen/Qwen2.5-7B-Instruct", grader=grader, concurrency=1,
+                )
+            )
+            asyncio.run(
+                run_batch_async(
+                    mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                    teacher_ids=("A7", "A4"), batch_tag="b_a7_a4", problems=probs,
+                    pretest_ckpt_path=q_dir / "pretest/pretest_ckpt.jsonl", out_dir=q_dir / "batch_a7_a4",
+                    teacher_clients_by_id={"A7": t_q["A7"], "A4": t_q["A4"]}, teacher_tokenizers_by_id=t_toks,
+                    student_clients=[s_q], student_tokenizer=tok, student_model_name="Qwen/Qwen2.5-7B-Instruct",
+                    grader=grader, gate_judge=gate_judge, concurrency=1,
+                )
+            )
+            asyncio.run(
+                run_batch_async(
+                    mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                    teacher_ids=("A1",), batch_tag="b_a1", problems=probs,
+                    pretest_ckpt_path=q_dir / "pretest/pretest_ckpt.jsonl", out_dir=q_dir / "batch_a1",
+                    teacher_clients_by_id={"A1": t_q["A1"]}, teacher_tokenizers_by_id=t_toks,
+                    student_clients=[s_q], student_tokenizer=tok, student_model_name="Qwen/Qwen2.5-7B-Instruct",
+                    grader=grader, gate_judge=gate_judge, concurrency=1,
+                )
+            )
+
+            comb = run_combined_stage2_summary(run_root=root, mode="dev_smoke", n_resamples=50)
+            self.assertEqual(comb["status"], "COMBINED_SUMMARY_OK")
+            self.assertEqual(comb["students"]["mistral_7b_v03"]["comparisons"]["A7_minus_A1"]["batch_note"], "cross_batch_reference_only")
+            self.assertIn("selfbuilt_pre_by_variant_pct", comb["students"]["mistral_7b_v03"]["pretest_summary"])
+            self.assertIn("selfbuilt_pre_by_problem_pct", comb["students"]["mistral_7b_v03"]["pretest_summary"])
+            arm_t = comb["students"]["mistral_7b_v03"]["per_arm_telemetry"]["A7"]
+            for k in (
+                "orig_solved_rate_pct", "hit_max_turns_rate_pct", "token_budget_stop_rate_pct",
+                "blanked_turn_rate_pct", "posttest_unparseable_rate_pct", "posttest_missing_boxed_rate_pct",
+                "visible_gates_descriptive_only",
+            ):
+                self.assertIn(k, arm_t)
+            self.assertIn("selfbuilt_raw_gain_did", comb["cross_student_did_raw_accuracy_a7_minus_a4"])
+            self.assertIn("author_raw_g_did", comb["cross_student_did_raw_accuracy_a7_minus_a4"])
+
+            # 4) Hard-stop incident logging (posttest context overflow) MUST write incidents.jsonl and block resume!
+            class _OverflowTokenizer(DeterministicPassthroughTokenizer):
+                def encode(self, text: str, add_special_tokens: bool = False):
+                    if "(hidden)" in str(text):
+                        return [1] * 20000  # forces posttest context overflow > 16384
+                    return super().encode(text, add_special_tokens=add_special_tokens)
+
+            inc_dir = root / "incident_test"
+            with self.assertRaises(RuntimeError):
+                asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                        teacher_ids=("A1",), batch_tag="b_inc", problems=probs,
+                        pretest_ckpt_path=q_dir / "pretest/pretest_ckpt.jsonl", out_dir=inc_dir,
+                        teacher_clients_by_id={"A1": [(RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor"), "m")]},
+                        teacher_tokenizers_by_id=t_toks, student_clients=[s_q], student_tokenizer=_OverflowTokenizer("ovf"),
+                        student_model_name="Qwen/Qwen2.5-7B-Instruct", grader=grader, gate_judge=gate_judge, concurrency=1,
+                    )
+                )
+            inc_list = load_unresolved_incidents(inc_dir / "incidents.jsonl")
+            self.assertEqual(len(inc_list), 1)
+            self.assertEqual(inc_list[0]["reason"], "posttest_context_overflow")
+            self.assertEqual(inc_list[0]["student_slug"], "qwen25_7b")
+            self.assertEqual(inc_list[0]["teacher_id"], "A1")
+
+            # Subsequent resume attempt MUST immediately raise UnresolvedIncidentError (refusing to auto-resample!)
+            with self.assertRaises(UnresolvedIncidentError):
+                asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke", allow_red_zone_test=False, student_slug="qwen25_7b",
+                        teacher_ids=("A1",), batch_tag="b_inc", problems=probs,
+                        pretest_ckpt_path=q_dir / "pretest/pretest_ckpt.jsonl", out_dir=inc_dir,
+                        teacher_clients_by_id={"A1": [(RecordingFakeOpenAIClient(scenario="early_eoc", role="tutor"), "m")]},
+                        teacher_tokenizers_by_id=t_toks, student_clients=[s_q], student_tokenizer=tok,
+                        student_model_name="Qwen/Qwen2.5-7B-Instruct", grader=grader, gate_judge=gate_judge, concurrency=1,
+                    )
+                )
 
 
 if __name__ == "__main__":
