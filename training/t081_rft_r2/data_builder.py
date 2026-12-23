@@ -1,12 +1,23 @@
-"""T-081 SFT example builder for R2-sel and R2-rand (supervises current tutor turn ONLY).
+"""T-081 Stage 2 SFT example builder & CLI (supervises current tutor turn ONLY).
 
-Reuses T-053 ``author_render.render_teacher_prompt``, ``prompt_expects_think_open``,
-``sft_data_27b.split_train_val``, and ``lossless_state_tail.build_sft_turn`` read-only,
-aligned with T-077 Stage 1/2 data-rendering and supervision checks.
+Fixes (Inbox #7 Items 2, 10):
+  - Safely rejects turns with missing think (``split_turn`` returning None) without crashing.
+  - Hard-asserts after building both R2-sel and R2-rand splits that:
+      (1) identical problem sets;
+      (2) identical segment counts;
+      (3) identical validation problem sets.
+    Any mismatch raises AssertionError immediately.
+  - Provides runnable CLI ``main()`` to generate frozen ``r2_sel_{train,val}.jsonl`` and
+    ``r2_rand_{train,val}.jsonl`` directly from frozen dialogue JSONLs.
 """
 from __future__ import annotations
 
+import argparse
 from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t053.author_render import (
@@ -30,11 +41,7 @@ def build_supervision_labels(
     prompt_ids: Sequence[int],
     full_ids: Sequence[int],
 ) -> list[int]:
-    """Return token-level SFT labels where prompt tokens are masked (-100) and ONLY the current
-    tutor turn completion tokens are supervised.
-
-    Raises ValueError on any prefix mismatch or empty completion.
-    """
+    """Mask prompt tokens (-100) and supervise ONLY current tutor turn completion tokens."""
     p_len = len(prompt_ids)
     f_len = len(full_ids)
     if p_len == 0:
@@ -59,7 +66,9 @@ def build_turn_sft_examples(
     max_seq_len: int = 14080,
     eos_text: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build per-turn SFT examples supervising ONLY the current tutor turn."""
+    """Build per-turn SFT examples supervising ONLY the current tutor turn.
+    Safely rejects segments containing any turn without think (never crashes on None).
+    """
     if history_think != "keep":
         raise ValueError(f"T-081 requires history_think='keep', got {history_think!r}")
 
@@ -75,6 +84,7 @@ def build_turn_sft_examples(
     examples: list[dict[str, Any]] = []
     total_supervised_tokens = 0
     total_prompt_tokens = 0
+    segments_kept = 0
 
     for rec in rows:
         sid = str(rec["source_id"])
@@ -95,8 +105,12 @@ def build_turn_sft_examples(
         for pos, mi in enumerate(asst_indices):
             raw_content = str(msgs[mi].get("content") or "")
             think, vis = split_turn(raw_content)
-            if not think.strip():
+            if not (think or "").strip():
                 stats["turns_rejected_no_think"] += 1
+                seg_ok = False
+                break
+            if not (vis or "").strip():
+                stats["turns_rejected_empty_visible"] += 1
                 seg_ok = False
                 break
             phase = (
@@ -105,8 +119,8 @@ def build_turn_sft_examples(
                 else (PHASES[0] if pos == 0 else PHASES[1])
             )
             out = build_sft_turn(
-                think_body=think,
-                visible_clean=vis,
+                think_body=str(think),
+                visible_clean=str(vis),
                 turn_num=pos + 1,
                 phase=phase,
                 tokenizer=tokenizer,
@@ -145,11 +159,13 @@ def build_turn_sft_examples(
                 labels = build_supervision_labels(p_ids, f_ids)
             except ValueError as exc:
                 stats["examples_rejected_" + str(exc).split(":", 1)[0]] += 1
-                continue
+                seg_ok = False
+                break
 
             if len(f_ids) > int(max_seq_len):
                 stats["examples_rejected_too_long"] += 1
-                continue
+                seg_ok = False
+                break
 
             n_sup = sum(1 for x in labels if x != -100)
             seg_examples.append(
@@ -166,15 +182,17 @@ def build_turn_sft_examples(
                 }
             )
             stats["examples_built"] += 1
-            total_supervised_tokens += n_sup
-            total_prompt_tokens += len(p_ids)
 
         if seg_ok and seg_examples:
+            segments_kept += 1
             stats["segments_with_examples"] += 1
             examples.extend(seg_examples)
+            total_supervised_tokens += sum(e["n_supervised_tokens"] for e in seg_examples)
+            total_prompt_tokens += sum(e["n_prompt_tokens"] for e in seg_examples)
 
     out_stats = {
         **dict(sorted(stats.items())),
+        "n_segments_kept": segments_kept,
         "n_examples": len(examples),
         "n_problems": len({e["source_id"] for e in examples}),
         "total_prompt_tokens": total_prompt_tokens,
@@ -200,7 +218,9 @@ def build_paired_r2_sft_splits(
     max_seq_len: int = 14080,
     teacher_prompt_tmpl: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Build train/val turn-level SFT splits for both R2-sel and R2-rand and report token gap."""
+    """Build train/val turn-level SFT splits for R2-sel and R2-rand and hard-assert exact parity
+    of problem sets, segment counts, and validation problem sets (Inbox #7 Item 10).
+    """
     sel_ex, sel_stats = build_turn_sft_examples(
         r2_sel_rows,
         tokenizer=tokenizer,
@@ -213,8 +233,30 @@ def build_paired_r2_sft_splits(
         teacher_prompt_tmpl=teacher_prompt_tmpl,
         max_seq_len=max_seq_len,
     )
+
+    sel_probs = sorted({e["source_id"] for e in sel_ex})
+    rand_probs = sorted({e["source_id"] for e in rand_ex})
+    if sel_probs != rand_probs:
+        raise AssertionError(
+            f"R2-sel and R2-rand problem sets diverged after example building: "
+            f"{len(sel_probs)} vs {len(rand_probs)}"
+        )
+    if sel_stats["n_segments_kept"] != rand_stats["n_segments_kept"]:
+        raise AssertionError(
+            f"R2-sel and R2-rand segment counts diverged: "
+            f"{sel_stats['n_segments_kept']} vs {rand_stats['n_segments_kept']}"
+        )
+
     sel_train, sel_val = split_train_val(sel_ex, val_share=val_share, seed=seed)
     rand_train, rand_val = split_train_val(rand_ex, val_share=val_share, seed=seed)
+
+    sel_val_probs = sorted({e["source_id"] for e in sel_val})
+    rand_val_probs = sorted({e["source_id"] for e in rand_val})
+    if sel_val_probs != rand_val_probs:
+        raise AssertionError(
+            f"R2-sel and R2-rand validation problem sets diverged: "
+            f"{len(sel_val_probs)} vs {len(rand_val_probs)}"
+        )
 
     sel_sup = sel_stats["total_supervised_tokens"]
     rand_sup = rand_stats["total_supervised_tokens"]
@@ -225,11 +267,102 @@ def build_paired_r2_sft_splits(
         "r2_sel": {"train": sel_train, "val": sel_val, "stats": sel_stats},
         "r2_rand": {"train": rand_train, "val": rand_val, "stats": rand_stats},
         "comparison": {
+            "n_problems": len(sel_probs),
+            "n_segments": sel_stats["n_segments_kept"],
+            "n_val_problems": len(sel_val_probs),
+            "same_problems_segments_val_verified": True,
             "r2_sel_examples": len(sel_ex),
             "r2_rand_examples": len(rand_ex),
+            "r2_sel_train_examples": len(sel_train),
+            "r2_rand_train_examples": len(rand_train),
+            "r2_sel_val_examples": len(sel_val),
+            "r2_rand_val_examples": len(rand_val),
             "r2_sel_supervised_tokens": sel_sup,
             "r2_rand_supervised_tokens": rand_sup,
             "supervised_token_diff": sup_diff,
             "supervised_token_diff_pct": sup_rel_pct,
         },
     }
+
+
+def _write_jsonl_0600(path: Path, rows: Sequence[Mapping[str, Any]]) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build_data_builder_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="T-081 Stage 2 CLI: build paired R2-sel & R2-rand turn-level SFT JSONL files"
+    )
+    ap.add_argument("--r2-sel-dialogues", required=True)
+    ap.add_argument("--r2-rand-dialogues", required=True)
+    ap.add_argument("--tokenizer-dir", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--val-share", type=float, default=0.05)
+    ap.add_argument("--max-seq-len", type=int, default=14080)
+    ap.add_argument("--seed", type=int, default=42)
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None, *, tokenizer: Optional[Any] = None) -> int:
+    ap = build_data_builder_parser()
+    args = ap.parse_args(argv)
+
+    sel_rows = [
+        json.loads(ln)
+        for ln in Path(args.r2_sel_dialogues).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    rand_rows = [
+        json.loads(ln)
+        for ln in Path(args.r2_rand_dialogues).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    if tokenizer is None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.tokenizer_dir, local_files_only=True, trust_remote_code=False
+        )
+
+    splits = build_paired_r2_sft_splits(
+        sel_rows,
+        rand_rows,
+        tokenizer=tokenizer,
+        val_share=float(args.val_share),
+        seed=int(args.seed),
+        max_seq_len=int(args.max_seq_len),
+    )
+
+    out_dir = Path(args.out_dir)
+    hashes = {
+        "r2_sel_train_sha256": _write_jsonl_0600(out_dir / "r2_sel_train.jsonl", splits["r2_sel"]["train"]),
+        "r2_sel_val_sha256": _write_jsonl_0600(out_dir / "r2_sel_val.jsonl", splits["r2_sel"]["val"]),
+        "r2_rand_train_sha256": _write_jsonl_0600(out_dir / "r2_rand_train.jsonl", splits["r2_rand"]["train"]),
+        "r2_rand_val_sha256": _write_jsonl_0600(out_dir / "r2_rand_val.jsonl", splits["r2_rand"]["val"]),
+    }
+    summary = {
+        "comparison": splits["comparison"],
+        "r2_sel_stats": splits["r2_sel"]["stats"],
+        "r2_rand_stats": splits["r2_rand"]["stats"],
+        "file_sha256": hashes,
+    }
+    (out_dir / "stage2_sft_data_summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    print("status: STAGE2_DATA_BUILD_DONE")
+    print("rc: 0")
+    print("calls: 0")
+    print("failures: 0")
+    print(f"n_problems: {splits['comparison']['n_problems']}")
+    print(f"r2_sel_train_examples: {splits['comparison']['r2_sel_train_examples']}")
+    print(f"r2_rand_train_examples: {splits['comparison']['r2_rand_train_examples']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

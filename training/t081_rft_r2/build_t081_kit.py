@@ -32,6 +32,9 @@ PROMPT_SUFFIXES: tuple[str, ...] = (".txt",)
 EXTRA_FILES: tuple[str, ...] = (
     "training/t081_rft_r2/run_stage0_cpu_audit.sh",
     "training/t081_rft_r2/run_stage0_rework1_cpu_est.sh",
+    "training/t081_rft_r2/run_stage1_generate.sh",
+    "training/t081_rft_r2/run_stage2_train.sh",
+    "training/t081_rft_r2/run_stage3_eval.sh",
 )
 
 

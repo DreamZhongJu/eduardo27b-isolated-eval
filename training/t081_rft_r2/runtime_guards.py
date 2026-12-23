@@ -1,13 +1,19 @@
-"""T-081 runtime protection guards (Inbox #6 Item 5).
+"""T-081 runtime protection guards (Inbox #6 Item 5 + Inbox #7 Items 1, 4, 8).
 
-Enforces pre-launch and runtime safety invariants:
-  1. Idle GPU check: memory.used < 500 MiB and zero active compute processes
-     (ignores GPU 6 sensor utilization bug per 资源账本.md).
-  2. ``/dev/shm`` free space check.
-  3. ``/data`` filesystem free space check (>= 120 GiB) AND personal quota check
-     (``soft_limit - used >= 15 GiB``; aborts if quota cannot be read or parsed).
-  4. Merged weights MUST NOT be written under ``/data`` (must go to ``/dev/shm``).
-  5. Cumulative technical failure rate > 1% aborts execution immediately.
+Separation of responsibilities (Inbox #7 Item 1):
+  - Service launch scripts (``run_stage1_generate.sh``, ``run_stage2_train.sh``, ``run_stage3_eval.sh``):
+    call ``check_idle_gpus`` BEFORE launching any vLLM / torchrun processes.
+  - Python runners (``generate_and_score.py``, ``eval_r2_dev500.py``):
+    call ``run_runner_preflight_guards`` which checks ONLY:
+      1. vLLM service ``/health`` readiness;
+      2. ``/dev/shm`` free space;
+      3. ``/data`` filesystem free space (>= 120 GiB) AND personal quota (>= 15 GiB; aborts if unreadable);
+      4. Merged weights MUST NOT be under ``/data``.
+    Runners NEVER require idle GPUs because their own vLLM servers are already occupying the GPUs.
+
+Stop-on-failure rule (Inbox #7 Item 4, aligned with T-080 Inbox #7 Item 1):
+  - Abort ONLY when ``total_failures > max(10, total_calls * 0.01)``.
+  - On resume, prior landed records' calls & failures MUST be seeded into ``TechFailureGuard``.
 """
 from __future__ import annotations
 
@@ -15,6 +21,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import urllib.request
 from typing import Any, Callable, Optional, Sequence
 
 DEFAULT_MAX_IDLE_GPU_MIB = 500
@@ -22,42 +29,57 @@ DEFAULT_MIN_DATA_DISK_FREE_GIB = 120.0
 DEFAULT_MIN_DATA_QUOTA_FREE_GIB = 15.0
 DEFAULT_MIN_SHM_FREE_GIB = 60.0
 DEFAULT_MAX_TECH_FAILURE_RATE = 0.01
+DEFAULT_MIN_TECH_FAILURE_FLOOR = 10
 
 
 def _run_cmd(cmd: Sequence[str]) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        list(cmd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except FileNotFoundError as exc:
+        return 127, "", str(exc)
+
+
+def _http_health_ok(api_base: str, timeout: float = 3.0) -> tuple[bool, str]:
+    base = str(api_base or "").strip().rstrip("/")
+    if not base:
+        return False, "empty_api_base"
+    if base.endswith("/v1"):
+        health_url = base[:-3] + "/health"
+    else:
+        health_url = base + "/health"
+    try:
+        with urllib.request.urlopen(health_url, timeout=float(timeout)) as resp:
+            code = getattr(resp, "status", 200)
+            return (200 <= int(code) < 300), f"http_{code}"
+    except Exception as exc:
+        return False, str(exc)
 
 
 def parse_quota_free_gib(quota_output: str, target_fs_hint: str = "nvme") -> Optional[float]:
-    """Parse ``quota -w`` (KiB blocks) or ``quota -s`` output and return (soft_limit - used) in GiB.
-
-    Returns None if quota cannot be parsed.
-    """
+    """Parse ``quota -w`` (KiB blocks) or ``quota -s`` output and return (soft_limit - used) in GiB."""
     if not quota_output or not quota_output.strip():
         return None
     lines = [ln.strip() for ln in quota_output.splitlines() if ln.strip()]
-    # Prefer numeric KiB output from `quota -w` (e.g. "/dev/nvme1n1  303038464  314572800  524288000 ...")
     for ln in lines:
         if ln.startswith("/") or (target_fs_hint and target_fs_hint in ln):
             parts = ln.split()
             if len(parts) >= 4:
                 used_s = parts[1].rstrip("*")
                 soft_s = parts[2]
-                # Plain integer KiB
                 if used_s.isdigit() and soft_s.isdigit():
                     used_kib = int(used_s)
                     soft_kib = int(soft_s)
                     if soft_kib <= 0:
                         return None
                     return (soft_kib - used_kib) / (1024.0 * 1024.0)
-                # Human-readable units from `quota -s` (e.g. 289G, 300G, 15000M)
+
                 def _to_gib(tok: str) -> Optional[float]:
                     m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", tok.upper())
                     if not m:
@@ -85,8 +107,10 @@ def check_idle_gpus(
     *,
     required_gpus: int = 8,
     max_used_mib: int = DEFAULT_MAX_IDLE_GPU_MIB,
-    runner: Callable[[Sequence[str]], tuple[int, str, str]] = _run_cmd,
+    runner: Optional[Callable[[Sequence[str]], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
+    """Pre-launch idle GPU check (used ONLY by shell launch scripts BEFORE starting servers)."""
+    runner = _run_cmd if runner is None else runner
     rc_mem, out_mem, err_mem = runner(
         ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"]
     )
@@ -125,6 +149,26 @@ def check_idle_gpus(
     }
 
 
+def check_services_ready(
+    endpoints: Sequence[str],
+    *,
+    timeout: float = 3.0,
+    health_fn: Optional[Callable[[str, float], tuple[bool, str]]] = None,
+) -> dict[str, Any]:
+    """Verify all required vLLM service endpoints respond healthy."""
+    health_fn = _http_health_ok if health_fn is None else health_fn
+    details: dict[str, Any] = {}
+    errors: list[str] = []
+    if not endpoints:
+        return {"ok": False, "errors": ["no_service_endpoints_provided"], "details": {}}
+    for ep in endpoints:
+        ok, info = health_fn(str(ep), float(timeout))
+        details[str(ep)] = {"ok": bool(ok), "detail": info}
+        if not ok:
+            errors.append(f"service_not_ready:{ep}:{info}")
+    return {"ok": len(errors) == 0, "errors": errors, "details": details}
+
+
 def check_storage_and_quota(
     *,
     data_path: str = "/data",
@@ -132,9 +176,11 @@ def check_storage_and_quota(
     min_data_disk_free_gib: float = DEFAULT_MIN_DATA_DISK_FREE_GIB,
     min_quota_free_gib: float = DEFAULT_MIN_DATA_QUOTA_FREE_GIB,
     min_shm_free_gib: float = DEFAULT_MIN_SHM_FREE_GIB,
-    disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
-    runner: Callable[[Sequence[str]], tuple[int, str, str]] = _run_cmd,
+    disk_usage_fn: Optional[Callable[[str], Any]] = None,
+    runner: Optional[Callable[[Sequence[str]], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
+    disk_usage_fn = shutil.disk_usage if disk_usage_fn is None else disk_usage_fn
+    runner = _run_cmd if runner is None else runner
     errors: list[str] = []
 
     du_data = disk_usage_fn(data_path)
@@ -200,10 +246,18 @@ def assert_merged_weight_not_on_data(
 
 
 class TechFailureGuard:
-    """Cumulative technical failure monitor: aborts as soon as failures / calls > 1%."""
+    """Cumulative technical failure monitor (Inbox #7 Item 4, aligned with T-080 Inbox #7 Item 1):
+    Aborts ONLY when ``total_failures > max(10, total_calls * 0.01)``.
+    Must be seeded with prior landed records' calls & failures on resume.
+    """
 
-    def __init__(self, max_rate: float = DEFAULT_MAX_TECH_FAILURE_RATE) -> None:
+    def __init__(
+        self,
+        max_rate: float = DEFAULT_MAX_TECH_FAILURE_RATE,
+        min_floor: int = DEFAULT_MIN_TECH_FAILURE_FLOOR,
+    ) -> None:
         self.max_rate = float(max_rate)
+        self.min_floor = int(min_floor)
         self.total_calls = 0
         self.total_failures = 0
 
@@ -215,14 +269,18 @@ class TechFailureGuard:
     def rate(self) -> float:
         return (self.total_failures / self.total_calls) if self.total_calls > 0 else 0.0
 
+    @property
+    def threshold(self) -> float:
+        return max(float(self.min_floor), float(self.total_calls) * self.max_rate)
+
     def is_breached(self) -> bool:
-        return self.total_calls > 0 and self.rate > self.max_rate
+        return self.total_failures > self.threshold
 
     def assert_ok(self) -> None:
         if self.is_breached():
             raise RuntimeError(
-                f"TECH_FAILURE_ABORT: {self.total_failures}/{self.total_calls} "
-                f"({self.rate:.4%}) > {self.max_rate:.2%} stop threshold"
+                f"TECH_FAILURE_ABORT: failures={self.total_failures} > "
+                f"max({self.min_floor}, {self.total_calls}*{self.max_rate:.2%})={self.threshold:.2f}"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -230,9 +288,44 @@ class TechFailureGuard:
             "calls": self.total_calls,
             "failures": self.total_failures,
             "fail_rate": round(self.rate, 6),
+            "threshold": round(self.threshold, 2),
             "max_rate": self.max_rate,
+            "min_floor": self.min_floor,
             "breached": self.is_breached(),
         }
+
+
+def run_runner_preflight_guards(
+    *,
+    service_endpoints: Sequence[str],
+    min_shm_free_gib: float = DEFAULT_MIN_SHM_FREE_GIB,
+    min_data_disk_free_gib: float = DEFAULT_MIN_DATA_DISK_FREE_GIB,
+    min_quota_free_gib: float = DEFAULT_MIN_DATA_QUOTA_FREE_GIB,
+    merged_dirs: Sequence[str | Path] = (),
+    health_fn: Optional[Callable[[str, float], tuple[bool, str]]] = None,
+    runner: Optional[Callable[[Sequence[str]], tuple[int, str, str]]] = None,
+    disk_usage_fn: Optional[Callable[[str], Any]] = None,
+) -> dict[str, Any]:
+    """Preflight guards for Python runners (Stage 1 / Stage 3) AFTER services are launched.
+    Checks service readiness, /dev/shm, /data disk & personal quota, and merged-weight path.
+    Does NOT check idle GPUs (services are already running on the GPUs).
+    """
+    for md in merged_dirs:
+        assert_merged_weight_not_on_data(md)
+    svc_res = check_services_ready(service_endpoints, health_fn=health_fn)
+    st_res = check_storage_and_quota(
+        min_data_disk_free_gib=min_data_disk_free_gib,
+        min_quota_free_gib=min_quota_free_gib,
+        min_shm_free_gib=min_shm_free_gib,
+        disk_usage_fn=disk_usage_fn,
+        runner=runner,
+    )
+    ok = bool(svc_res.get("ok") and st_res.get("ok"))
+    return {
+        "ok": ok,
+        "services": svc_res,
+        "storage": st_res,
+    }
 
 
 def run_preflight_guards(
@@ -242,10 +335,10 @@ def run_preflight_guards(
     min_data_disk_free_gib: float = DEFAULT_MIN_DATA_DISK_FREE_GIB,
     min_quota_free_gib: float = DEFAULT_MIN_DATA_QUOTA_FREE_GIB,
     merged_dirs: Sequence[str | Path] = (),
-    runner: Callable[[Sequence[str]], tuple[int, str, str]] = _run_cmd,
-    disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
+    runner: Optional[Callable[[Sequence[str]], tuple[int, str, str]]] = None,
+    disk_usage_fn: Optional[Callable[[str], Any]] = None,
 ) -> dict[str, Any]:
-    """Run all Stage 1/2/3 pre-launch hardware & storage guards."""
+    """Pre-launch guards for shell scripts / Stage 2 training BEFORE occupying GPUs."""
     for md in merged_dirs:
         assert_merged_weight_not_on_data(md)
     gpu_res = check_idle_gpus(required_gpus=required_gpus, runner=runner)

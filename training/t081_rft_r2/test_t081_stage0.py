@@ -29,7 +29,7 @@ from training.t081_rft_r2.eval_r2_dev500 import (
 from training.t081_rft_r2.filter_and_select import evaluate_hard_filter, select_r2_datasets
 from training.t081_rft_r2.leakage_rules import check_deterministic_leak
 from training.t081_rft_r2.split_half_reliability import compute_split_half_reliability
-from training.t081_rft_r2.train_r2_27b import build_train_command_args, compute_shared_opt_steps
+from training.t081_rft_r2.train_r2_27b import plan_paired_three_epoch_steps, select_best_epoch_from_val_losses
 
 
 class _MockTokenizer:
@@ -394,21 +394,16 @@ class TestCurrentTurnSupervisionOnly(unittest.TestCase):
         }
         splits = build_paired_r2_sft_splits([rec], [rec], tokenizer=tok)
         self.assertEqual(splits["comparison"]["supervised_token_diff"], 0)
-        steps = compute_shared_opt_steps(n_train_examples_sel=100, n_train_examples_rand=120, global_batch_size=32, epochs=3)
-        self.assertEqual(steps["shared_steps_per_epoch"], 4)
-        self.assertEqual(steps["shared_total_opt_steps"], 12)
-        cli = build_train_command_args(
-            arm_id="R2-sel",
-            a7_merged_dir="/dev/shm/a7",
-            train_jsonl="/tmp/t.jsonl",
-            val_jsonl="/tmp/v.jsonl",
-            best_adapter_dir="/tmp/ad",
-            history_json="/tmp/h.json",
-            work_root="/dev/shm/w",
-            max_opt_steps=12,
-        )
-        self.assertIn("--max-opt-steps", cli)
-        self.assertIn("12", cli)
+        sel_rows = [{"n_total_tokens": 500} for _ in range(100)]
+        rand_rows = [{"n_total_tokens": 500} for _ in range(130)]
+        plan = plan_paired_three_epoch_steps(sel_rows, rand_rows, global_batch_size=32, epochs=3)
+        self.assertFalse(plan["is_smoke"])
+        self.assertEqual(plan["epochs"], 3)
+        self.assertEqual(plan["sel_capped_steps_per_epoch"], plan["rand_capped_steps_per_epoch"])
+        self.assertEqual(plan["per_epoch_step_caps"], [4, 4, 4])
+        self.assertEqual(plan["total_opt_steps"], 12)
+        sel_ep = select_best_epoch_from_val_losses([0.32, 0.21, 0.25])
+        self.assertEqual(sel_ep["best_epoch"], 2)
 
 
 class TestAntiCopyParityWithT070(unittest.TestCase):

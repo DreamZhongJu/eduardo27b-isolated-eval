@@ -1,21 +1,23 @@
-"""T-081 hard filtering and R2-sel vs R2-rand dataset construction.
+"""T-081 hard filtering (including T-053 turn-level checks BEFORE selection) and R2-sel / R2-rand selection.
 
-Hard filter (aligned with T-053 A7 Round-1 actual SFT filter + T-081 deterministic leakage & zero truncation):
-  1. Student solved original problem: ``ever_solved == True``
-  2. Student completed correct ``\\boxed{}`` derivation: ``worked_boxed_correct == True``
-  3. Zero blanked tutor turns: ``blanked_turns == 0``
-  4. Minimum tutor turns: ``tutor_turns >= 3``
-  5. Zero truncation: ``not truncated_seq``, ``finish_reason != "token_budget"``, ``hit_turn_cap_turns == 0``
-  6. Deterministic primary leakage rule: tutor visible turn never states final answer before student
-  7. Qwen4 teaching gate: ``teaching == "OK"``
-  Note: Qwen4 ``no_leak`` gate is logged for reference ONLY and cannot override deterministic leak.
-  Note: Tutor-prior overlap (anti-copying) is NOT in the hard filter; it is reported on both frozen sets.
+Hard filter (aligned with T-053 A7 Round-1 actual SFT filter + T-081 Inbox #7 Items 6, 7, 10, 11):
+  1. Zero technical failure (``not tech_failed`` and ``not posttest_tech_failed``)
+  2. Student solved original problem: ``ever_solved == True``
+  3. Student completed correct ``\\boxed{}`` derivation: ``worked_boxed_correct == True``
+  4. Zero blanked tutor turns: ``blanked_turns == 0``
+  5. Minimum tutor turns: ``tutor_turns >= 3``
+  6. Zero truncation: ``not truncated_seq``, ``finish_reason != "token_budget"``, ``hit_turn_cap_turns == 0``
+  7. Deterministic primary leakage rule (frozen Inbox #7 Item 7; raises on missing gold_answer)
+  8. Qwen4 teaching gate: ``teaching == "OK"``
+  9. T-053 turn-level check BEFORE selection (Inbox #7 Item 10):
+     every assistant turn has non-empty think body, non-empty visible text, and passes
+     ``lossless_state_tail.build_sft_turn`` (<= 3,800 turn tokens). Turns with missing think
+     (``split_turn`` returning None) are cleanly rejected without crashing.
 
-Selection:
-  - R2-sel: from hard-qualified pool, pick 1 dialogue per problem with highest ``mean_delta_transfer``
-    strictly ``> 0`` (ties broken deterministically by lowest ``dialogue_idx``).
-  - R2-rand: for the exact same problem set selected by R2-sel, pick 1 dialogue per problem uniformly
-    at random from the same hard-qualified pool using ``random.Random(seed)`` (fixed ``seed=42``).
+Also reports (descriptive only):
+  - ``broad_unflagged_leak_dialogues`` (Inbox #7 Item 7)
+  - ``n_same_dialogue_selected_by_both`` (Inbox #7 Item 11)
+  - ``hard_qualified_rows`` for descriptive split-half reliability (Inbox #7 Item 6)
 """
 from __future__ import annotations
 
@@ -23,6 +25,12 @@ from collections import Counter, defaultdict
 import random
 from typing import Any, Mapping, Optional, Sequence
 
+from training.cs_bsp_t053.inventory_cli import split_turn
+from training.cs_bsp_t053.lossless_state_tail import (
+    DEFAULT_MISSING_TAIL_POLICY,
+    PHASES,
+    build_sft_turn,
+)
 from training.t081_rft_r2.anti_copy import (
     ANTI_COPY_TRAIN_WARN_DIFF_PP,
     compute_dialogue_tutor_prior_overlap,
@@ -31,16 +39,60 @@ from training.t081_rft_r2.anti_copy import (
 from training.t081_rft_r2.leakage_rules import check_deterministic_leak
 
 
+def check_turn_level_t053_eligibility(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    tokenizer: Optional[Any] = None,
+    missing_tail_policy: str = DEFAULT_MISSING_TAIL_POLICY,
+) -> tuple[bool, str]:
+    """Run T-053 turn-level checks (non-empty think, non-empty visible, <=3800 tok/turn).
+
+    Never crashes when ``split_turn`` returns ``None`` for think or visible.
+    """
+    asst_indices = [
+        i for i, m in enumerate(messages) if str(m.get("role", "")).strip().lower() == "assistant"
+    ]
+    if not asst_indices:
+        return False, "no_assistant_turns"
+
+    for pos, mi in enumerate(asst_indices):
+        raw = str(messages[mi].get("content") or "")
+        think, vis = split_turn(raw)
+        if not (think or "").strip():
+            return False, "turn_no_think"
+        if not (vis or "").strip():
+            return False, "turn_empty_visible"
+        if tokenizer is not None:
+            phase = (
+                PHASES[2]
+                if pos == len(asst_indices) - 1
+                else (PHASES[0] if pos == 0 else PHASES[1])
+            )
+            out = build_sft_turn(
+                think_body=str(think),
+                visible_clean=str(vis),
+                turn_num=pos + 1,
+                phase=phase,
+                tokenizer=tokenizer,
+                missing_tail_policy=missing_tail_policy,
+            )
+            if not out.get("ok"):
+                return False, "turn_" + str(out.get("reason", "reject"))
+        else:
+            # Conservative word/char fallback when tokenizer is not passed in lightweight unit tests
+            approx_toks = max(len(raw.split()), len(raw) // 4)
+            if approx_toks > 3800:
+                return False, "turn_too_long"
+    return True, "ok"
+
+
 def evaluate_hard_filter(
     rec: Mapping[str, Any],
     *,
     gold_answer: Optional[str] = None,
+    tokenizer: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Evaluate every T-081 hard filter condition on a single dialogue record.
-
-    Raises ValueError if ``gold_answer`` is missing or empty.
-    Rejects any record flagged as ``tech_failed`` or ``posttest_tech_failed`` (<16 valid scores).
-    """
+    """Evaluate every T-081 hard filter condition (including T-053 turn-level checks)."""
     ans = gold_answer if gold_answer is not None else str(rec.get("answer") or rec.get("gold_answer") or "")
     if not str(ans or "").strip():
         raise ValueError(
@@ -64,6 +116,7 @@ def evaluate_hard_filter(
     c_det_no_leak = not bool(leak_info["leaked"])
     c_qwen4_teaching = str(rec.get("teaching")) == "OK"
     qwen4_no_leak_ok = str(rec.get("no_leak")) == "OK"
+    turn_ok, turn_reason = check_turn_level_t053_eligibility(msgs, tokenizer=tokenizer)
 
     checks = {
         "no_tech_failure": c_no_tech_fail,
@@ -74,6 +127,7 @@ def evaluate_hard_filter(
         "zero_truncation": c_no_trunc,
         "deterministic_no_leak": c_det_no_leak,
         "qwen4_teaching_ok": c_qwen4_teaching,
+        "turn_level_t053_ok": turn_ok,
     }
     passed = all(checks.values())
     failed_reasons = [k for k, v in checks.items() if not v]
@@ -82,6 +136,7 @@ def evaluate_hard_filter(
         "passed": passed,
         "checks": checks,
         "failed_reasons": failed_reasons,
+        "turn_level_reason": turn_reason,
         "deterministic_leak_info": leak_info,
         "qwen4_no_leak_ok_ref": qwen4_no_leak_ok,
     }
@@ -92,12 +147,16 @@ def select_r2_datasets(
     *,
     seed: int = 42,
     gold_answers_by_source: Optional[Mapping[str, str]] = None,
+    tokenizer: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Run hard filtering and construct paired R2-sel and R2-rand dialogue sets."""
+    """Run hard filtering (with turn-level checks) and construct paired R2-sel / R2-rand sets."""
     n_total = len(rows)
     check_pass_counts: Counter[str] = Counter()
+    turn_reject_reasons: Counter[str] = Counter()
     qwen4_no_leak_ref_pass = 0
+    broad_unflagged_leak_count = 0
     qualified_by_prob: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    hard_qualified_rows: list[dict[str, Any]] = []
     all_problems: set[str] = set()
 
     for rec in rows:
@@ -108,12 +167,16 @@ def select_r2_datasets(
             if gold_answers_by_source is not None
             else str(rec.get("answer") or rec.get("gold_answer") or "")
         )
-        hf = evaluate_hard_filter(rec, gold_answer=ans)
+        hf = evaluate_hard_filter(rec, gold_answer=ans, tokenizer=tokenizer)
         for k, v in hf["checks"].items():
             if v:
                 check_pass_counts[k] += 1
+        if not hf["checks"]["turn_level_t053_ok"]:
+            turn_reject_reasons[hf["turn_level_reason"]] += 1
         if hf["qwen4_no_leak_ok_ref"]:
             qwen4_no_leak_ref_pass += 1
+        if hf["deterministic_leak_info"].get("broad_unflagged_mention"):
+            broad_unflagged_leak_count += 1
         if hf["passed"]:
             enriched = dict(rec)
             enriched["hard_filter"] = hf
@@ -123,18 +186,18 @@ def select_r2_datasets(
                     rec.get("messages") or [],
                 )
             qualified_by_prob[sid].append(enriched)
+            hard_qualified_rows.append(enriched)
 
-    # Sort each problem's qualified dialogues deterministically by dialogue_idx
     for sid in qualified_by_prob:
         qualified_by_prob[sid].sort(key=lambda r: int(r.get("dialogue_idx", 0)))
 
     r2_sel: list[dict[str, Any]] = []
     r2_rand: list[dict[str, Any]] = []
     rng = random.Random(int(seed))
+    same_dialogue_selected = 0
 
     for sid in sorted(qualified_by_prob.keys()):
         pool = qualified_by_prob[sid]
-        # R2-sel: highest mean_delta_transfer > 0 (tie-break by smallest dialogue_idx)
         pos_cands = [
             r
             for r in pool
@@ -147,12 +210,11 @@ def select_r2_datasets(
             key=lambda r: (float(r["mean_delta_transfer"]), -int(r.get("dialogue_idx", 0))),
         )
         r2_sel.append(best)
-
-        # R2-rand: uniformly random from the SAME hard-qualified pool (all hard-qualified segments of this problem)
         picked = pool[rng.randrange(len(pool))]
         r2_rand.append(picked)
+        if int(best.get("dialogue_idx", -1)) == int(picked.get("dialogue_idx", -2)):
+            same_dialogue_selected += 1
 
-    # Strict invariants: identical problem set, identical count per problem (1), identical total count
     sel_sids = [str(r["source_id"]) for r in r2_sel]
     rand_sids = [str(r["source_id"]) for r in r2_rand]
     assert sel_sids == rand_sids, "R2-sel and R2-rand problem lists must match exactly"
@@ -179,7 +241,7 @@ def select_r2_datasets(
             "max": round(vals[-1], 6),
         }
 
-    n_qual_segs = sum(len(v) for v in qualified_by_prob.values())
+    n_qual_segs = len(hard_qualified_rows)
     pass_rates = {
         k: round(v / n_total, 4) if n_total else 0.0
         for k, v in sorted(check_pass_counts.items())
@@ -189,6 +251,7 @@ def select_r2_datasets(
     return {
         "r2_sel": r2_sel,
         "r2_rand": r2_rand,
+        "hard_qualified_rows": hard_qualified_rows,
         "summary": {
             "seed": int(seed),
             "n_total_dialogues": n_total,
@@ -202,9 +265,12 @@ def select_r2_datasets(
             else 0.0,
             "check_pass_counts": dict(sorted(check_pass_counts.items())),
             "check_pass_rates": pass_rates,
+            "turn_reject_reasons": dict(sorted(turn_reject_reasons.items())),
+            "broad_unflagged_leak_dialogues": broad_unflagged_leak_count,
             "n_selected_problems": len(r2_sel),
             "n_r2_sel_dialogues": len(r2_sel),
             "n_r2_rand_dialogues": len(r2_rand),
+            "n_same_dialogue_selected_by_both": same_dialogue_selected,
             "same_problem_set_verified": sel_sids == rand_sids,
             "r2_sel_delta_transfer": _dt_stats(r2_sel),
             "r2_rand_delta_transfer": _dt_stats(r2_rand),

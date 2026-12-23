@@ -65,6 +65,29 @@ _ANSWER_PHRASE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:equals|is\s+equal\s+to)\s+\$?\s*(" + _PAYLOAD_CLASS + r")\s*\$?",
         re.IGNORECASE,
     ),
+    # Frozen additions (Inbox #7 Item 7):
+    # "This gives 14 apples." / "That gives us 14."
+    re.compile(
+        r"(?:this|that|it|which)\s+gives(?:\s+us)?\s+\$?\s*(" + _PAYLOAD_CLASS + r")\s*\$?",
+        re.IGNORECASE,
+    ),
+    # "x must be 14, right?" / "x has to be 14" / "x should be 14"
+    re.compile(
+        r"(?<![A-Za-z0-9_])[a-zA-Z]\s+(?:must|has\s+to|should|will)\s+be\s+\$?\s*("
+        + _PAYLOAD_CLASS
+        + r")\s*\$?",
+        re.IGNORECASE,
+    ),
+    # "The total comes to 14." / "comes to 14" / "adds up to 14"
+    re.compile(
+        r"(?:comes\s+to|adds\s+up\s+to|totals)\s+\$?\s*(" + _PAYLOAD_CLASS + r")\s*\$?",
+        re.IGNORECASE,
+    ),
+    # "That leaves us with $14$." / "leaves us with 14" / "results in 14"
+    re.compile(
+        r"(?:leaves(?:\s+us)?\s+with|results\s+in)\s+\$?\s*(" + _PAYLOAD_CLASS + r")\s*\$?",
+        re.IGNORECASE,
+    ),
 )
 
 # Variable assignment like "x = 14" or "$x = 14$" (e.g., "Then $x = 14$ and we are done.")
@@ -329,9 +352,37 @@ def check_deterministic_leak(
     leaked = (tutor_first is not None) and (
         student_first is None or tutor_first < student_first
     )
+
+    # Broad descriptive count (Inbox #7 Item 7): before student states the answer, did tutor visible
+    # text contain any standalone token equivalent to gold_answer while primary rule did NOT flag leak?
+    broad_tutor_first: Optional[int] = None
+    _broad_tok_re = re.compile(
+        r"(?<![A-Za-z0-9_])([+-]?(?:\\d?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\d+(?:\.\d+)?(?:/\d+)?))(?![A-Za-z0-9_])"
+    )
+    for idx, msg in enumerate(messages):
+        if student_first is not None and idx >= student_first:
+            break
+        role = str(msg.get("role", "")).strip().lower()
+        if role in ("assistant", "teacher"):
+            raw = str(msg.get("content") or "")
+            vis = str(
+                split_teacher_thinking_and_visible(raw, assume_thinking=True).get("visible_clean")
+                or ""
+            )
+            for m in _broad_tok_re.finditer(vis):
+                if answers_equivalent(m.group(1), gold_answer):
+                    broad_tutor_first = idx
+                    break
+            if broad_tutor_first is not None:
+                break
+
+    broad_unflagged = (broad_tutor_first is not None) and (not leaked)
+
     return {
         "leaked": bool(leaked),
         "tutor_first_answer_msg_idx": tutor_first,
         "student_first_answer_msg_idx": student_first,
         "matched_candidate": matched_cand if leaked else None,
+        "broad_mention_before_student": broad_tutor_first is not None,
+        "broad_unflagged_mention": bool(broad_unflagged),
     }

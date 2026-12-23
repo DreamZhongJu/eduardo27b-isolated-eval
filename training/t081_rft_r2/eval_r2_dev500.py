@@ -1,20 +1,21 @@
 """T-081 Stage 3: Complete runnable CLI for same-batch 3-arm interleaved evaluation (A7, R2-sel, R2-rand).
 
-Design & Criteria (T-081 v2, Inbox #6):
-  - ``--mode smoke``: strictly uses Dev-100 problems ONLY (6 dialogues/arm); refuses Dev-500.
-  - ``--mode full``: Dev-500 (500 problems x 3 arms x 4 dialogues = 6,000 dialogues), run ONCE.
-  - Directly reuses T-077 Stage 3 A7 functions via ``a7_parity_slot.run_a7_parity_slot``.
-  - Cache-key bound JSONL resume, full transcript storage (mode 0600), preflight + 1% failure guard.
-  - Primary metric: Self-built Tiered-HW G/W; co-reported: Author Eduardo-HW G.
-  - Paired problem-level bootstrap: 10,000 resamples, seed=42.
-  - Evaluates Criterion 2 (SOTA 4 conditions), Criterion 3 (Anti-copying <= +5.0 pp), Criterion 4 (Attribution).
+Fixes (Inbox #7 Items 1, 2, 3, 4, 5, 7, 8):
+  - Runner preflight checks ONLY service readiness, /dev/shm, /data storage/quota, and merged-weight path.
+  - Problem list verified strictly by ``source_id`` set membership (NEVER by filename).
+  - Incomplete data guard (Item 3): in ``full`` mode, if total dialogues < 6,000 OR any arm < 2,000 OR
+    any contrast has < 500 paired problems, reports ``missing_gaps`` and ``verdict="INCOMPLETE_DATA_NO_VERDICT"``
+    (NEVER outputs NEW_SOTA / KEEP_A7).
+  - Cache key uses T-077 ``build_cache_key`` (binds arm weight, template, and prompt SHA-256).
+  - Stop-on-failure rule: ``total_failures > max(10, total_calls * 0.01)``; resume seeds prior records.
+  - Reports broad unflagged answer mention count (descriptive upper bound on leak misses).
+  - Supports ``--arms`` subset (e.g. ``A7,R2-sel`` then ``R2-rand``) for 8-GPU 2-wave serving on Pro 5000.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 from collections import defaultdict
-import hashlib
 import json
 import math
 import os
@@ -22,14 +23,22 @@ from pathlib import Path
 import random
 from typing import Any, Mapping, Optional, Sequence
 
+from training.t077_state_sft.eval_a7_b3_dev100 import build_cache_key
 from training.t081_rft_r2.a7_parity_slot import build_a7_parity_spec, run_a7_parity_slot
 from training.t081_rft_r2.anti_copy import (
     ANTI_COPY_PASS_LINE_PP,
     paired_overlap_contrast,
     summarize_group_tutor_prior_overlap,
 )
-from training.t081_rft_r2.config import ARMS_T081, verify_a7_inference_parity
-from training.t081_rft_r2.runtime_guards import TechFailureGuard, run_preflight_guards
+from training.t081_rft_r2.config import (
+    A7_LOCKED_MERGED_MANIFEST_SHA256,
+    ARMS_T081,
+    LOCKED_TEACHER_PROMPT_SHA256,
+    sha256_text,
+    verify_a7_inference_parity,
+)
+from training.t081_rft_r2.prepare_problem_lists import verify_stage3_problem_ids
+from training.t081_rft_r2.runtime_guards import TechFailureGuard, run_runner_preflight_guards
 
 LEAK_RATE_TOLERANCE_PP = 2.0
 
@@ -58,7 +67,7 @@ def paired_metric_bootstrap_pp(
     common = sorted(set(arm_a_by_prob.keys()) & set(arm_b_by_prob.keys()))
     n = len(common)
     if n == 0:
-        return {"n_paired": 0, "point_pp": 0.0, "ci_low_pp": 0.0, "ci_high_pp": 0.0}
+        return {"n_paired": 0, "point_pp": None, "ci_low_pp": None, "ci_high_pp": None}
     diffs = [(float(arm_a_by_prob[sid]) - float(arm_b_by_prob[sid])) * 100.0 for sid in common]
     point = sum(diffs) / n
     rng = random.Random(int(seed))
@@ -78,7 +87,6 @@ def build_three_arm_interleaved_schedule(
     dialogues_per_problem: int = 4,
     arms: Sequence[str] = ARMS_T081,
 ) -> list[dict[str, Any]]:
-    """Build balanced cyclic-rotated 3-arm interleaved schedule."""
     arm_list = list(arms)
     if len(arm_list) != 3:
         raise ValueError(f"expected 3 arms, got {arm_list}")
@@ -101,16 +109,47 @@ def build_three_arm_interleaved_schedule(
 
 def evaluate_stage3_criteria(
     *,
-    sel_minus_a7_gw_ci_low_pp: float,
-    sel_minus_a7_author_g_point_pp: float,
+    sel_minus_a7_gw_ci_low_pp: Optional[float],
+    sel_minus_a7_author_g_point_pp: Optional[float],
     a7_det_leak_rate_pct: float,
     sel_det_leak_rate_pct: float,
-    sel_minus_a7_overlap_point_pp: float,
-    sel_minus_rand_gw_point_pp: float,
+    sel_minus_a7_overlap_point_pp: Optional[float],
+    sel_minus_rand_gw_point_pp: Optional[float],
     leak_tolerance_pp: float = LEAK_RATE_TOLERANCE_PP,
     overlap_pass_line_pp: float = ANTI_COPY_PASS_LINE_PP,
+    n_total_dialogues: Optional[int] = None,
+    min_total_dialogues: Optional[int] = None,
+    paired_counts: Optional[Mapping[str, int]] = None,
+    min_paired_problems: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Evaluate T-081 v2 Criterion 2 (SOTA), Criterion 3 (Anti-copying), Criterion 4 (Attribution)."""
+    """Evaluate T-081 v2 Criterion 2/3/4. Refuses to emit a verdict when data are incomplete."""
+    missing_gaps: list[str] = []
+    if min_total_dialogues is not None and (n_total_dialogues is None or int(n_total_dialogues) < int(min_total_dialogues)):
+        missing_gaps.append(
+            f"total_dialogues_insufficient: got {n_total_dialogues}, required {min_total_dialogues}"
+        )
+    if min_paired_problems is not None and paired_counts is not None:
+        for k, cnt in sorted(paired_counts.items()):
+            if int(cnt) < int(min_paired_problems):
+                missing_gaps.append(f"paired_problems_insufficient:{k}:{cnt}<{min_paired_problems}")
+    for name, val in (
+        ("sel_minus_a7_gw_ci_low_pp", sel_minus_a7_gw_ci_low_pp),
+        ("sel_minus_a7_author_g_point_pp", sel_minus_a7_author_g_point_pp),
+        ("sel_minus_a7_overlap_point_pp", sel_minus_a7_overlap_point_pp),
+        ("sel_minus_rand_gw_point_pp", sel_minus_rand_gw_point_pp),
+    ):
+        if val is None:
+            missing_gaps.append(f"missing_metric:{name}")
+
+    if missing_gaps:
+        return {
+            "complete": False,
+            "missing_gaps": missing_gaps,
+            "criterion2_sota": {"is_new_sota": None},
+            "criterion4_attribution": {"gain_from_selection": None, "attribution": None},
+            "verdict": "INCOMPLETE_DATA_NO_VERDICT",
+        }
+
     c_gw = float(sel_minus_a7_gw_ci_low_pp) > 0.0
     c_author = float(sel_minus_a7_author_g_point_pp) >= 0.0
     leak_diff_pp = float(sel_det_leak_rate_pct) - float(a7_det_leak_rate_pct)
@@ -129,6 +168,8 @@ def evaluate_stage3_criteria(
         else "extra_round_self_sft_gain_only"
     )
     return {
+        "complete": True,
+        "missing_gaps": [],
         "criterion2_sota": {
             "selfbuilt_gw_ci_low_gt_0": c_gw,
             "author_g_point_ge_0": c_author,
@@ -147,12 +188,6 @@ def evaluate_stage3_criteria(
     }
 
 
-def _stage3_cache_key(run_version: str, arm_id: str, source_id: str, dialogue_idx: int) -> str:
-    return hashlib.sha256(
-        f"{run_version}|{arm_id}|{source_id}|{int(dialogue_idx)}".encode("utf-8")
-    ).hexdigest()
-
-
 def _append_jsonl_0600(path: Path, rec: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -160,9 +195,10 @@ def _append_jsonl_0600(path: Path, rec: Mapping[str, Any]) -> None:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def _summarize_stage3_records(
+def summarize_stage3_records(
     records: Sequence[Mapping[str, Any]],
     *,
+    mode: str = "full",
     n_bootstrap: int = 10000,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -181,6 +217,7 @@ def _summarize_stage3_records(
         gw_p: dict[str, list[float]] = defaultdict(list)
         au_p: dict[str, list[float]] = defaultdict(list)
         det_leaks = 0
+        broad_unflagged = 0
         qwen4_leaks = 0
         blanked_dlgs = 0
         hit_limit_dlgs = 0
@@ -191,8 +228,11 @@ def _summarize_stage3_records(
                 gw_p[sid].append(float(sc["wnorm_g_over_w"]))
             if sc.get("author_transfer_g") is not None:
                 au_p[sid].append(float(sc["author_transfer_g"]))
-            if (r.get("deterministic_leak") or {}).get("leaked"):
+            dl = r.get("deterministic_leak") or {}
+            if dl.get("leaked"):
                 det_leaks += 1
+            if dl.get("broad_unflagged_mention"):
+                broad_unflagged += 1
             if str(r.get("no_leak")) != "OK":
                 qwen4_leaks += 1
             if int(r.get("blanked_turns", 0)) > 0:
@@ -208,10 +248,12 @@ def _summarize_stage3_records(
         ov_by_arm[arm] = ov_sum
         arm_stats[arm] = {
             "n_dialogues": n_d,
-            "n_problems": len(gw_means),
-            "tiered_gw_mean_pct": round((sum(gw_means.values()) / len(gw_means)) * 100.0, 2) if gw_means else 0.0,
-            "author_g_mean_pct": round((sum(au_means.values()) / len(au_means)) * 100.0, 2) if au_means else 0.0,
+            "n_problems_gw": len(gw_means),
+            "n_problems_author": len(au_means),
+            "tiered_gw_mean_pct": round((sum(gw_means.values()) / len(gw_means)) * 100.0, 2) if gw_means else None,
+            "author_g_mean_pct": round((sum(au_means.values()) / len(au_means)) * 100.0, 2) if au_means else None,
             "det_leak_rate_pct": round((det_leaks / n_d) * 100.0, 2) if n_d else 0.0,
+            "broad_unflagged_leak_dialogues": broad_unflagged,
             "qwen4_leak_reject_rate_pct": round((qwen4_leaks / n_d) * 100.0, 2) if n_d else 0.0,
             "blanked_dialogue_rate_pct": round((blanked_dlgs / n_d) * 100.0, 2) if n_d else 0.0,
             "hit_limit_rate_pct": round((hit_limit_dlgs / n_d) * 100.0, 2) if n_d else 0.0,
@@ -231,14 +273,36 @@ def _summarize_stage3_records(
         ov_by_arm["R2-sel"], ov_by_arm["A7"], n_bootstrap=n_bootstrap, seed=seed
     )
 
-    criteria = evaluate_stage3_criteria(
-        sel_minus_a7_gw_ci_low_pp=sel_vs_a7_gw["ci_low_pp"],
-        sel_minus_a7_author_g_point_pp=sel_vs_a7_au["point_pp"],
-        a7_det_leak_rate_pct=arm_stats["A7"]["det_leak_rate_pct"],
-        sel_det_leak_rate_pct=arm_stats["R2-sel"]["det_leak_rate_pct"],
-        sel_minus_a7_overlap_point_pp=sel_vs_a7_ov["point_pp"],
-        sel_minus_rand_gw_point_pp=sel_vs_rand_gw["point_pp"],
-    )
+    paired_counts = {
+        "R2-sel_vs_A7_tiered_gw": int(sel_vs_a7_gw["n_paired"]),
+        "R2-sel_vs_A7_author_g": int(sel_vs_a7_au["n_paired"]),
+        "R2-sel_vs_R2-rand_tiered_gw": int(sel_vs_rand_gw["n_paired"]),
+        "R2-sel_vs_A7_overlap": int(sel_vs_a7_ov["n_paired_problems"]),
+    }
+
+    if mode == "full":
+        criteria = evaluate_stage3_criteria(
+            sel_minus_a7_gw_ci_low_pp=sel_vs_a7_gw["ci_low_pp"],
+            sel_minus_a7_author_g_point_pp=sel_vs_a7_au["point_pp"],
+            a7_det_leak_rate_pct=arm_stats["A7"]["det_leak_rate_pct"],
+            sel_det_leak_rate_pct=arm_stats["R2-sel"]["det_leak_rate_pct"],
+            sel_minus_a7_overlap_point_pp=sel_vs_a7_ov["point_pp"] if sel_vs_a7_ov["n_paired_problems"] > 0 else None,
+            sel_minus_rand_gw_point_pp=sel_vs_rand_gw["point_pp"],
+            n_total_dialogues=len(records),
+            min_total_dialogues=6000,
+            paired_counts=paired_counts,
+            min_paired_problems=500,
+        )
+    else:
+        # Smoke mode: engineering check only, never emits SOTA verdict
+        criteria = {
+            "complete": True,
+            "missing_gaps": [],
+            "verdict": "SMOKE_ONLY_NO_VERDICT",
+            "criterion2_sota": {"is_new_sota": None},
+            "criterion4_attribution": {"gain_from_selection": None, "attribution": None},
+        }
+
     return {
         "arms": arm_stats,
         "contrasts": {
@@ -247,6 +311,7 @@ def _summarize_stage3_records(
             "R2-sel_minus_R2-rand_tiered_gw": sel_vs_rand_gw,
             "R2-sel_minus_A7_overlap": sel_vs_a7_ov,
         },
+        "paired_counts": paired_counts,
         "criteria": criteria,
     }
 
@@ -262,53 +327,104 @@ async def run_stage3_eval_async(
     gate_judge: Optional[Any] = None,
     preflight_fn: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Run Stage 3 smoke (Dev-100) or formal full (Dev-500) 3-arm interleaved evaluation."""
     parity = verify_a7_inference_parity()
     if not parity["ok"]:
         raise ValueError(f"A7 inference parity failed: {parity['errors']}")
 
-    # Guard: smoke MUST NOT touch Dev-500
-    probs_path = Path(args.eval_problems_jsonl)
-    if args.mode == "smoke" and "dev500" in probs_path.name.lower():
-        raise ValueError(f"FORBIDDEN: Stage 3 smoke must use Dev-100 only, got {probs_path.name}")
+    active_arms = [x.strip() for x in str(getattr(args, "arms", "A7,R2-sel,R2-rand")).split(",") if x.strip()]
+    for a_id in active_arms:
+        if a_id not in ARMS_T081:
+            raise ValueError(f"Unknown arm {a_id!r}; expected subset of {ARMS_T081}")
 
+    sbases = [x.strip() for x in str(args.student_api_bases).split(",") if x.strip()]
+    arm_endpoints = {
+        "A7": str(args.a7_api_base).strip(),
+        "R2-sel": str(args.r2_sel_api_base).strip(),
+        "R2-rand": str(args.r2_rand_api_base).strip(),
+    }
+    endpoints = [arm_endpoints[a] for a in active_arms if arm_endpoints[a]] + [
+        x for x in [str(args.qwen4_api_base).strip(), *sbases] if x
+    ]
     merged_dirs = [d for d in (args.a7_model_path, args.r2_sel_model_path, args.r2_rand_model_path) if d]
+
     if preflight_fn is not None:
         pf = preflight_fn()
     else:
-        pf = run_preflight_guards(required_gpus=8, merged_dirs=merged_dirs)
+        pf = run_runner_preflight_guards(service_endpoints=endpoints, merged_dirs=merged_dirs)
     if not pf.get("ok"):
         raise RuntimeError(f"STAGE3_PREFLIGHT_BLOCKED: {json.dumps(pf, sort_keys=True)}")
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    transcripts_path = out_dir / "transcripts" / f"stage3_{args.mode}_3arm.jsonl"
-
+    probs_path = Path(args.eval_problems_jsonl)
     problems = [
         json.loads(ln)
         for ln in probs_path.read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
+
+    # Strict source_id verification (NEVER by filename, Inbox #7 Item 2)
+    dev100_ids: list[str] = []
+    dev500_ids: list[str] = []
+    if getattr(args, "dev100_ids_json", ""):
+        d100_obj = json.loads(Path(args.dev100_ids_json).read_text(encoding="utf-8"))
+        dev100_ids = list(d100_obj.get("dev100_ids") or d100_obj.get("problem_ids") or [])
+    if getattr(args, "dev500_ids_json", ""):
+        d500_obj = json.loads(Path(args.dev500_ids_json).read_text(encoding="utf-8"))
+        dev500_ids = list(d500_obj.get("dev500_ids") or d500_obj.get("problem_ids") or [])
+
+    verify_stage3_problem_ids(
+        problems,
+        mode=str(args.mode),
+        dev100_ids=dev100_ids,
+        dev500_ids=dev500_ids,
+    )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    transcripts_path = out_dir / "transcripts" / f"stage3_{args.mode}_3arm.jsonl"
+
     if args.mode == "smoke":
         d_per_p = int(args.smoke_dialogues_per_problem)
         n_p = max(1, (int(args.smoke_dialogues_per_arm) + d_per_p - 1) // d_per_p)
         problems = sorted(problems, key=lambda p: str(p["source_id"]))[:n_p]
-        schedule = build_three_arm_interleaved_schedule(
+        full_schedule = build_three_arm_interleaved_schedule(
             [str(p["source_id"]) for p in problems], dialogues_per_problem=d_per_p
         )[: int(args.smoke_dialogues_per_arm) * 3]
     else:
         problems = sorted(problems, key=lambda p: str(p["source_id"]))
-        schedule = build_three_arm_interleaved_schedule(
+        full_schedule = build_three_arm_interleaved_schedule(
             [str(p["source_id"]) for p in problems],
             dialogues_per_problem=int(args.dialogues_per_problem),
         )
 
     prob_by_id = {str(p["source_id"]): p for p in problems}
-    expected_ck = {
-        (s["arm_id"], s["source_id"], int(s["dialogue_idx"])): _stage3_cache_key(
-            str(args.run_version), s["arm_id"], s["source_id"], int(s["dialogue_idx"])
+
+    if tokenizer is None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.tokenizer_dir, local_files_only=True, trust_remote_code=False
         )
-        for s in schedule
+
+    tmpl_sha = sha256_text(str(getattr(tokenizer, "chat_template", "") or "custom_tok"))
+    prm_sha = LOCKED_TEACHER_PROMPT_SHA256
+    arm_weight_shas = {
+        "A7": str(getattr(args, "a7_weight_sha256", "") or A7_LOCKED_MERGED_MANIFEST_SHA256),
+        "R2-sel": str(getattr(args, "r2_sel_weight_sha256", "") or "r2_sel_weight_unset"),
+        "R2-rand": str(getattr(args, "r2_rand_weight_sha256", "") or "r2_rand_weight_unset"),
+    }
+
+    expected_ck = {
+        (s["arm_id"], s["source_id"], int(s["dialogue_idx"])): build_cache_key(
+            run_version=str(args.run_version),
+            arm_id=s["arm_id"],
+            weight_sha256=arm_weight_shas[s["arm_id"]],
+            template_sha256=tmpl_sha,
+            prompt_sha256=prm_sha,
+            history_policy="keep",
+            source_id=s["source_id"],
+            dialogue_idx=int(s["dialogue_idx"]),
+        )
+        for s in full_schedule
     }
 
     existing: dict[tuple[str, str, int], dict[str, Any]] = {}
@@ -321,10 +437,17 @@ async def run_stage3_eval_async(
             if key in expected_ck and str(r.get("cache_key") or "") == expected_ck[key]:
                 existing[key] = r
 
+    # Seed TechFailureGuard with prior landed records (Inbox #7 Item 4)
+    fail_guard = TechFailureGuard(max_rate=0.01, min_floor=10)
+    for r in existing.values():
+        fail_guard.record(int(r.get("calls", 0)), int(r.get("failures", 0)))
+    fail_guard.assert_ok()
+
     todo = [
         (i, s)
-        for i, s in enumerate(schedule)
-        if (s["arm_id"], s["source_id"], int(s["dialogue_idx"])) not in existing
+        for i, s in enumerate(full_schedule)
+        if s["arm_id"] in active_arms
+        and (s["arm_id"], s["source_id"], int(s["dialogue_idx"])) not in existing
     ]
 
     if todo:
@@ -334,12 +457,10 @@ async def run_stage3_eval_async(
 
         if tutor_clients is None:
             tutor_clients = {
-                "A7": AsyncOpenAI(base_url=args.a7_api_base, api_key="EMPTY", timeout=600.0, max_retries=0),
-                "R2-sel": AsyncOpenAI(base_url=args.r2_sel_api_base, api_key="EMPTY", timeout=600.0, max_retries=0),
-                "R2-rand": AsyncOpenAI(base_url=args.r2_rand_api_base, api_key="EMPTY", timeout=600.0, max_retries=0),
+                a_id: AsyncOpenAI(base_url=arm_endpoints[a_id], api_key="EMPTY", timeout=600.0, max_retries=0)
+                for a_id in active_arms
             }
         if student_clients is None:
-            sbases = [x.strip() for x in str(args.student_api_bases).split(",") if x.strip()]
             student_clients = [AsyncOpenAI(base_url=u, api_key="EMPTY", timeout=300.0, max_retries=0) for u in sbases]
         if qwen4_client is None:
             qwen4_client = AsyncOpenAI(base_url=args.qwen4_api_base, api_key="EMPTY", timeout=300.0, max_retries=0)
@@ -355,12 +476,6 @@ async def run_stage3_eval_async(
                 num_votes=3,
                 batch_n=True,
                 semaphore=asyncio.Semaphore(24),
-            )
-        if tokenizer is None:
-            from transformers import AutoTokenizer
-
-            tokenizer = AutoTokenizer.from_pretrained(
-                args.tokenizer_dir, local_files_only=True, trust_remote_code=False
             )
 
         arm_meta = {
@@ -381,7 +496,6 @@ async def run_stage3_eval_async(
 
         sem = asyncio.Semaphore(int(args.concurrency))
         write_lock = asyncio.Lock()
-        fail_guard = TechFailureGuard(max_rate=0.01)
 
         async def _worker(slot_i: int, slot: Mapping[str, Any]) -> None:
             async with sem:
@@ -413,24 +527,31 @@ async def run_stage3_eval_async(
 
         await asyncio.gather(*[_worker(i, s) for i, s in todo])
 
-    ordered = [existing[(s["arm_id"], s["source_id"], int(s["dialogue_idx"]))] for s in schedule]
+    ordered = [
+        existing[(s["arm_id"], s["source_id"], int(s["dialogue_idx"]))]
+        for s in full_schedule
+        if (s["arm_id"], s["source_id"], int(s["dialogue_idx"])) in existing
+    ]
     total_calls = sum(int(r.get("calls", 0)) for r in ordered)
     total_failures = sum(int(r.get("failures", 0)) for r in ordered)
 
-    eval_summary = _summarize_stage3_records(
+    eval_summary = summarize_stage3_records(
         ordered,
+        mode=str(args.mode),
         n_bootstrap=int(args.n_bootstrap),
         seed=int(args.seed),
     )
     summary = {
         "mode": str(args.mode),
+        "arms_requested": active_arms,
         "run_version": str(args.run_version),
-        "n_slots_planned": len(schedule),
+        "n_slots_planned": len(full_schedule),
         "n_slots_completed": len(ordered),
-        "n_resumed_slots": len(schedule) - len(todo),
+        "n_resumed_slots": len(ordered) - len(todo),
         "calls": total_calls,
         "failures": total_failures,
         "fail_rate": round(total_failures / total_calls, 6) if total_calls else 0.0,
+        "failure_guard": fail_guard.to_dict(),
         **eval_summary,
     }
     (out_dir / f"stage3_{args.mode}_summary.json").write_text(
@@ -444,7 +565,13 @@ def build_stage3_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mode", choices=("smoke", "full"), required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--eval-problems-jsonl", required=True)
+    ap.add_argument("--dev100-ids-json", default="")
+    ap.add_argument("--dev500-ids-json", default="")
+    ap.add_argument("--arms", default="A7,R2-sel,R2-rand")
     ap.add_argument("--run-version", default="t081_stage3_v1")
+    ap.add_argument("--a7-weight-sha256", default=A7_LOCKED_MERGED_MANIFEST_SHA256)
+    ap.add_argument("--r2-sel-weight-sha256", default="")
+    ap.add_argument("--r2-rand-weight-sha256", default="")
     ap.add_argument("--dialogues-per-problem", type=int, default=4)
     ap.add_argument("--smoke-dialogues-per-arm", type=int, default=6)
     ap.add_argument("--smoke-dialogues-per-problem", type=int, default=2)
@@ -465,10 +592,31 @@ def build_stage3_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    tutor_clients: Optional[Mapping[str, Any]] = None,
+    student_clients: Optional[Sequence[Any]] = None,
+    qwen4_client: Optional[Any] = None,
+    tokenizer: Optional[Any] = None,
+    grader: Optional[Any] = None,
+    gate_judge: Optional[Any] = None,
+    preflight_fn: Optional[Any] = None,
+) -> int:
     ap = build_stage3_parser()
     args = ap.parse_args(argv)
-    summary = asyncio.run(run_stage3_eval_async(args))
+    summary = asyncio.run(
+        run_stage3_eval_async(
+            args,
+            tutor_clients=tutor_clients,
+            student_clients=student_clients,
+            qwen4_client=qwen4_client,
+            tokenizer=tokenizer,
+            grader=grader,
+            gate_judge=gate_judge,
+            preflight_fn=preflight_fn,
+        )
+    )
     print(f"status: STAGE3_{str(args.mode).upper()}_DONE")
     print("rc: 0")
     print(f"calls: {summary['calls']}")

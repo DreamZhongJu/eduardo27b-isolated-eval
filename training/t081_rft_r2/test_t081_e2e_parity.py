@@ -545,10 +545,24 @@ class TestStage1AndStage3E2EDummyAndGuards(unittest.TestCase):
             dev100_p.write_text("\n".join(json.dumps(p) for p in probs) + "\n", encoding="utf-8")
             dev500_p.write_text(dev100_p.read_text(encoding="utf-8"), encoding="utf-8")
 
+            dev100_ids_p = root / "dev100_ids.json"
+            dev500_ids_p = root / "dev500_ids.json"
+            dev100_ids_p.write_text(json.dumps({"dev100_ids": [p["source_id"] for p in probs]}), encoding="utf-8")
+            dev500_ids_p.write_text(json.dumps({"dev500_ids": ["d500_0", "d500_1"]}), encoding="utf-8")
+            # Guard: smoke rejects problems whose source_ids are NOT in Dev-100 (by ID, not filename)
+            bad_probs = [dict(p, source_id=f"d500_{i}") for i, p in enumerate(probs[:2])]
+            innocent_name_p = root / "innocent_name.jsonl"
+            innocent_name_p.write_text("\n".join(json.dumps(p) for p in bad_probs) + "\n", encoding="utf-8")
+
             ap = build_stage3_parser()
-            # Guard: smoke refuses dev500 file
             args_bad = ap.parse_args(
-                ["--mode", "smoke", "--out-dir", str(root / "o_bad"), "--eval-problems-jsonl", str(dev500_p)]
+                [
+                    "--mode", "smoke",
+                    "--out-dir", str(root / "o_bad"),
+                    "--eval-problems-jsonl", str(innocent_name_p),
+                    "--dev100-ids-json", str(dev100_ids_p),
+                    "--dev500-ids-json", str(dev500_ids_p),
+                ]
             )
             with self.assertRaises(ValueError):
                 asyncio.run(run_stage3_eval_async(args_bad, preflight_fn=lambda: {"ok": True}))
@@ -559,6 +573,8 @@ class TestStage1AndStage3E2EDummyAndGuards(unittest.TestCase):
                     "--mode", "smoke",
                     "--out-dir", str(root / "o_ok"),
                     "--eval-problems-jsonl", str(dev100_p),
+                    "--dev100-ids-json", str(dev100_ids_p),
+                    "--dev500-ids-json", str(dev500_ids_p),
                     "--smoke-dialogues-per-arm", "2",
                     "--smoke-dialogues-per-problem", "1",
                     "--a7-model-path", "/dev/shm/a7",
@@ -641,11 +657,13 @@ class TestStage1AndStage3E2EDummyAndGuards(unittest.TestCase):
 
         self.assertTrue(check_idle_gpus(required_gpus=8, runner=_fake_nvidia)["ok"])
 
-        # 4. TechFailureGuard > 1% aborts
-        g = TechFailureGuard(max_rate=0.01)
-        g.record(100, 1)
+        # 4. TechFailureGuard: fails > max(10, 1% * calls) aborts (Inbox #7 Item 4)
+        g = TechFailureGuard(max_rate=0.01, min_floor=10)
+        g.record(70, 1)  # 1 <= 10 -> OK
         g.assert_ok()
-        g.record(100, 2)  # 3/200 = 1.5% > 1%
+        g.record(100, 9)  # 10 <= 10 -> OK
+        g.assert_ok()
+        g.record(10, 1)  # 11 > max(10, 1.8) -> ABORT
         with self.assertRaises(RuntimeError):
             g.assert_ok()
 
