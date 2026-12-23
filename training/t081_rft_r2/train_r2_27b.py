@@ -597,6 +597,7 @@ def run_r2_merge(a: argparse.Namespace) -> int:
         base_dir=Path(a.base_model),
         merged_dir=out_dir,
         adapter_dir=adapter_dir,
+        expected_missing_mtp=int(getattr(a, "expected_missing_mtp", 0)),
     )
     adapter_manifest = sha256_dir_manifest(adapter_dir)
     merged_manifest = sha256_dir_manifest(out_dir)
@@ -676,6 +677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     mg.add_argument("--adapter-dir", required=True)
     mg.add_argument("--merged-dir", required=True)
     mg.add_argument("--work-root", default=str(T081_WORK_ROOT))
+    mg.add_argument("--expected-missing-mtp", type=int, default=0)
     mg.add_argument("--out-json", default="")
 
     args = ap.parse_args(argv)

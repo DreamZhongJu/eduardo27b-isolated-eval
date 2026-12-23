@@ -158,14 +158,13 @@ def build_turn_sft_examples(
             try:
                 labels = build_supervision_labels(p_ids, f_ids)
             except ValueError as exc:
-                stats["examples_rejected_" + str(exc).split(":", 1)[0]] += 1
-                seg_ok = False
-                break
+                reason = str(exc).split(":", 1)[0]
+                stats["examples_rejected_" + reason] += 1
+                continue
 
             if len(f_ids) > int(max_seq_len):
                 stats["examples_rejected_too_long"] += 1
-                seg_ok = False
-                break
+                continue
 
             n_sup = sum(1 for x in labels if x != -100)
             seg_examples.append(
@@ -189,12 +188,27 @@ def build_turn_sft_examples(
             examples.extend(seg_examples)
             total_supervised_tokens += sum(e["n_supervised_tokens"] for e in seg_examples)
             total_prompt_tokens += sum(e["n_prompt_tokens"] for e in seg_examples)
+        elif seg_ok and not seg_examples:
+            stats["segments_dropped_zero_examples"] += 1
 
+    dropped_prefix = int(stats.get("examples_rejected_prefix_violation", 0))
+    dropped_too_long = int(stats.get("examples_rejected_too_long", 0))
+    dropped_other = sum(
+        int(v)
+        for k, v in stats.items()
+        if k.startswith("examples_rejected_")
+        and k not in ("examples_rejected_prefix_violation", "examples_rejected_too_long")
+    )
+    dropped_total = dropped_prefix + dropped_too_long + dropped_other
     out_stats = {
         **dict(sorted(stats.items())),
         "n_segments_kept": segments_kept,
         "n_examples": len(examples),
         "n_problems": len({e["source_id"] for e in examples}),
+        "examples_dropped_prefix_violation": dropped_prefix,
+        "examples_dropped_too_long": dropped_too_long,
+        "examples_dropped_other": dropped_other,
+        "examples_dropped_total": dropped_total,
         "total_prompt_tokens": total_prompt_tokens,
         "total_supervised_tokens": total_supervised_tokens,
         "mean_supervised_tokens_per_turn": round(
@@ -273,6 +287,12 @@ def build_paired_r2_sft_splits(
             "same_problems_segments_val_verified": True,
             "r2_sel_examples": len(sel_ex),
             "r2_rand_examples": len(rand_ex),
+            "r2_sel_examples_dropped_total": int(sel_stats["examples_dropped_total"]),
+            "r2_sel_examples_dropped_prefix_violation": int(sel_stats["examples_dropped_prefix_violation"]),
+            "r2_sel_examples_dropped_too_long": int(sel_stats["examples_dropped_too_long"]),
+            "r2_rand_examples_dropped_total": int(rand_stats["examples_dropped_total"]),
+            "r2_rand_examples_dropped_prefix_violation": int(rand_stats["examples_dropped_prefix_violation"]),
+            "r2_rand_examples_dropped_too_long": int(rand_stats["examples_dropped_too_long"]),
             "r2_sel_train_examples": len(sel_train),
             "r2_rand_train_examples": len(rand_train),
             "r2_sel_val_examples": len(sel_val),
@@ -294,12 +314,56 @@ def _write_jsonl_0600(path: Path, rows: Sequence[Mapping[str, Any]]) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def verify_stage1_frozen_inputs(
+    *,
+    r2_sel_path: Path,
+    r2_rand_path: Path,
+    stage1_summary_json: Path,
+    allow_smoke_input: bool = False,
+) -> dict[str, Any]:
+    """Verify Stage 2 frozen dialogue files match Stage 1 summary SHA-256 and refuse smoke inputs in formal mode."""
+    sel_p = Path(r2_sel_path)
+    rand_p = Path(r2_rand_path)
+    sum_p = Path(stage1_summary_json)
+    for label, p in (("r2_sel", sel_p), ("r2_rand", rand_p), ("stage1_summary", sum_p)):
+        if not p.is_file():
+            raise FileNotFoundError(f"STAGE2_INPUT_MISSING ({label}): {p}")
+        if not allow_smoke_input and "stage1_smoke" in str(p).replace("\\", "/").lower():
+            raise ValueError(f"STAGE2_REFUSED_SMOKE_INPUT ({label}): {p}")
+
+    summary = json.loads(sum_p.read_text(encoding="utf-8"))
+    s1_mode = str(summary.get("mode") or "")
+    if not allow_smoke_input and s1_mode != "full":
+        raise ValueError(f"STAGE2_REFUSED_NON_FULL_STAGE1_SUMMARY: mode={s1_mode!r} ({sum_p})")
+
+    actual_sel_sha = hashlib.sha256(sel_p.read_bytes()).hexdigest()
+    actual_rand_sha = hashlib.sha256(rand_p.read_bytes()).hexdigest()
+    exp_sel_sha = str(summary.get("r2_sel_dialogues_sha256") or "")
+    exp_rand_sha = str(summary.get("r2_rand_dialogues_sha256") or "")
+    if actual_sel_sha != exp_sel_sha:
+        raise ValueError(
+            f"STAGE2_FROZEN_SHA256_MISMATCH (r2_sel): actual={actual_sel_sha} expected={exp_sel_sha}"
+        )
+    if actual_rand_sha != exp_rand_sha:
+        raise ValueError(
+            f"STAGE2_FROZEN_SHA256_MISMATCH (r2_rand): actual={actual_rand_sha} expected={exp_rand_sha}"
+        )
+    return {
+        "ok": True,
+        "stage1_mode": s1_mode,
+        "r2_sel_dialogues_sha256": actual_sel_sha,
+        "r2_rand_dialogues_sha256": actual_rand_sha,
+    }
+
+
 def build_data_builder_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="T-081 Stage 2 CLI: build paired R2-sel & R2-rand turn-level SFT JSONL files"
     )
     ap.add_argument("--r2-sel-dialogues", required=True)
     ap.add_argument("--r2-rand-dialogues", required=True)
+    ap.add_argument("--stage1-summary-json", default="")
+    ap.add_argument("--allow-smoke-input", action="store_true")
     ap.add_argument("--tokenizer-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--val-share", type=float, default=0.05)
@@ -311,6 +375,19 @@ def build_data_builder_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None, *, tokenizer: Optional[Any] = None) -> int:
     ap = build_data_builder_parser()
     args = ap.parse_args(argv)
+
+    input_verification: Optional[dict[str, Any]] = None
+    if args.stage1_summary_json:
+        input_verification = verify_stage1_frozen_inputs(
+            r2_sel_path=Path(args.r2_sel_dialogues),
+            r2_rand_path=Path(args.r2_rand_dialogues),
+            stage1_summary_json=Path(args.stage1_summary_json),
+            allow_smoke_input=bool(args.allow_smoke_input),
+        )
+    elif not args.allow_smoke_input:
+        for p in (args.r2_sel_dialogues, args.r2_rand_dialogues):
+            if "stage1_smoke" in str(p).replace("\\", "/").lower():
+                raise ValueError(f"STAGE2_REFUSED_SMOKE_INPUT: {p}")
 
     sel_rows = [
         json.loads(ln)
@@ -346,6 +423,7 @@ def main(argv: Optional[Sequence[str]] = None, *, tokenizer: Optional[Any] = Non
         "r2_rand_val_sha256": _write_jsonl_0600(out_dir / "r2_rand_val.jsonl", splits["r2_rand"]["val"]),
     }
     summary = {
+        "input_verification": input_verification,
         "comparison": splits["comparison"],
         "r2_sel_stats": splits["r2_sel"]["stats"],
         "r2_rand_stats": splits["r2_rand"]["stats"],
@@ -361,6 +439,8 @@ def main(argv: Optional[Sequence[str]] = None, *, tokenizer: Optional[Any] = Non
     print(f"n_problems: {splits['comparison']['n_problems']}")
     print(f"r2_sel_train_examples: {splits['comparison']['r2_sel_train_examples']}")
     print(f"r2_rand_train_examples: {splits['comparison']['r2_rand_train_examples']}")
+    print(f"r2_sel_examples_dropped_total: {splits['comparison']['r2_sel_examples_dropped_total']}")
+    print(f"r2_rand_examples_dropped_total: {splits['comparison']['r2_rand_examples_dropped_total']}")
     return 0
 
 

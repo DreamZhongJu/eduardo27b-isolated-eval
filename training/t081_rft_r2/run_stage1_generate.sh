@@ -36,7 +36,7 @@ STUDENT_DIR="${T081_STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
 QWEN4_DIR="${T081_QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
 A7_ADAPTER_DIR="${T081_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 A7_MERGED_DIR="${T081_A7_MERGED_DIR:-${SHM}/t053_work/cs_bsp_27b_sft_merged}"
-T053_VAL_JSONL="${T081_T053_VAL_JSONL:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_data/val_full.jsonl}"
+T053_VAL_JSONL="${T081_T053_VAL_JSONL:-${SHM}/t053_work/sft_data/val_full.jsonl}"
 RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${BASE}/runs/t081_rft_r2_v1}}"
 OUT_DIR="${RUN_DIR}/stage1_${MODE}"
 
@@ -77,7 +77,11 @@ WEIGHT_JSON="${OUT_DIR}/stage1_weight_preflight.json"
 A7_SHA="$("${PY_EXE}" -c "import json; print(json.load(open('${WEIGHT_JSON}'))['a7_weight_sha256'])")"
 [ -n "${A7_SHA}" ] || { echo "ERROR empty A7_SHA" >&2; exit 2; }
 
-echo "=== [3/5] Rebuild Stage 1 problem list via T-053 build_examples -> split_train_val ==="
+echo "=== [3/5] Rebuild Stage 1 problem list via T-053 build_examples -> split_train_val & real-tokenizer request parity ==="
+"${PY_EXE}" -m training.t081_rft_r2.pro5000_cpu_preflight \
+  --only-request-parity \
+  --tokenizer-dir "${QWEN_BASE}" \
+  --run-dir "${OUT_DIR}"
 PROBS_JSONL="${OUT_DIR}/stage1_train_problems.jsonl"
 IDS_JSON="${OUT_DIR}/stage1_problem_ids.json"
 "${PY_EXE}" -m training.t081_rft_r2.prepare_problem_lists stage1 \

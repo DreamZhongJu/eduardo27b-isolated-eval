@@ -30,6 +30,8 @@ WORK="${T081_WORK_ROOT:-${SHM}/t081_work}"
 QWEN_BASE="${T081_QWEN_DIR:-${BASE}/weights/Qwen3.6-27B}"
 A7_ADAPTER_DIR="${T081_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 A7_MERGED_DIR="${T081_A7_MERGED_DIR:-${SHM}/t053_work/cs_bsp_27b_sft_merged}"
+STAGE1_FROZEN_DIR="${T081_STAGE1_FROZEN_DIR:-${RUN_DIR}/stage1_full/frozen}"
+STAGE1_SUMMARY_JSON="${STAGE1_FROZEN_DIR}/stage1_full_summary.json"
 SFT_DIR="${RUN_DIR}/stage2_sft_data"
 if [ "${MODE}" = "smoke" ]; then
   OUT_DIR="${RUN_DIR}/stage2_smoke"
@@ -69,10 +71,11 @@ echo "=== [2/5] Verify / auto-remerge A7 base on /dev/shm ==="
   --allow-a7-remerge \
   --out-json "${OUT_DIR}/a7_base_preflight.json"
 
-echo "=== [3/5] Build paired SFT data & matched 3-epoch step plan (CPU) ==="
+echo "=== [3/5] Build paired SFT data & matched 3-epoch step plan (CPU, verifying Stage 1 formal frozen SHA-256) ==="
 "${PY_EXE}" -m training.t081_rft_r2.data_builder \
-  --r2-sel-dialogues "${RUN_DIR}/frozen/r2_sel_dialogues.jsonl" \
-  --r2-rand-dialogues "${RUN_DIR}/frozen/r2_rand_dialogues.jsonl" \
+  --r2-sel-dialogues "${STAGE1_FROZEN_DIR}/r2_sel_dialogues.jsonl" \
+  --r2-rand-dialogues "${STAGE1_FROZEN_DIR}/r2_rand_dialogues.jsonl" \
+  --stage1-summary-json "${STAGE1_SUMMARY_JSON}" \
   --tokenizer-dir "${QWEN_BASE}" \
   --out-dir "${SFT_DIR}"
 
@@ -130,13 +133,14 @@ for ARM in R2-sel R2-rand; do
     --seed 42
 done
 
-echo "=== [5/5] CPU merge onto /dev/shm ONLY (never /data) ==="
+echo "=== [5/5] CPU merge onto /dev/shm ONLY (never /data; A7 base expected_missing_mtp=0) ==="
 for ARM in r2_sel r2_rand; do
   "${PY_EXE}" -m training.t081_rft_r2.train_r2_27b merge \
     --base-model "${A7_MERGED_DIR}" \
     --adapter-dir "${OUT_DIR}/${ARM}_best_adapter" \
     --merged-dir "${WORK}/${ARM}_27b_merged" \
     --work-root "${WORK}" \
+    --expected-missing-mtp 0 \
     --out-json "${OUT_DIR}/${ARM}_merge_receipt.json"
 done
 

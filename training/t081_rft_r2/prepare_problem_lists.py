@@ -320,6 +320,7 @@ def build_stage1_problem_list(
     a7_val_sids = sorted({str(r["source_id"]) for r in val_ex})
 
     t053_val_matched: Optional[bool] = None
+    t053_val_status = "uncompared_not_provided"
     if t053_val_source_ids is not None:
         ref_val_set = {str(x).strip() for x in t053_val_source_ids if str(x).strip()}
         if set(a7_val_sids) != ref_val_set:
@@ -328,6 +329,7 @@ def build_stage1_problem_list(
                 f"missing={len(ref_val_set - set(a7_val_sids))} extra={len(set(a7_val_sids) - ref_val_set)}"
             )
         t053_val_matched = True
+        t053_val_status = "matched"
 
     pool_by_sid = {str(p["source_id"]): dict(p) for p in clean_train_pool}
     missing = [s for s in a7_train_sids if s not in pool_by_sid]
@@ -348,6 +350,7 @@ def build_stage1_problem_list(
         "a7_train_problems": len(a7_train_sids),
         "a7_val_problems_excluded": len(a7_val_sids),
         "t053_val_full_matched": t053_val_matched,
+        "t053_val_full_status": t053_val_status,
         "n_t053_examples_built": len(examples),
     }
     return selected, a7_val_sids, meta
@@ -446,6 +449,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"a7_train_problems: {meta['a7_train_problems']}")
         print(f"a7_val_problems_excluded: {meta['a7_val_problems_excluded']}")
         print(f"t053_val_full_matched: {meta['t053_val_full_matched']}")
+        print(f"t053_val_full_status: {meta['t053_val_full_status']}")
         print(f"out_jsonl_sha256: {sha}")
         return 0
 
