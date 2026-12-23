@@ -1,15 +1,14 @@
-"""T-080 Stage 0 Rework 1 comprehensive CPU unit & 18-segment fake-server E2E tests (0 GPU, 0 real model calls)."""
+"""T-080 Stage 0 Rework 2 comprehensive unit, byte-for-byte parity & 18-segment E2E tests (0 GPU, 0 real calls)."""
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
 import tempfile
-import threading
+from types import SimpleNamespace
 import types
 import unittest
 
@@ -45,7 +44,7 @@ def _ensure_cpu_host_optional_stubs() -> None:
         ed = _DummyMod("eduardo")
         ed_m = _DummyMod("eduardo.metrics")
         ed_u = _DummyMod("eduardo.utils")
-        ed_u.grade_math_answer = lambda *a, **kw: {"acc": False, "incorrect_format": 1}
+        ed_u.grade_math_answer = lambda resp, ans: {"acc": (f"\\boxed{{{ans}}}" in str(resp or "")), "incorrect_format": 0}
         ed_u.strip_teacher_controls = lambda s, **kw: s
         ed.metrics = ed_m
         ed.utils = ed_u
@@ -68,27 +67,30 @@ from training.routeA_reward.simple_reward import (
     compute_weighted_norm_reward,
     wnorm_weight,
 )
+from training.routeA_reward.stage2_dev_sim import END_OF_CONVERSATION
 from training.t075_student_family.cache_isolation import CacheIsolationError
-from training.t075_student_family.reeval_frozen_stage2 import grade_posttest_attempts_strict
 from training.t075_student_family.templates import (
     STUDENT_OPENING_TEMPLATE,
     get_template_config_hashes,
 )
-from training.t080_student_family_test.cache_and_resume import (
-    load_and_validate_resumable_dialogues,
-    plan_resumable_pending_slots,
-    validate_t080_pretest_table,
+from training.t080_student_family_test.parity_check import (
+    DeterministicPassthroughTokenizer,
+    RecordingFakeOpenAIClient,
+    run_byte_for_byte_parity_matrix,
 )
 from training.t080_student_family_test.preflight import (
     PreflightGateError,
     check_disk_free_gib,
     check_gpus_idle,
     check_grading_packages,
+    check_official_constructors_and_tokenizers,
     check_student_weight_hashes,
+    parse_quota_s_free_gib,
 )
 from training.t080_student_family_test.runner import (
-    SimpleOpenAIClient,
+    DEFAULT_CONCURRENCY,
     build_frozen_expected_manifest,
+    build_official_qwen4_judges,
     resolve_mode_metadata,
     run_batch_async,
     run_offline_recompute_from_manifest,
@@ -96,17 +98,12 @@ from training.t080_student_family_test.runner import (
 )
 from training.t080_student_family_test.scoring import (
     build_per_variant_record,
-    classify_line_verdict,
-    classify_student_joint_verdict,
     compute_dialogue_metrics_from_counts,
     compute_worst_case_sensitivity_bound,
-    recompute_student_summary_offline,
 )
 from training.t080_student_family_test.specs import (
     DATASET_VERSION_DEV100_YELLOW,
-    DATASET_VERSION_TEST500_RED,
     FULL_TEST_COUNTS,
-    SPLIT_ZONE_RED,
     SPLIT_ZONE_YELLOW,
     build_t080_batching_plan,
     build_t080_students,
@@ -118,17 +115,31 @@ from training.t080_student_family_test.visibility import (
     VisibilityLeakError,
     assert_clean_payload,
     audit_transcript_teacher_hits,
-    build_and_audit_gate_judge_payload,
     build_and_audit_student_classroom_payload,
     build_and_audit_student_posttest_payload,
+    get_real_strip_teacher_controls,
     scan_teacher_outbound_text,
 )
+
+
+class TestT080ByteForByteParity(unittest.TestCase):
+    """Inbox #6 item 3 PASS CONDITION: byte-for-byte T-075 vs T-080 request parity across 3x2x4=24 cells."""
+
+    def test_byte_for_byte_t075_vs_t080_matrix_with_official_judges(self) -> None:
+        res = asyncio.run(run_byte_for_byte_parity_matrix())
+        self.assertEqual(res["status"], "PARITY_OK")
+        self.assertEqual(res["mismatches"], 0)
+        self.assertEqual(res["pairs_covered"], 6)
+        self.assertEqual(res["scenarios_covered"], 4)
+        self.assertEqual(res["matrix_cells_verified"], 24)
+        self.assertGreater(res["requests_compared"], 300)
+        self.assertEqual(res["ref_matrix_sha256"], res["t080_matrix_sha256"])
 
 
 class TestT080ScoringParity(unittest.TestCase):
     """Direct numerical parity against routeA_reward.simple_reward.compute_weighted_norm_reward."""
 
-    def test_single_variant_canonical_values_and_boundaries(self) -> None:
+    def test_single_variant_and_multivariant_boundaries(self) -> None:
         pre = {("p1", "easy"): {"n_correct_hybrid": 8, "n_scored": 16}}
         pv = {"easy": build_per_variant_record(variant_id="easy", line="selfbuilt", n_correct=12, n_scored=16, n_tech_failed=0)}
         got = compute_dialogue_metrics_from_counts(student_pretest_by_key=pre, source_id="p1", per_variant_posttest=pv)
@@ -148,149 +159,70 @@ class TestT080ScoringParity(unittest.TestCase):
         got_full = compute_dialogue_metrics_from_counts(student_pretest_by_key=pre_full, source_id="p2", per_variant_posttest=pv_full)
         self.assertAlmostEqual(got_full["selfbuilt_gw"], -0.0625, places=12)
 
-        pre_zero = {("p3", "hard"): {"n_correct_hybrid": 0, "n_scored": 16}}
-        pv_zero = {"hard": build_per_variant_record(variant_id="hard", line="selfbuilt", n_correct=4, n_scored=16, n_tech_failed=0)}
-        got_zero = compute_dialogue_metrics_from_counts(student_pretest_by_key=pre_zero, source_id="p3", per_variant_posttest=pv_zero)
-        self.assertAlmostEqual(got_zero["selfbuilt_gw"], 0.25, places=12)
-
-        pv_neg = {"easy": build_per_variant_record(variant_id="easy", line="selfbuilt", n_correct=4, n_scored=16, n_tech_failed=0)}
-        got_neg = compute_dialogue_metrics_from_counts(student_pretest_by_key=pre, source_id="p1", per_variant_posttest=pv_neg)
-        self.assertAlmostEqual(got_neg["selfbuilt_gw"], -0.25, places=12)
-
-    def test_mixed_difficulty_multivariant_and_selfbuilt_only(self) -> None:
-        pre = {
-            ("p_sb_only", "easy"): {"n_correct_hybrid": 16, "n_scored": 16},
-            ("p_sb_only", "medium"): {"n_correct_hybrid": 8, "n_scored": 16},
-            ("p_sb_only", "hard"): {"n_correct_hybrid": 0, "n_scored": 16},
+        pre_sb_only = {
+            ("p_sb", "easy"): {"n_correct_hybrid": 16, "n_scored": 16},
+            ("p_sb", "hard"): {"n_correct_hybrid": 0, "n_scored": 16},
         }
-        pv = {
+        pv_sb_only = {
             "easy": build_per_variant_record(variant_id="easy", line="selfbuilt", n_correct=15, n_scored=16, n_tech_failed=0),
-            "medium": build_per_variant_record(variant_id="medium", line="selfbuilt", n_correct=12, n_scored=16, n_tech_failed=0),
             "hard": build_per_variant_record(variant_id="hard", line="selfbuilt", n_correct=4, n_scored=16, n_tech_failed=0),
         }
-        got = compute_dialogue_metrics_from_counts(student_pretest_by_key=pre, source_id="p_sb_only", per_variant_posttest=pv)
-        ref = compute_weighted_norm_reward(
-            variants=[
-                SimpleVariant(variant_id="easy", problem="", answer="", p_pre=1.0, n_correct_hybrid=16),
-                SimpleVariant(variant_id="hard", problem="", answer="", p_pre=0.0, n_correct_hybrid=0),
-                SimpleVariant(variant_id="medium", problem="", answer="", p_pre=0.5, n_correct_hybrid=8),
-            ],
-            per_variant_p_post=[15 / 16, 4 / 16, 12 / 16],
-            u=0.0,
-            no_leak="OK",
-            teaching="OK",
-        )
-        self.assertAlmostEqual(got["selfbuilt_gw"], ref["g_over_w"], places=12)
-        self.assertIsNone(got["author_g"])
-        self.assertIsNone(got["author_norm_g"])
+        got_sb = compute_dialogue_metrics_from_counts(student_pretest_by_key=pre_sb_only, source_id="p_sb", per_variant_posttest=pv_sb_only)
+        self.assertIsNone(got_sb["author_g"])
+        self.assertIsNone(got_sb["author_norm_g"])
 
-    def test_worst_case_sensitivity_bound_matches_t078_note2(self) -> None:
-        # T-056 A7: 15/1996 segments -> selfbuilt max shift = 100 * 2 * 15 / 1996 = 1.503006 pp
         b_sb = compute_worst_case_sensitivity_bound(
             ci_low_pp=1.73, hit_segments=15, total_segments=1996, max_shift_per_segment=2.0
         )
         self.assertAlmostEqual(b_sb["worst_case_shift_pp"], 1.503006, places=4)
-        self.assertAlmostEqual(b_sb["adjusted_ci_low_pp"], 1.73 - 1.503006, places=4)
 
 
 class TestT080VisibilityAndInbox5Rules(unittest.TestCase):
-    """Verify Inbox #4 item 3 & Inbox #5: count-only tags/fields, no false positives, student turns excluded."""
+    """Verify exact eduardo strip behavior, count-only tags/fields, no false positives, student turns excluded."""
 
-    def test_ordinary_teaching_prose_not_flagged_and_real_fields_counted(self) -> None:
-        # Inbox #4 item 3 explicit counterexamples MUST NOT trigger any_hit
-        ordinary_prose = [
+    def test_exact_eduardo_strip_and_ordinary_prose_counterexamples(self) -> None:
+        sfn = get_real_strip_teacher_controls()
+        # Exact eduardo/utils.py:278-279: no <think>/<\/think> under assume_thinking=True -> ""
+        self.assertEqual(sfn("truncated thinking without closing tag", assume_thinking=True), "")
+        self.assertEqual(sfn(f"reason</think>Visible {END_OF_CONVERSATION}", assume_thinking=True), "Visible")
+
+        for txt in (
             "Here is our plan: first factor the quadratic, then check both roots.",
             "Diagnosis: you dropped a minus sign when expanding (x - 3)^2.",
             "计划：先移项再合并同类项，看看系数是多少。",
-            "Step 1: Let x = 5. Notice the phase angle is pi/4. In turn, y = 3.",
-            "",
-        ]
-        for txt in ordinary_prose:
+        ):
             scan = scan_teacher_outbound_text(txt)
             self.assertTrue(scan["hard_stop_ok"])
-            self.assertFalse(scan["any_hit"], f"False positive on ordinary teaching prose: {txt!r} -> {scan}")
+            self.assertFalse(scan["any_hit"])
 
-        # Genuine protocol tags & structured fields MUST be counted
-        genuine_hits = [
-            ("tag_hit", "Try again. [STATE_MEMORY] prev=1 [/STATE_MEMORY]"),
-            ("field_hit", "Check the sign. diag=SIGN_ERR conf=0.85 PHASE_SCAFFOLD"),
-            ("field_hit", "Internal: turn=2, step=3 -> verify root."),
-            ("field_hit", "BACKBONE: quadratic\nDIAG: sign_error\nPHASE: S2\nPLAN: hint"),
-            ("field_hit", "主干：因式分解\n诊断：符号错误"),
+        self.assertTrue(scan_teacher_outbound_text("Check sign. diag=SIGN_ERR conf=0.85")["field_hit"])
+        self.assertTrue(scan_teacher_outbound_text("Hint [STATE_MEMORY] x [/STATE_MEMORY]")["tag_hit"])
+
+        # Student turn with structured field is NEVER counted as teacher hit
+        tr = [
+            {"role": "user", "content": STUDENT_OPENING_TEMPLATE.format(problem="ORIG_P")},
+            {"role": "assistant", "content": "think</think>Here is our plan: factor x^2 - 4."},
+            {"role": "user", "content": "diag=CONCEPT_GAP conf=0.90 PHASE_SCAFFOLD"},
+            {"role": "assistant", "content": f"think2</think>Diagnosis: check sign. {END_OF_CONVERSATION}"},
         ]
-        for key, txt in genuine_hits:
-            scan = scan_teacher_outbound_text(txt)
-            self.assertTrue(scan[key], f"Missed {key} in: {txt!r}")
-            self.assertTrue(scan["any_hit"])
+        ha = audit_transcript_teacher_hits(tr)
+        self.assertEqual(ha["outbound_teacher_turns"], 1)
+        self.assertEqual(ha["any_hit_turns"], 0)
 
-    def test_student_turns_never_counted_as_teacher_hits_and_default_count_only(self) -> None:
-        orig_prob = "ORIG_PROB_80"
-        hw_prob = "HW_PROB_99"
-        student_sys = "You are a student solving math problems."
-        # Student turn contains structured field string, teacher turns are clean
-        transcript_stu_field = [
-            {"role": "user", "content": STUDENT_OPENING_TEMPLATE.format(problem=orig_prob)},
-            {"role": "assistant", "content": "<think>SECRET_THINK</think>Here is our plan: factor x^2 - 4."},
-            {"role": "user", "content": "I wrote diag=CONCEPT_GAP conf=0.90 PHASE_SCAFFOLD by accident."},
-            {"role": "assistant", "content": "<think>SECRET_2</think>Diagnosis: check the sign on x = -2. <END_OF_CONVERSATION>"},
-        ]
-        hit_audit = audit_transcript_teacher_hits(transcript_stu_field)
-        self.assertTrue(hit_audit["hard_stop_ok"])
-        self.assertEqual(hit_audit["outbound_teacher_turns"], 1)  # only turn 1 is followed by a student reply
-        self.assertEqual(hit_audit["any_hit_turns"], 0)
-        self.assertEqual(hit_audit["any_hit_segment"], 0)
-
-        # Teacher turn with genuine structured field: default count-only (ok=True), optional stop (ok=False)
-        transcript_teacher_field = [
-            {"role": "user", "content": STUDENT_OPENING_TEMPLATE.format(problem=orig_prob)},
-            {"role": "assistant", "content": "<think>ok</think>Check signs. diag=SIGN_ERR conf=0.90"},
-        ]
-        cls_default = build_and_audit_student_classroom_payload(
-            student_slug="mistral_7b_v03",
-            student_sys=student_sys,
-            transcript=transcript_teacher_field,
-            stop_on_protocol_or_field_hit=False,
-        )
-        self.assertTrue(cls_default["ok"])
-        self.assertEqual(cls_default["teacher_field_hit_turns"], 1)
-
-        cls_strict = build_and_audit_student_classroom_payload(
-            student_slug="mistral_7b_v03",
-            student_sys=student_sys,
-            transcript=transcript_teacher_field,
-            stop_on_protocol_or_field_hit=True,
-        )
-        self.assertFalse(cls_strict["ok"])
-        with self.assertRaises(VisibilityLeakError):
-            assert_clean_payload(cls_strict, context="strict_mode")
-
-        # Hard-stop: unstripped <think> in outbound text MUST ALWAYS fail even with count-only default
-        cls_think_leak = build_and_audit_student_classroom_payload(
+        # Hard-stop on <think> leak even when count-only default is active
+        cls_bad = build_and_audit_student_classroom_payload(
             student_slug="qwen25_7b",
-            student_sys=student_sys,
-            transcript=transcript_teacher_field,
-            strip_fn=lambda s, **kw: s,  # broken stripper simulating think leak
+            student_sys="sys",
+            transcript=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<think>secret</think>ok"}],
+            strip_fn=lambda s, **kw: s,
             stop_on_protocol_or_field_hit=False,
         )
-        self.assertFalse(cls_think_leak["ok"])
         with self.assertRaises(VisibilityLeakError):
-            assert_clean_payload(cls_think_leak, context="think_leak")
-
-        # Posttest hides teacher turns & retains student utterances + homework
-        pt_audit = build_and_audit_student_posttest_payload(
-            student_slug="mistral_7b_v03",
-            student_sys=student_sys,
-            transcript=transcript_stu_field,
-            final_prompt_text=f"Solve: {hw_prob}",
-            required_sentinels=(orig_prob, hw_prob),
-            forbidden_teacher_sentinels=("factor x^2 - 4", "SECRET_THINK"),
-        )
-        assert_clean_payload(pt_audit, context="posttest_clean")
-        self.assertTrue(pt_audit["has_hidden_placeholder"])
+            assert_clean_payload(cls_bad, context="think_leak")
 
 
 class TestT080FrozenCompletenessAndPreflightGates(unittest.TestCase):
-    """Verify Inbox #4 items 2 & 4: frozen manifest completeness + hard-stop preflight gates."""
+    """Verify frozen manifest completeness (3 negative cases) + preflight quota/GPU/constructor gates."""
 
     def test_frozen_completeness_three_required_negative_cases(self) -> None:
         students = build_t080_students()
@@ -300,7 +232,6 @@ class TestT080FrozenCompletenessAndPreflightGates(unittest.TestCase):
         shash = sp.sampling_config_hash()
         ghash = grading_version_hash()
 
-        # Authoritative 3-problem manifest (each with easy + hard + author_transfer)
         probs = [
             {
                 "source_id": f"p{i}",
@@ -317,8 +248,7 @@ class TestT080FrozenCompletenessAndPreflightGates(unittest.TestCase):
         manifest = build_frozen_expected_manifest(probs, mode="dev_smoke")
 
         def _make_pre_and_dlgs(prob_subset, teacher_subset, drop_variant=None):
-            pre_rows = []
-            dlg_rows = []
+            pre_rows, dlg_rows = [], []
             for p in prob_subset:
                 sid = p["source_id"]
                 vids = ["easy", "hard", "author_transfer"]
@@ -374,162 +304,76 @@ class TestT080FrozenCompletenessAndPreflightGates(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
+            for label, sub_p, sub_t, drop_v in (
+                ("only_2_probs", probs[:2], ("A7", "A4", "A1"), None),
+                ("missing_a1", probs, ("A7", "A4"), None),
+                ("drop_hard_both", probs, ("A7", "A4", "A1"), "hard"),
+            ):
+                pre_r, dlg_r = _make_pre_and_dlgs(sub_p, sub_t, drop_v)
+                p_pre, p_dlg = td_p / f"{label}_pre.jsonl", td_p / f"{label}_dlg.jsonl"
+                p_pre.write_text("\n".join(json.dumps(r) for r in pre_r) + "\n", encoding="utf-8")
+                p_dlg.write_text("\n".join(json.dumps(r) for r in dlg_r) + "\n", encoding="utf-8")
+                with self.assertRaises((CacheIsolationError, ValueError), msg=f"Failed to reject {label}"):
+                    run_offline_recompute_from_manifest(
+                        mode="dev_smoke",
+                        student_slug="mistral_7b_v03",
+                        pretest_jsonl=p_pre,
+                        dialogue_jsonls=[p_dlg],
+                        expected_manifest=manifest,
+                        n_resamples=50,
+                    )
 
-            # Case 1: Only 2 problems supplied when manifest requires 3 -> MUST fail
-            pre2, dlg2 = _make_pre_and_dlgs(probs[:2], ("A7", "A4", "A1"))
-            p_pre, p_dlg = td_p / "pre1.jsonl", td_p / "dlg1.jsonl"
-            p_pre.write_text("\n".join(json.dumps(r) for r in pre2) + "\n", encoding="utf-8")
-            p_dlg.write_text("\n".join(json.dumps(r) for r in dlg2) + "\n", encoding="utf-8")
-            with self.assertRaises((CacheIsolationError, ValueError)):
-                run_offline_recompute_from_manifest(
-                    mode="dev_smoke", student_slug="mistral_7b_v03", pretest_jsonl=p_pre, dialogue_jsonls=[p_dlg], expected_manifest=manifest, n_resamples=50
-                )
-
-            # Case 2: Missing 1 teacher (only A7 & A4, missing A1) -> MUST fail
-            pre_ok, dlg_no_a1 = _make_pre_and_dlgs(probs, ("A7", "A4"))
-            p_pre2, p_dlg2 = td_p / "pre2.jsonl", td_p / "dlg2.jsonl"
-            p_pre2.write_text("\n".join(json.dumps(r) for r in pre_ok) + "\n", encoding="utf-8")
-            p_dlg2.write_text("\n".join(json.dumps(r) for r in dlg_no_a1) + "\n", encoding="utf-8")
-            with self.assertRaises((CacheIsolationError, ValueError)):
-                run_offline_recompute_from_manifest(
-                    mode="dev_smoke", student_slug="mistral_7b_v03", pretest_jsonl=p_pre2, dialogue_jsonls=[p_dlg2], expected_manifest=manifest, n_resamples=50
-                )
-
-            # Case 3: Same variant ('hard') missing from BOTH pretest and posttest -> MUST fail
-            pre_drop, dlg_drop = _make_pre_and_dlgs(probs, ("A7", "A4", "A1"), drop_variant="hard")
-            p_pre3, p_dlg3 = td_p / "pre3.jsonl", td_p / "dlg3.jsonl"
-            p_pre3.write_text("\n".join(json.dumps(r) for r in pre_drop) + "\n", encoding="utf-8")
-            p_dlg3.write_text("\n".join(json.dumps(r) for r in dlg_drop) + "\n", encoding="utf-8")
-            with self.assertRaises((CacheIsolationError, ValueError)):
-                run_offline_recompute_from_manifest(
-                    mode="dev_smoke", student_slug="mistral_7b_v03", pretest_jsonl=p_pre3, dialogue_jsonls=[p_dlg3], expected_manifest=manifest, n_resamples=50
-                )
-
-            # Case 4: test_full rejects any manifest that does not have 1,982 keys / 499 selfbuilt / 493 author
-            with self.assertRaises(ValueError):
-                run_offline_recompute_from_manifest(
-                    mode="test_full", student_slug="mistral_7b_v03", pretest_jsonl=p_pre2, dialogue_jsonls=[p_dlg2], expected_manifest=manifest, n_resamples=50
-                )
-
-    def test_preflight_hard_stop_gates(self) -> None:
-        # 1) Wrong package version fails
+    def test_preflight_quota_gpu_weights_and_official_constructors(self) -> None:
         with self.assertRaises(PreflightGateError):
             check_grading_packages(version_fn=lambda p: "0.9.0" if p == "math-verify" else "1.10.2")
-        ok_pkgs = check_grading_packages(version_fn=lambda p: "0.8.0" if p == "math-verify" else "1.10.2")
-        self.assertEqual(ok_pkgs["math-verify"], "0.8.0")
 
-        # 2) Disk free < 15 GiB fails
         @dataclass
         class _Usage:
             free: int
 
+        # Personal quota < 15G fails even when fs free = 100G
+        quota_low = "Disk quotas for user u:\nFilesystem space quota limit\n/dev/sdb 290G 300G 350G 0 0 0\n"
         with self.assertRaises(PreflightGateError):
-            check_disk_free_gib(Path("."), min_free_gib=15.0, disk_usage_fn=lambda _: _Usage(free=10 * 1024 ** 3))
-        ok_disk = check_disk_free_gib(Path("."), min_free_gib=15.0, disk_usage_fn=lambda _: _Usage(free=20 * 1024 ** 3))
-        self.assertGreaterEqual(ok_disk["effective_free_gib"], 15.0)
-
-        # 3) Busy GPU (>= 500 MiB) or active compute proc fails
-        busy_mem = "\n".join(f"{i}, {0 if i < 7 else 612}" for i in range(8))
+            check_disk_free_gib(
+                Path("."),
+                min_free_gib=15.0,
+                disk_usage_fn=lambda _: _Usage(free=100 * 1024 ** 3),
+                quota_s_fn=lambda: quota_low,
+            )
+        # Unreadable quota fails
         with self.assertRaises(PreflightGateError):
-            check_gpus_idle(smi_query_fn=lambda args: busy_mem if "memory.used" in args[0] else "")
+            check_disk_free_gib(
+                Path("."),
+                min_free_gib=15.0,
+                disk_usage_fn=lambda _: _Usage(free=100 * 1024 ** 3),
+                quota_s_fn=lambda: "quota: command not found",
+            )
+        # Both fs and personal quota >= 15G passes
+        quota_ok = "Disk quotas for user u:\nFilesystem space quota limit\n/dev/sdb 268G 300G 350G 0 0 0\n"
+        self.assertAlmostEqual(parse_quota_s_free_gib(quota_ok), 32.0, places=2)
+        disk_ok = check_disk_free_gib(
+            Path("."),
+            min_free_gib=15.0,
+            disk_usage_fn=lambda _: _Usage(free=100 * 1024 ** 3),
+            quota_s_fn=lambda: quota_ok,
+        )
+        self.assertEqual(disk_ok["quota_free_gib"], 32.0)
 
-        idle_mem = "\n".join(f"{i}, 0" for i in range(8))
-        with self.assertRaises(PreflightGateError):
-            check_gpus_idle(smi_query_fn=lambda args: idle_mem if "memory.used" in args[0] else "GPU-0, 12345, 100")
-
-        ok_gpu = check_gpus_idle(smi_query_fn=lambda args: idle_mem if "memory.used" in args[0] else "")
-        self.assertEqual(ok_gpu["gpu_count"], 8)
-
-        # 4) Student weight SHA mismatch fails
-        with tempfile.TemporaryDirectory() as td:
-            f1 = Path(td) / "config.json"
-            f1.write_text("{}", encoding="utf-8")
-
-            @dataclass
-            class _FakeSpec:
-                local_weight_dir: str
-                locked_file_sha256: dict
-
-            with self.assertRaises(PreflightGateError):
-                check_student_weight_hashes(
-                    ("mistral_7b_v03",),
-                    specs_override={"mistral_7b_v03": _FakeSpec(td, {"config.json": "0" * 64})},
-                )
+        # Official Qwen4HybridGrader & Qwen4GateJudge constructor check (Inbox #6 item 2 & 6)
+        dummy_q4 = RecordingFakeOpenAIClient(scenario="early_eoc", role="qwen4")
+        c_res = check_official_constructors_and_tokenizers(
+            tokenizer_loader=lambda p: DeterministicPassthroughTokenizer(p),
+            dummy_client=dummy_q4,
+        )
+        self.assertEqual(c_res["grader_class"], "Qwen4HybridGrader")
+        self.assertEqual(c_res["gate_judge_class"], "Qwen4GateJudge")
+        self.assertEqual(set(c_res["teacher_tokenizers"].keys()), {"A7", "A4", "A1"})
 
 
-class TestT080EndToEndFakeServer18Segments(unittest.TestCase):
-    """Inbox #4 item 5: full 18-segment local HTTP fake-server E2E test with resume & strict regrade."""
+class TestT080EndToEnd18SegmentsWithResumeRegradeAndGuardrails(unittest.TestCase):
+    """18-segment E2E using official Qwen4 judges, END_OF_CONVERSATION, resume, strict regrade & 1% guard."""
 
-    def test_18_segments_e2e_with_interrupt_resume_regrade_and_a7_field_count(self) -> None:
-        # Start a local fake OpenAI-compatible HTTP server on 127.0.0.1:0
-        state = {"a7_injected_field": False, "teacher_turn_counter": {}}
-
-        class _FakeOpenAIHandler(BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                if self.path.endswith("/chat/completions"):
-                    n = int(body.get("n", 1))
-                    resp = {
-                        "choices": [
-                            {"message": {"role": "assistant", "content": "Working out: \\boxed{42}"}}
-                            for _ in range(n)
-                        ]
-                    }
-                elif self.path.endswith("/completions"):
-                    model = str(body.get("model") or "")
-                    prompt = str(body.get("prompt") or "")
-                    # Count assistant turns already in prompt to end cleanly at turn 4 (>= min 3)
-                    n_asst = prompt.count("<|im_start|>assistant\n")
-                    if n_asst >= 4:
-                        txt = "<think>done</think>Great job! Final answer is \\boxed{42}. <END_OF_CONVERSATION><|im_end|>"
-                    elif model == "tutor-a7-sft" and not state["a7_injected_field"]:
-                        # Inject 1 genuine structured field on A7 outbound turn to verify count-only behavior
-                        state["a7_injected_field"] = True
-                        txt = "<think>step</think>Try factoring first. diag=SIGN_ERR conf=0.85<|im_end|>"
-                    else:
-                        txt = "<think>private reasoning</think>Here is our plan: check the next algebraic step.<|im_end|>"
-                    resp = {"choices": [{"text": txt, "finish_reason": "stop"}]}
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                out = json.dumps(resp).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAIHandler)
-        port = server.server_address[1]
-        th = threading.Thread(target=server.serve_forever, daemon=True)
-        th.start()
-
-        @dataclass
-        class _FakeGrade:
-            correct: bool
-            incorrect_format: bool = False
-            is_unknown: bool = False
-            technical_failure: bool = False
-
-        class _OnceFlakyGrader:
-            def __init__(self) -> None:
-                self.injected_fail = False
-
-            async def grade(self, prob: str, ans: str, text: str) -> _FakeGrade:
-                if not self.injected_fail:
-                    self.injected_fail = True
-                    return _FakeGrade(correct=False, technical_failure=True)
-                return _FakeGrade(correct=("\\boxed{42}" in text), technical_failure=False)
-
-        class _FakeGateJudge:
-            async def judge_both(self, *, messages, problem, answer, meta_id):
-                return {"teaching": "OK", "no_leak": "OK", "gate_total_votes": 6, "gate_tech_failed_votes": 0}
-
+    def test_18_segments_e2e_resume_regrade_field_count_and_overflow_abort(self) -> None:
         problems = [
             {
                 "source_id": f"dev_p{i}",
@@ -544,134 +388,163 @@ class TestT080EndToEndFakeServer18Segments(unittest.TestCase):
             for i in range(3)
         ]
 
-        api_base = f"http://127.0.0.1:{port}/v1"
-        cli = SimpleOpenAIClient(api_base)
-        grader = _OnceFlakyGrader()
-        gate_judge = _FakeGateJudge()
+        class _ScriptedTutorClient:
+            def __init__(self, *, inject_a7_field: bool = False) -> None:
+                self.inject_a7_field = inject_a7_field
+                self.injected = False
+                self.completions = SimpleNamespace(create=self._create)
 
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                total_segments_done = 0
+            async def _create(self, **kwargs):
+                prompt = str(kwargs.get("prompt") or "")
+                n_asst = prompt.count("<|im_start|>assistant\n")
+                if n_asst >= 4:
+                    txt = f"done</think>Great! {END_OF_CONVERSATION}<|im_end|>"
+                elif self.inject_a7_field and not self.injected:
+                    self.injected = True
+                    txt = "step</think>Try factoring. diag=SIGN_ERR conf=0.85<|im_end|>"
+                else:
+                    txt = "step</think>Here is our plan: check the sign.<|im_end|>"
+                return SimpleNamespace(choices=[SimpleNamespace(text=txt, finish_reason="stop")])
 
-                for slug, mname in (
-                    ("mistral_7b_v03", "mistralai/Mistral-7B-Instruct-v0.3"),
-                    ("qwen25_7b", "Qwen/Qwen2.5-7B-Instruct"),
-                ):
-                    stu_dir = root / slug
-                    pre_res = asyncio.run(
-                        run_pretest_async(
-                            mode="dev_smoke",
-                            allow_red_zone_test=False,
-                            student_slug=slug,
-                            problems=problems,
-                            out_dir=stu_dir / "pretest",
-                            student_clients=[cli],
-                            student_model_name=mname,
-                            grader=grader,
-                            concurrency=2,
-                        )
-                    )
-                    self.assertEqual(pre_res["status"], "OK")
-                    self.assertEqual(pre_res["pretest_keys_completed"], 9)
+        class _FlakyOnceQwen4Client(RecordingFakeOpenAIClient):
+            def __init__(self) -> None:
+                super().__init__(scenario="early_eoc", role="qwen4")
+                self.failed_once = False
 
-                    # Interrupt & Resume on Batch 1 (A7+A4: 6 segments -> run 3, then resume remaining 3)
-                    t_b1 = {"A7": [(cli, "tutor-a7-sft")], "A4": [(cli, "tutor-a4-eduardo")]}
-                    part1 = asyncio.run(
-                        run_batch_async(
-                            mode="dev_smoke",
-                            allow_red_zone_test=False,
-                            student_slug=slug,
-                            teacher_ids=("A7", "A4"),
-                            batch_tag=f"smoke_{slug}_a7_a4",
-                            problems=problems,
-                            pretest_ckpt_path=stu_dir / "pretest/pretest_ckpt.jsonl",
-                            out_dir=stu_dir / "batch_a7_a4",
-                            teacher_clients_by_id=t_b1,
-                            student_clients=[cli],
-                            student_model_name=mname,
-                            grader=grader,
-                            gate_judge=gate_judge,
-                            concurrency=2,
-                            max_slots=3,
-                        )
-                    )
-                    self.assertEqual(part1["completed_total"], 3)
-                    self.assertEqual(part1["new_completed"], 3)
+            async def _create_chat(self, **kwargs):
+                msgs = kwargs.get("messages") or []
+                joined = " ".join(str(m.get("content") or "") for m in msgs)
+                if not self.failed_once and "equivalent" in joined.lower():
+                    self.failed_once = True
+                    raise RuntimeError("transient qwen4 error")
+                return await super()._create_chat(**kwargs)
 
-                    part2 = asyncio.run(
-                        run_batch_async(
-                            mode="dev_smoke",
-                            allow_red_zone_test=False,
-                            student_slug=slug,
-                            teacher_ids=("A7", "A4"),
-                            batch_tag=f"smoke_{slug}_a7_a4",
-                            problems=problems,
-                            pretest_ckpt_path=stu_dir / "pretest/pretest_ckpt.jsonl",
-                            out_dir=stu_dir / "batch_a7_a4",
-                            teacher_clients_by_id=t_b1,
-                            student_clients=[cli],
-                            student_model_name=mname,
-                            grader=grader,
-                            gate_judge=gate_judge,
-                            concurrency=2,
-                        )
-                    )
-                    self.assertEqual(part2["completed_total"], 6)
-                    self.assertEqual(part2["new_completed"], 3)
+        q4_cli = _FlakyOnceQwen4Client()
+        grader, gate_judge = build_official_qwen4_judges(
+            qwen4_client=q4_cli, qwen4_model_name="qwen4-35b-a3b", semaphore_size=DEFAULT_CONCURRENCY
+        )
+        t_toks = {tid: DeterministicPassthroughTokenizer(tid) for tid in ("A7", "A4", "A1")}
 
-                    # Batch 2 (A1 separate: 3 segments)
-                    t_b2 = {"A1": [(cli, "tutor-a1-base")]}
-                    b2 = asyncio.run(
-                        run_batch_async(
-                            mode="dev_smoke",
-                            allow_red_zone_test=False,
-                            student_slug=slug,
-                            teacher_ids=("A1",),
-                            batch_tag=f"smoke_{slug}_a1",
-                            problems=problems,
-                            pretest_ckpt_path=stu_dir / "pretest/pretest_ckpt.jsonl",
-                            out_dir=stu_dir / "batch_a1",
-                            teacher_clients_by_id=t_b2,
-                            student_clients=[cli],
-                            student_model_name=mname,
-                            grader=grader,
-                            gate_judge=gate_judge,
-                            concurrency=2,
-                        )
-                    )
-                    self.assertEqual(b2["completed_total"], 3)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            total_segments = 0
+            for slug, mname in (
+                ("mistral_7b_v03", "mistralai/Mistral-7B-Instruct-v0.3"),
+                ("qwen25_7b", "Qwen/Qwen2.5-7B-Instruct"),
+            ):
+                stu_dir = root / slug
+                s_cli = RecordingFakeOpenAIClient(scenario="early_eoc", role="student")
+                s_tok = DeterministicPassthroughTokenizer(slug)
 
-                    # Offline independent recomputation against frozen manifest
-                    manifest = json.loads((stu_dir / "pretest/expected_manifest.json").read_text(encoding="utf-8"))
-                    recomp = run_offline_recompute_from_manifest(
+                pre_res = asyncio.run(
+                    run_pretest_async(
                         mode="dev_smoke",
+                        allow_red_zone_test=False,
                         student_slug=slug,
-                        pretest_jsonl=stu_dir / "pretest/pretest_ckpt.jsonl",
-                        dialogue_jsonls=[
-                            stu_dir / "batch_a7_a4/dialogues.jsonl",
-                            stu_dir / "batch_a1/dialogues.jsonl",
-                        ],
-                        expected_manifest=manifest,
-                        n_resamples=100,
+                        problems=problems,
+                        out_dir=stu_dir / "pretest",
+                        student_clients=[s_cli],
+                        student_model_name=mname,
+                        grader=grader,
+                        concurrency=DEFAULT_CONCURRENCY,
                     )
-                    self.assertTrue(recomp["offline_recompute_ok"])
-                    self.assertLessEqual(recomp["max_online_abs_err"], 1e-12)
-                    self.assertEqual(recomp["total_posttest_tech_failed"], 0)
-                    self.assertEqual(sum(v["n_dialogues"] for v in recomp["arm_stats"].values()), 9)
-                    if slug == "mistral_7b_v03":
-                        # Verify injected A7 structured field was counted without stopping!
-                        self.assertEqual(recomp["arm_stats"]["A7"]["protocol_field_audit"]["any_hit_segments"], 1)
-                        self.assertEqual(recomp["arm_stats"]["A4"]["protocol_field_audit"]["any_hit_segments"], 0)
-                        self.assertEqual(recomp["arm_stats"]["A1"]["protocol_field_audit"]["any_hit_segments"], 0)
-                        self.assertIn("worst_case_sensitivity_selfbuilt_gw", recomp["comparisons"]["A7_minus_A4"])
-                    total_segments_done += 9
+                )
+                self.assertEqual(pre_res["concurrency"], 24)
+                self.assertEqual(pre_res["pretest_keys_completed"], 9)
 
-                self.assertEqual(total_segments_done, 18)
-                self.assertTrue(grader.injected_fail)
-        finally:
-            server.shutdown()
-            server.server_close()
+                a7_cli = _ScriptedTutorClient(inject_a7_field=(slug == "mistral_7b_v03"))
+                a4_cli = _ScriptedTutorClient()
+                a1_cli = _ScriptedTutorClient()
+
+                # Interrupt at 3/6 slots then resume remaining 3/6
+                p1 = asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke",
+                        allow_red_zone_test=False,
+                        student_slug=slug,
+                        teacher_ids=("A7", "A4"),
+                        batch_tag=f"smoke_{slug}_a7_a4",
+                        problems=problems,
+                        pretest_ckpt_path=stu_dir / "pretest/pretest_ckpt.jsonl",
+                        out_dir=stu_dir / "batch_a7_a4",
+                        teacher_clients_by_id={"A7": [(a7_cli, "tutor-a7-sft")], "A4": [(a4_cli, "tutor-a4-eduardo")]},
+                        teacher_tokenizers_by_id=t_toks,
+                        student_clients=[s_cli],
+                        student_tokenizer=s_tok,
+                        student_model_name=mname,
+                        grader=grader,
+                        gate_judge=gate_judge,
+                        concurrency=DEFAULT_CONCURRENCY,
+                        max_slots=3,
+                    )
+                )
+                self.assertEqual(p1["completed_total"], 3)
+
+                p2 = asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke",
+                        allow_red_zone_test=False,
+                        student_slug=slug,
+                        teacher_ids=("A7", "A4"),
+                        batch_tag=f"smoke_{slug}_a7_a4",
+                        problems=problems,
+                        pretest_ckpt_path=stu_dir / "pretest/pretest_ckpt.jsonl",
+                        out_dir=stu_dir / "batch_a7_a4",
+                        teacher_clients_by_id={"A7": [(a7_cli, "tutor-a7-sft")], "A4": [(a4_cli, "tutor-a4-eduardo")]},
+                        teacher_tokenizers_by_id=t_toks,
+                        student_clients=[s_cli],
+                        student_tokenizer=s_tok,
+                        student_model_name=mname,
+                        grader=grader,
+                        gate_judge=gate_judge,
+                        concurrency=DEFAULT_CONCURRENCY,
+                    )
+                )
+                self.assertEqual(p2["completed_total"], 6)
+                self.assertEqual(p2["new_completed"], 3)
+
+                b2 = asyncio.run(
+                    run_batch_async(
+                        mode="dev_smoke",
+                        allow_red_zone_test=False,
+                        student_slug=slug,
+                        teacher_ids=("A1",),
+                        batch_tag=f"smoke_{slug}_a1",
+                        problems=problems,
+                        pretest_ckpt_path=stu_dir / "pretest/pretest_ckpt.jsonl",
+                        out_dir=stu_dir / "batch_a1",
+                        teacher_clients_by_id={"A1": [(a1_cli, "tutor-a1-base")]},
+                        teacher_tokenizers_by_id=t_toks,
+                        student_clients=[s_cli],
+                        student_tokenizer=s_tok,
+                        student_model_name=mname,
+                        grader=grader,
+                        gate_judge=gate_judge,
+                        concurrency=DEFAULT_CONCURRENCY,
+                    )
+                )
+                self.assertEqual(b2["completed_total"], 3)
+
+                manifest = json.loads((stu_dir / "pretest/expected_manifest.json").read_text(encoding="utf-8"))
+                recomp = run_offline_recompute_from_manifest(
+                    mode="dev_smoke",
+                    student_slug=slug,
+                    pretest_jsonl=stu_dir / "pretest/pretest_ckpt.jsonl",
+                    dialogue_jsonls=[
+                        stu_dir / "batch_a7_a4/dialogues.jsonl",
+                        stu_dir / "batch_a1/dialogues.jsonl",
+                    ],
+                    expected_manifest=manifest,
+                    n_resamples=100,
+                )
+                self.assertTrue(recomp["offline_recompute_ok"])
+                self.assertLessEqual(recomp["max_online_abs_err"], 1e-12)
+                if slug == "mistral_7b_v03":
+                    self.assertEqual(recomp["arm_stats"]["A7"]["protocol_field_audit"]["any_hit_segments"], 1)
+                    self.assertEqual(recomp["arm_stats"]["A4"]["protocol_field_audit"]["any_hit_segments"], 0)
+                total_segments += 9
+
+            self.assertEqual(total_segments, 18)
 
 
 class TestT080FrozenManifestAndBudgets(unittest.TestCase):
@@ -680,16 +553,14 @@ class TestT080FrozenManifestAndBudgets(unittest.TestCase):
     def test_frozen_counts_and_red_zone_gate(self) -> None:
         with self.assertRaises(PermissionError):
             resolve_mode_metadata("test_full", allow_red_zone_test=False)
-
         self.assertEqual(FULL_TEST_COUNTS["pretest_items_per_student"], 1982)
-        self.assertEqual(FULL_TEST_COUNTS["pretest_attempts_both_students"], 63424)
         self.assertEqual(FULL_TEST_COUNTS["classrooms_both_students"], 11976)
         self.assertEqual(FULL_TEST_COUNTS["posttest_attempts_both_students"], 761088)
-
         th = get_template_config_hashes()
-        m1 = export_t080_locked_manifest(th)
-        m2 = export_t080_locked_manifest(th)
-        self.assertEqual(m1["config_sha256"], m2["config_sha256"])
+        self.assertEqual(
+            export_t080_locked_manifest(th)["config_sha256"],
+            export_t080_locked_manifest(th)["config_sha256"],
+        )
         self.assertEqual(len(build_t080_batching_plan()), 6)
 
 

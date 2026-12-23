@@ -1,18 +1,19 @@
 """T-080 three-path visibility audit and T-078 补记 2 protocol/field hit counting.
 
-Per Inbox #4 item 3 & Inbox #5 (2026-12-23 user decision):
-  - Uses the REAL eduardo.utils.strip_teacher_controls when available (no secondary cleaning;
-    sending path matches T-056).
+Per Inbox #4 item 3, Inbox #5 (2026-12-23 user decision), & Inbox #6:
+  - Uses the REAL eduardo.utils.strip_teacher_controls when installed (no secondary cleaning;
+    sending path matches T-056/T-075 verbatim).
+  - Bare-CPU fallback matches eduardo/utils.py:268-286 character-for-character (including returning
+    "" when assume_thinking=True and neither <think> nor </think> appears, and lowercase
+    <end_of_conversation>).
   - Hard-stop (VisibilityLeakError) ONLY on:
       1. Private thinking (<think> / </think> / private think sentinel) in student or gate-judge input
       2. Teacher visible text leaking into hidden-teacher posttest (or missing '(hidden)' placeholder)
       3. Cross-student template bleed ([INST] in Qwen2.5, <|im_start|> in Mistral) or template fallback
   - Protocol tags and structured fields (T-078 补记 2口径):
       * Default: COUNT ONLY, DO NOT STOP (stop_on_protocol_or_field_hit=False).
-      * Scans ONLY teacher outbound turns (never counts student turns as teacher hits!).
+      * Scans ONLY teacher outbound turns followed by a student reply (student turns NEVER counted!).
       * Avoids false positives on ordinary teaching prose ("plan:", "Diagnosis:", "计划：", etc.).
-      * Reports per-arm: outbound_teacher_turns, tag_hit_turns, field_hit_turns,
-        any_hit_turns, any_hit_segments, total_segments.
 """
 from __future__ import annotations
 
@@ -28,35 +29,43 @@ from training.t075_student_family.templates import (
     render_student_native_prompt,
 )
 
+_THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL)
+
 
 class VisibilityLeakError(ValueError):
     """Raised on hard-stop visibility violations (private think leak, teacher-in-posttest, template bleed)."""
 
 
+def _exact_eduardo_strip_teacher_controls(text: str, assume_thinking: bool = True) -> str:
+    """Character-for-character mirror of EduardoRL eduardo/utils.py:268-286 (for bare CPU hosts)."""
+    if not text:
+        return text
+    if assume_thinking and "</think>" not in text and "<think>" not in text:
+        return ""
+    text = _THINK_RE.sub("", text)
+    if "</think>" in text:
+        text = text.split("</think>", 1)[-1]
+    if "<think>" in text:
+        text = text.split("<think>", 1)[0]
+    text = text.replace("<end_of_conversation>", "")
+    return text.strip()
+
+
 def get_real_strip_teacher_controls() -> Callable[..., str]:
-    """Return real eduardo.utils.strip_teacher_controls if installed, else exact T-056 equivalent."""
+    """Return real eduardo.utils.strip_teacher_controls if installed, else exact mirror."""
     try:
         from eduardo.utils import strip_teacher_controls as real_fn  # type: ignore
 
         if callable(real_fn):
-            # Verify it is not a no-op dummy stub (check <think> stripping)
-            if real_fn("<think>secret</think>hello", assume_thinking=True).strip() == "hello":
+            # Verify it is the real implementation (not a bare-host no-op stub)
+            if (
+                real_fn("<think>secret</think>hello<end_of_conversation>", assume_thinking=True) == "hello"
+                and real_fn("no_tags_truncated_think", assume_thinking=True) == ""
+            ):
                 return real_fn
     except Exception:
         pass
-    return _fallback_strip_teacher_controls
-
-
-def _fallback_strip_teacher_controls(raw_text: str, *, assume_thinking: bool = True) -> str:
-    """Exact equivalent of eduardo.utils.strip_teacher_controls for bare CPU hosts (no secondary cleaning)."""
-    s = str(raw_text or "")
-    s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL)
-    if assume_thinking and "</think>" in s:
-        s = s.split("</think>", 1)[1]
-    if "<think>" in s:
-        s = s.split("<think>", 1)[0]
-    s = s.replace("<END_OF_CONVERSATION>", "").replace("[END_OF_CONVERSATION]", "")
-    return s.strip()
+    return _exact_eduardo_strip_teacher_controls
 
 
 # Hard-stop private thinking tags (must NEVER appear in student classroom, gate judge, or posttest)
@@ -123,8 +132,6 @@ STRUCTURED_FIELD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Multi-line 4-line state header check: only triggers when >= 2 distinct protocol header keys appear
-# at line starts in the SAME teacher message (never on a single "plan:" / "Diagnosis:" / "计划：").
 _FOUR_LINE_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("backbone", re.compile(r"(?:^|\n)\s*(?:BACKBONE\s*:|主干\s*[:：])\s*\S+", re.IGNORECASE)),
     ("diag", re.compile(r"(?:^|\n)\s*(?:DIAG(?:NOSIS)?\s*:|诊断\s*[:：])\s*\S+", re.IGNORECASE)),
@@ -171,10 +178,7 @@ def audit_transcript_teacher_hits(
     strip_fn: Callable[..., str] | None = None,
     assume_thinking: bool = True,
 ) -> dict[str, Any]:
-    """Count protocol tags and structured fields on ACTUAL teacher outbound turns followed by student reply.
-
-    Student turns ('user') are NEVER counted as teacher hits (per Inbox #4 item 3 & T-078 补记 2).
-    """
+    """Count protocol tags and structured fields on ACTUAL teacher outbound turns followed by student reply."""
     sfn = strip_fn or get_real_strip_teacher_controls()
     non_sys = [m for m in transcript if str(m.get("role") or "") != "system"]
     outbound_turns = 0
@@ -186,7 +190,6 @@ def audit_transcript_teacher_hits(
     for i, m in enumerate(non_sys):
         if str(m.get("role") or "") != "assistant":
             continue
-        # Count teacher turns that are followed by a student reply (matching T-078 补记 2 "发出轮")
         has_following_student = any(str(later.get("role") or "") == "user" for later in non_sys[i + 1 :])
         if not has_following_student:
             continue
@@ -248,17 +251,14 @@ def build_and_audit_student_classroom_payload(
         student_slug, norm_msgs, verify_jinja2_parity=verify_jinja2_parity
     )
 
-    # Hard-stop checks on actual rendered string
     think_hits = [tok for tok in HARD_STOP_THINK_TOKENS if tok in rendered]
     sentinel_hits = [sen for sen in forbidden_sentinels if sen and sen in rendered]
     template_bleed = _check_cross_student_template_bleed(student_slug, rendered)
 
-    # Count-only protocol/field check ONLY on teacher outbound messages (student-view role == 'user', excluding opening)
     teacher_tag_hits = 0
     teacher_field_hits = 0
     teacher_any_hits = 0
-    for idx, m in enumerate(raw_msgs):
-        # In raw_msgs (student view), role=='user' comes from teacher assistant turns (and system is idx 0)
+    for m in raw_msgs:
         if str(m.get("role") or "") != "user":
             continue
         scan = scan_teacher_outbound_text(str(m.get("content") or ""))

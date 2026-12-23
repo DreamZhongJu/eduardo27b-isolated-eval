@@ -8,3 +8,4 @@ export CUDA_VISIBLE_DEVICES=""
 
 python3 -m unittest discover -s "${REPO_ROOT}/training/t080_student_family_test" -p "test_t080_*.py" -v
 python3 -m training.t080_student_family_test.stage0_precheck
+python3 -m training.t080_student_family_test.parity_check

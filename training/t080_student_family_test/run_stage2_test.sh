@@ -101,7 +101,7 @@ wait_url() {
   done
 }
 
-# 1. Real-environment unit tests + hard-stop pre-GPU preflight gates
+# 1. Real-environment unit tests + hard-stop pre-GPU preflight gates + real-tokenizer parity
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest -v training.t080_student_family_test.test_t080_stage0
 "${PY_EXE}" -B -m training.t080_student_family_test.preflight \
   --base "${BASE}" \
@@ -109,6 +109,9 @@ CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest -v training.t080_student_fami
   --min-free-gib 15.0 \
   --expected-gpus 8 \
   --max-gpu-mem-mib 500
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t080_student_family_test.parity_check \
+  --base "${BASE}" \
+  --require-real-tokenizers
 
 G=(0 1 2 3 4 5 6 7)
 
@@ -170,22 +173,24 @@ run_student_full() {
 
   # Wave 1/4: Independent Pretest (1,982 keys)
   "${PY_EXE}" -B -m training.t080_student_family_test.runner pretest \
-    --mode test_full --allow-red-zone-test --base "${BASE}" --student-slug "${SLUG}" \
+    --mode test_full --allow-red-zone-test --base "${BASE}" --student-slug "${SLUG}" --student-weight-dir "${WDIR}" \
     --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
     --student-model-name "${SERVED_NAME}" \
     --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
+    --concurrency 24 \
     --out-dir "${STU_OUT}/pretest"
 
   # Wave 2/5: A7 + A4 same batch interleaved (3,992 classrooms)
   local B1_JSON
-  B1_JSON="{\"A7\":{\"api_base\":\"http://127.0.0.1:${P_A7}/v1\",\"model_name\":\"tutor-a7-sft\"},\"A4\":{\"api_base\":\"http://127.0.0.1:${P_A4}/v1\",\"model_name\":\"tutor-a4-eduardo\"}}"
+  B1_JSON="{\"A7\":{\"api_base\":\"http://127.0.0.1:${P_A7}/v1\",\"model_name\":\"tutor-a7-sft\",\"weight_path\":\"${A7_DIR}\"},\"A4\":{\"api_base\":\"http://127.0.0.1:${P_A4}/v1\",\"model_name\":\"tutor-a4-eduardo\",\"weight_path\":\"${A4_DIR}\"}}"
   "${PY_EXE}" -B -m training.t080_student_family_test.runner run_batch \
-    --mode test_full --allow-red-zone-test --base "${BASE}" --student-slug "${SLUG}" \
+    --mode test_full --allow-red-zone-test --base "${BASE}" --student-slug "${SLUG}" --student-weight-dir "${WDIR}" \
     --teachers A7,A4 --batch-tag "t080_${SLUG}_batch_a7_a4" \
     --teacher-endpoints-json "${B1_JSON}" \
     --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
     --student-model-name "${SERVED_NAME}" \
     --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
+    --concurrency 24 \
     --pretest-ckpt "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
     --out-dir "${STU_OUT}/batch_a7_a4"
 
@@ -209,14 +214,15 @@ run_student_full() {
   wait_url "http://127.0.0.1:${P_A1B}/v1/models" 900 "${PID_A1B}" "tutor_a1b" "${STU_OUT}/logs/vllm_a1b.log"
 
   local B2_JSON
-  B2_JSON="{\"A1\":{\"api_bases\":[\"http://127.0.0.1:${P_A1A}/v1\",\"http://127.0.0.1:${P_A1B}/v1\"],\"model_name\":\"tutor-a1-base\"}}"
+  B2_JSON="{\"A1\":{\"api_bases\":[\"http://127.0.0.1:${P_A1A}/v1\",\"http://127.0.0.1:${P_A1B}/v1\"],\"model_name\":\"tutor-a1-base\",\"weight_path\":\"${A1_DIR}\"}}"
   "${PY_EXE}" -B -m training.t080_student_family_test.runner run_batch \
-    --mode test_full --allow-red-zone-test --base "${BASE}" --student-slug "${SLUG}" \
+    --mode test_full --allow-red-zone-test --base "${BASE}" --student-slug "${SLUG}" --student-weight-dir "${WDIR}" \
     --teachers A1 --batch-tag "t080_${SLUG}_batch_a1" \
     --teacher-endpoints-json "${B2_JSON}" \
     --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
     --student-model-name "${SERVED_NAME}" \
     --qwen4-api-base "http://127.0.0.1:${P_Q4}/v1" \
+    --concurrency 24 \
     --pretest-ckpt "${STU_OUT}/pretest/pretest_ckpt.jsonl" \
     --out-dir "${STU_OUT}/batch_a1"
 
