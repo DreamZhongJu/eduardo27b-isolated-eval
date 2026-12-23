@@ -291,35 +291,36 @@ class TestRework4All7Items(unittest.TestCase):
                 t053_val_source_ids=["wrong_val_id"],
             )
 
-    def test_item5_and_item6_weight_preflight_unlocked_author_refusal_and_coverage_counter(self) -> None:
-        """Items 5 & 6:
-        1. Formal Stage 3 refuses to start while LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS is None.
+    def test_item5_and_item6_weight_preflight_locked_author_394_and_coverage_counter(self) -> None:
+        """Items 5 & 6 (updated for Inbox #11 Item 3):
+        1. LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS is locked to 394; non-394 is refused.
         2. Stage 3 refuses missing/unset R2 weight SHA-256.
-        3. evaluate_stage3_criteria checks author track against locked paper_transfer count (not 500)
+        3. evaluate_stage3_criteria checks author track against locked 394 count
            and marks criterion4_attribution as cross_wave_comparison=True.
         4. audit_dev500_paper_transfer counts paper_transfer coverage without emitting plaintext.
         5. weight_preflight aborts if R2 merged dir is missing.
         """
-        self.assertIsNone(eval_r2_dev500.LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS)
+        self.assertEqual(eval_r2_dev500.LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS, 394)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             p_file = root / "probs.jsonl"
             p_file.write_text(json.dumps({"source_id": "d0", "selfbuilt_variants": []}) + "\n", encoding="utf-8")
             ap = eval_r2_dev500.build_stage3_parser()
-            # 1. Refuses formal full mode when author coverage is not locked
-            args_unlocked = ap.parse_args(
+            # 1. Refuses formal full mode when expected-author-problems != locked 394
+            args_wrong_au = ap.parse_args(
                 [
                     "--mode", "full",
                     "--out-dir", str(root / "out"),
                     "--eval-problems-jsonl", str(p_file),
+                    "--expected-author-problems", "400",
                     "--a7-weight-sha256", "a" * 64,
                     "--r2-sel-weight-sha256", "b" * 64,
                     "--r2-rand-weight-sha256", "c" * 64,
                 ]
             )
-            with self.assertRaisesRegex(ValueError, "STAGE3_AUTHOR_COVERAGE_NOT_LOCKED"):
-                asyncio.run(eval_r2_dev500.run_stage3_eval_async(args_unlocked, preflight_fn=lambda: {"ok": True}))
+            with self.assertRaisesRegex(ValueError, "STAGE3_AUTHOR_COVERAGE_LOCK_MISMATCH"):
+                asyncio.run(eval_r2_dev500.run_stage3_eval_async(args_wrong_au, preflight_fn=lambda: {"ok": True}))
 
             # 2. Refuses missing R2 weight SHA-256
             args_no_sha = ap.parse_args(

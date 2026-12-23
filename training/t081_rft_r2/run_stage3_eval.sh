@@ -43,9 +43,9 @@ WORK="${T081_WORK_ROOT:-${SHM}/t081_work}"
 SEL_MERGED_DIR="${T081_SEL_MERGED_DIR:-${WORK}/r2_sel_27b_merged}"
 RAND_MERGED_DIR="${T081_RAND_MERGED_DIR:-${WORK}/r2_rand_27b_merged}"
 PRETEST_CKPT="${T081_PRETEST_CKPT:-${BASE}/runs/t051_cs_bsp_dev100_v1/pretest/pretest_ckpt.jsonl}"
-EXPECTED_AUTHOR="${EXPECTED_AUTHOR_ARG:-${T081_EXPECTED_AUTHOR_PROBLEMS:-0}}"
+EXPECTED_AUTHOR="${EXPECTED_AUTHOR_ARG:-${T081_EXPECTED_AUTHOR_PROBLEMS:-394}}"
 
-RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${BASE}/runs/t081_rft_r2_v1}}"
+RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${WORK}/run_v1}}"
 OUT_DIR="${RUN_DIR}/stage3_${MODE}"
 
 for p in "${RUN_DIR}" "${OUT_DIR}" "${PRETEST_CKPT}"; do
@@ -53,7 +53,13 @@ for p in "${RUN_DIR}" "${OUT_DIR}" "${PRETEST_CKPT}"; do
 done
 
 umask 077
-mkdir -p "${OUT_DIR}/logs"
+export TMPDIR="${WORK}/tmp"
+export VLLM_CACHE_ROOT="${WORK}/cache/vllm"
+export TRITON_CACHE_DIR="${WORK}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${WORK}/cache/inductor"
+export XDG_CACHE_HOME="${WORK}/cache/xdg"
+mkdir -p "${WORK}" "${RUN_DIR}" "${OUT_DIR}/logs" "${TMPDIR}" "${VLLM_CACHE_ROOT}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${XDG_CACHE_HOME}"
+chmod 700 "${WORK}" "${RUN_DIR}"
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
@@ -63,15 +69,21 @@ export PYTHONUNBUFFERED=1
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
 export HF_HUB_DISABLE_TELEMETRY=1
 
-echo "=== [1/6] Verify grader versions & 8 idle GPUs + storage/quota BEFORE launching services ==="
+echo "=== [1/6] Verify grader versions, /dev/shm write-dir lock, 8 idle GPUs & /dev/shm gate BEFORE launching services ==="
 "${PY_EXE}" -c "
 import importlib.metadata as md, json, sys
-from training.t081_rft_r2.runtime_guards import run_preflight_guards
+from training.t081_rft_r2.runtime_guards import compute_required_shm_gib, run_preflight_guards
 assert md.version('math-verify') == '0.8.0'
 assert md.version('latex2sympy2-extended') == '1.10.2'
+req_shm = compute_required_shm_gib(3, a7_merged_dir='${A7_MERGED_DIR}')
 res = run_preflight_guards(
     required_gpus=8,
-    min_shm_free_gib=60.0,
+    min_shm_free_gib=req_shm,
+    write_dirs=[
+        '${WORK}', '${RUN_DIR}', '${OUT_DIR}',
+        '${TMPDIR}', '${VLLM_CACHE_ROOT}', '${TRITON_CACHE_DIR}',
+        '${TORCHINDUCTOR_CACHE_DIR}', '${XDG_CACHE_HOME}',
+    ],
     merged_dirs=['${A7_MERGED_DIR}', '${SEL_MERGED_DIR}', '${RAND_MERGED_DIR}'],
 )
 print(json.dumps(res, indent=2, sort_keys=True))

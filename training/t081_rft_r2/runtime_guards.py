@@ -24,12 +24,71 @@ import subprocess
 import urllib.request
 from typing import Any, Callable, Optional, Sequence
 
+DEFAULT_SHM_ROOT = "/dev/shm"
 DEFAULT_MAX_IDLE_GPU_MIB = 500
 DEFAULT_MIN_DATA_DISK_FREE_GIB = 120.0
 DEFAULT_MIN_DATA_QUOTA_FREE_GIB = 15.0
-DEFAULT_MIN_SHM_FREE_GIB = 60.0
+DEFAULT_MIN_SHM_FREE_GIB = 20.0
+STAGE1_MIN_SHM_FREE_GIB = 20.0
+STAGE2_MIN_SHM_FREE_GIB = 120.0
+STAGE3_MIN_SHM_FREE_GIB = 20.0
+A7_REMERGE_EXTRA_SHM_GIB = 51.0
 DEFAULT_MAX_TECH_FAILURE_RATE = 0.01
 DEFAULT_MIN_TECH_FAILURE_FLOOR = 10
+
+
+def assert_all_write_dirs_under_shm(
+    write_dirs: Sequence[str | Path],
+    *,
+    shm_root: Optional[str | Path] = None,
+) -> list[str]:
+    """Resolve every write/cache/output directory and refuse any path outside ``/dev/shm`` (Inbox #11 Item 1)."""
+    shm_root = DEFAULT_SHM_ROOT if shm_root is None else shm_root
+    shm_prefix = str(Path(shm_root)).replace("\\", "/").rstrip("/")
+    try:
+        shm_res = str(Path(shm_root).resolve()).replace("\\", "/").rstrip("/")
+    except OSError:
+        shm_res = shm_prefix
+
+    resolved_list: list[str] = []
+    for wd in write_dirs:
+        if not str(wd or "").strip():
+            continue
+        p = Path(wd)
+        raw_s = str(p).replace("\\", "/")
+        try:
+            res_s = str(p.resolve()).replace("\\", "/")
+        except OSError:
+            res_s = raw_s
+        in_shm = (
+            res_s == shm_res
+            or res_s.startswith(shm_res + "/")
+            or raw_s == shm_prefix
+            or raw_s.startswith(shm_prefix + "/")
+        )
+        # Note: if raw path looked like /dev/shm/... but symlink resolves outside /dev/shm, reject!
+        if not (res_s == shm_res or res_s.startswith(shm_res + "/")):
+            raise ValueError(
+                f"WRITE_DIR_NOT_UNDER_SHM: {wd!r} resolves to {res_s!r}, outside {shm_res!r}"
+            )
+        resolved_list.append(res_s)
+    return resolved_list
+
+
+def compute_required_shm_gib(
+    stage: int,
+    *,
+    a7_merged_dir: Optional[str | Path] = None,
+) -> float:
+    """Compute required /dev/shm free GiB (Inbox #11 Item 2):
+    Stage 1/3 >= 20G, Stage 2 >= 120G; add +51G if A7 merged weights are absent and must be re-merged.
+    """
+    base = STAGE2_MIN_SHM_FREE_GIB if int(stage) == 2 else STAGE1_MIN_SHM_FREE_GIB
+    needs_a7_remerge = False
+    if a7_merged_dir is not None:
+        p = Path(a7_merged_dir)
+        needs_a7_remerge = not (p.is_dir() and any(p.glob("*.safetensors")))
+    return float(base + (A7_REMERGE_EXTRA_SHM_GIB if needs_a7_remerge else 0.0))
 
 
 def _run_cmd(cmd: Sequence[str]) -> tuple[int, str, str]:
@@ -179,16 +238,18 @@ def check_storage_and_quota(
     disk_usage_fn: Optional[Callable[[str], Any]] = None,
     runner: Optional[Callable[[Sequence[str]], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
+    """Check /dev/shm free space (blocking gate); report /data disk & personal quota as print-only (Inbox #11 Item 2)."""
     disk_usage_fn = shutil.disk_usage if disk_usage_fn is None else disk_usage_fn
     runner = _run_cmd if runner is None else runner
     errors: list[str] = []
+    info_notes: list[str] = []
 
-    du_data = disk_usage_fn(data_path)
-    data_free_gib = float(du_data.free) / (1024.0 ** 3)
-    if data_free_gib < float(min_data_disk_free_gib):
-        errors.append(
-            f"data_disk_free_below_min: {data_free_gib:.2f} GiB < {min_data_disk_free_gib:.2f} GiB"
-        )
+    try:
+        du_data = disk_usage_fn(data_path)
+        data_free_gib: Optional[float] = float(du_data.free) / (1024.0 ** 3)
+    except OSError as exc:
+        data_free_gib = None
+        info_notes.append(f"data_disk_unreadable: {exc}")
 
     du_shm = disk_usage_fn(shm_path)
     shm_free_gib = float(du_shm.free) / (1024.0 ** 3)
@@ -204,21 +265,21 @@ def check_storage_and_quota(
         quota_free_gib = parse_quota_free_gib(out_qs) if rc_qs == 0 else None
 
     if quota_free_gib is None:
-        errors.append(f"quota_unreadable: rc={rc_q} err={err_q.strip()}")
+        info_notes.append(f"quota_unreadable_print_only: rc={rc_q} err={err_q.strip()}")
     elif quota_free_gib < float(min_quota_free_gib):
-        errors.append(
-            f"quota_free_below_min: {quota_free_gib:.2f} GiB < {min_quota_free_gib:.2f} GiB"
+        info_notes.append(
+            f"quota_below_15g_print_only: {quota_free_gib:.2f} GiB < {min_quota_free_gib:.2f} GiB"
         )
 
     return {
         "ok": len(errors) == 0,
         "errors": errors,
-        "data_free_gib": round(data_free_gib, 2),
+        "info_notes": info_notes,
+        "data_free_gib": round(data_free_gib, 2) if data_free_gib is not None else None,
         "shm_free_gib": round(shm_free_gib, 2),
         "quota_free_gib": round(quota_free_gib, 2) if quota_free_gib is not None else None,
-        "min_data_disk_free_gib": float(min_data_disk_free_gib),
-        "min_quota_free_gib": float(min_quota_free_gib),
         "min_shm_free_gib": float(min_shm_free_gib),
+        "data_and_quota_blocking": False,
     }
 
 
@@ -301,17 +362,20 @@ def run_runner_preflight_guards(
     min_shm_free_gib: float = DEFAULT_MIN_SHM_FREE_GIB,
     min_data_disk_free_gib: float = DEFAULT_MIN_DATA_DISK_FREE_GIB,
     min_quota_free_gib: float = DEFAULT_MIN_DATA_QUOTA_FREE_GIB,
+    write_dirs: Sequence[str | Path] = (),
     merged_dirs: Sequence[str | Path] = (),
+    shm_root: Optional[str | Path] = None,
     health_fn: Optional[Callable[[str, float], tuple[bool, str]]] = None,
     runner: Optional[Callable[[Sequence[str]], tuple[int, str, str]]] = None,
     disk_usage_fn: Optional[Callable[[str], Any]] = None,
 ) -> dict[str, Any]:
     """Preflight guards for Python runners (Stage 1 / Stage 3) AFTER services are launched.
-    Checks service readiness, /dev/shm, /data disk & personal quota, and merged-weight path.
-    Does NOT check idle GPUs (services are already running on the GPUs).
+    Checks service readiness, /dev/shm free space, write_dirs under /dev/shm, and merged-weight path.
+    /data & personal quota are print-only (never block). Does NOT check idle GPUs.
     """
     for md in merged_dirs:
         assert_merged_weight_not_on_data(md)
+    checked_write_dirs = assert_all_write_dirs_under_shm(write_dirs, shm_root=shm_root) if write_dirs else []
     svc_res = check_services_ready(service_endpoints, health_fn=health_fn)
     st_res = check_storage_and_quota(
         min_data_disk_free_gib=min_data_disk_free_gib,
@@ -323,6 +387,7 @@ def run_runner_preflight_guards(
     ok = bool(svc_res.get("ok") and st_res.get("ok"))
     return {
         "ok": ok,
+        "write_dirs_verified_under_shm": checked_write_dirs,
         "services": svc_res,
         "storage": st_res,
     }
@@ -334,13 +399,16 @@ def run_preflight_guards(
     min_shm_free_gib: float = DEFAULT_MIN_SHM_FREE_GIB,
     min_data_disk_free_gib: float = DEFAULT_MIN_DATA_DISK_FREE_GIB,
     min_quota_free_gib: float = DEFAULT_MIN_DATA_QUOTA_FREE_GIB,
+    write_dirs: Sequence[str | Path] = (),
     merged_dirs: Sequence[str | Path] = (),
+    shm_root: Optional[str | Path] = None,
     runner: Optional[Callable[[Sequence[str]], tuple[int, str, str]]] = None,
     disk_usage_fn: Optional[Callable[[str], Any]] = None,
 ) -> dict[str, Any]:
     """Pre-launch guards for shell scripts / Stage 2 training BEFORE occupying GPUs."""
     for md in merged_dirs:
         assert_merged_weight_not_on_data(md)
+    checked_write_dirs = assert_all_write_dirs_under_shm(write_dirs, shm_root=shm_root) if write_dirs else []
     gpu_res = check_idle_gpus(required_gpus=required_gpus, runner=runner)
     st_res = check_storage_and_quota(
         min_data_disk_free_gib=min_data_disk_free_gib,
@@ -352,6 +420,7 @@ def run_preflight_guards(
     ok = bool(gpu_res.get("ok") and st_res.get("ok"))
     return {
         "ok": ok,
+        "write_dirs_verified_under_shm": checked_write_dirs,
         "gpu": gpu_res,
         "storage": st_res,
     }

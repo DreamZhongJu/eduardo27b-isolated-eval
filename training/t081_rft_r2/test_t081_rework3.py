@@ -95,7 +95,8 @@ class TestRework3All11Items(unittest.TestCase):
             # Patch ONLY low-level OS probes inside runtime_guards so the REAL run_runner_preflight_guards runs!
             with mock.patch("training.t081_rft_r2.runtime_guards._http_health_ok", return_value=(True, "http_200")), \
                  mock.patch("training.t081_rft_r2.runtime_guards.shutil.disk_usage", side_effect=fake_du), \
-                 mock.patch("training.t081_rft_r2.runtime_guards._run_cmd", return_value=(0, ok_quota, "")):
+                 mock.patch("training.t081_rft_r2.runtime_guards._run_cmd", return_value=(0, ok_quota, "")), \
+                 mock.patch("training.t081_rft_r2.runtime_guards.DEFAULT_SHM_ROOT", str(root)):
                 rc = generate_and_score.main(
                     [
                         "--mode", "smoke",

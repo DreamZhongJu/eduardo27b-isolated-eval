@@ -34,6 +34,7 @@ from training.t081_rft_r2.dev500_audit import LOCKED_DEV500_IDS_SHA256, sha256_f
 
 EXPECTED_T053_QUALIFIED_PROBLEMS = 722
 EXPECTED_T053_QUALIFIED_SEGMENTS = 1226
+LOCKED_DEV500_AUTHOR_PROBLEMS = 394
 
 
 def _write_jsonl_0600(path: Path, rows: Sequence[Mapping[str, Any]]) -> str:
@@ -371,7 +372,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p3 = sub.add_parser("stage3-dev500", help="Generate Stage 3 Dev-500 problem list (T-023 bf16 + paper_transfer)")
     p3.add_argument("--dev500-jsonl", required=True)
     p3.add_argument("--t023-jsonl", default="")
-    p3.add_argument("--expected-author-problems", type=int, default=0)
+    p3.add_argument("--expected-author-problems", type=int, default=LOCKED_DEV500_AUTHOR_PROBLEMS)
     p3.add_argument("--out-jsonl", required=True)
     p3.add_argument("--out-ids-json", required=True)
 

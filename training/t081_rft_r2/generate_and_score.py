@@ -82,7 +82,11 @@ async def run_stage1_async(
     if preflight_fn is not None:
         pf = preflight_fn()
     else:
-        pf = run_runner_preflight_guards(service_endpoints=endpoints)
+        pf = run_runner_preflight_guards(
+            service_endpoints=endpoints,
+            min_shm_free_gib=20.0,
+            write_dirs=[args.run_dir],
+        )
     if not pf.get("ok"):
         raise RuntimeError(f"STAGE1_PREFLIGHT_BLOCKED: {json.dumps(pf, sort_keys=True)}")
 

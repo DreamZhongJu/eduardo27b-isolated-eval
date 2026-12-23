@@ -172,17 +172,27 @@ def run_4_scenario_request_parity_with_tokenizer(tokenizer: Any) -> dict[str, An
             t77_q4_sorted = sorted(t77_q4.log, key=_hash_item)
             t81_q4_sorted = sorted(t81_q4.log, key=_hash_item)
 
+            exp_finish = str(fx["expected_finish"])
+            finish_match = (
+                str(rec81["finish_reason"]) == exp_finish
+                and str(roll77["finish_reason"]) == exp_finish
+            )
             checks = {
                 "tutor": _hash_reqs(t77_tutor.log) == _hash_reqs(t81_tutor.log),
                 "student_classroom": _hash_reqs(t77_stu_cls) == _hash_reqs(t81_stu_cls),
                 "student_posttest": _hash_reqs(t77_stu_post) == _hash_reqs(t81_stu_post),
                 "qwen4": _hash_reqs(t77_q4_sorted) == _hash_reqs(t81_q4_sorted),
+                "finish_reason_matches_expected": finish_match,
             }
             if not all(checks.values()):
                 receipt["all_channels_byte_identical"] = False
-                receipt["errors"].append(f"{fx['scenario']}:{checks}")
+                receipt["errors"].append(
+                    f"{fx['scenario']}:expected_finish={exp_finish},got_t81={rec81['finish_reason']},got_t77={roll77['finish_reason']},checks={checks}"
+                )
             receipt["scenarios"][fx["scenario"]] = {
+                "expected_finish": exp_finish,
                 "finish_reason": rec81["finish_reason"],
+                "t077_finish_reason": roll77["finish_reason"],
                 "channels_match": checks,
                 "tutor_reqs": len(t81_tutor.log),
                 "tutor_sha256": _hash_reqs(t81_tutor.log),

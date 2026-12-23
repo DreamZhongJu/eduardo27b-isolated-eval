@@ -24,9 +24,8 @@ BASE="${PRO5000_BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
 ENV_DIR="${PRO5000_ENV_DIR:-${BASE}/envs/pro5000-fast}"
 PY_EXE="${PRO5000_PY:-${ENV_DIR}/bin/python}"
 SHM="${T081_SHM_ROOT:-/dev/shm/zhujie_a_group}"
-
-RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${BASE}/runs/t081_rft_r2_v1}}"
 WORK="${T081_WORK_ROOT:-${SHM}/t081_work}"
+RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${WORK}/run_v1}}"
 QWEN_BASE="${T081_QWEN_DIR:-${BASE}/weights/Qwen3.6-27B}"
 A7_ADAPTER_DIR="${T081_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 A7_MERGED_DIR="${T081_A7_MERGED_DIR:-${SHM}/t053_work/cs_bsp_27b_sft_merged}"
@@ -46,18 +45,30 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export PATH="${ENV_DIR}/bin:${PATH}"
 export HF_HUB_DISABLE_TELEMETRY=1
+export TMPDIR="${WORK}/tmp"
+export VLLM_CACHE_ROOT="${WORK}/cache/vllm"
+export TRITON_CACHE_DIR="${WORK}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${WORK}/cache/inductor"
+export XDG_CACHE_HOME="${WORK}/cache/xdg"
 
 umask 077
-mkdir -p "${OUT_DIR}" "${WORK}"
+mkdir -p "${WORK}" "${RUN_DIR}" "${OUT_DIR}" "${TMPDIR}" "${VLLM_CACHE_ROOT}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${XDG_CACHE_HOME}"
+chmod 700 "${WORK}" "${RUN_DIR}"
 
-echo "=== [1/5] Pre-launch idle GPU + storage + quota check (BEFORE torchrun) ==="
+echo "=== [1/5] Pre-launch /dev/shm write-dir lock, 8 idle GPUs & /dev/shm gate (BEFORE torchrun) ==="
 "${PY_EXE}" -c "
 import json, sys
-from training.t081_rft_r2.runtime_guards import run_preflight_guards
+from training.t081_rft_r2.runtime_guards import compute_required_shm_gib, run_preflight_guards
+req_shm = compute_required_shm_gib(2, a7_merged_dir='${A7_MERGED_DIR}')
 res = run_preflight_guards(
     required_gpus=8,
-    min_shm_free_gib=110.0,
-    merged_dirs=['${WORK}/r2_sel_27b_merged', '${WORK}/r2_rand_27b_merged'],
+    min_shm_free_gib=req_shm,
+    write_dirs=[
+        '${WORK}', '${RUN_DIR}', '${OUT_DIR}', '${SFT_DIR}',
+        '${TMPDIR}', '${VLLM_CACHE_ROOT}', '${TRITON_CACHE_DIR}',
+        '${TORCHINDUCTOR_CACHE_DIR}', '${XDG_CACHE_HOME}',
+    ],
+    merged_dirs=['${A7_MERGED_DIR}', '${WORK}/r2_sel_27b_merged', '${WORK}/r2_rand_27b_merged'],
 )
 print(json.dumps(res, indent=2, sort_keys=True))
 sys.exit(0 if res['ok'] else 2)

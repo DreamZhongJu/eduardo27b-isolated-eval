@@ -147,9 +147,10 @@ def _build_4_scenario_fixtures() -> list[dict[str, Any]]:
         (f"step{i}</think>Keep checking step {i}.<|im_end|>", "stop")
         for i in range(12)
     ]
-    # 3. token_budget (huge thought blows 16384 byte budget on turn 1)
+    # 3. token_budget (diverse non-compressible text blows 16384-token budget under both BPE & byte tokenizers)
+    s3_body = " ".join(f"step{i}_{i * 17 + 3}" for i in range(6000))
     s3_tutor = [
-        ("x" * 17000 + "</think>Let's start.<|im_end|>", "stop"),
+        (s3_body + "</think>Let's start.<|im_end|>", "stop"),
     ]
     # 4. blanked_turn (turn 1 has empty visible reply after </think>, then recovers and ends at turn 3)
     s4_tutor = [
@@ -622,28 +623,32 @@ class TestStage1AndStage3E2EDummyAndGuards(unittest.TestCase):
             self.assertIn("verdict", res["criteria"])
 
     def test_runtime_guards_gpu_quota_shm_merged_and_failure_rate(self) -> None:
-        # 1. Quota parser & < 15G / unreadable abort
+        # 1. Quota parser & print-only /data quota vs blocking /dev/shm gate (Inbox #11 Item 2)
         q_low = "Disk quotas for user zhujie:\n/dev/nvme1n1  289G  300G  500G\n"
         self.assertAlmostEqual(parse_quota_free_gib(q_low), 11.0, places=2)
         q_ok = "Disk quotas for user zhujie:\n/dev/nvme1n1  250G  300G  500G\n"
         self.assertAlmostEqual(parse_quota_free_gib(q_ok), 50.0, places=2)
 
         fake_du = lambda _p: SimpleNamespace(free=int(200 * (1024 ** 3)))
-        r_low = check_storage_and_quota(
+        r_low_quota = check_storage_and_quota(
+            min_shm_free_gib=20.0,
             disk_usage_fn=fake_du,
             runner=lambda cmd: (0, q_low, ""),
         )
-        self.assertFalse(r_low["ok"])
-        self.assertTrue(any("quota_free_below_min" in e for e in r_low["errors"]))
+        self.assertTrue(r_low_quota["ok"])
+        self.assertAlmostEqual(r_low_quota["quota_free_gib"], 11.0, places=2)
 
-        r_unreadable = check_storage_and_quota(
-            disk_usage_fn=fake_du,
-            runner=lambda cmd: (1, "", "quota: command not found"),
+        fake_du_low_shm = lambda p: SimpleNamespace(free=int((10 if "shm" in str(p) else 200) * (1024 ** 3)))
+        r_low_shm = check_storage_and_quota(
+            min_shm_free_gib=20.0,
+            disk_usage_fn=fake_du_low_shm,
+            runner=lambda cmd: (0, q_ok, ""),
         )
-        self.assertFalse(r_unreadable["ok"])
-        self.assertTrue(any("quota_unreadable" in e for e in r_unreadable["errors"]))
+        self.assertFalse(r_low_shm["ok"])
+        self.assertTrue(any("shm_free_below_min" in e for e in r_low_shm["errors"]))
 
         r_ok = check_storage_and_quota(
+            min_shm_free_gib=20.0,
             disk_usage_fn=fake_du,
             runner=lambda cmd: (0, q_ok, ""),
         )

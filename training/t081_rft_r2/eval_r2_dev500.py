@@ -41,8 +41,8 @@ from training.t081_rft_r2.prepare_problem_lists import verify_stage3_problem_ids
 from training.t081_rft_r2.runtime_guards import TechFailureGuard, run_runner_preflight_guards
 
 LEAK_RATE_TOLERANCE_PP = 2.0
-# Unlocked until Pro 5000 read-only count (audit_dev500_paper_transfer.py) is run & locked (Inbox #8 Item 6).
-LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS: Optional[int] = None
+# Locked from Pro 5000 real-data CPU preflight (Inbox #11 Item 3): 394 Dev-500 problems have paper_transfer variants.
+LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS: int = 394
 
 
 def _validate_weight_sha256(arm_id: str, raw: str) -> str:
@@ -210,11 +210,55 @@ def _append_jsonl_0600(path: Path, rec: Mapping[str, Any]) -> None:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+def _compute_self_generated_only_gw_for_record(
+    rec: Mapping[str, Any],
+    prob: Optional[Mapping[str, Any]],
+) -> Optional[float]:
+    """Compute descriptive G/W strictly on variants with ``origin == 'self_generated'`` (Inbox #11 Item 5)."""
+    if prob is None:
+        return None
+    sb_vars = [
+        v
+        for v in (prob.get("selfbuilt_variants") or [])
+        if str(v.get("origin") or "").strip().lower() == "self_generated"
+    ]
+    if not sb_vars:
+        return None
+    chunks = rec.get("posttest_chunks") or {}
+    if not chunks:
+        return None
+
+    from training.cs_bsp_t052.eval_dev100_4b import score_dialogue_t051_parity
+
+    post_vars: list[dict[str, Any]] = []
+    for v in sb_vars:
+        vid = str(v["variant_id"])
+        ch = chunks.get(vid)
+        if not ch:
+            return None
+        bits = list(ch.get("chunk_a") or []) + list(ch.get("chunk_b") or [])
+        if not bits:
+            return None
+        post_vars.append(
+            {
+                "variant_id": vid,
+                "n_correct": sum(int(x) for x in bits),
+                "n_scored": len(bits),
+            }
+        )
+
+    sub_prob = {**dict(prob), "selfbuilt_variants": sb_vars, "author_variant": None}
+    res = score_dialogue_t051_parity(sub_prob, {"variants": post_vars}, None)
+    val = res.get("wnorm_g_over_w")
+    return float(val) if val is not None else None
+
+
 def summarize_stage3_records(
     records: Sequence[Mapping[str, Any]],
     *,
     mode: str = "full",
     min_author_paired_problems: Optional[int] = None,
+    prob_by_id: Optional[Mapping[str, Mapping[str, Any]]] = None,
     n_bootstrap: int = 10000,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -225,6 +269,7 @@ def summarize_stage3_records(
     arm_stats: dict[str, dict[str, Any]] = {}
     gw_by_arm_prob: dict[str, dict[str, float]] = {}
     au_by_arm_prob: dict[str, dict[str, float]] = {}
+    sg_by_arm_prob: dict[str, dict[str, float]] = {}
     ov_by_arm: dict[str, dict[str, Any]] = {}
 
     for arm in ARMS_T081:
@@ -232,6 +277,7 @@ def summarize_stage3_records(
         n_d = len(recs)
         gw_p: dict[str, list[float]] = defaultdict(list)
         au_p: dict[str, list[float]] = defaultdict(list)
+        sg_p: dict[str, list[float]] = defaultdict(list)
         det_leaks = 0
         broad_unflagged = 0
         qwen4_leaks = 0
@@ -244,6 +290,10 @@ def summarize_stage3_records(
                 gw_p[sid].append(float(sc["wnorm_g_over_w"]))
             if sc.get("author_transfer_g") is not None:
                 au_p[sid].append(float(sc["author_transfer_g"]))
+            if prob_by_id is not None:
+                sg_val = _compute_self_generated_only_gw_for_record(r, prob_by_id.get(sid))
+                if sg_val is not None:
+                    sg_p[sid].append(sg_val)
             dl = r.get("deterministic_leak") or {}
             if dl.get("leaked"):
                 det_leaks += 1
@@ -258,8 +308,10 @@ def summarize_stage3_records(
 
         gw_means = {s: sum(v) / len(v) for s, v in gw_p.items() if v}
         au_means = {s: sum(v) / len(v) for s, v in au_p.items() if v}
+        sg_means = {s: sum(v) / len(v) for s, v in sg_p.items() if v}
         gw_by_arm_prob[arm] = gw_means
         au_by_arm_prob[arm] = au_means
+        sg_by_arm_prob[arm] = sg_means
         ov_sum = summarize_group_tutor_prior_overlap(recs)
         ov_by_arm[arm] = ov_sum
         arm_stats[arm] = {
@@ -329,6 +381,32 @@ def summarize_stage3_records(
             "criterion4_attribution": {"gain_from_selection": None, "attribution": None},
         }
 
+    sg_arm_means = {
+        arm: {
+            "n_problems": len(sg_by_arm_prob[arm]),
+            "gw_mean_pct": round((sum(sg_by_arm_prob[arm].values()) / len(sg_by_arm_prob[arm])) * 100.0, 2)
+            if sg_by_arm_prob[arm]
+            else None,
+        }
+        for arm in ARMS_T081
+    }
+    descriptive_sg_only = {
+        "descriptive_only": True,
+        "origin_filter": "self_generated",
+        "arms": sg_arm_means,
+        "contrasts": {
+            "R2-sel_minus_A7": paired_metric_bootstrap_pp(
+                sg_by_arm_prob["R2-sel"], sg_by_arm_prob["A7"], n_bootstrap=n_bootstrap, seed=seed
+            ),
+            "R2-sel_minus_R2-rand": paired_metric_bootstrap_pp(
+                sg_by_arm_prob["R2-sel"], sg_by_arm_prob["R2-rand"], n_bootstrap=n_bootstrap, seed=seed
+            ),
+            "R2-rand_minus_A7": paired_metric_bootstrap_pp(
+                sg_by_arm_prob["R2-rand"], sg_by_arm_prob["A7"], n_bootstrap=n_bootstrap, seed=seed
+            ),
+        },
+    }
+
     return {
         "arms": arm_stats,
         "contrasts": {
@@ -337,6 +415,7 @@ def summarize_stage3_records(
             "R2-sel_minus_R2-rand_tiered_gw": sel_vs_rand_gw,
             "R2-sel_minus_A7_overlap": sel_vs_a7_ov,
         },
+        "descriptive_self_generated_only_gw": descriptive_sg_only,
         "paired_counts": paired_counts,
         "criteria": criteria,
     }
@@ -376,7 +455,12 @@ async def run_stage3_eval_async(
     if preflight_fn is not None:
         pf = preflight_fn()
     else:
-        pf = run_runner_preflight_guards(service_endpoints=endpoints, merged_dirs=merged_dirs)
+        pf = run_runner_preflight_guards(
+            service_endpoints=endpoints,
+            min_shm_free_gib=20.0,
+            write_dirs=[args.out_dir],
+            merged_dirs=merged_dirs,
+        )
     if not pf.get("ok"):
         raise RuntimeError(f"STAGE3_PREFLIGHT_BLOCKED: {json.dumps(pf, sort_keys=True)}")
 
@@ -397,15 +481,15 @@ async def run_stage3_eval_async(
         d500_obj = json.loads(Path(args.dev500_ids_json).read_text(encoding="utf-8"))
         dev500_ids = list(d500_obj.get("dev500_ids") or d500_obj.get("problem_ids") or [])
 
-    # Inbox #8 Item 6: formal Stage 3 MUST refuse to start until paper_transfer coverage count is locked
+    # Inbox #11 Item 3: Dev-500 paper_transfer coverage is locked at 394; formal Stage 3 MUST refuse != 394
     raw_exp_au = int(getattr(args, "expected_author_problems", 0) or 0)
-    expected_author_problems: Optional[int] = (
-        raw_exp_au if raw_exp_au > 0 else LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS
+    expected_author_problems: int = (
+        raw_exp_au if raw_exp_au > 0 else int(LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS)
     )
-    if str(args.mode) == "full" and (expected_author_problems is None or expected_author_problems <= 0):
+    if str(args.mode) == "full" and expected_author_problems != int(LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS):
         raise ValueError(
-            "STAGE3_AUTHOR_COVERAGE_NOT_LOCKED: Dev-500 paper_transfer coverage count is not locked yet; "
-            "run audit_dev500_paper_transfer.py on Pro 5000 and lock the count before starting formal Stage 3."
+            f"STAGE3_AUTHOR_COVERAGE_LOCK_MISMATCH: expected locked {LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS}, "
+            f"got {expected_author_problems}"
         )
 
     # Inbox #8 Item 5: require real measured 64-hex weight SHA-256 for every active arm (all 3 in full mode)
@@ -586,6 +670,7 @@ async def run_stage3_eval_async(
         ordered,
         mode=str(args.mode),
         min_author_paired_problems=expected_author_problems,
+        prob_by_id=prob_by_id,
         n_bootstrap=int(args.n_bootstrap),
         seed=int(args.seed),
     )
@@ -615,7 +700,7 @@ def build_stage3_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-problems-jsonl", required=True)
     ap.add_argument("--dev100-ids-json", default="")
     ap.add_argument("--dev500-ids-json", default="")
-    ap.add_argument("--expected-author-problems", type=int, default=0)
+    ap.add_argument("--expected-author-problems", type=int, default=LOCKED_DEV500_AUTHOR_PAPER_TRANSFER_PROBLEMS)
     ap.add_argument("--arms", default="A7,R2-sel,R2-rand")
     ap.add_argument("--run-version", default="t081_stage3_v1")
     ap.add_argument("--a7-weight-sha256", default="")

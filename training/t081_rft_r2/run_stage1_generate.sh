@@ -30,6 +30,7 @@ PY_EXE="${PRO5000_PY:-${ENV_DIR}/bin/python}"
 QWEN4_ENV_DIR="${T081_QWEN4_ENV_DIR:-${BASE}/envs/vllm-qwen4}"
 QWEN4_PY="${T081_QWEN4_PY:-${QWEN4_ENV_DIR}/bin/python}"
 SHM="${T081_SHM_ROOT:-/dev/shm/zhujie_a_group}"
+WORK="${T081_WORK_ROOT:-${SHM}/t081_work}"
 
 QWEN_BASE="${T081_QWEN_DIR:-${BASE}/weights/Qwen3.6-27B}"
 STUDENT_DIR="${T081_STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
@@ -37,7 +38,7 @@ QWEN4_DIR="${T081_QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
 A7_ADAPTER_DIR="${T081_A7_ADAPTER_DIR:-${BASE}/runs/t053_cs_bsp_27b_v1/sft_best_adapter_backup}"
 A7_MERGED_DIR="${T081_A7_MERGED_DIR:-${SHM}/t053_work/cs_bsp_27b_sft_merged}"
 T053_VAL_JSONL="${T081_T053_VAL_JSONL:-${SHM}/t053_work/sft_data/val_full.jsonl}"
-RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${BASE}/runs/t081_rft_r2_v1}}"
+RUN_DIR="${RUN_DIR_ARG:-${T081_RUN_DIR:-${WORK}/run_v1}}"
 OUT_DIR="${RUN_DIR}/stage1_${MODE}"
 
 for p in "${RUN_DIR}" "${OUT_DIR}"; do
@@ -45,7 +46,13 @@ for p in "${RUN_DIR}" "${OUT_DIR}"; do
 done
 
 umask 077
-mkdir -p "${OUT_DIR}/logs"
+export TMPDIR="${WORK}/tmp"
+export VLLM_CACHE_ROOT="${WORK}/cache/vllm"
+export TRITON_CACHE_DIR="${WORK}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${WORK}/cache/inductor"
+export XDG_CACHE_HOME="${WORK}/cache/xdg"
+mkdir -p "${WORK}" "${RUN_DIR}" "${OUT_DIR}/logs" "${TMPDIR}" "${VLLM_CACHE_ROOT}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${XDG_CACHE_HOME}"
+chmod 700 "${WORK}" "${RUN_DIR}"
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
@@ -55,16 +62,26 @@ export PYTHONUNBUFFERED=1
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
 export HF_HUB_DISABLE_TELEMETRY=1
 
-echo "=== [1/5] Verify grader versions & 8 idle GPUs + storage/quota BEFORE launching services ==="
-"${PY_EXE}" -c '
+echo "=== [1/5] Verify grader versions, /dev/shm write-dir lock, 8 idle GPUs & /dev/shm gate BEFORE launching services ==="
+"${PY_EXE}" -c "
 import importlib.metadata as md, json, sys
-from training.t081_rft_r2.runtime_guards import run_preflight_guards
-assert md.version("math-verify") == "0.8.0"
-assert md.version("latex2sympy2-extended") == "1.10.2"
-res = run_preflight_guards(required_gpus=8, min_shm_free_gib=60.0)
+from training.t081_rft_r2.runtime_guards import compute_required_shm_gib, run_preflight_guards
+assert md.version('math-verify') == '0.8.0'
+assert md.version('latex2sympy2-extended') == '1.10.2'
+req_shm = compute_required_shm_gib(1, a7_merged_dir='${A7_MERGED_DIR}')
+res = run_preflight_guards(
+    required_gpus=8,
+    min_shm_free_gib=req_shm,
+    write_dirs=[
+        '${WORK}', '${RUN_DIR}', '${OUT_DIR}',
+        '${TMPDIR}', '${VLLM_CACHE_ROOT}', '${TRITON_CACHE_DIR}',
+        '${TORCHINDUCTOR_CACHE_DIR}', '${XDG_CACHE_HOME}',
+    ],
+    merged_dirs=['${A7_MERGED_DIR}'],
+)
 print(json.dumps(res, indent=2, sort_keys=True))
-sys.exit(0 if res["ok"] else 2)
-'
+sys.exit(0 if res['ok'] else 2)
+"
 
 echo "=== [2/5] Verify / auto-remerge A7 on /dev/shm & measure real SHA-256 ==="
 WEIGHT_JSON="${OUT_DIR}/stage1_weight_preflight.json"
