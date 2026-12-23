@@ -335,9 +335,12 @@ def run_all_pre_gpu_gates(
     weights: dict[str, Any] = {}
     if check_weights:
         weights["students"] = check_student_weight_hashes()
-        weights["a7"] = ensure_a7_merged_ready_t075(base_dir=base_dir)
-        weights["qwen4"] = verify_qwen4_weight_lock(base_dir=base_dir)
-        weights["a4_a1"] = verify_a4_and_a1_config_lock(base_dir=base_dir)
+        weights["a7"] = ensure_a7_merged_ready_t075(base_dir=base_dir, allow_cpu_remerge=True)
+        weights["qwen4"] = verify_qwen4_weight_lock(qwen4_dir=base_dir / "weights" / "Qwen4-35B-A3B")
+        weights["a4_a1"] = verify_a4_and_a1_config_lock(
+            a4_dir=base_dir / "weights" / "Eduardo-27b-3bbf17e",
+            a1_dir=base_dir / "weights" / "Qwen3.6-27B",
+        )
     constructors = check_official_constructors_and_tokenizers(base_dir=base_dir)
 
     receipt = {
