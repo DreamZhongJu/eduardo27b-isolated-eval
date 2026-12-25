@@ -20,7 +20,6 @@ import argparse
 import json
 import math
 import os
-import shutil
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -59,7 +58,11 @@ def assert_inside_t081_work(path: Path, work_root: Path = T081_WORK_ROOT) -> Non
         raise ValueError(f"refusing to write {rp}: outside T-081 isolated work root {root}")
 
 
-def assert_smoke_output_isolated(best_adapter_dir: Path, history_json: Path) -> None:
+def assert_smoke_output_isolated(
+    best_adapter_dir: Path,
+    history_json: Path,
+    step_log_jsonl: Optional[Path] = None,
+) -> None:
     """Ensure ``--smoke`` outputs live in an isolated smoke directory and cannot pollute formal outputs."""
     ad_str = str(best_adapter_dir).replace("\\", "/").lower()
     hi_str = str(history_json).replace("\\", "/").lower()
@@ -70,6 +73,95 @@ def assert_smoke_output_isolated(best_adapter_dir: Path, history_json: Path) -> 
     if "smoke" not in hi_str:
         raise ValueError(
             f"SMOKE_ISOLATION_ERROR: --smoke history_json must be in a smoke-isolated path, got {history_json}"
+        )
+    if step_log_jsonl is not None:
+        sl_str = str(step_log_jsonl).replace("\\", "/").lower()
+        if "smoke" not in sl_str:
+            raise ValueError(
+                f"SMOKE_ISOLATION_ERROR: --smoke step_log_jsonl must be in a smoke-isolated path, got {step_log_jsonl}"
+            )
+
+
+def default_step_log_path(history_json: Path) -> Path:
+    """Derive the sibling per-step JSONL log path from ``history_json``."""
+    name = history_json.name
+    if name.endswith("_history.json"):
+        return history_json.with_name(name[: -len("_history.json")] + "_steps.jsonl")
+    return history_json.with_name(history_json.stem + "_steps.jsonl")
+
+
+def append_step_log_jsonl(step_log_path: Path, step_rec: Mapping[str, Any]) -> None:
+    """Persist one optimizer step record as a single 0600 JSONL line (flushed immediately)."""
+    step_log_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(step_log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps(step_rec, sort_keys=True) + "\n")
+        f.flush()
+
+
+def adapter_saving_tmp_dir(adapter_dir: Path) -> Path:
+    """Exact ``.saving_tmp`` path used by T-053 ``_save_fsdp_lora_adapter``."""
+    return adapter_dir.parent / (adapter_dir.name + ".saving_tmp")
+
+
+def stage2_protected_paths(
+    mode: str,
+    *,
+    run_dir: Path,
+    work_root: Path = T081_WORK_ROOT,
+) -> list[Path]:
+    """Return all pre-existing artifact paths checked before Stage 2 smoke or full starts.
+
+    Note: ``stage2_sft_data/`` is intentionally excluded (shared across smoke/full and rebuilt).
+    """
+    if mode == "smoke":
+        out_dir = run_dir / "stage2_smoke"
+        paths: list[Path] = []
+        for tag in ("r2_sel", "r2_rand"):
+            ad = out_dir / f"{tag}_smoke_adapter"
+            hist = out_dir / f"{tag}_smoke_history.json"
+            paths.extend(
+                [
+                    ad,
+                    adapter_saving_tmp_dir(ad),
+                    hist,
+                    default_step_log_path(hist),
+                ]
+            )
+        return paths
+    if mode == "full":
+        out_dir = run_dir / "stage2_train"
+        paths = []
+        for tag in ("r2_sel", "r2_rand"):
+            ad = out_dir / f"{tag}_best_adapter"
+            hist = out_dir / f"{tag}_train_history.json"
+            paths.extend(
+                [
+                    ad,
+                    adapter_saving_tmp_dir(ad),
+                    hist,
+                    default_step_log_path(hist),
+                ]
+            )
+        for tag in ("r2_sel", "r2_rand"):
+            paths.append(work_root / f"{tag}_27b_merged")
+        return paths
+    raise ValueError(f"Unsupported Stage 2 mode: {mode!r} (expected 'smoke' or 'full')")
+
+
+def find_existing_paths(paths: Sequence[Path]) -> list[Path]:
+    """Return all paths that already exist on disk (including broken symlinks)."""
+    return [Path(p) for p in paths if Path(p).exists() or Path(p).is_symlink()]
+
+
+def assert_paths_do_not_exist(paths: Sequence[Path], *, context: str) -> None:
+    """Refuse to delete or overwrite any pre-existing artifact path."""
+    existing = find_existing_paths(paths)
+    if existing:
+        joined = ", ".join(str(p) for p in existing)
+        raise FileExistsError(
+            f"EXISTING_ARTIFACT_REFUSED_OVERWRITE ({context}): refusing to delete or overwrite "
+            f"{len(existing)} existing path(s): {joined}"
         )
 
 
@@ -204,8 +296,20 @@ def run_r2_sft(a: argparse.Namespace) -> int:
     is_smoke = bool(getattr(a, "smoke", False))
     max_opt_steps = SMOKE_MAX_OPT_STEPS if is_smoke else 0
     best_adapter_dir = Path(a.best_adapter_dir)
+    hist_path = Path(a.history_json)
+    raw_step_log = str(getattr(a, "step_log_jsonl", "") or "").strip()
+    step_log_path = Path(raw_step_log) if raw_step_log else default_step_log_path(hist_path)
     if is_smoke:
-        assert_smoke_output_isolated(best_adapter_dir, Path(a.history_json))
+        assert_smoke_output_isolated(best_adapter_dir, hist_path, step_log_path)
+    assert_paths_do_not_exist(
+        [
+            best_adapter_dir,
+            adapter_saving_tmp_dir(best_adapter_dir),
+            hist_path,
+            step_log_path,
+        ],
+        context=f"stage2_train:{arm}:{'smoke' if is_smoke else 'full'}",
+    )
 
     if not dist.is_initialized():
         dist.init_process_group(backend="nccl")
@@ -385,7 +489,9 @@ def run_r2_sft(a: argparse.Namespace) -> int:
         "max_seq_len": int(a.max_seq_len),
         "seed": int(a.seed),
         "val_loss_epoch0": round(val0, 6),
+        "step_log_jsonl": str(step_log_path),
         "epochs": [],
+        "step_losses": [],
         "smoke_steps": [],
     }
 
@@ -464,6 +570,20 @@ def run_r2_sft(a: argparse.Namespace) -> int:
             ep_loss_sum += float(lbuf.item())
             ep_tok_cnt += step_tot_toks
             step_s = time.monotonic() - step_t0
+            step_rec = {
+                "epoch": ep + 1,
+                "epoch_step": ep_steps_done,
+                "step": global_step,
+                "total_opt_steps": total_opt_steps,
+                "loss": round(step_loss, 6),
+                "grad_norm": round(grad_norm, 6),
+                "lr": lr_now,
+                "supervised_tokens": step_tot_toks,
+                "step_seconds": round(step_s, 2),
+            }
+            history["step_losses"].append(step_rec)
+            if rank == 0:
+                append_step_log_jsonl(step_log_path, step_rec)
             if is_smoke:
                 history["smoke_steps"].append(
                     {
@@ -546,9 +666,8 @@ def run_r2_sft(a: argparse.Namespace) -> int:
     history["steps_executed"] = global_step
 
     if rank == 0:
-        hist_path = Path(a.history_json)
         hist_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(hist_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(hist_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
         print(f"status: {'T081_' + arm_tag + '_SMOKE_DONE' if is_smoke else 'T081_' + arm_tag + '_SFT_DONE'}")
@@ -556,6 +675,8 @@ def run_r2_sft(a: argparse.Namespace) -> int:
         print("calls: 0")
         print("failures: 0")
         print(f"steps_executed: {global_step}")
+        print(f"step_log_jsonl: {step_log_path}")
+        print(f"step_log_rows: {len(history['step_losses'])}")
         print(f"total_opt_steps_plan: {total_opt_steps}")
         print(f"warmup_steps: {warmup_steps}")
         print(f"best_epoch: {best_epoch}")
@@ -579,14 +700,14 @@ def run_r2_merge(a: argparse.Namespace) -> int:
     assert_not_smoke_adapter(adapter_dir)
     out_dir = Path(a.merged_dir)
     assert_inside_t081_work(out_dir, Path(a.work_root))
+    assert_paths_do_not_exist([out_dir], context="stage2_merge")
     t0 = time.monotonic()
 
     base = _load_27b_model(a.base_model, dtype=torch.bfloat16)
     peft_m = PeftModel.from_pretrained(base, str(adapter_dir), is_trainable=False)
     merged = peft_m.merge_and_unload()
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    assert_paths_do_not_exist([out_dir], context="stage2_merge")
+    out_dir.mkdir(parents=True, exist_ok=False)
     merged.save_pretrained(str(out_dir), safe_serialization=True)
     tok = AutoTokenizer.from_pretrained(a.base_model, local_files_only=True, trust_remote_code=False)
     tok.save_pretrained(str(out_dir))
@@ -633,6 +754,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="T-081 R2-sel/R2-rand 27B FSDP LoRA SFT trainer & CPU merger")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    cc = sub.add_parser(
+        "check-clean",
+        help="Verify none of the protected Stage 2 outputs exist before starting either arm",
+    )
+    cc.add_argument("--mode", choices=("smoke", "full"), required=True)
+    cc.add_argument("--run-dir", required=True)
+    cc.add_argument("--work-root", default=str(T081_WORK_ROOT))
+
     pl = sub.add_parser("plan", help="Compute paired 3-epoch step caps on CPU")
     pl.add_argument("--r2-sel-train-jsonl", required=True)
     pl.add_argument("--r2-rand-train-jsonl", required=True)
@@ -653,6 +782,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tr.add_argument("--val-jsonl", required=True)
     tr.add_argument("--best-adapter-dir", required=True)
     tr.add_argument("--history-json", required=True)
+    tr.add_argument("--step-log-jsonl", default="")
     tr.add_argument("--work-root", default=str(T081_WORK_ROOT))
     tr.add_argument("--step-plan-length-key", default="n_total_tokens")
     tr.add_argument("--per-epoch-step-caps", default="")
@@ -681,6 +811,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     mg.add_argument("--out-json", default="")
 
     args = ap.parse_args(argv)
+    if args.cmd == "check-clean":
+        protected = stage2_protected_paths(
+            str(args.mode),
+            run_dir=Path(args.run_dir),
+            work_root=Path(args.work_root),
+        )
+        existing = find_existing_paths(protected)
+        if existing:
+            print("status: T081_STAGE2_EXISTING_ARTIFACTS_BLOCKED")
+            print("rc: 2")
+            print(f"mode: {args.mode}")
+            print(f"existing_count: {len(existing)}")
+            for p in existing:
+                print(f"existing_path: {p}")
+            return 2
+        print("status: T081_STAGE2_OUTPUT_PATHS_CLEAN")
+        print("rc: 0")
+        print(f"mode: {args.mode}")
+        print(f"checked_count: {len(protected)}")
+        return 0
     if args.cmd == "plan":
         sel_rows = _load_examples(Path(args.r2_sel_train_jsonl))
         rand_rows = _load_examples(Path(args.r2_rand_train_jsonl))

@@ -52,6 +52,13 @@ export TORCHINDUCTOR_CACHE_DIR="${WORK}/cache/inductor"
 export XDG_CACHE_HOME="${WORK}/cache/xdg"
 
 umask 077
+
+echo "=== [0/5] Pre-launch existing-artifact check (both arms, mode=${MODE}; refuses delete/overwrite) ==="
+"${PY_EXE}" -m training.t081_rft_r2.train_r2_27b check-clean \
+  --mode "${MODE}" \
+  --run-dir "${RUN_DIR}" \
+  --work-root "${WORK}"
+
 mkdir -p "${WORK}" "${RUN_DIR}" "${OUT_DIR}" "${TMPDIR}" "${VLLM_CACHE_ROOT}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${XDG_CACHE_HOME}"
 chmod 700 "${WORK}" "${RUN_DIR}"
 
@@ -111,6 +118,7 @@ if [ "${MODE}" = "smoke" ]; then
       --val-jsonl "${SFT_DIR}/${TAG}_val.jsonl" \
       --best-adapter-dir "${OUT_DIR}/${TAG}_smoke_adapter" \
       --history-json "${OUT_DIR}/${TAG}_smoke_history.json" \
+      --step-log-jsonl "${OUT_DIR}/${TAG}_smoke_steps.jsonl" \
       --per-epoch-step-caps "${CAPS}" \
       --epochs 3 --lr 2e-5 --warmup-ratio 0.10 \
       --global-batch-size 32 --max-tokens-per-micro 9216 --max-micro-bs 4 --max-seq-len 14080 \
@@ -131,6 +139,7 @@ for ARM in R2-sel R2-rand; do
     --val-jsonl "${SFT_DIR}/${TAG}_val.jsonl" \
     --best-adapter-dir "${OUT_DIR}/${TAG}_best_adapter" \
     --history-json "${OUT_DIR}/${TAG}_train_history.json" \
+    --step-log-jsonl "${OUT_DIR}/${TAG}_train_steps.jsonl" \
     --per-epoch-step-caps "${CAPS}" \
     --epochs 3 \
     --lr 2e-5 \
