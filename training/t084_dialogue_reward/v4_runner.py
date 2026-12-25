@@ -28,6 +28,7 @@ import inspect
 import logging
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import types
@@ -306,6 +307,7 @@ def load_eduardo_agent_loop(
     verl_tool_agent_loop_path: Path | None = None,
     *,
     verl_ref_dir: Path | None = None,
+    require_real_verl: bool = False,
 ) -> tuple[type, str]:
     """Load unmodified upstream EduardoAgentLoop with real veRL 0.7.1 AgentLoopBase & interaction_registry.
 
@@ -320,10 +322,19 @@ def load_eduardo_agent_loop(
 
         if _has_real_agent_loop_base(EduardoAgentLoop):
             mode = "real_verl" if getattr(sys.modules.get("verl"), "__file__", None) else "verl_v071_files_with_stubs"
+            if require_real_verl and mode != "real_verl":
+                raise RuntimeError(
+                    "require_real_verl=True but real installed verl package is unavailable (only CPU reference/stub loaded)"
+                )
             return EduardoAgentLoop, mode
     except ModuleNotFoundError as exc:
         if "verl" not in str(exc):
             raise
+
+    if require_real_verl:
+        raise RuntimeError(
+            "require_real_verl=True but real installed verl package is not available in this Python environment"
+        )
 
     ref_dir = _resolve_verl_ref_dir(verl_ref_dir=verl_ref_dir, verl_tool_agent_loop_path=verl_tool_agent_loop_path)
     p_tool_loop = _verify_pinned_file(
@@ -545,6 +556,7 @@ async def run_fixed_teacher_classroom(
     student_api_key_env: str = "SERVING_API_KEY",
     verl_tool_agent_loop_path: Path | None = None,
     verl_ref_dir: Path | None = None,
+    require_real_verl: bool = False,
     retry_override: dict[str, Any] | None = None,
 ) -> tuple[V4ClassroomRecordInput, dict[str, Any]]:
     """Run one fixed-teacher classroom through UNMODIFIED upstream EduardoAgentLoop + veRL 0.7.1 init.
@@ -575,6 +587,7 @@ async def run_fixed_teacher_classroom(
     EduardoAgentLoop, loop_mode = load_eduardo_agent_loop(
         verl_tool_agent_loop_path=verl_tool_agent_loop_path,
         verl_ref_dir=verl_ref_dir,
+        require_real_verl=require_real_verl,
     )
     DictConfigWrap = _get_dict_config_wrap()
     resolved_dataset_cls = dataset_cls if dataset_cls is not None else _default_dataset_cls()
@@ -592,10 +605,19 @@ async def run_fixed_teacher_classroom(
 
     session = current_classroom_session(student_api_key_env)
     s_api = CLASSROOM_STUDENT_API
+    observed_student_interaction_messages: list[list[dict[str, Any]]] = []
+
+    async def _observing_student_transport(payload: dict[str, Any]) -> Any:
+        observed_student_interaction_messages.append([dict(m) for m in (payload.get("messages") or [])])
+        res = student_interaction_transport(payload)
+        if asyncio.iscoroutine(res):
+            return await res
+        return res
+
     s_metrics = RoleTransportMetrics()
     s_client = BoundaryAsyncClient(
         endpoint_kind="student_interaction",
-        transport=student_interaction_transport,
+        transport=_observing_student_transport,
         speedup="off",
         expected_batch_n=1,
         metrics=s_metrics,
@@ -603,6 +625,7 @@ async def run_fixed_teacher_classroom(
 
     generated_turns: list[dict[str, Any]] = []
     teacher_failed = False
+    teacher_failure_reason: str | None = None
 
     async def _generate(
         *,
@@ -612,17 +635,45 @@ async def run_fixed_teacher_classroom(
         image_data: Any = None,
         video_data: Any = None,
     ) -> Any:
-        nonlocal teacher_failed
+        nonlocal teacher_failed, teacher_failure_reason
         turn_idx = len(generated_turns)
+        prompt_ids_list = [int(x) for x in prompt_ids]
+        remaining_ctx = cfg.max_model_len - len(prompt_ids_list)
+        if remaining_ctx <= 0:
+            teacher_failed = True
+            teacher_failure_reason = f"prompt_len_{len(prompt_ids_list)}_ge_max_model_len_{cfg.max_model_len}"
+            raise _TeacherTransportFailed(teacher_failure_reason)
+
+        requested_max = sampling_params.get("max_tokens")
+        base_cap = int(requested_max) if requested_max is not None else cfg.per_turn_hard_cap
+        effective_max_tokens = min(base_cap, remaining_ctx)
+
+        eff_sampling_params = dict(sampling_params)
+        eff_sampling_params["temperature"] = float(sampling_params.get("temperature", cfg.teacher_temperature))
+        eff_sampling_params["top_p"] = float(sampling_params.get("top_p", 1.0))
+        eff_sampling_params["top_k"] = int(sampling_params.get("top_k", -1))
+        eff_sampling_params["repetition_penalty"] = float(sampling_params.get("repetition_penalty", 1.0))
+        eff_sampling_params["max_tokens"] = effective_max_tokens
+
+        if turn_idx == 0:
+            prefix_ok = True
+        else:
+            prev = generated_turns[-1]
+            expected_prefix = prev["prompt_ids"] + prev["token_ids"]
+            prefix_ok = prompt_ids_list[: len(expected_prefix)] == expected_prefix
+
         payload = {
             "lesson_key": lesson_key,
             "turn_idx": turn_idx,
             "request_id": request_id,
-            "prompt_ids": list(prompt_ids),
+            "prompt_ids": prompt_ids_list,
             "model": cfg.teacher_model_id,
-            "temperature": sampling_params.get("temperature", cfg.teacher_temperature),
-            "max_tokens": sampling_params.get("max_tokens"),
-            "sampling_params": dict(sampling_params),
+            "temperature": eff_sampling_params["temperature"],
+            "top_p": eff_sampling_params["top_p"],
+            "top_k": eff_sampling_params["top_k"],
+            "repetition_penalty": eff_sampling_params["repetition_penalty"],
+            "max_tokens": effective_max_tokens,
+            "sampling_params": eff_sampling_params,
             "extra_body": {"chat_template_kwargs": {"enable_thinking": cfg.teacher_enable_thinking}},
         }
         t_out = teacher_transport(payload)
@@ -630,15 +681,36 @@ async def run_fixed_teacher_classroom(
             t_out = await t_out
         if t_out is None:
             teacher_failed = True
+            teacher_failure_reason = f"teacher_transport_returned_none_turn_{turn_idx}"
             raise _TeacherTransportFailed(f"teacher_transport returned None on turn {turn_idx}")
-        t_text = str(t_out)
-        t_ids = list(tokenizer.encode(t_text))
+
+        if isinstance(t_out, dict) and "token_ids" in t_out:
+            # Real token-ID branch (Inbox #18): preserve raw token_ids verbatim including <|im_end|> without re-encoding
+            t_ids = [int(x) for x in t_out["token_ids"]]
+            if t_out.get("text") is not None:
+                t_text = str(t_out["text"])
+            else:
+                t_text = str(tokenizer.decode(t_ids, skip_special_tokens=True))
+            tok_finish_reason = t_out.get("finish_reason")
+            truncated = bool(t_out.get("truncated", tok_finish_reason == "length"))
+        else:
+            # Stage 0 text-mode branch kept intact for backwards compatibility
+            t_text = str(t_out)
+            t_ids = list(tokenizer.encode(t_text))
+            tok_finish_reason = "stop"
+            truncated = False
+
         generated_turns.append(
             {
                 "turn_idx": turn_idx,
+                "prompt_ids": prompt_ids_list,
+                "token_ids": t_ids,
                 "raw_text": t_text,
                 "token_count": len(t_ids),
-                "max_tokens": sampling_params.get("max_tokens"),
+                "max_tokens": effective_max_tokens,
+                "prefix_ok": prefix_ok,
+                "finish_reason": tok_finish_reason,
+                "truncated": truncated,
             }
         )
         return SimpleNamespace(
@@ -721,7 +793,12 @@ async def run_fixed_teacher_classroom(
 
             try:
                 out = await agent_loop.run(
-                    {"temperature": cfg.teacher_temperature},
+                    {
+                        "temperature": cfg.teacher_temperature,
+                        "top_p": 1.0,
+                        "top_k": -1,
+                        "repetition_penalty": 1.0,
+                    },
                     raw_prompt=row["prompt"],
                     extra_info=row["extra_info"],
                 )
@@ -792,9 +869,43 @@ async def run_fixed_teacher_classroom(
         messages=final_messages,
         unrewarded_turns=tuple(unrewarded),
     )
+    _think_pat = re.compile(r"<think>(.*?)</think>", re.S)
+    _think_snippets: list[str] = []
+    for _m in final_messages:
+        if _m.get("role") == "assistant":
+            for _blk in _think_pat.findall(str(_m.get("content") or "")):
+                _s = _blk.strip()
+                if len(_s) >= 6:
+                    _think_snippets.append(_s)
+    student_interaction_think_leaked = False
+    for _msg_list in observed_student_interaction_messages:
+        for _m in _msg_list:
+            _c = str(_m.get("content") or "")
+            if "<think>" in _c or "</think>" in _c or any(_sn in _c for _sn in _think_snippets):
+                student_interaction_think_leaked = True
+                break
+        if student_interaction_think_leaked:
+            break
+
+    teacher_turn_traces = [
+        {
+            "turn_idx": t["turn_idx"],
+            "prompt_len": len(t["prompt_ids"]),
+            "token_count": t["token_count"],
+            "max_tokens": t["max_tokens"],
+            "prefix_ok": bool(t["prefix_ok"]),
+            "finish_reason": t["finish_reason"],
+            "truncated": bool(t["truncated"]),
+        }
+        for t in generated_turns
+    ]
     meta = {
         "loop_mode": loop_mode,
         "teacher_calls": len(generated_turns),
+        "teacher_truncated_turns": sum(1 for t in generated_turns if t["truncated"]),
+        "teacher_failure_reason": teacher_failure_reason,
+        "teacher_turn_traces": teacher_turn_traces,
+        "student_interaction_think_leaked": student_interaction_think_leaked,
         "assistant_turns_in_messages": n_assistant_in_msgs,
         "unrewarded_turns_count": len(unrewarded),
         "response_tokens_used": response_len_used,

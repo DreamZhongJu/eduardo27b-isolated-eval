@@ -532,7 +532,7 @@ class TestT084V4SingleVariant(unittest.TestCase):
                     problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
                     teacher_transport=lambda p: think + "short",
                     student_interaction_transport=lambda p: [(0, "short")],
-                    tokenizer=_FixedChunkChatTokenizer(tokens_per_encode=3000),
+                    tokenizer=_FixedChunkChatTokenizer(tokens_per_encode=1000),
                     retry_override=FAST_RETRY,
                 )
             )
