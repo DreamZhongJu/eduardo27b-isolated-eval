@@ -18,11 +18,13 @@ PROTOCOL_LABEL = "Eduardo 单题协议，Qwen4 裁判"
 
 DEFAULT_BASE_DIR = "/data/users/zhujie/bzhang/a_group_pro5000"
 DEFAULT_TEACHER_WEIGHT_DIR = "/dev/shm/zhujie_a_group/weights/Qwen3.8-27B"
+DEFAULT_POSTRL_TEACHER_WEIGHT_DIR = f"{DEFAULT_BASE_DIR}/weights/Eduardo-27b-3bbf17e"
 DEFAULT_JUDGE_WEIGHT_DIR = f"{DEFAULT_BASE_DIR}/weights/Qwen4-35B-A3B"
 DEFAULT_STUDENT_WEIGHT_DIR = f"{DEFAULT_BASE_DIR}/weights/Meta-Llama-3.1-8B-Instruct"
 DEFAULT_QWEN4_VLLM_ENV = f"{DEFAULT_BASE_DIR}/envs/vllm-qwen4"
 
 DEFAULT_TEACHER_MODEL_ID = "Qwen/Qwen3.8-27B"
+DEFAULT_POSTRL_TEACHER_MODEL_ID = "Eduardo-27b-3bbf17e"
 DEFAULT_STUDENT_MODEL_ID = "Meta-Llama-3.1-8B-Instruct"
 DEFAULT_JUDGE_MODEL_ID = "Qwen/Qwen4-35B-A3B"
 DEFAULT_JUDGE_SERVED_MODEL = "qwen4-35b-a3b"
@@ -75,6 +77,17 @@ _FORBIDDEN_TEACHER_TOKENS = (
     "llama",
 )
 
+_FORBIDDEN_POSTRL_TEACHER_TOKENS = (
+    "qwen3.6",
+    "qwen3_6",
+    "qwen3-4b",
+    "4b",
+    "qwen3.8",
+    "qwen3_8",
+    "qwen4",
+    "llama",
+)
+
 
 @dataclass(frozen=True)
 class T084V4Config:
@@ -82,7 +95,8 @@ class T084V4Config:
 
     protocol_label: str = PROTOCOL_LABEL
 
-    # Teacher (fixed native Qwen3.8-27B, thinking ON)
+    # Teacher arm ("native_qwen38_27b" default, or "eduardo_27b_postrl" for post-RL comparison)
+    teacher_arm: str = "native_qwen38_27b"
     teacher_model_id: str = DEFAULT_TEACHER_MODEL_ID
     teacher_model_dir: str = DEFAULT_TEACHER_WEIGHT_DIR
     teacher_dtype: str = "bfloat16"
@@ -174,13 +188,24 @@ def validate_v4_config(cfg: T084V4Config) -> None:
 
     t_id_low = cfg.teacher_model_id.lower()
     t_dir_low = str(cfg.teacher_model_dir).lower()
-    if "qwen3.8-27b" not in t_id_low or "qwen3.8-27b" not in t_dir_low:
-        raise ValueError(
-            f"Teacher must lock native Qwen3.8-27B, got id={cfg.teacher_model_id!r}, dir={cfg.teacher_model_dir!r}"
-        )
-    for bad in _FORBIDDEN_TEACHER_TOKENS:
-        if bad in t_id_low or bad in t_dir_low:
-            raise ValueError(f"Forbidden teacher model token {bad!r} in teacher config")
+    if cfg.teacher_arm == "native_qwen38_27b":
+        if "qwen3.8-27b" not in t_id_low or "qwen3.8-27b" not in t_dir_low:
+            raise ValueError(
+                f"Teacher must lock native Qwen3.8-27B, got id={cfg.teacher_model_id!r}, dir={cfg.teacher_model_dir!r}"
+            )
+        for bad in _FORBIDDEN_TEACHER_TOKENS:
+            if bad in t_id_low or bad in t_dir_low:
+                raise ValueError(f"Forbidden teacher model token {bad!r} in teacher config")
+    elif cfg.teacher_arm == "eduardo_27b_postrl":
+        if "eduardo-27b" not in t_id_low or "eduardo-27b" not in t_dir_low:
+            raise ValueError(
+                f"Post-RL teacher arm must lock Eduardo-27B, got id={cfg.teacher_model_id!r}, dir={cfg.teacher_model_dir!r}"
+            )
+        for bad in _FORBIDDEN_POSTRL_TEACHER_TOKENS:
+            if bad in t_id_low or bad in t_dir_low:
+                raise ValueError(f"Forbidden post-RL teacher model token {bad!r} in teacher config")
+    else:
+        raise ValueError(f"Unsupported teacher_arm: {cfg.teacher_arm!r}")
 
     j_id_low = cfg.judge_model_id.lower()
     j_dir_low = str(cfg.judge_model_dir).lower()

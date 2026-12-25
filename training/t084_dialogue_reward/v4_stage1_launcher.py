@@ -35,8 +35,11 @@ from .v4_config import (
     CLASSROOM_TECH_FAILURE_REASONS,
     DEFAULT_BASE_DIR,
     DEFAULT_JUDGE_SERVED_MODEL,
+    DEFAULT_POSTRL_TEACHER_MODEL_ID,
+    DEFAULT_POSTRL_TEACHER_WEIGHT_DIR,
     DEFAULT_QWEN4_VLLM_ENV,
     DEFAULT_STUDENT_SERVED_MODEL,
+    DEFAULT_TEACHER_MODEL_ID,
     DEFAULT_TEACHER_WEIGHT_DIR,
     PROTOCOL_LABEL,
     T084V4Config,
@@ -503,6 +506,7 @@ def run_stage1_pipeline(
     gate_groups: int = 2,
     batch_size: int = 4,
     resume: bool = False,
+    expected_slice_sha256: str | None = None,
     pool_ids_path: Path | None = None,
     t023_path: Path | None = None,
     expected_author_single: int | None = 1080,
@@ -545,6 +549,17 @@ def run_stage1_pipeline(
         expected_author_single=expected_author_single,
     )
     planned_records, slice_manifest = slice_pool_groups(ordered_pool, count=num_groups, offset=offset)
+    if expected_slice_sha256 and slice_manifest["slice_manifest_sha256"] != expected_slice_sha256:
+        raise ValueError(
+            "Planned slice_manifest_sha256 mismatch before dispatch: "
+            f"got {slice_manifest['slice_manifest_sha256']}, expected {expected_slice_sha256}"
+        )
+    if external_endpoints is None:
+        t_dir_p = Path(cfg.teacher_model_dir)
+        if not (t_dir_p.is_dir() and (t_dir_p / "config.json").is_file() and (t_dir_p / "model.safetensors.index.json").is_file()):
+            raise FileNotFoundError(
+                f"Teacher weight directory missing config.json or model.safetensors.index.json: {t_dir_p}"
+            )
     validate_all_group_specs(planned_records)
     batches = _plan_batches(planned_records, gate_groups=gate_groups, batch_size=batch_size)
 
@@ -566,6 +581,9 @@ def run_stage1_pipeline(
         run_state = {
             "run_id": run_id,
             "protocol_label": PROTOCOL_LABEL,
+            "teacher_arm": cfg.teacher_arm,
+            "teacher_model_id": cfg.teacher_model_id,
+            "teacher_model_dir": cfg.teacher_model_dir,
             "loop_mode": loop_mode,
             "grader_versions": grader_versions,
             "pool_manifest_sha256": pool_manifest["pool_manifest_sha256"],
@@ -601,6 +619,17 @@ def run_stage1_pipeline(
 
     total_calls = 0
     total_failures = 0
+    call_breakdown = {
+        "teacher_turns": 0,
+        "student_classroom_turns": 0,
+        "judge_votes": 0,
+        "posttest_trials": 0,
+    }
+    failure_breakdown = {
+        "judge_vote_failures": 0,
+        "posttest_trial_failures": 0,
+        "classroom_tech_failures": 0,
+    }
 
     try:
         if external_endpoints is not None:
@@ -687,15 +716,26 @@ def run_stage1_pipeline(
             _sample_gpu_mem()
             wall_s = time.monotonic() - t0
 
-            total_calls += (
-                sum(m["teacher_calls"] for m in classroom_metas)
-                + sum(m["student_interaction_metrics"]["logical_slots"] for m in classroom_metas)
-                + score_res["judge_metrics"]["logical_slots"]
-                + score_res["student_metrics"]["logical_slots"]
+            b_teacher_turns = sum(m["teacher_calls"] for m in classroom_metas)
+            b_student_cls_turns = sum(m["student_interaction_metrics"]["physical_requests"] for m in classroom_metas)
+            b_judge_votes = score_res["judge_metrics"]["logical_slots"]
+            b_posttest_trials = score_res["student_metrics"]["logical_slots"]
+            b_cls_tech_fails = sum(
+                1 for it in classroom_items if str(it.finish_reason or "") in CLASSROOM_TECH_FAILURE_REASONS
             )
+            call_breakdown["teacher_turns"] += b_teacher_turns
+            call_breakdown["student_classroom_turns"] += b_student_cls_turns
+            call_breakdown["judge_votes"] += b_judge_votes
+            call_breakdown["posttest_trials"] += b_posttest_trials
+            failure_breakdown["judge_vote_failures"] += score_res["judge_metrics"]["final_failures"]
+            failure_breakdown["posttest_trial_failures"] += score_res["student_metrics"]["final_failures"]
+            failure_breakdown["classroom_tech_failures"] += b_cls_tech_fails
+
+            total_calls += b_teacher_turns + b_student_cls_turns + b_judge_votes + b_posttest_trials
             total_failures += (
                 score_res["judge_metrics"]["final_failures"]
                 + score_res["student_metrics"]["final_failures"]
+                + b_cls_tech_fails
             )
 
             # Persist compact per-batch turn audit (IDs & numbers ONLY, zero raw text)
@@ -771,13 +811,42 @@ def run_stage1_pipeline(
         main_table = compute_main_table_with_ci(actual_run_dir / "sidecar", planned_groups=planned_sids, taus=cfg.taus)
         rand_base = compute_random_fluctuation_baseline(actual_run_dir / "sidecar", planned_groups=planned_sids)
 
+        audit_files = sorted(actual_run_dir.glob("audit_batch_*.json"))
+        aud_wall = 0.0
+        aud_lessons = 0
+        aud_turns = 0
+        aud_trunc = 0
+        aud_pref_bad = 0
+        for af in audit_files:
+            ad = json.loads(af.read_text(encoding="utf-8"))
+            aud_wall += float(ad.get("wall_seconds", 0.0))
+            al = ad.get("lessons") or []
+            aud_lessons += len(al)
+            aud_turns += sum(int(x.get("teacher_calls", 0)) for x in al)
+            aud_trunc += sum(int(x.get("teacher_truncated_turns", 0)) for x in al)
+            aud_pref_bad += sum(1 for x in al if not x.get("prefix_all_ok", True))
+
         summary = {
             "status": "STAGE1_DONE" if recon["ok"] else "STAGE1_RECON_FAIL",
             "rc": 0 if recon["ok"] else 5,
             "run_id": run_id,
             "protocol_label": PROTOCOL_LABEL,
+            "teacher_arm": cfg.teacher_arm,
+            "teacher_model_id": cfg.teacher_model_id,
+            "teacher_model_dir": cfg.teacher_model_dir,
             "calls": total_calls,
+            "call_breakdown": call_breakdown,
             "failures": total_failures,
+            "failure_breakdown": failure_breakdown,
+            "length_truncation_summary": {
+                "batches": len(audit_files),
+                "total_wall_s": round(aud_wall, 3),
+                "total_lessons": aud_lessons,
+                "total_teacher_turns": aud_turns,
+                "total_truncated_turns": aud_trunc,
+                "length_truncation_rate": (aud_trunc / aud_turns) if aud_turns > 0 else 0.0,
+                "prefix_bad_lessons": aud_pref_bad,
+            },
             "pool_manifest_sha256": pool_manifest["pool_manifest_sha256"],
             "slice_manifest_sha256": slice_manifest["slice_manifest_sha256"],
             "completed_batches": list(run_state["completed_batches"]),
@@ -813,19 +882,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gate-groups", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--teacher-arm", choices=["native_qwen38_27b", "eduardo_27b_postrl"], default="native_qwen38_27b")
+    parser.add_argument("--teacher-model-dir", default=None)
+    parser.add_argument("--teacher-model-id", default=None)
+    parser.add_argument("--expected-slice-sha256", default=None)
     parser.add_argument("--external-endpoints-json", default=None)
     args = parser.parse_args(argv)
+
+    if args.teacher_arm == "eduardo_27b_postrl":
+        t_dir = args.teacher_model_dir or str(Path(args.base) / "weights" / "Eduardo-27b-3bbf17e")
+        t_id = args.teacher_model_id or DEFAULT_POSTRL_TEACHER_MODEL_ID
+    else:
+        t_dir = args.teacher_model_dir or DEFAULT_TEACHER_WEIGHT_DIR
+        t_id = args.teacher_model_id or DEFAULT_TEACHER_MODEL_ID
+
+    cfg = T084V4Config(
+        teacher_arm=args.teacher_arm,
+        teacher_model_id=t_id,
+        teacher_model_dir=t_dir,
+    )
 
     ext = json.loads(Path(args.external_endpoints_json).read_text(encoding="utf-8")) if args.external_endpoints_json else None
     res = run_stage1_pipeline(
         base_dir=Path(args.base),
         run_id=args.run_id,
         run_dir=Path(args.run_dir) if args.run_dir else None,
+        cfg=cfg,
         num_groups=args.num_groups,
         offset=args.offset,
         gate_groups=args.gate_groups,
         batch_size=args.batch_size,
         resume=args.resume,
+        expected_slice_sha256=args.expected_slice_sha256,
         external_endpoints=ext,
         require_real_verl=True,
     )
