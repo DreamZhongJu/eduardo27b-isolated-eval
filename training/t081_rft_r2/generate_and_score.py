@@ -327,17 +327,32 @@ def main(
 
     run_dir = Path(args.run_dir)
     if args.mode == "filter-only":
+        if tokenizer is None:
+            tok_dir = str(getattr(args, "tokenizer_dir", "") or "").strip()
+            if not tok_dir:
+                raise ValueError("FILTER_ONLY_MISSING_TOKENIZER_DIR: --tokenizer-dir is required in filter-only mode")
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(
+                tok_dir, local_files_only=True, trust_remote_code=False
+            )
+        refilter_dir = run_dir / "frozen_refilter"
+        if refilter_dir.exists():
+            raise FileExistsError(
+                f"FILTER_ONLY_REFUSED_OVERWRITE: {refilter_dir} already exists (never overwrites frozen/)"
+            )
         src = run_dir / "transcripts" / "a7_r2_rollouts.jsonl"
         rows = [json.loads(ln) for ln in src.read_text(encoding="utf-8").splitlines() if ln.strip()]
         sel = select_r2_datasets(rows, seed=int(args.seed), tokenizer=tokenizer)
-        sel_sha = write_jsonl_0600(run_dir / "frozen" / "r2_sel_dialogues.jsonl", sel["r2_sel"])
-        rand_sha = write_jsonl_0600(run_dir / "frozen" / "r2_rand_dialogues.jsonl", sel["r2_rand"])
+        sel_sha = write_jsonl_0600(refilter_dir / "r2_sel_dialogues.jsonl", sel["r2_sel"])
+        rand_sha = write_jsonl_0600(refilter_dir / "r2_rand_dialogues.jsonl", sel["r2_rand"])
         summary = {
             **sel["summary"],
             "r2_sel_dialogues_sha256": sel_sha,
             "r2_rand_dialogues_sha256": rand_sha,
+            "output_dir": str(refilter_dir),
         }
-        (run_dir / "frozen" / "stage1_filter_summary.json").write_text(
+        (refilter_dir / "stage1_filter_summary.json").write_text(
             json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
         )
         print("status: STAGE1_FILTER_DONE")

@@ -110,8 +110,9 @@ def count_residual_close_think(rows: Sequence[Mapping[str, Any]]) -> dict[str, i
             n_tutor_turns += 1
             _, vis = split_turn(str(m.get("content") or ""))
             if vis is not None and "</think>" in vis:
-                before = vis.split("</think>", 1)[0].strip()
-                if before == "":
+                before_last = vis.rsplit("</think>", 1)[0]
+                before_cleaned = before_last.replace("</think>", "").replace("<think>", "").strip()
+                if before_cleaned == "":
                     tag_only_turns += 1
                     has_tag_only = True
                 else:
