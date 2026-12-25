@@ -41,10 +41,14 @@ import yaml
 
 from .v4_boundary import (
     BoundaryAsyncClient,
+    CLASSROOM_STUDENT_API,
     CURRENT_LESSON_CTX,
     ChunkJudgeBarrier,
     RoleTransportMetrics,
     StopGateTriggered,
+    assert_no_classroom_session,
+    classroom_session,
+    current_classroom_session,
 )
 from .v4_config import (
     CLASSROOM_TECH_FAILURE_REASONS,
@@ -553,7 +557,8 @@ async def run_fixed_teacher_classroom(
     - Writes interaction YAML via write_v4_interaction_yaml (preserving min_teacher_turns_before_eoc=3
       and matching student_api_key_env with _CLIENT_CACHE), lets interaction_registry instantiate
       EduardoInteraction from file path, then attaches _ObservingInteractionProxy post-init.
-    - Known limitation: sequential per-classroom execution (not safe for concurrent classrooms).
+    - Must run inside classroom_session(); lessons may run concurrently and never touch
+      eduardo.utils globals.
     """
     validate_v4_config(cfg)
     if tokenizer is None:
@@ -585,7 +590,8 @@ async def run_fixed_teacher_classroom(
     )
     lesson_key = (run_id, step, prompt_slot, source_id, lesson_slot)
 
-    s_api = "http://t084.v4.local/student_interaction/v1"
+    session = current_classroom_session(student_api_key_env)
+    s_api = CLASSROOM_STUDENT_API
     s_metrics = RoleTransportMetrics()
     s_client = BoundaryAsyncClient(
         endpoint_kind="student_interaction",
@@ -644,11 +650,8 @@ async def run_fixed_teacher_classroom(
         )
 
     tmp_ctx = tempfile.TemporaryDirectory() if interaction_yaml_dir is None else contextlib.nullcontext(str(interaction_yaml_dir))
-    prev_cache = dict(eu._CLIENT_CACHE)
-    eu._CLIENT_CACHE[f"{s_api}::{student_api_key_env}"] = s_client
-    getattr(eu, "_CONCURRENCY_SEMAPHORES", {}).clear()
-
-    tok_ctx = CURRENT_LESSON_CTX.set({"lesson_key": lesson_key})
+    session["running"] += 1
+    tok_ctx = CURRENT_LESSON_CTX.set({"lesson_key": lesson_key, "student_client": s_client})
     proxy_interaction: _ObservingInteractionProxy | None = None
     out: Any = None
     yaml_min_turns: int | None = None
@@ -729,9 +732,7 @@ async def run_fixed_teacher_classroom(
             for rid in proxy_interaction.started_ids:
                 await proxy_interaction.finalize_interaction(rid)
         CURRENT_LESSON_CTX.reset(tok_ctx)
-        eu._CLIENT_CACHE.clear()
-        eu._CLIENT_CACHE.update(prev_cache)
-        getattr(eu, "_CONCURRENCY_SEMAPHORES", {}).clear()
+        session["running"] -= 1
 
     if out is not None:
         final_messages = [dict(m) for m in out.extra_fields["messages"]]
@@ -801,6 +802,23 @@ async def run_fixed_teacher_classroom(
         "initial_prompt_from_upstream_row": True,
     }
     return item, meta
+
+
+async def run_fixed_teacher_classrooms(
+    lessons: list[dict[str, Any]],
+    *,
+    student_api_key_env: str = "SERVING_API_KEY",
+) -> list[Any]:
+    """Run lessons concurrently in one classroom_session; results keep input order.
+
+    Waits for EVERY lesson before closing the session. Unexpected exceptions are returned in
+    place (never dropped), so the caller must check for them.
+    """
+    with classroom_session(student_api_key_env):
+        return await asyncio.gather(
+            *(run_fixed_teacher_classroom(**kw, student_api_key_env=student_api_key_env) for kw in lessons),
+            return_exceptions=True,
+        )
 
 
 def _validate_collection_batch_groups(
@@ -970,6 +988,7 @@ class T084V4Runner:
             retry_override=retry_override,
         )
 
+        assert_no_classroom_session("collect_single_variant")
         prev_cache = dict(eu._CLIENT_CACHE)
         prev_jsonl_disabled = erf._JSONL_DISABLED
         prev_level = erf.logger.level

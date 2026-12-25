@@ -36,7 +36,9 @@ from training.t084_dialogue_reward.v4_runner import (
     V4ClassroomRecordInput,
     load_eduardo_agent_loop,
     load_upstream_interaction_config,
+    classroom_session,
     run_fixed_teacher_classroom,
+    run_fixed_teacher_classrooms,
     select_single_author_variant,
     write_v4_interaction_yaml,
 )
@@ -447,16 +449,17 @@ class TestT084V4SingleVariant(unittest.TestCase):
 
         # (a) end_at_turn_4: 10 messages (sys, user0, 4*(asst, user)), trailing empty user turn, enable_thinking=True
         tok_t4 = _TestChatTokenizer()
-        item_t4, meta_t4 = asyncio.run(
-            run_fixed_teacher_classroom(
-                cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=0,
-                problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
-                teacher_transport=lambda p: think + ("Hint?" if p["turn_idx"] == 0 else "Good! <end_of_conversation>"),
-                student_interaction_transport=student_int_tx,
-                tokenizer=tok_t4,
-                retry_override=FAST_RETRY,
+        with classroom_session():
+            item_t4, meta_t4 = asyncio.run(
+                run_fixed_teacher_classroom(
+                    cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=0,
+                    problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                    teacher_transport=lambda p: think + ("Hint?" if p["turn_idx"] == 0 else "Good! <end_of_conversation>"),
+                    student_interaction_transport=student_int_tx,
+                    tokenizer=tok_t4,
+                    retry_override=FAST_RETRY,
+                )
             )
-        )
         self.assertEqual(meta_t4["min_teacher_turns_before_eoc"], 3)
         self.assertEqual(meta_t4["teacher_calls"], 4)
         self.assertEqual(meta_t4["assistant_turns_in_messages"], 4)
@@ -470,16 +473,17 @@ class TestT084V4SingleVariant(unittest.TestCase):
         self.assertTrue(all(kw.get("enable_thinking") is True for kw in tok_t4.template_kwargs_seen))
 
         # (b) never_ends: 11 calls, 10 in messages -> 22 messages total, turn 11 in unrewarded_turns
-        item_ne, meta_ne = asyncio.run(
-            run_fixed_teacher_classroom(
-                cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=1,
-                problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
-                teacher_transport=lambda p: think + "Hint?",
-                student_interaction_transport=lambda p: [(0, "x=3")],
-                tokenizer=_TestChatTokenizer(),
-                retry_override=FAST_RETRY,
+        with classroom_session():
+            item_ne, meta_ne = asyncio.run(
+                run_fixed_teacher_classroom(
+                    cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=1,
+                    problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                    teacher_transport=lambda p: think + "Hint?",
+                    student_interaction_transport=lambda p: [(0, "x=3")],
+                    tokenizer=_TestChatTokenizer(),
+                    retry_override=FAST_RETRY,
+                )
             )
-        )
         self.assertEqual(meta_ne["teacher_calls"], 11)
         self.assertEqual(meta_ne["assistant_turns_in_messages"], 10)
         self.assertEqual(len(item_ne.messages), 22)
@@ -490,16 +494,17 @@ class TestT084V4SingleVariant(unittest.TestCase):
         self.assertEqual(item_ne.unrewarded_turns[0]["turn_idx"], 10)
 
         # (c) never_ends_long_last_turn: 22 messages, turn 11 excluded -> score == 1.0 (NOT 0.17174)!
-        item_long, meta_long = asyncio.run(
-            run_fixed_teacher_classroom(
-                cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=2,
-                problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
-                teacher_transport=lambda p: think + ("Hint?" if p["turn_idx"] < 10 else "word " * 400),
-                student_interaction_transport=lambda p: [(0, "x=3")],
-                tokenizer=_TestChatTokenizer(),
-                retry_override=FAST_RETRY,
+        with classroom_session():
+            item_long, meta_long = asyncio.run(
+                run_fixed_teacher_classroom(
+                    cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=2,
+                    problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                    teacher_transport=lambda p: think + ("Hint?" if p["turn_idx"] < 10 else "word " * 400),
+                    student_interaction_transport=lambda p: [(0, "x=3")],
+                    tokenizer=_TestChatTokenizer(),
+                    retry_override=FAST_RETRY,
+                )
             )
-        )
         self.assertEqual(meta_long["teacher_calls"], 11)
         self.assertEqual(meta_long["assistant_turns_in_messages"], 10)
         self.assertEqual(len(item_long.messages), 22)
@@ -520,16 +525,17 @@ class TestT084V4SingleVariant(unittest.TestCase):
             self.assertEqual(len(les_l["unrewarded_turns"]), 1)
 
         # (d) Real token budget termination inside ToolAgentLoop (8192 tokens)
-        item_len, meta_len = asyncio.run(
-            run_fixed_teacher_classroom(
-                cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=3,
-                problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
-                teacher_transport=lambda p: think + "short",
-                student_interaction_transport=lambda p: [(0, "short")],
-                tokenizer=_FixedChunkChatTokenizer(tokens_per_encode=3000),
-                retry_override=FAST_RETRY,
+        with classroom_session():
+            item_len, meta_len = asyncio.run(
+                run_fixed_teacher_classroom(
+                    cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=3,
+                    problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                    teacher_transport=lambda p: think + "short",
+                    student_interaction_transport=lambda p: [(0, "short")],
+                    tokenizer=_FixedChunkChatTokenizer(tokens_per_encode=3000),
+                    retry_override=FAST_RETRY,
+                )
             )
-        )
         self.assertEqual(item_len.finish_reason, "max_response_length")
         self.assertGreaterEqual(meta_len["response_tokens_used"], cfg.max_response_length)
         self.assertEqual(len(item_len.unrewarded_turns), 1)
@@ -922,7 +928,7 @@ class TestT084V4SingleVariant(unittest.TestCase):
         t4_teacher = lambda p: think + ("Hint?" if p["turn_idx"] == 0 else "Good! <end_of_conversation>")
 
         # 1. Missing tokenizer MUST raise ValueError immediately (no silent _UnitTokenCodec fallback!)
-        with self.assertRaises(ValueError):
+        with classroom_session(), self.assertRaises(ValueError):
             asyncio.run(
                 run_fixed_teacher_classroom(
                     cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
@@ -954,7 +960,7 @@ class TestT084V4SingleVariant(unittest.TestCase):
             return orig_init(self_obj, *args, **kwargs)
 
         tok = _TestChatTokenizer()
-        with mock.patch.object(base_cls, "__init__", _spy_init):
+        with mock.patch.object(base_cls, "__init__", _spy_init), classroom_session():
             item_env_unset, meta_env_unset = asyncio.run(
                 run_fixed_teacher_classroom(
                     cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
@@ -990,14 +996,15 @@ class TestT084V4SingleVariant(unittest.TestCase):
                     os.environ.pop("SERVING_API_KEY", None)
                 else:
                     os.environ["SERVING_API_KEY"] = env_val
-                item_e, meta_e = asyncio.run(
-                    run_fixed_teacher_classroom(
-                        cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
-                        problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
-                        teacher_transport=t4_teacher, student_interaction_transport=_s_tx,
-                        tokenizer=_TestChatTokenizer(), retry_override=FAST_RETRY,
+                with classroom_session():
+                    item_e, meta_e = asyncio.run(
+                        run_fixed_teacher_classroom(
+                            cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
+                            problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                            teacher_transport=t4_teacher, student_interaction_transport=_s_tx,
+                            tokenizer=_TestChatTokenizer(), retry_override=FAST_RETRY,
+                        )
                     )
-                )
             finally:
                 if prev_env is None:
                     os.environ.pop("SERVING_API_KEY", None)
@@ -1011,19 +1018,156 @@ class TestT084V4SingleVariant(unittest.TestCase):
         # 4. Non-None processor is passed through verbatim (not hardcoded to None) and gets enable_thinking=True
         tok_p = _TestChatTokenizer()
         proc_p = _TestMockProcessor(tok_p)
-        item_p, _ = asyncio.run(
-            run_fixed_teacher_classroom(
-                cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
-                problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
-                teacher_transport=t4_teacher, student_interaction_transport=lambda p: [(0, "x=3")],
-                tokenizer=tok_p, processor=proc_p, dataset_cls=_TestDatasetCls, retry_override=FAST_RETRY,
+        with classroom_session():
+            item_p, _ = asyncio.run(
+                run_fixed_teacher_classroom(
+                    cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
+                    problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                    teacher_transport=t4_teacher, student_interaction_transport=lambda p: [(0, "x=3")],
+                    tokenizer=tok_p, processor=proc_p, dataset_cls=_TestDatasetCls, retry_override=FAST_RETRY,
+                )
             )
-        )
         self.assertEqual(item_p.finish_reason, "end_of_conversation")
         self.assertEqual(len(item_p.messages), 10)
         self.assertGreater(proc_p.call_count, 0)
         self.assertTrue(all(k.get("enable_thinking") is True for k in proc_p.template_kwargs_seen))
 
+
+    def test_10_inbox16_classroom_session_concurrency_limits_and_misuse_guards(self) -> None:
+        import eduardo.utils as eu
+        from training.t084_dialogue_reward import v4_store_and_stats as st_mod
+
+        v = _make_variant()
+        tracker = {"now": 0, "peak": 0}
+
+        def _make_kw(slot: int, *, conc: int = 64, fail_teacher: bool = False, crash: bool = False) -> dict:
+            cfg_local = replace(T084V4Config(), student_concurrency=conc)
+
+            async def _teach(p: dict):
+                await asyncio.sleep(0.001)
+                if crash and p["turn_idx"] == 1:
+                    raise ValueError(f"boom_slot_{slot}")
+                if fail_teacher and p["turn_idx"] == 1:
+                    return None
+                return "<think>p</think>" + ("Hint?" if p["turn_idx"] < 3 else f"Good {slot}! <end_of_conversation>")
+
+            async def _stu(p: dict):
+                tracker["now"] += 1
+                tracker["peak"] = max(tracker["peak"], tracker["now"])
+                try:
+                    await asyncio.sleep(0.005)
+                    return [(0, f"reply_slot_{slot}")]
+                finally:
+                    tracker["now"] -= 1
+
+            return dict(
+                cfg=cfg_local,
+                run_id="r_conc",
+                step=1,
+                prompt_slot=0,
+                source_id="src_conc",
+                lesson_slot=slot,
+                problem="Solve x+2=5.",
+                answer="3",
+                pre_solve_rate_original=0.25,
+                variant=v,
+                teacher_transport=_teach,
+                student_interaction_transport=_stu,
+                tokenizer=_TestChatTokenizer(),
+                retry_override=FAST_RETRY,
+            )
+
+        def _facts(results):
+            return {
+                i: (r[0].messages, r[0].finish_reason, r[0].unrewarded_turns, r[1]["student_interaction_metrics"])
+                for i, r in enumerate(results)
+                if not isinstance(r, Exception)
+            }
+
+        # Preserve unrelated global entries to verify classroom_session cleans only its own keys
+        sentinel_client = object()
+        sentinel_judge_sem = object()
+        eu._CLIENT_CACHE["t10_sentinel"] = sentinel_client
+        eu._CONCURRENCY_SEMAPHORES["judge"] = sentinel_judge_sem
+        try:
+            # 1. Serial baseline (16 lessons)
+            async def _serial():
+                out = []
+                with classroom_session():
+                    for i in range(16):
+                        out.append(await run_fixed_teacher_classroom(**_make_kw(i)))
+                return out
+
+            serial_facts = _facts(asyncio.run(_serial()))
+            self.assertEqual(len(serial_facts), 16)
+            self.assertTrue(all(x[1] == "end_of_conversation" for x in serial_facts.values()))
+
+            # 2. Concurrent 16 lessons via run_fixed_teacher_classrooms == serial baseline
+            tracker.update(now=0, peak=0)
+            par_res = asyncio.run(run_fixed_teacher_classrooms([_make_kw(i, conc=64) for i in range(16)]))
+            self.assertEqual(_facts(par_res), serial_facts)
+
+            # 3. Two consecutive event loops: limit 4 (peak <= 4), then limit 64 (peak > 4)
+            tracker.update(now=0, peak=0)
+            lim4_res = asyncio.run(run_fixed_teacher_classrooms([_make_kw(i, conc=4) for i in range(16)]))
+            self.assertEqual(_facts(lim4_res), serial_facts)
+            self.assertLessEqual(tracker["peak"], 4)
+
+            tracker.update(now=0, peak=0)
+            lim64_res = asyncio.run(run_fixed_teacher_classrooms([_make_kw(i, conc=64) for i in range(16)]))
+            self.assertEqual(_facts(lim64_res), serial_facts)
+            self.assertGreater(tracker["peak"], 4)
+
+            # 4. 1 teacher_failed and 1 unexpected ValueError crash do not corrupt remaining 15 lessons
+            tf_res = asyncio.run(run_fixed_teacher_classrooms([_make_kw(i, fail_teacher=(i == 0)) for i in range(16)]))
+            self.assertEqual(tf_res[0][0].finish_reason, "teacher_failed")
+            self.assertEqual({k: x for k, x in _facts(tf_res).items() if k != 0}, {k: x for k, x in serial_facts.items() if k != 0})
+
+            cr_res = asyncio.run(run_fixed_teacher_classrooms([_make_kw(i, crash=(i == 3)) for i in range(16)]))
+            self.assertIsInstance(cr_res[3], ValueError)
+            self.assertEqual(_facts(cr_res), {k: x for k, x in serial_facts.items() if k != 3})
+
+            # 5. All 5 misuse guards MUST raise RuntimeError and keep globals spotless
+            # (a) Lesson outside classroom_session
+            with self.assertRaises(RuntimeError):
+                asyncio.run(run_fixed_teacher_classroom(**_make_kw(0)))
+            # (b) Nested / duplicate classroom_session
+            with self.assertRaises(RuntimeError):
+                with classroom_session():
+                    with classroom_session():
+                        pass
+            # (c) Close classroom_session while a lesson is still running
+            async def _close_early():
+                with classroom_session():
+                    task = asyncio.ensure_future(run_fixed_teacher_classroom(**_make_kw(0)))
+                    await asyncio.sleep(0.002)
+                await asyncio.gather(task, return_exceptions=True)
+
+            with self.assertRaises(RuntimeError):
+                asyncio.run(_close_early())
+            # (d) Score inside open classroom_session
+            with tempfile.TemporaryDirectory() as td, self.assertRaises(RuntimeError):
+                with classroom_session():
+                    T084V4Runner(T084V4Config(), speedup="off").collect_single_variant(
+                        shard_name="s",
+                        items=_make_classrooms(n=1),
+                        store=V4DiskStore(Path(td) / "x"),
+                        judge_transport=lambda p: [(i, OK_JSON) for i in range(p["n"])],
+                        student_transport=lambda p: [(i, r"\boxed{5}") for i in range(p["n"])],
+                        retry_override=FAST_RETRY,
+                    )
+            # (e) Offline replay inside open classroom_session
+            with self.assertRaises(RuntimeError):
+                with classroom_session():
+                    asyncio.run(st_mod._replay_lessons_with_upstream(lessons=[], votes=[], trials=[], cfg=T084V4Config()))
+
+            # Unrelated globals intact; session keys removed
+            self.assertIs(eu._CLIENT_CACHE.get("t10_sentinel"), sentinel_client)
+            self.assertIs(eu._CONCURRENCY_SEMAPHORES.get("judge"), sentinel_judge_sem)
+            self.assertNotIn("student", eu._CONCURRENCY_SEMAPHORES)
+        finally:
+            eu._CLIENT_CACHE.pop("t10_sentinel", None)
+            eu._CONCURRENCY_SEMAPHORES.pop("judge", None)
 
 if __name__ == "__main__":
     unittest.main()

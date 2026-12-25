@@ -23,7 +23,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from .v4_boundary import CURRENT_LESSON_CTX, DiskReplayAsyncClient
+from .v4_boundary import CURRENT_LESSON_CTX, DiskReplayAsyncClient, assert_no_classroom_session
 from .v4_config import (
     CLASSROOM_TECH_FAILURE_REASONS,
     DEFAULT_JUDGE_SERVED_MODEL,
@@ -308,6 +308,7 @@ async def _replay_lessons_with_upstream(
         retry_override={"num_retries": 0, "backoff_base": 1.0, "backoff_cap": 1.0, "jitter": False},
     )
 
+    assert_no_classroom_session("offline replay")
     prev_cache = dict(eu._CLIENT_CACHE)
     prev_jsonl_disabled = erf._JSONL_DISABLED
     prev_level = erf.logger.level

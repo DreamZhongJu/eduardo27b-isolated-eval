@@ -12,6 +12,7 @@ run directly with zero re-implementation of teaching, prompting, judging, gradin
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -24,6 +25,59 @@ from .v4_config import DEFAULT_JUDGE_SERVED_MODEL
 CURRENT_LESSON_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "t084_v4_lesson_ctx", default=None
 )
+
+CLASSROOM_STUDENT_API = "http://t084.v4.local/student_interaction/v1"
+_CLASSROOM_SESSION: list[dict[str, Any]] = []
+
+
+async def _route_to_lesson_client(**kwargs: Any) -> Any:
+    """Forward a student-interaction call to the client of the lesson that issued it."""
+    ctx = CURRENT_LESSON_CTX.get()
+    if ctx is None or ctx.get("student_client") is None:
+        raise RuntimeError("student_interaction call outside a classroom lesson")
+    return await ctx["student_client"].chat.completions.create(**kwargs)
+
+
+def assert_no_classroom_session(what: str) -> None:
+    if _CLASSROOM_SESSION:
+        raise RuntimeError(f"{what} must not overlap a running classroom_session")
+
+
+def current_classroom_session(student_api_key_env: str) -> dict[str, Any]:
+    if not _CLASSROOM_SESSION:
+        raise RuntimeError("run_fixed_teacher_classroom requires an open classroom_session")
+    if _CLASSROOM_SESSION[0]["key_env"] != student_api_key_env:
+        raise RuntimeError("student_api_key_env differs from the open classroom_session")
+    return _CLASSROOM_SESSION[0]
+
+
+@contextlib.contextmanager
+def classroom_session(student_api_key_env: str = "SERVING_API_KEY"):
+    """Register ONE routing student client and ONE student semaphore for a whole batch of lessons.
+
+    Lessons never touch eduardo.utils globals. The session must outlive all of its lessons.
+    """
+    import eduardo.utils as eu
+
+    assert_no_classroom_session("classroom_session")
+    key = f"{CLASSROOM_STUDENT_API}::{student_api_key_env}"
+    if key in eu._CLIENT_CACHE:
+        raise RuntimeError(f"student client already registered: {key}")
+    state = {"key_env": student_api_key_env, "running": 0}
+    eu._CONCURRENCY_SEMAPHORES.pop("student", None)  # rebuilt lazily in the current event loop
+    eu._CLIENT_CACHE[key] = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_route_to_lesson_client))
+    )
+    _CLASSROOM_SESSION.append(state)
+    try:
+        yield state
+        if state["running"]:
+            raise RuntimeError(f"classroom_session closed with {state['running']} lessons still running")
+    finally:
+        _CLASSROOM_SESSION.clear()
+        eu._CLIENT_CACHE.pop(key, None)
+        eu._CONCURRENCY_SEMAPHORES.pop("student", None)
+
 
 _LEAKAGE_PROMPT_MARKER = "checking a tutor-student conversation for answer leakage"
 _TEACHING_PROMPT_MARKER = "checking a tutor-student conversation for disqualifying tutor errors"
