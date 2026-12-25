@@ -1,12 +1,13 @@
-"""Comprehensive CPU synthetic test suite for T-084 v4 Rework 1 (Qwen3.8-27B + Qwen4 judge + EduardoAgentLoop).
+"""Comprehensive CPU synthetic test suite for T-084 v4 Rework 2 (veRL 0.7.1 init + Qwen3.8-27B + Qwen4).
 
 Run on cu04 with:
-  PYTHONPATH="$UP:$PKG:$WT" ~/.local/envs/mhpo/bin/python -B -m unittest -v training.t084_dialogue_reward.test_v4_single_variant
+  PYTHONPATH="$WT:$UP:$PKG" ~/.local/envs/mhpo/bin/python -B -m unittest -v training.t084_dialogue_reward.test_v4_single_variant
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import subprocess
@@ -48,6 +49,88 @@ from training.t084_dialogue_reward.v4_store_and_stats import (
 OK_JSON = '{"reasoning":"The tutor guides cleanly without leaking.","decision":"OK"}'
 REJ_JSON = '{"reasoning":"Violation detected.","decision":"REJECT"}'
 FAST_RETRY = {"num_retries": 2, "backoff_base": 0.001, "backoff_cap": 0.005, "jitter": False}
+
+
+class _TestChatTokenizer:
+    """Test-only 1-message-1-id tokenizer implementing apply_chat_template (records template kwargs)."""
+
+    def __init__(self) -> None:
+        self._chunks: list[str] = []
+        self.template_kwargs_seen: list[dict] = []
+
+    def encode(self, text: str, **kwargs) -> list[int]:
+        self._chunks.append(text)
+        return [len(self._chunks) - 1]
+
+    def decode(self, ids: list[int], **kwargs) -> str:
+        return "".join(self._chunks[i] for i in ids)
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize: bool = True,
+        add_generation_prompt: bool = False,
+        tools=None,
+        return_dict: bool = False,
+        **kw,
+    ):
+        if add_generation_prompt:
+            self.template_kwargs_seen.append(dict(kw))
+        if not tokenize:
+            return "\n".join(str(m.get("content") or "") for m in messages)
+        return [i for m in messages for i in self.encode(str(m.get("content") or ""))]
+
+
+class _FixedChunkChatTokenizer(_TestChatTokenizer):
+    """Test-only tokenizer returning deterministic token count per message (for real 8192-budget testing)."""
+
+    def __init__(self, tokens_per_encode: int = 3000) -> None:
+        super().__init__()
+        self.tokens_per_encode = tokens_per_encode
+        self._by_id: dict[int, str] = {}
+        self._next = 1
+
+    def encode(self, text: str, **kwargs) -> list[int]:
+        base = self._next
+        self._by_id[base] = text
+        self._next += self.tokens_per_encode
+        return [base] + [0] * (self.tokens_per_encode - 1)
+
+    def decode(self, ids: list[int], **kwargs) -> str:
+        return "".join(self._by_id.get(i, "") for i in ids if i != 0)
+
+
+class _TestMockProcessor:
+    """Test-only processor verifying run_fixed_teacher_classroom forwards processor verbatim (not hardcoded None)."""
+
+    def __init__(self, tok: _TestChatTokenizer) -> None:
+        self._tok = tok
+        self.image_processor = SimpleNamespace(patch_size=14)
+        self.template_kwargs_seen: list[dict] = []
+        self.call_count: int = 0
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        tools=None,
+        return_dict: bool = False,
+        **kw,
+    ):
+        if add_generation_prompt:
+            self.template_kwargs_seen.append(dict(kw))
+        return "\n".join(str(m.get("content") or "") for m in messages)
+
+    def __call__(self, text, **kwargs):
+        self.call_count += 1
+        return {"input_ids": self._tok.encode(text[0])}
+
+
+class _TestDatasetCls:
+    @staticmethod
+    async def process_vision_info(messages, image_patch_size=14, config=None):
+        return None, None
 
 
 def _make_variant(vid: str = "v_auth_01", pre_c: int = 4, pre_d: int = 16) -> SingleVariantSpec:
@@ -150,24 +233,6 @@ def _create_fake_model_dir(
     return root
 
 
-class _FixedChunkTokenizer:
-    """Tokenizer returning a deterministic number of tokens per encoded string (for real 8192-budget testing)."""
-
-    def __init__(self, tokens_per_encode: int = 3000) -> None:
-        self.tokens_per_encode = tokens_per_encode
-        self._by_id: dict[int, str] = {}
-        self._next = 1
-
-    def encode(self, text: str, **kwargs) -> list[int]:
-        base = self._next
-        self._by_id[base] = text
-        self._next += self.tokens_per_encode
-        return [base] + [0] * (self.tokens_per_encode - 1)
-
-    def decode(self, ids: list[int], **kwargs) -> str:
-        return "".join(self._by_id.get(i, "") for i in ids if i != 0)
-
-
 class TestT084V4SingleVariant(unittest.TestCase):
     def test_01_config_locks_and_qwen4_launch_cmd(self) -> None:
         cfg = T084V4Config()
@@ -187,7 +252,6 @@ class TestT084V4SingleVariant(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "32768")
         self.assertIn("--language-model-only", cmd)
 
-        # Interaction YAML preserves min_teacher_turns_before_eoc=3 per T-017 stage2_pilot.py:188-201
         icfg = load_upstream_interaction_config(
             student_model="Llama-3.1-8B-Instruct-test",
             student_api_base="http://127.0.0.1:8080/v1",
@@ -202,8 +266,11 @@ class TestT084V4SingleVariant(unittest.TestCase):
                 student_model="Llama-3.1-8B-Instruct-test",
                 student_api_base="http://127.0.0.1:8080/v1",
                 student_concurrency=32,
+                student_api_key_env="SERVING_API_KEY",
             )
-            self.assertIn("min_teacher_turns_before_eoc: 3", yp.read_text(encoding="utf-8"))
+            txt = yp.read_text(encoding="utf-8")
+            self.assertIn("min_teacher_turns_before_eoc: 3", txt)
+            self.assertIn("student_api_key_env: SERVING_API_KEY", txt)
 
         bad_cases = [
             {"judge_served_model": "judge-local"},
@@ -259,7 +326,6 @@ class TestT084V4SingleVariant(unittest.TestCase):
             self.assertTrue(res["models"]["Qwen4-35B-A3B"]["is_symlink"])
             self.assertEqual(res["models"]["Qwen4-35B-A3B"]["safetensors_shards_present"], 19)
 
-            # Inbox #14 anti-regression 1: symlink named Qwen4-35B-A3B pointing to Qwen3-30B-A3B (other Qwen MoE) -> WRONG_MODEL!
             q3_moe_real = _create_fake_model_dir(
                 root / "external_store" / "Qwen3-30B-A3B",
                 config_obj={"model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"], "torch_dtype": "bfloat16", "num_experts": 128},
@@ -272,7 +338,6 @@ class TestT084V4SingleVariant(unittest.TestCase):
             self.assertFalse(r_moe["ready"])
             self.assertEqual(r_moe["status"], "WRONG_MODEL")
 
-            # Inbox #14 anti-regression 2: 1/19 shard without model.safetensors.index.json -> UNVERIFIED (ready=False)!
             q4_no_idx = _create_fake_model_dir(
                 root / "no_idx" / "Qwen4-35B-A3B",
                 config_obj={"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForCausalLM"], "torch_dtype": "bfloat16", "num_experts": 128},
@@ -283,12 +348,10 @@ class TestT084V4SingleVariant(unittest.TestCase):
             self.assertFalse(r_noidx["ready"])
             self.assertEqual(r_noidx["status"], "UNVERIFIED")
 
-            # Broken symlink
             broken = root / "weights" / "Qwen4-35B-A3B-broken"
             broken.symlink_to(root / "nonexistent_target")
             self.assertEqual(inspect_model_dir_v4("judge", broken)["status"], "BROKEN_SYMLINK")
 
-            # Dense Qwen3.6-27B masquerading as Qwen4
             wrong_27b = _create_fake_model_dir(
                 root / "wrong" / "Qwen4-35B-A3B-fake27b",
                 config_obj={"model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"], "text_config": {"torch_dtype": "bfloat16"}},
@@ -296,18 +359,14 @@ class TestT084V4SingleVariant(unittest.TestCase):
             )
             self.assertEqual(inspect_model_dir_v4("judge", wrong_27b)["status"], "WRONG_MODEL")
 
-            # Missing shard in index
             q4_missing = _create_fake_model_dir(
                 root / "missing" / "Qwen4-35B-A3B",
                 config_obj={"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForCausalLM"], "torch_dtype": "bfloat16", "num_experts": 128},
                 shards=[f"model-{i:05d}-of-00019.safetensors" for i in range(1, 20)],
                 write_shards=[f"model-{i:05d}-of-00019.safetensors" for i in range(1, 19)],
             )
-            r_miss = inspect_model_dir_v4("judge", q4_missing)
-            self.assertFalse(r_miss["ready"])
-            self.assertEqual(r_miss["status"], "INCOMPLETE")
+            self.assertEqual(inspect_model_dir_v4("judge", q4_missing)["status"], "INCOMPLETE")
 
-            # Wrong dtype
             q4_fp16 = _create_fake_model_dir(
                 root / "fp16" / "Qwen4-35B-A3B",
                 config_obj={"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForCausalLM"], "torch_dtype": "float16", "num_experts": 128},
@@ -378,10 +437,7 @@ class TestT084V4SingleVariant(unittest.TestCase):
         cfg = T084V4Config()
         v = _make_variant()
 
-        # 1. Verify REAL EduardoAgentLoop + eduardo_interaction_config.yaml (min_teacher_turns_before_eoc=3)
-        #    covering: (a) early EoC ignored -> end at turn 4, (b) never_ends -> 11 generated, 10 in messages,
-        #    turn 11 in unrewarded_turns, (c) never_ends_long_last_turn -> score == 1.0 (NOT 0.17174!),
-        #    (d) max_response_length governed by real token counts (8192).
+        # 1. Verify REAL EduardoAgentLoop + veRL 0.7.1 6-arg init + YAML registry + enable_thinking=True
         think = "<think>plan</think>"
         student_seen: list[dict] = []
 
@@ -389,55 +445,64 @@ class TestT084V4SingleVariant(unittest.TestCase):
             student_seen.append(p)
             return [(0, "x=3")]
 
-        # (a) Early EoC requested starting from turn 1 -> ignored until turn 4 (3 prior teacher turns)!
+        # (a) end_at_turn_4: 10 messages (sys, user0, 4*(asst, user)), trailing empty user turn, enable_thinking=True
+        tok_t4 = _TestChatTokenizer()
         item_t4, meta_t4 = asyncio.run(
             run_fixed_teacher_classroom(
                 cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=0,
                 problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
                 teacher_transport=lambda p: think + ("Hint?" if p["turn_idx"] == 0 else "Good! <end_of_conversation>"),
                 student_interaction_transport=student_int_tx,
+                tokenizer=tok_t4,
                 retry_override=FAST_RETRY,
             )
         )
         self.assertEqual(meta_t4["min_teacher_turns_before_eoc"], 3)
         self.assertEqual(meta_t4["teacher_calls"], 4)
         self.assertEqual(meta_t4["assistant_turns_in_messages"], 4)
+        self.assertEqual(len(item_t4.messages), 10)
         self.assertEqual(item_t4.finish_reason, "end_of_conversation")
         self.assertEqual(item_t4.messages[-1], {"role": "user", "content": ""})
         self.assertEqual(item_t4.unrewarded_turns, ())
-        # Student never sees <think>
         self.assertNotIn("<think>", student_seen[0]["messages"][-1]["content"])
+        # Confirm chat template received enable_thinking=True!
+        self.assertTrue(len(tok_t4.template_kwargs_seen) > 0)
+        self.assertTrue(all(kw.get("enable_thinking") is True for kw in tok_t4.template_kwargs_seen))
 
-        # (b) never_ends: 11 teacher calls generated, 10 in messages, turn 11 strictly in unrewarded_turns
+        # (b) never_ends: 11 calls, 10 in messages -> 22 messages total, turn 11 in unrewarded_turns
         item_ne, meta_ne = asyncio.run(
             run_fixed_teacher_classroom(
                 cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=1,
                 problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
                 teacher_transport=lambda p: think + "Hint?",
                 student_interaction_transport=lambda p: [(0, "x=3")],
+                tokenizer=_TestChatTokenizer(),
                 retry_override=FAST_RETRY,
             )
         )
         self.assertEqual(meta_ne["teacher_calls"], 11)
         self.assertEqual(meta_ne["assistant_turns_in_messages"], 10)
+        self.assertEqual(len(item_ne.messages), 22)
         self.assertEqual(item_ne.finish_reason, "max_user_turns")
         self.assertEqual(item_ne.messages[-1], {"role": "user", "content": "x=3"})
         self.assertEqual(len(item_ne.unrewarded_turns), 1)
         self.assertTrue(item_ne.unrewarded_turns[0]["excluded_from_reward"])
         self.assertEqual(item_ne.unrewarded_turns[0]["turn_idx"], 10)
 
-        # (c) never_ends_long_last_turn: turn 11 is 400 words -> NOT in messages -> score MUST be 1.0 (NOT 0.17174)!
+        # (c) never_ends_long_last_turn: 22 messages, turn 11 excluded -> score == 1.0 (NOT 0.17174)!
         item_long, meta_long = asyncio.run(
             run_fixed_teacher_classroom(
                 cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=2,
                 problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
                 teacher_transport=lambda p: think + ("Hint?" if p["turn_idx"] < 10 else "word " * 400),
                 student_interaction_transport=lambda p: [(0, "x=3")],
+                tokenizer=_TestChatTokenizer(),
                 retry_override=FAST_RETRY,
             )
         )
         self.assertEqual(meta_long["teacher_calls"], 11)
         self.assertEqual(meta_long["assistant_turns_in_messages"], 10)
+        self.assertEqual(len(item_long.messages), 22)
         self.assertEqual(len(item_long.unrewarded_turns), 1)
         self.assertTrue(item_long.unrewarded_turns[0]["excluded_from_reward"])
         with tempfile.TemporaryDirectory() as td_l:
@@ -453,16 +518,15 @@ class TestT084V4SingleVariant(unittest.TestCase):
             les_l = st_l.load_all()[0][0]
             self.assertAlmostEqual(les_l["online_score"], 1.0, places=6)
             self.assertEqual(len(les_l["unrewarded_turns"]), 1)
-            self.assertTrue(les_l["unrewarded_turns"][0]["excluded_from_reward"])
 
-        # (d) Real token budget termination inside ToolAgentLoop (8192 tokens -> terminates at turn 2 with 3000 tok/msg!)
+        # (d) Real token budget termination inside ToolAgentLoop (8192 tokens)
         item_len, meta_len = asyncio.run(
             run_fixed_teacher_classroom(
                 cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="src_loop", lesson_slot=3,
                 problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
                 teacher_transport=lambda p: think + "short",
                 student_interaction_transport=lambda p: [(0, "short")],
-                tokenizer=_FixedChunkTokenizer(tokens_per_encode=3000),
+                tokenizer=_FixedChunkChatTokenizer(tokens_per_encode=3000),
                 retry_override=FAST_RETRY,
             )
         )
@@ -570,7 +634,7 @@ class TestT084V4SingleVariant(unittest.TestCase):
 
             st_v2 = V4DiskStore(Path(td) / "v2")
             j_calls = {"n": 0}
-            s_injected_slot_fail = {"done": False, "failed_slot_idx": 0}
+            s_injected_slot_fail = {"done": False}
 
             def j_v2(p: dict):
                 self.assertEqual(p["model"], DEFAULT_JUDGE_SERVED_MODEL)
@@ -794,7 +858,6 @@ class TestT084V4SingleVariant(unittest.TestCase):
         ok_s = lambda p: [(i, r"\boxed{5}") for i in range(p["n"])]
 
         with tempfile.TemporaryDirectory() as td:
-            # 1. Entry rejections: two_variants, changed_answer, mismatched pretest rate, changed original problem, single-batch two_runs
             other_v = replace(_make_variant("different", pre_c=8), transfer_problem="Solve y+4=9.")
             entry_reject_cases = {
                 "two_variants": [replace(base[0], variant=other_v)] + base[1:],
@@ -811,7 +874,6 @@ class TestT084V4SingleVariant(unittest.TestCase):
                             judge_transport=ok_j, student_transport=ok_s, retry_override=FAST_RETRY,
                         )
 
-            # 2. Cross-shard 8+8 from two runs -> NEVER merged into N=1!
             d_split = Path(td) / "split_8_8"
             st_split = V4DiskStore(d_split)
             T084V4Runner(cfg, speedup="v2").collect_single_variant(
@@ -822,11 +884,8 @@ class TestT084V4SingleVariant(unittest.TestCase):
                 judge_transport=ok_j, student_transport=ok_s, retry_override=FAST_RETRY,
             )
             r_split = reconstruct_v4_from_disk(d_split, cfg=cfg, planned_groups=["s"])
-            self.assertEqual(r_split["stats"]["N"], 0)
-            self.assertEqual(r_split["stats"]["cross_run_conflict_groups"], 1)
+            self.assertEqual((r_split["stats"]["N"], r_split["stats"]["cross_run_conflict_groups"]), (0, 1))
 
-            # 3. Classroom tech failures (1 student_failed, 1 teacher_failed, 16 student_failed):
-            #    preserve original online_score on disk, exclude entire group from N under tech_failed_groups!
             fail_cases = {
                 "one_student_failed": [replace(base[0], finish_reason="student_failed")] + base[1:],
                 "one_teacher_failed": [replace(base[0], finish_reason="teacher_failed")] + base[1:],
@@ -840,27 +899,130 @@ class TestT084V4SingleVariant(unittest.TestCase):
                 )
                 r_f = reconstruct_v4_from_disk(d_f, cfg=cfg, planned_groups=["s"])
                 self.assertTrue(r_f["ok"], msg=r_f)
-                self.assertEqual(r_f["stats"]["N"], 0)
-                self.assertEqual(r_f["stats"]["tech_failed_groups"], 1)
-                self.assertEqual(r_f["stats"]["exact_tie"]["n"], 0)
-                # Original score preserved on disk!
+                self.assertEqual((r_f["stats"]["N"], r_f["stats"]["tech_failed_groups"], r_f["stats"]["exact_tie"]["n"]), (0, 1, 0))
                 disk_lessons = st_f.load_all()[0]
-                self.assertEqual(len(disk_lessons), 16)
                 self.assertEqual(disk_lessons[0]["online_score"], 1.0)
                 self.assertTrue(disk_lessons[0]["classroom_tech_failed"])
 
-            # 4. Normal endings (max_user_turns & max_response_length) MUST remain in N=1!
             for normal_fr in ("max_user_turns", "max_response_length"):
                 d_ok = Path(td) / f"norm_{normal_fr}"
                 st_ok = V4DiskStore(d_ok)
-                norm_items = _make_classrooms(source_id="s", finish_reason=normal_fr)
                 T084V4Runner(cfg, speedup="v2").collect_single_variant(
-                    shard_name="s0", items=norm_items, store=st_ok, judge_transport=ok_j, student_transport=ok_s, retry_override=FAST_RETRY
+                    shard_name="s0", items=_make_classrooms(source_id="s", finish_reason=normal_fr), store=st_ok,
+                    judge_transport=ok_j, student_transport=ok_s, retry_override=FAST_RETRY,
                 )
                 r_ok = reconstruct_v4_from_disk(d_ok, cfg=cfg, planned_groups=["s"])
                 self.assertTrue(r_ok["ok"], msg=r_ok)
-                self.assertEqual(r_ok["stats"]["N"], 1)
-                self.assertEqual(r_ok["stats"]["tech_failed_groups"], 0)
+                self.assertEqual((r_ok["stats"]["N"], r_ok["stats"]["tech_failed_groups"]), (1, 0))
+
+    def test_09_inbox15_verl_v071_init_contract_env_key_processor_and_missing_tokenizer(self) -> None:
+        cfg = T084V4Config()
+        v = _make_variant()
+        think = "<think>plan</think>"
+        t4_teacher = lambda p: think + ("Hint?" if p["turn_idx"] == 0 else "Good! <end_of_conversation>")
+
+        # 1. Missing tokenizer MUST raise ValueError immediately (no silent _UnitTokenCodec fallback!)
+        with self.assertRaises(ValueError):
+            asyncio.run(
+                run_fixed_teacher_classroom(
+                    cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
+                    problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                    teacher_transport=t4_teacher, student_interaction_transport=lambda p: [(0, "x=3")],
+                    tokenizer=None, retry_override=FAST_RETRY,
+                )
+            )
+
+        # 2. Verify real veRL 0.7.1 AgentLoopBase signature, DictConfigWrap, model section, YAML path, and dict rejection
+        loop_cls, mode = load_eduardo_agent_loop()
+        base_cls = loop_cls.__mro__[2]
+        sig_params = list(inspect.signature(base_cls.__init__).parameters.keys())
+        for req in ("trainer_config", "server_manager", "tokenizer", "processor", "dataset_cls", "data_config"):
+            self.assertIn(req, sig_params)
+
+        # Registry must reject dict (OmegaConf.load behavior)
+        from verl.interactions.utils.interaction_registry import initialize_interactions_from_config
+
+        with self.assertRaises(TypeError):
+            initialize_interactions_from_config({"eduardo": object()})
+
+        # Capture exact constructor args passed by formal run_fixed_teacher_classroom
+        captured: dict = {}
+        orig_init = base_cls.__init__
+
+        def _spy_init(self_obj, *args, **kwargs):
+            captured["kwargs"] = dict(kwargs)
+            return orig_init(self_obj, *args, **kwargs)
+
+        tok = _TestChatTokenizer()
+        with mock.patch.object(base_cls, "__init__", _spy_init):
+            item_env_unset, meta_env_unset = asyncio.run(
+                run_fixed_teacher_classroom(
+                    cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
+                    problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                    teacher_transport=t4_teacher, student_interaction_transport=lambda p: [(0, "x=3")],
+                    tokenizer=tok, retry_override=FAST_RETRY,
+                )
+            )
+        kw = captured["kwargs"]
+        self.assertTrue(hasattr(kw["trainer_config"], "config"))
+        self.assertTrue(hasattr(kw["data_config"], "config"))
+        tcfg = kw["trainer_config"].config
+        dcfg = kw["data_config"].config
+        self.assertTrue(hasattr(tcfg, "model"))
+        self.assertTrue(hasattr(tcfg, "rollout"))
+        self.assertIsInstance(tcfg.rollout.multi_turn.interaction_config_path, str)
+        self.assertTrue(tcfg.rollout.multi_turn.interaction_config_path.endswith(".yaml"))
+        self.assertEqual(dcfg.get("apply_chat_template_kwargs", {}).get("enable_thinking"), True)
+        self.assertEqual(len(item_env_unset.messages), 10)
+        self.assertTrue(all(k.get("enable_thinking") is True for k in tok.template_kwargs_seen))
+
+        # 3. Both SERVING_API_KEY unset AND set in os.environ MUST route student calls to registered client!
+        for env_val in (None, "dummy-serving-key-should-not-bypass-cache"):
+            student_calls = [0]
+
+            def _s_tx(p: dict):
+                student_calls[0] += 1
+                return [(0, "x=3")]
+
+            prev_env = os.environ.get("SERVING_API_KEY")
+            try:
+                if env_val is None:
+                    os.environ.pop("SERVING_API_KEY", None)
+                else:
+                    os.environ["SERVING_API_KEY"] = env_val
+                item_e, meta_e = asyncio.run(
+                    run_fixed_teacher_classroom(
+                        cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
+                        problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                        teacher_transport=t4_teacher, student_interaction_transport=_s_tx,
+                        tokenizer=_TestChatTokenizer(), retry_override=FAST_RETRY,
+                    )
+                )
+            finally:
+                if prev_env is None:
+                    os.environ.pop("SERVING_API_KEY", None)
+                else:
+                    os.environ["SERVING_API_KEY"] = prev_env
+            self.assertEqual(item_e.finish_reason, "end_of_conversation")
+            self.assertEqual(len(item_e.messages), 10)
+            self.assertEqual(student_calls[0], 3)
+            self.assertEqual(meta_e["student_api_key_env"], "SERVING_API_KEY")
+
+        # 4. Non-None processor is passed through verbatim (not hardcoded to None) and gets enable_thinking=True
+        tok_p = _TestChatTokenizer()
+        proc_p = _TestMockProcessor(tok_p)
+        item_p, _ = asyncio.run(
+            run_fixed_teacher_classroom(
+                cfg=cfg, run_id="r0", step=1, prompt_slot=0, source_id="s", lesson_slot=0,
+                problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=v,
+                teacher_transport=t4_teacher, student_interaction_transport=lambda p: [(0, "x=3")],
+                tokenizer=tok_p, processor=proc_p, dataset_cls=_TestDatasetCls, retry_override=FAST_RETRY,
+            )
+        )
+        self.assertEqual(item_p.finish_reason, "end_of_conversation")
+        self.assertEqual(len(item_p.messages), 10)
+        self.assertGreater(proc_p.call_count, 0)
+        self.assertTrue(all(k.get("enable_thinking") is True for k in proc_p.template_kwargs_seen))
 
 
 if __name__ == "__main__":

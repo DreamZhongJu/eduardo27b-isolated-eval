@@ -34,6 +34,9 @@ T039_V2_COMMIT = "280285a1"
 T048_QWEN4_COMMIT = "fbd8c4f527d7177854b2aedd7c20df00a8eb18a7"
 VERL_V071_TOOL_AGENT_LOOP_COMMIT = "bec9ef7"
 VERL_V071_TOOL_AGENT_LOOP_SHA256 = "2abfe16521dadef9d79aa95a2165714092f3c6643402ec7da1ae8465c6e469b8"
+VERL_V071_AGENT_LOOP_SHA256 = "52a0b7387c6e7474ac1a6a6cae7ac2fc02d1ab23a6ac072366605b8b96e6c171"
+VERL_V071_INTERACTION_REGISTRY_SHA256 = "653d7d4b7fe1c3d1fa9a26a0e0b0324252596ba09ebfe2aa658327e05b4ac5eb"
+VERL_V071_CHAT_TEMPLATE_SHA256 = "be45c716739a1a63eb5f22c4f9f274fceed061eecdc7287027b6ec7821c24592"
 
 REQUIRED_MATH_VERIFY_VERSION = "0.8.0"
 REQUIRED_LATEX2SYMPY2_EXTENDED_VERSION = "1.10.2"
@@ -157,7 +160,7 @@ class T084V4Config:
 
 
 def validate_v4_config(cfg: T084V4Config) -> None:
-    """Strictly enforce T-084 v4 + Inbox #13/#14 model, precision, and control-variable locks."""
+    """Strictly enforce T-084 v4 + Inbox #13/#14/#15 model, precision, and control-variable locks."""
     if cfg.protocol_label != PROTOCOL_LABEL:
         raise ValueError(f"protocol_label must be {PROTOCOL_LABEL!r}, got {cfg.protocol_label!r}")
 
@@ -365,12 +368,12 @@ T017_TO_V4_DIFF_SUMMARY: tuple[dict[str, str], ...] = (
     {
         "source": "T-017@526ee983 training/a_group_pro5000/stage3_formal.py:298-302,366,371,470-480 & stage2_pilot.py:188-201",
         "v4_target": "v4_config.py + v4_preflight.py + v4_runner.py",
-        "change": "Stop trainer launch; replace 4B tutor with /dev/shm/.../Qwen3.8-27B; replace Qwen3.6-27B judge-local with Qwen4-35B-A3B (T-048 vllm-qwen4, BF16, TP=2, 0.90, 32768, served-model-name qwen4-35b-a3b); inherit eduardo_interaction_config.yaml (min_teacher_turns_before_eoc=3, overriding only student_model/api_base/concurrency); remove EDUARDO_CONV_DIR=/dev/null.",
+        "change": "Stop trainer launch; replace 4B tutor with /dev/shm/.../Qwen3.8-27B; replace Qwen3.6-27B judge-local with Qwen4-35B-A3B (T-048 vllm-qwen4, BF16, TP=2, 0.90, 32768, served-model-name qwen4-35b-a3b); write interaction YAML via write_v4_interaction_yaml preserving min_teacher_turns_before_eoc=3 and matching student_api_key_env; remove EDUARDO_CONV_DIR=/dev/null.",
     },
     {
-        "source": "EduardoRL@e8c89b7 eduardo/eduardo_agent_loop.py::EduardoAgentLoop + veRL v0.7.1 (bec9ef7) tool_agent_loop.py",
+        "source": "EduardoRL@e8c89b7 eduardo/eduardo_agent_loop.py::EduardoAgentLoop + veRL v0.7.1 (bec9ef7) agent_loop/tool_agent_loop/interaction_registry/chat_template",
         "v4_target": "v4_runner.py::load_eduardo_agent_loop & run_fixed_teacher_classroom",
-        "change": "Directly execute unmodified EduardoAgentLoop + ToolAgentLoop state machine (real token budget 8192, turn-11 termination before message append, trailing empty user turn on EoC). On Pro 5000 imports real verl==0.7.1; on cu04 CPU loads pinned verl_v0.7.1_tool_agent_loop.py (SHA-256 verified) with thin import stubs. Unrewarded turns and finish_reason stored on sidecar only without mutating messages.",
+        "change": "Instantiate unmodified EduardoAgentLoop with exact veRL 0.7.1 6-arg signature (trainer_config=DictConfigWrap, server_manager, tokenizer, processor, dataset_cls, data_config=DictConfigWrap with apply_chat_template_kwargs.enable_thinking=True), YAML file path via real interaction_registry, and post-init sidecar observer proxy. Requires real tokenizer (raises if omitted).",
     },
     {
         "source": "EduardoRL@e8c89b7 eduardo/process_dataset.py::_row & eduardo_interaction.py::EduardoInteraction",
