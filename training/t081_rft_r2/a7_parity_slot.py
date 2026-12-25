@@ -340,10 +340,16 @@ async def run_a7_parity_slot(
         + int(gate["gate_tech_failed_votes"])
     )
 
+    finish_reason = str(roll.get("finish_reason", "end_of_conversation"))
     posttest_tech_failed = bool(
         post_sb["posttest_tech_failed"] or (post_auth["posttest_tech_failed"] if post_auth else False)
     )
-    roll_tech_failed = bool(roll.get("tutor_failed") or roll.get("student_failed"))
+    roll_tech_failed = bool(
+        finish_reason in ("tutor_failed", "student_failed")
+        or roll.get("tutor_failed")
+        or roll.get("student_failed")
+    )
+    truncated_seq = bool(finish_reason == "context_length" or roll.get("truncated_seq", False))
     gate_tech_failed = bool(gate.get("gate_tech_failed_votes", 0) > 0)
     tech_failed = bool(posttest_tech_failed or roll_tech_failed or gate_tech_failed)
 
@@ -361,8 +367,8 @@ async def run_a7_parity_slot(
         "tutor_turns": int(roll["tutor_turns"]),
         "student_turns": int(roll["student_turns"]),
         "hit_turn_cap_turns": int(roll.get("hit_turn_cap_turns", 0)),
-        "truncated_seq": bool(roll.get("truncated_seq", False)),
-        "finish_reason": str(roll.get("finish_reason", "end_of_conversation")),
+        "truncated_seq": truncated_seq,
+        "finish_reason": finish_reason,
         "mean_post_rate": post_sb["mean_post_rate"],
         "mean_delta_transfer": post_sb["mean_delta_transfer"],
         "posttest_chunks": post_sb["posttest_chunks"],

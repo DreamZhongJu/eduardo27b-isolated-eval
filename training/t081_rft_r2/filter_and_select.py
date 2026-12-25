@@ -86,6 +86,56 @@ def check_turn_level_t053_eligibility(
     return True, "ok"
 
 
+def count_residual_close_think(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Count assistant turns whose cleaned visible text (via ``split_turn``) still contains ``</think>``
+    (Inbox #12 Item 3). Pure counting ONLY: never alters filtering, drops segments, or modifies messages.
+
+    Categories:
+      - ``tag_only``: nothing (only whitespace) precedes the residual ``</think>`` in cleaned visible text.
+      - ``text_before_tag``: non-whitespace text precedes the residual ``</think>`` in cleaned visible text.
+    """
+    n_tutor_turns = 0
+    tag_only_turns = 0
+    tag_only_dlgs = 0
+    text_before_turns = 0
+    text_before_dlgs = 0
+    any_dlgs = 0
+
+    for rec in rows:
+        has_tag_only = False
+        has_text_before = False
+        for m in rec.get("messages") or []:
+            if str(m.get("role", "")).strip().lower() != "assistant":
+                continue
+            n_tutor_turns += 1
+            _, vis = split_turn(str(m.get("content") or ""))
+            if vis is not None and "</think>" in vis:
+                before = vis.split("</think>", 1)[0].strip()
+                if before == "":
+                    tag_only_turns += 1
+                    has_tag_only = True
+                else:
+                    text_before_turns += 1
+                    has_text_before = True
+        if has_tag_only:
+            tag_only_dlgs += 1
+        if has_text_before:
+            text_before_dlgs += 1
+        if has_tag_only or has_text_before:
+            any_dlgs += 1
+
+    return {
+        "n_dialogues": len(rows),
+        "n_tutor_turns": n_tutor_turns,
+        "tag_only_turns": tag_only_turns,
+        "tag_only_dialogues": tag_only_dlgs,
+        "text_before_tag_turns": text_before_turns,
+        "text_before_tag_dialogues": text_before_dlgs,
+        "any_residual_turns": tag_only_turns + text_before_turns,
+        "any_residual_dialogues": any_dlgs,
+    }
+
+
 def evaluate_hard_filter(
     rec: Mapping[str, Any],
     *,
@@ -100,8 +150,11 @@ def evaluate_hard_filter(
         )
     msgs = rec.get("messages") or []
 
-    c_no_tech_fail = not bool(rec.get("tech_failed", False)) and not bool(
-        rec.get("posttest_tech_failed", False)
+    finish_reason = str(rec.get("finish_reason", "end_of_conversation"))
+    c_no_tech_fail = (
+        not bool(rec.get("tech_failed", False))
+        and not bool(rec.get("posttest_tech_failed", False))
+        and finish_reason not in ("tutor_failed", "student_failed")
     )
     c_solved = bool(rec.get("ever_solved"))
     c_boxed = bool(rec.get("worked_boxed_correct"))
@@ -109,7 +162,7 @@ def evaluate_hard_filter(
     c_min_turns = int(rec.get("tutor_turns", 0)) >= 3
     c_no_trunc = (
         not bool(rec.get("truncated_seq", False))
-        and str(rec.get("finish_reason", "end_of_conversation")) != "token_budget"
+        and finish_reason not in ("token_budget", "context_length")
         and int(rec.get("hit_turn_cap_turns", 0)) == 0
     )
     leak_info = check_deterministic_leak(msgs, ans)
@@ -267,6 +320,12 @@ def select_r2_datasets(
             "check_pass_rates": pass_rates,
             "turn_reject_reasons": dict(sorted(turn_reject_reasons.items())),
             "broad_unflagged_leak_dialogues": broad_unflagged_leak_count,
+            "residual_close_think_counts": {
+                "all_dialogues": count_residual_close_think(rows),
+                "hard_qualified": count_residual_close_think(hard_qualified_rows),
+                "r2_sel": count_residual_close_think(r2_sel),
+                "r2_rand": count_residual_close_think(r2_rand),
+            },
             "n_selected_problems": len(r2_sel),
             "n_r2_sel_dialogues": len(r2_sel),
             "n_r2_rand_dialogues": len(r2_rand),
