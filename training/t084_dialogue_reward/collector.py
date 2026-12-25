@@ -1,4 +1,4 @@
-"""Unified T-084 end-to-end collector: real request dispatch, raw parsing/grading, 8+8 paired reuse, 1% stop gate."""
+"""Unified T-084 end-to-end collector: exact e8c89b7 grader/version gate, all-rejected safe, last-chunk 1% stop, author lock."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ from .persistence import (
     LessonRecord,
     PosttestTrialRecord,
     TranscriptStore,
+    assert_author_variant_locked,
     make_lesson_fingerprint,
     validate_arm_allocations,
 )
@@ -23,6 +24,7 @@ from .reward_and_batching import (
     recompute_multi_variant_reward,
 )
 from .views_and_thinking import (
+    assert_grader_versions,
     build_judge_request,
     build_posttest_request,
     build_teacher_turn_request,
@@ -65,7 +67,7 @@ class ClassroomInput:
 
 
 class T084Collector:
-    """Unified off/v2 collection entry sending REAL OpenAI-style requests and persisting raw responses."""
+    """Unified off/v2 collection entry enforcing exact grader versions, real requests, and strict 1% stop."""
 
     def __init__(
         self,
@@ -76,6 +78,10 @@ class T084Collector:
         prompts_dir: Path | None = None,
     ) -> None:
         validate_control_variables(cfg)
+        self.grader_versions = assert_grader_versions(
+            expected_math_verify=cfg.math_verify_version,
+            expected_latex2sympy2_extended=cfg.latex2sympy2_extended_version,
+        )
         self.cfg = cfg
         self.plan = resolve_v2_plan(speedup, mode)
         self.prompts_dir = prompts_dir
@@ -92,7 +98,10 @@ class T084Collector:
         max_retries: int,
         chunk_size: int | None,
     ) -> tuple[dict[tuple[ClassroomKey, str], list[PosttestTrialRecord]], dict[tuple[ClassroomKey, str], str], bool, str | None]:
-        """Dispatch real post-test requests for all ungated (lesson, variant) pairs with chunked 1% stop gate."""
+        """Dispatch real post-test requests with empty-queue safety and last-chunk 1% stop enforcement."""
+        if not ungated_entries:
+            return {}, {}, False, None
+
         trials_by_lv: dict[tuple[ClassroomKey, str], list[PosttestTrialRecord]] = {}
         masked_sha_by_lv: dict[tuple[ClassroomKey, str], str] = {}
         step_size = len(ungated_entries) if (not chunk_size or chunk_size <= 0) else chunk_size
@@ -187,7 +196,8 @@ class T084Collector:
                         )
                     trials_by_lv[(ck, v.variant_id)] = rec_list
 
-            if self.student_dispatcher.metrics()["exceeds_1pct_stop_gate"] and (start + step_size < len(ungated_entries)):
+            # ALWAYS enforce 1% stop gate even on the last/only block!
+            if self.student_dispatcher.metrics()["exceeds_1pct_stop_gate"]:
                 stopped_early = True
                 stop_reason = "student_failure_rate_exceeded_1pct"
                 break
@@ -211,7 +221,11 @@ class T084Collector:
         train_update_step: int | None = None,
         verify_teacher_requests: bool = True,
     ) -> dict[str, Any]:
-        """Run teacher prompt check -> real judge requests (2x3) -> hard gate -> real post-test -> persist."""
+        """Run teacher check -> real judge (2x3) -> 1% stop gate -> post-test -> persist (incomplete if stopped)."""
+        assert_grader_versions(
+            expected_math_verify=self.cfg.math_verify_version,
+            expected_latex2sympy2_extended=self.cfg.latex2sympy2_extended_version,
+        )
         for it in items:
             validate_arm_allocations(
                 arm,
@@ -223,7 +237,25 @@ class T084Collector:
                     it.messages, problem=it.problem, cfg=self.cfg, prompts_dir=self.prompts_dir
                 )
 
-        # 1. Dispatch real judge requests in chunks (enforcing 1% stop gate before subsequent chunks)
+        if not items:
+            store.write_lessons_shard(shard_name, [], mark_complete=True)
+            store.write_judge_votes_shard(shard_name, [], mark_complete=True)
+            store.write_trials_shard(shard_name, [], mark_complete=True)
+            return {
+                "speedup": self.plan["speedup"],
+                "arm": arm,
+                "replicate": replicate,
+                "lessons_written": 0,
+                "votes_written": 0,
+                "trials_written": 0,
+                "judge_metrics": self.judge_dispatcher.metrics(),
+                "student_metrics": self.student_dispatcher.metrics(),
+                "stop_gate_triggered": False,
+                "stopped_early": False,
+                "stop_reason": None,
+            }
+
+        # 1. Dispatch real judge requests in chunks (ALWAYS stop on >1% even on last/only chunk!)
         step_size = len(items) if (not chunk_size or chunk_size <= 0) else chunk_size
         judged_items: list[ClassroomInput] = []
         judge_sha_by_ck: dict[ClassroomKey, dict[str, str]] = {}
@@ -316,12 +348,13 @@ class T084Collector:
                 gate_info[ck] = (parsed_by_crit["no_leak"], parsed_by_crit["teaching"], gated)
                 judged_items.append(it)
 
-            if self.judge_dispatcher.metrics()["exceeds_1pct_stop_gate"] and (start + step_size < len(items)):
+            # ALWAYS stop before post-test if judge failure rate > 1% (even on last/only chunk!)
+            if self.judge_dispatcher.metrics()["exceeds_1pct_stop_gate"]:
                 stopped_early = True
                 stop_reason = "judge_failure_rate_exceeded_1pct"
                 break
 
-        # 2. Dispatch real student post-test requests ONLY for ungated judged items
+        # 2. Dispatch real student post-test requests ONLY if judge did not trigger stop gate
         ungated_entries: list[tuple[ClassroomKey, Sequence[Mapping[str, Any]], str, Sequence[VariantSpec]]] = []
         if not stopped_early:
             for it in judged_items:
@@ -342,15 +375,18 @@ class T084Collector:
             stopped_early = True
             stop_reason = s_reason
 
-        # 3. Assemble records & persist shards (incomplete shard if stopped_early)
+        # 3. Assemble records & persist shards (preserve received votes/trials truthfully; mark incomplete if stopped)
         lesson_records: list[LessonRecord] = []
         trial_records: list[PosttestTrialRecord] = []
 
         for it in judged_items:
             ck = (it.run_id, it.step, it.prompt_slot, it.source_id, it.lesson_slot)
             nl_votes, tg_votes, gated = gate_info[ck]
-            # If student stopped early before scoring this ungated item, skip writing it as complete
-            if (not gated) and any((ck, v.variant_id) not in trials_by_lv for v in it.variants):
+            has_all_trials = gated or all((ck, v.variant_id) in trials_by_lv for v in it.variants)
+            if not has_all_trials:
+                for v in it.variants:
+                    if (ck, v.variant_id) in trials_by_lv:
+                        trial_records.extend(trials_by_lv[(ck, v.variant_id)])
                 continue
 
             turns = [
@@ -374,6 +410,7 @@ class T084Collector:
                     )["input_sha256"]
                 var_alloc_meta.append({
                     "variant_id": v.variant_id,
+                    "variant_version": v.variant_version,
                     "origin": v.origin,
                     "allocation_n": v.allocation_n,
                     "pre_correct": v.pre_correct,
@@ -406,7 +443,6 @@ class T084Collector:
                     token_count_source=tok_src,
                 )
             else:
-                # Multi-variant path: compute decays via base helper, then multi-variant equal-weight gain
                 base_eff = recompute_eduardo_reward(
                     messages=it.messages,
                     pre_solve_rate=it.variants[0].pre_solve_rate,
@@ -484,6 +520,19 @@ class T084Collector:
 
         jm = self.judge_dispatcher.metrics()
         sm = self.student_dispatcher.metrics()
+        if stopped_early:
+            store.record_interruption({
+                "shard_name": shard_name,
+                "arm": arm,
+                "replicate": replicate,
+                "stop_reason": stop_reason,
+                "judge_failure_rate": jm["final_failure_rate"],
+                "student_failure_rate": sm["final_failure_rate"],
+                "votes_preserved": len(vote_records),
+                "trials_preserved": len(trial_records),
+                "lessons_preserved": len(lesson_records),
+            })
+
         return {
             "speedup": self.plan["speedup"],
             "arm": arm,
@@ -513,7 +562,11 @@ class T084Collector:
         max_retries: int = 1,
         chunk_size: int | None = None,
     ) -> dict[str, Any]:
-        """Reuse persisted classrooms, judge votes, and gates; ONLY change post-test variant allocation (0 new judge calls)."""
+        """Reuse persisted classrooms, votes, and gates; lock baseline author variant for main paired arms."""
+        assert_grader_versions(
+            expected_math_verify=self.cfg.math_verify_version,
+            expected_latex2sympy2_extended=self.cfg.latex2sympy2_extended_version,
+        )
         base_lessons, _ = store.load_all_lessons(arm=source_arm, replicate=source_replicate, include_incomplete_shards=False)
         complete_base = [r for r in base_lessons if r.record_status == "complete"]
         if not complete_base:
@@ -521,11 +574,26 @@ class T084Collector:
 
         for rec in complete_base:
             vspecs = variants_by_source[rec.source_id]
+            target_allocs = [
+                {
+                    "variant_id": v.variant_id,
+                    "variant_version": v.variant_version,
+                    "origin": v.origin,
+                    "allocation_n": v.allocation_n,
+                    "pre_correct": v.pre_correct,
+                    "pre_denom": v.pre_denom,
+                }
+                for v in vspecs
+            ]
             validate_arm_allocations(
-                target_arm,
-                [{"variant_id": v.variant_id, "origin": v.origin, "allocation_n": v.allocation_n} for v in vspecs],
-                expected_total_budget=self.cfg.num_student_attempts,
+                target_arm, target_allocs, expected_total_budget=self.cfg.num_student_attempts
             )
+            if target_arm in ("pair_8_8", "triple_5_6_5") and source_arm == "author_16":
+                assert_author_variant_locked(
+                    rec.variant_allocations,
+                    target_allocs,
+                    context=f"rescore {rec.classroom_key()} {source_arm}->{target_arm}",
+                )
 
         ungated_entries: list[tuple[ClassroomKey, Sequence[Mapping[str, Any]], str, Sequence[VariantSpec]]] = []
         for rec in complete_base:
@@ -550,6 +618,9 @@ class T084Collector:
             vspecs = variants_by_source[rec.source_id]
             gated = (rec.posttest_status == "skipped_gate") or (rec.gate_status != "pass")
             if (not gated) and any((ck, v.variant_id) not in trials_by_lv for v in vspecs):
+                for v in vspecs:
+                    if (ck, v.variant_id) in trials_by_lv:
+                        new_trials.extend(trials_by_lv[(ck, v.variant_id)])
                 continue
 
             var_alloc_meta: list[dict[str, Any]] = []
@@ -563,6 +634,7 @@ class T084Collector:
                     )["input_sha256"]
                 var_alloc_meta.append({
                     "variant_id": v.variant_id,
+                    "variant_version": v.variant_version,
                     "origin": v.origin,
                     "allocation_n": v.allocation_n,
                     "pre_correct": v.pre_correct,
@@ -628,6 +700,19 @@ class T084Collector:
         mark_complete = not stopped_early
         store.write_lessons_shard(shard_name, new_lessons, mark_complete=mark_complete)
         store.write_trials_shard(shard_name, new_trials, mark_complete=mark_complete)
+
+        sm = self.student_dispatcher.metrics()
+        if stopped_early:
+            store.record_interruption({
+                "shard_name": shard_name,
+                "arm": target_arm,
+                "replicate": target_replicate,
+                "stop_reason": stop_reason,
+                "student_failure_rate": sm["final_failure_rate"],
+                "trials_preserved": len(new_trials),
+                "lessons_preserved": len(new_lessons),
+            })
+
         return {
             "speedup": self.plan["speedup"],
             "arm": target_arm,
@@ -635,7 +720,8 @@ class T084Collector:
             "new_judge_votes": 0,
             "lessons_written": len(new_lessons),
             "trials_written": len(new_trials),
-            "student_metrics": self.student_dispatcher.metrics(),
+            "student_metrics": sm,
+            "stop_gate_triggered": bool(sm["exceeds_1pct_stop_gate"]),
             "stopped_early": stopped_early,
             "stop_reason": stop_reason,
         }

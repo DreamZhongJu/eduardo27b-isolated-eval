@@ -8,7 +8,7 @@ from statistics import pvariance
 from typing import Any, Mapping, Sequence
 
 from .config import DEFAULT_TAU_GRID
-from .persistence import LessonRecord, validate_arm_allocations
+from .persistence import LessonRecord, assert_author_variant_locked, validate_arm_allocations
 
 
 def population_sd(values: Sequence[float]) -> float:
@@ -226,6 +226,12 @@ def compute_paired_comparison_from_records(
                     f"Post-test budget mismatch at {gk} slot {a.lesson_slot}: "
                     f"{a.total_posttest_budget} vs {b.total_posttest_budget} (expected {expected_budget})"
                 )
+            if expected_orig_arm == "author_16" and expected_new_arm in ("pair_8_8", "triple_5_6_5"):
+                assert_author_variant_locked(
+                    a.variant_allocations,
+                    b.variant_allocations,
+                    context=f"paired {gk} slot {a.lesson_slot}",
+                )
 
         c_orig = classify_spread([r.online_score for r in ro], tau, expected_n=group_size)
         c_new = classify_spread([r.online_score for r in rn], tau, expected_n=group_size)
@@ -334,4 +340,33 @@ def compute_pairwise_reproducibility(
         "tie_either": tie_either,
         "concordance_rate_non_tie": (concordant / non_tie) if non_tie else None,
         "tie_rate": tie_either / total_pairs,
+    }
+
+
+def compute_swap_author_control_from_records(
+    orig_lessons: Sequence[LessonRecord],
+    swap_lessons: Sequence[LessonRecord],
+    *,
+    tau: float = 0.01,
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+    group_size: int = 16,
+    expected_budget: int = 16,
+) -> dict[str, Any]:
+    """Separate table for explicit author-swap control (arm='swap_author_8_8'); never counted in main paired."""
+    res = compute_paired_comparison_from_records(
+        orig_lessons,
+        swap_lessons,
+        expected_orig_arm="author_16",
+        expected_new_arm="swap_author_8_8",
+        tau=tau,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+        group_size=group_size,
+        expected_budget=expected_budget,
+    )
+    return {
+        **res,
+        "comparison_type": "swap_author_control",
+        "excluded_from_main_paired": True,
     }

@@ -15,6 +15,7 @@ from .reward_and_batching import (
     recompute_multi_variant_reward,
 )
 from .views_and_thinking import (
+    assert_grader_versions,
     build_judge_request,
     build_posttest_masked_view,
     canonical_messages_sha256,
@@ -62,11 +63,55 @@ def validate_arm_allocations(
             raise ValueError(
                 f"pair_8_8 requires 2 distinct variants (paper_transfer=8, self_generated=8), got {allocations}"
             )
+    elif arm == "swap_author_8_8":
+        if (
+            len(allocations) != 2
+            or sorted(origins) != ["paper_transfer", "self_generated"]
+            or [int(a["allocation_n"]) for a in allocations] != [8, 8]
+        ):
+            raise ValueError(
+                f"swap_author_8_8 requires 2 distinct variants (paper_transfer=8, self_generated=8), got {allocations}"
+            )
     elif arm == "triple_5_6_5":
         if len(allocations) != 3 or sorted(int(a["allocation_n"]) for a in allocations) != [5, 5, 6]:
             raise ValueError(f"triple_5_6_5 requires 3 distinct variants with (5,5,6), got {allocations}")
     else:
         raise ValueError(f"Unknown arm: {arm}")
+
+
+def extract_author_identities(
+    allocations: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, str, int, int]]:
+    """Extract (variant_id, variant_version, pre_correct, pre_denom) for all paper_transfer entries."""
+    out: list[tuple[str, str, int, int]] = []
+    for a in allocations:
+        if str(a.get("origin") or "") == "paper_transfer":
+            out.append((
+                str(a.get("variant_id") or ""),
+                str(a.get("variant_version") or ""),
+                int(a["pre_correct"]),
+                int(a["pre_denom"]),
+            ))
+    return out
+
+
+def assert_author_variant_locked(
+    base_allocations: Sequence[Mapping[str, Any]],
+    target_allocations: Sequence[Mapping[str, Any]],
+    *,
+    context: str = "",
+) -> None:
+    """Enforce that baseline author variant (id, version, pre_correct, pre_denom) is unchanged in main paired arms."""
+    base_authors = extract_author_identities(base_allocations)
+    target_authors = extract_author_identities(target_allocations)
+    if not base_authors or not target_authors:
+        raise ValueError(f"Missing paper_transfer author variant ({context}): base={base_authors}, target={target_authors}")
+    # Every baseline author variant must appear verbatim (same id, version, pre_correct, pre_denom) in target
+    for ba in base_authors:
+        if ba not in target_authors:
+            raise ValueError(
+                f"Author variant mismatch ({context}): baseline={ba} not matched in target={target_authors}"
+            )
 
 
 def ensure_dir_0700(path: Path) -> Path:
@@ -253,9 +298,9 @@ class TranscriptStore:
         self.train_dir = self.dirs["training_steps"]
         self.manifest_path = self.run_dir / "manifest.json"
         if not self.manifest_path.exists():
-            self._write_manifest({
-                k: {"completed_shards": {}, "incomplete_shards": []} for k in self._KINDS
-            })
+            m = {k: {"completed_shards": {}, "incomplete_shards": []} for k in self._KINDS}
+            m["interruptions"] = []
+            self._write_manifest(m)
 
     def _read_manifest(self) -> dict[str, Any]:
         return json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -305,6 +350,15 @@ class TranscriptStore:
                 sec["incomplete_shards"].append(shard_name)
         self._write_manifest(manifest)
         return info
+
+    def record_interruption(self, info: Mapping[str, Any]) -> None:
+        manifest = self._read_manifest()
+        manifest.setdefault("interruptions", []).append(dict(info))
+        self._write_manifest(manifest)
+
+    def get_interruptions(self) -> list[dict[str, Any]]:
+        manifest = self._read_manifest()
+        return list(manifest.get("interruptions", []))
 
     def write_lessons_shard(
         self, shard_name: str, records: Sequence[LessonRecord], *, mark_complete: bool = True
@@ -432,6 +486,10 @@ class TranscriptStore:
     ) -> dict[str, Any]:
         """Full-key offline reconstruction from disk shards ONLY (re-parses raw votes & re-grades raw trials)."""
         cfg = cfg or T084OriginalConfig()
+        assert_grader_versions(
+            expected_math_verify=cfg.math_verify_version,
+            expected_latex2sympy2_extended=cfg.latex2sympy2_extended_version,
+        )
         lessons, l_info = self.load_all_lessons(arm=arm, replicate=replicate, include_incomplete_shards=False)
         votes, v_info = self.load_all_judge_votes(include_incomplete_shards=False)
         all_trials, t_info = self.load_all_trials(include_incomplete_shards=False)

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import re
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -141,58 +143,129 @@ def parse_judge_response(text: str) -> dict[str, Any]:
     }
 
 
+def assert_grader_versions(
+    *,
+    expected_math_verify: str = "0.8.0",
+    expected_latex2sympy2_extended: str = "1.10.2",
+) -> dict[str, str]:
+    """Fail fast if math-verify or latex2sympy2-extended is missing or wrong version (Worker Guide #10)."""
+    errors: list[str] = []
+    versions: dict[str, str] = {}
+    for pkg, expected in (
+        ("math-verify", expected_math_verify),
+        ("latex2sympy2-extended", expected_latex2sympy2_extended),
+    ):
+        try:
+            ver = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            errors.append(f"{pkg}=={expected} is NOT installed")
+            continue
+        versions[pkg] = ver
+        if ver != expected:
+            errors.append(f"{pkg} version mismatch: got {ver}, expected {expected}")
+    if not errors:
+        try:
+            from math_verify import parse as _p, verify as _v  # noqa: F401
+        except Exception as exc:
+            errors.append(f"math_verify import failed: {type(exc).__name__}: {exc}")
+    if errors:
+        raise RuntimeError("Grader environment check failed: " + "; ".join(errors))
+    return versions
+
+
 def last_boxed_only_string(string: str) -> str | None:
-    """Extract the last \\boxed{...} or \\fbox{...} expression (upstream utils.py)."""
-    idx = string.rfind("\\boxed")
+    """Verbatim EduardoRL@e8c89b7 eduardo/utils.py:166-190 (only \\boxed{...}, never \\fbox or bare \\boxed)."""
+    if not string:
+        return None
+    idx = string.rfind(r"\boxed{")
     if idx < 0:
-        idx = string.rfind("\\fbox")
-        if idx < 0:
-            return None
+        return None
+
     i = idx
-    right_brace_idx = None
-    num_left_braces_open = 0
+    depth = 0
+    right_idx: int | None = None
     while i < len(string):
         if string[i] == "{":
-            num_left_braces_open += 1
-        if string[i] == "}":
-            num_left_braces_open -= 1
-            if num_left_braces_open == 0:
-                right_brace_idx = i
+            depth += 1
+        elif string[i] == "}":
+            depth -= 1
+            if depth == 0:
+                right_idx = i
                 break
         i += 1
-    if right_brace_idx is None:
-        return None
-    return string[idx : right_brace_idx + 1]
+    return string[idx : right_idx + 1] if right_idx is not None else None
 
 
 def _remove_boxed(s: str) -> str:
-    if s.startswith("\\boxed "):
-        return s[len("\\boxed ") :]
-    for prefix in ("\\boxed{", "\\fbox{"):
-        if s.startswith(prefix) and s.endswith("}"):
-            return s[len(prefix) : -1]
+    """Verbatim EduardoRL@e8c89b7 eduardo/utils.py:192-196."""
+    left = r"\boxed{"
+    if s.startswith(left) and s.endswith("}"):
+        return s[len(left) : -1]
     return ""
 
 
-def grade_math_answer(solution_str: str, ground_truth: str) -> dict[str, Any]:
-    """Exact match to EduardoRL@e8c89b7 eduardo/utils.py:grade_math_answer."""
+class _timeout:
+    """Verbatim EduardoRL@e8c89b7 eduardo/utils.py:199-214 (SIGALRM 5s timeout)."""
+
+    def __init__(self, seconds: int = 5):
+        self.seconds = seconds
+
+    def __enter__(self):
+        signal.signal(signal.SIGALRM, self._handle)
+        signal.alarm(self.seconds)
+
+    def __exit__(self, *a):
+        signal.alarm(0)
+
+    @staticmethod
+    def _handle(signum, frame):
+        raise TimeoutError("math_verify timeout")
+
+
+def _grade_failure(pred: str, incorrect_format: int) -> dict[str, Any]:
+    """Verbatim EduardoRL@e8c89b7 eduardo/utils.py:254-261."""
+    return {
+        "score": 0.0,
+        "acc": 0.0,
+        "pred": pred,
+        "incorrect_format": incorrect_format,
+        "truncated": 0,
+    }
+
+
+def grade_math_answer(
+    solution_str: str, ground_truth: str, *, timeout_seconds: int = 5
+) -> dict[str, Any]:
+    """Verbatim EduardoRL@e8c89b7 eduardo/utils.py:217-251 with 5s SIGALRM timeout."""
     if not solution_str:
-        return {"score": 0.0, "acc": 0.0, "pred": "", "incorrect_format": 1, "truncated": 0}
+        return _grade_failure(pred="", incorrect_format=1)
+
+    # Prefer a box near the end, where the final answer is.
     boxed = last_boxed_only_string(solution_str[-200:]) or last_boxed_only_string(solution_str)
     pred = _remove_boxed(boxed) if boxed else ""
     if pred == "":
-        return {"score": 0.0, "acc": 0.0, "pred": pred, "incorrect_format": 1, "truncated": 0}
+        return _grade_failure(pred=pred, incorrect_format=1)
+
     correct = pred.strip() == ground_truth.strip()
     if not correct:
         try:
-            from math_verify import parse as mv_parse, verify as mv_verify
+            with _timeout(seconds=timeout_seconds):
+                from math_verify import parse as mv_parse, verify as mv_verify
 
-            correct = bool(mv_verify(mv_parse(ground_truth), mv_parse(pred)))
+                gold = mv_parse(ground_truth)
+                guess = mv_parse(pred)
+                correct = bool(mv_verify(gold, guess))
         except Exception:
             pass
-    reward = 1.0 if correct else 0.0
-    return {"score": reward, "acc": reward, "pred": pred, "incorrect_format": 0, "truncated": 0}
 
+    reward = 1.0 if correct else 0.0
+    return {
+        "score": reward,
+        "acc": reward,
+        "pred": pred,
+        "incorrect_format": 0,
+        "truncated": 0,
+    }
 
 @dataclass(frozen=True)
 class TurnBreakdown:
