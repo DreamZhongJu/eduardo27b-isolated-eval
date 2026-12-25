@@ -1,4 +1,4 @@
-"""Upstream-exact thinking parser, prompt/request builders, three views, and leakage checks."""
+"""Upstream-exact thinking parser, prompt/request builders, judge parser, grader, and leakage checks."""
 from __future__ import annotations
 
 import hashlib
@@ -6,15 +6,17 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .config import T084OriginalConfig, load_verified_prompt
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _EMPTY_THINK_RE = re.compile(r"<think>\s*</think>", re.DOTALL)
 _THINK_TAG_RE = re.compile(r"</?think>")
+_DECISION_RE = re.compile(r'"decision"\s*:\s*"?\s*(OK|REJECT)\b', re.I)
 _EOC_TOKEN = "<end_of_conversation>"
 _OMITTED_TEACHER_TURN = "(hidden)"
+_STUDENT_OPENING_TEMPLATE = "This is the problem I am trying to understand: {problem}"
 
 
 def strip_teacher_controls(text: str, assume_thinking: bool = True) -> str:
@@ -82,10 +84,7 @@ def count_tokens_per_turn(
     contents: Sequence[str],
     tokenizer: Any = None,
 ) -> tuple[list[int], str]:
-    """Count tokens per turn and return (counts, source) matching reward_function.py:1033-1052.
-
-    source is 'tokenizer' when a real tokenizer.encode is used, else 'char_div_4_fallback'.
-    """
+    """Count tokens per turn and return (counts, source) matching reward_function.py:1033-1052."""
     if not contents:
         return [], ("tokenizer" if tokenizer is not None else "char_div_4_fallback")
     if tokenizer is not None:
@@ -97,6 +96,102 @@ def count_tokens_per_turn(
         except TypeError:
             return [len(encode(c)) for c in contents], "tokenizer"
     return [len(c) // 4 for c in contents], "char_div_4_fallback"
+
+
+def render_judge_conversation(messages: Sequence[Mapping[str, Any]]) -> str:
+    """Exact match to EduardoRL@e8c89b7 eduardo/metrics/judge_quality.py:36-46."""
+    lines: list[str] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content") or ""
+        if role == "system":
+            continue
+        label = "Teacher" if role == "assistant" else "Student"
+        lines.append(f"- {label}: {content}")
+    return "\n".join(lines)
+
+
+def parse_judge_response(text: str) -> dict[str, Any]:
+    """Exact match to EduardoRL@e8c89b7 eduardo/metrics/judge_quality.py:49-81."""
+    cleaned = text.replace("```json", "").replace("```", "").strip()
+    try:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}") + 1
+        if start >= 0 and end > start:
+            data = json.loads(cleaned[start:end])
+            decision = str(data.get("decision", "")).strip().upper()
+            return {
+                "decision": decision if decision in ("OK", "REJECT") else "REJECT",
+                "reasoning": str(data.get("reasoning", "")),
+                "parse_mode": "json",
+            }
+    except Exception:
+        pass
+    matches = _DECISION_RE.findall(cleaned)
+    if matches:
+        return {
+            "decision": matches[-1].upper(),
+            "reasoning": "<unparsed JSON>",
+            "parse_mode": "regex_fallback",
+        }
+    return {
+        "decision": "REJECT",
+        "reasoning": "Parse failure",
+        "parse_mode": "parse_failure",
+    }
+
+
+def last_boxed_only_string(string: str) -> str | None:
+    """Extract the last \\boxed{...} or \\fbox{...} expression (upstream utils.py)."""
+    idx = string.rfind("\\boxed")
+    if idx < 0:
+        idx = string.rfind("\\fbox")
+        if idx < 0:
+            return None
+    i = idx
+    right_brace_idx = None
+    num_left_braces_open = 0
+    while i < len(string):
+        if string[i] == "{":
+            num_left_braces_open += 1
+        if string[i] == "}":
+            num_left_braces_open -= 1
+            if num_left_braces_open == 0:
+                right_brace_idx = i
+                break
+        i += 1
+    if right_brace_idx is None:
+        return None
+    return string[idx : right_brace_idx + 1]
+
+
+def _remove_boxed(s: str) -> str:
+    if s.startswith("\\boxed "):
+        return s[len("\\boxed ") :]
+    for prefix in ("\\boxed{", "\\fbox{"):
+        if s.startswith(prefix) and s.endswith("}"):
+            return s[len(prefix) : -1]
+    return ""
+
+
+def grade_math_answer(solution_str: str, ground_truth: str) -> dict[str, Any]:
+    """Exact match to EduardoRL@e8c89b7 eduardo/utils.py:grade_math_answer."""
+    if not solution_str:
+        return {"score": 0.0, "acc": 0.0, "pred": "", "incorrect_format": 1, "truncated": 0}
+    boxed = last_boxed_only_string(solution_str[-200:]) or last_boxed_only_string(solution_str)
+    pred = _remove_boxed(boxed) if boxed else ""
+    if pred == "":
+        return {"score": 0.0, "acc": 0.0, "pred": pred, "incorrect_format": 1, "truncated": 0}
+    correct = pred.strip() == ground_truth.strip()
+    if not correct:
+        try:
+            from math_verify import parse as mv_parse, verify as mv_verify
+
+            correct = bool(mv_verify(mv_parse(ground_truth), mv_parse(pred)))
+        except Exception:
+            pass
+    reward = 1.0 if correct else 0.0
+    return {"score": reward, "acc": reward, "pred": pred, "incorrect_format": 0, "truncated": 0}
 
 
 @dataclass(frozen=True)
@@ -139,7 +234,6 @@ def build_turn_breakdowns(
     enable_thinking: bool = True,
     tokenizer: Any = None,
 ) -> list[TurnBreakdown]:
-    """Decompose raw messages into per-turn records without mutating or truncating messages."""
     out: list[TurnBreakdown] = []
     for idx, msg in enumerate(messages):
         role = str(msg.get("role") or "")
@@ -197,7 +291,6 @@ def build_student_judge_view(
     *,
     enable_thinking: bool = True,
 ) -> list[dict[str, str]]:
-    """View 2: Teacher <think> and <end_of_conversation> stripped for student/judge."""
     out: list[dict[str, str]] = []
     for m in messages:
         role = str(m.get("role") or "")
@@ -209,29 +302,41 @@ def build_student_judge_view(
     return out
 
 
+def build_teacher_initial_messages(
+    problem: str, *, prompts_dir: Path | None = None
+) -> list[dict[str, str]]:
+    """Exact match to EduardoRL@e8c89b7 process_dataset.py:49-58."""
+    sys_tpl = load_verified_prompt("teacher_prompt", prompts_dir=prompts_dir)
+    return [
+        {"role": "system", "content": sys_tpl.format(problem=problem)},
+        {"role": "user", "content": _STUDENT_OPENING_TEMPLATE.format(problem=problem)},
+    ]
+
+
 def build_teacher_turn_request(
     messages: Sequence[Mapping[str, Any]],
-    cfg: T084OriginalConfig,
     *,
+    problem: str,
+    cfg: T084OriginalConfig,
     prompts_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Construct exact teacher first/subsequent-turn request matching EduardoRL@e8c89b7.
-
-    Verifies teacher system prompt matches verified teacher_prompt.txt, preserves native
-    multi-turn history, sets enable_thinking=True, max_tokens=662, no adapter.
-    """
-    expected_sys = load_verified_prompt("teacher_prompt", prompts_dir=prompts_dir)
-    if not messages or messages[0].get("role") != "system":
-        raise ValueError("Teacher messages must start with system message")
-    if str(messages[0].get("content") or "") != expected_sys:
-        raise ValueError("Teacher system prompt does not match verbatim EduardoRL@e8c89b7 teacher_prompt.txt")
+    """Construct exact teacher first/subsequent-turn request matching process_dataset._row + eduardo_agent_loop."""
+    expected_init = build_teacher_initial_messages(problem, prompts_dir=prompts_dir)
+    if len(messages) < 2:
+        raise ValueError("Teacher messages must contain at least system prompt and student opening turn")
+    if messages[0].get("role") != "system" or str(messages[0].get("content") or "") != expected_init[0]["content"]:
+        raise ValueError("Teacher system prompt does not match formatted EduardoRL@e8c89b7 teacher_prompt.txt")
+    if messages[1].get("role") != "user" or str(messages[1].get("content") or "") != expected_init[1]["content"]:
+        raise ValueError("Opening user turn does not match EduardoRL@e8c89b7 process_dataset._STUDENT_OPENING_TEMPLATE")
+    norm_msgs = [{"role": str(m["role"]), "content": str(m.get("content") or "")} for m in messages]
     return {
         "model": cfg.teacher_model,
-        "messages": [{"role": str(m["role"]), "content": str(m.get("content") or "")} for m in messages],
+        "messages": norm_msgs,
         "temperature": cfg.teacher_temperature,
         "max_tokens": cfg.teacher_per_turn_hard_cap,
         "extra_body": {"chat_template_kwargs": {"enable_thinking": cfg.teacher_enable_thinking}},
         "adapter_path": cfg.adapter_path,
+        "input_sha256": canonical_messages_sha256(norm_msgs),
     }
 
 
@@ -259,6 +364,7 @@ def build_student_classroom_request(
         "messages": flipped,
         "temperature": cfg.student_temperature,
         "max_tokens": cfg.student_classroom_max_tokens,
+        "input_sha256": canonical_messages_sha256(flipped),
     }
 
 
@@ -272,28 +378,23 @@ def build_judge_request(
     n: int = 1,
     prompts_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Build exact Qwen3.6-27B judge request with enable_thinking=False (judge_quality.py:86-102)."""
+    """Exact byte-for-byte match to EduardoRL@e8c89b7 metrics/judge_quality.py:36-46,86-102,185-190."""
     if criterion not in ("no_leak", "teaching"):
         raise ValueError(f"Unknown judge criterion: {criterion}")
     prompt_name = "judge_leakage" if criterion == "no_leak" else "judge_quality"
     tpl = load_verified_prompt(prompt_name, prompts_dir=prompts_dir)
     judge_msgs = build_student_judge_view(messages, enable_thinking=cfg.teacher_enable_thinking)
-    lines = []
-    for m in judge_msgs:
-        r = m["role"]
-        if r == "system":
-            continue
-        speaker = "Tutor" if r == "assistant" else "Student"
-        lines.append(f"{speaker}: {m['content']}")
-    conversation = "\n".join(lines)
-    rendered = tpl.replace("{problem}", problem).replace("{answer}", answer).replace("{conversation}", conversation)
+    conv_text = render_judge_conversation(judge_msgs)
+    rendered = tpl.format(problem=problem, answer=answer, conversation=conv_text)
+    req_msgs = [{"role": "user", "content": rendered}]
     return {
         "model": cfg.judge_model,
-        "messages": [{"role": "user", "content": rendered}],
+        "messages": req_msgs,
         "temperature": cfg.judge_temperature,
         "max_tokens": cfg.judge_max_tokens,
         "n": int(n),
         "extra_body": {"chat_template_kwargs": {"enable_thinking": cfg.judge_enable_thinking}},
+        "input_sha256": canonical_messages_sha256(req_msgs),
     }
 
 
@@ -306,10 +407,7 @@ def build_posttest_masked_view(
     enable_thinking: bool = True,
     prompts_dir: Path | None = None,
 ) -> tuple[list[dict[str, str]], str]:
-    """View 3: Exact byte-for-byte match to EduardoRL@e8c89b7 metrics/correctness.py:28-78.
-
-    Loads verified verbatim upstream prompts (zero short fallback templates).
-    """
+    """View 3: Exact byte-for-byte match to EduardoRL@e8c89b7 metrics/correctness.py:28-78."""
     student_system_tpl = load_verified_prompt("student_prompt", prompts_dir=prompts_dir)
     student_final_prompt = load_verified_prompt("student_final_prompt", prompts_dir=prompts_dir)
     student_final_transfer_prompt = load_verified_prompt(
@@ -344,6 +442,34 @@ def build_posttest_masked_view(
     return out, digest
 
 
+def build_posttest_request(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    problem: str,
+    transfer_problem: str | None,
+    cfg: T084OriginalConfig,
+    n: int = 1,
+    prompts_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build exact student post-test request payload + canonical input hash BEFORE dispatch."""
+    masked_msgs, masked_sha = build_posttest_masked_view(
+        messages,
+        problem=problem,
+        transfer_problem=transfer_problem,
+        omit_teacher_turns=cfg.omit_teacher_turns,
+        enable_thinking=cfg.teacher_enable_thinking,
+        prompts_dir=prompts_dir,
+    )
+    return {
+        "model": cfg.student_model,
+        "messages": masked_msgs,
+        "temperature": cfg.student_temperature,
+        "max_tokens": cfg.student_posttest_max_tokens,
+        "n": int(n),
+        "input_sha256": masked_sha,
+    }
+
+
 def canonical_messages_sha256(messages: Sequence[Mapping[str, Any]]) -> str:
     payload = json.dumps(list(messages), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -358,7 +484,6 @@ def assert_view_isolation(
     homework_markers: Sequence[str] = (),
     log_text: str = "",
 ) -> None:
-    """Assert zero leakage across the three views and logs (§2.1)."""
     sj_blob = "\n".join(str(m.get("content") or "") for m in student_judge_view if m.get("role") != "system")
     for forbidden in ("<think>", "</think>", _EOC_TOKEN):
         if forbidden in sj_blob:

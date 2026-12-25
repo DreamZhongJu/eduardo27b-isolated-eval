@@ -1,4 +1,4 @@
-"""Pro 5000 read-only CPU preflight for T-084 Stage 0 (v2: shm teacher path, dedup/missing checks, zero text output)."""
+"""Pro 5000 read-only CPU preflight for T-084 Stage 0 (v3: strict frozen-field validation, non-zero exit on fail)."""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import shutil
 import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,8 @@ from .config import (
 )
 
 _DOWNLOAD_MARKER_SUFFIXES = (".incomplete", ".part", ".tmp", ".lock")
+_ALLOWED_ORIGINS = {"paper_transfer", "self_generated"}
+DEFAULT_EXPECTED_POOL_SIZE = 1389
 
 
 def _pkg_ver(name: str) -> str | None:
@@ -113,17 +116,33 @@ def _check_model_dir(path: Path, *, expected_shards: int | None = None) -> dict[
     }
 
 
-def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
-    """Read-only unique-ID audit of T-061 1,389 pool_ids joined with T-023 measured variants (ZERO text printed)."""
+def _audit_training_pool(
+    base_dir: Path,
+    *,
+    expected_pool_size: int | None = DEFAULT_EXPECTED_POOL_SIZE,
+    require_dev500_manifest: bool = True,
+) -> dict[str, Any]:
+    """Strict read-only audit against actual frozen T-023 fields (variant_id, origin, n_scored, n_correct_hybrid)."""
     pool_ids_path = base_dir / "runs/t061_graph_rl_v1/pool/pool_ids.jsonl"
     t023_path = base_dir / "runs/t023_stage2_20261125_163319/routeA_stage2_measured.jsonl"
     dev500_path = base_dir / "runs/t054_w2_inventory_v1/dev500_ids.jsonl"
-    if not pool_ids_path.exists() or not t023_path.exists():
+
+    missing_required_files: list[str] = []
+    if not pool_ids_path.exists():
+        missing_required_files.append("pool_ids.jsonl")
+    if not t023_path.exists():
+        missing_required_files.append("routeA_stage2_measured.jsonl")
+    if require_dev500_manifest and not dev500_path.exists():
+        missing_required_files.append("dev500_ids.jsonl")
+
+    if missing_required_files:
         return {
             "status": "UNVERIFIED",
             "ok": False,
+            "missing_required_files": missing_required_files,
             "pool_ids_exists": pool_ids_path.exists(),
             "t023_measured_exists": t023_path.exists(),
+            "dev500_exists": dev500_path.exists(),
         }
 
     pool_ids_raw: list[str] = []
@@ -132,29 +151,32 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
             continue
         obj = json.loads(ln)
         sid = obj.get("source_id") or obj.get("id") or obj.get("problem_id")
-        if sid is not None:
+        if sid is not None and str(sid).strip():
             pool_ids_raw.append(str(sid))
     pool_ids = set(pool_ids_raw)
     pool_whitelist_duplicates = len(pool_ids_raw) - len(pool_ids)
 
     dev500_ids: set[str] = set()
-    dev500_checked = dev500_path.exists()
-    if dev500_checked:
+    if dev500_path.exists():
         for ln in dev500_path.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
             obj = json.loads(ln)
             sid = obj.get("source_id") or obj.get("id")
-            if sid is not None:
+            if sid is not None and str(sid).strip():
                 dev500_ids.add(str(sid))
 
     seen_sources: set[str] = set()
     duplicate_sources_in_t023 = 0
     seen_variant_ids_global: dict[str, str] = {}
+    missing_variant_id_variants = 0
+    invalid_origin_variants = 0
     cross_source_duplicate_variants = 0
     within_source_duplicate_variants = 0
-    missing_pretest_variants = 0
+    missing_pretest_numerator_variants = 0
+    missing_pretest_denom_variants = 0
     invalid_pre_denom_variants = 0
+    out_of_range_pretest_variants = 0
 
     var_count_dist: Counter[int] = Counter()
     paper_count_dist: Counter[int] = Counter()
@@ -174,7 +196,7 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
             continue
         if sid in seen_sources:
             duplicate_sources_in_t023 += 1
-            continue  # Never double-count duplicate source rows!
+            continue
         seen_sources.add(sid)
 
         variants = row.get("variants") or []
@@ -183,46 +205,74 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
         n_paper = 0
         n_self = 0
         corrects: list[int] = []
+        row_valid = True
 
         for v in variants:
-            vid = v.get("variant_id") or v.get("candidate_id") or v.get("id")
-            if vid is not None:
-                vstr = str(vid)
+            # 1. Strict variant_id presence & dedup
+            vid = v.get("variant_id")
+            if vid is None or not str(vid).strip():
+                missing_variant_id_variants += 1
+                row_valid = False
+            else:
+                vstr = str(vid).strip()
                 if vstr in seen_local_vids:
                     within_source_duplicate_variants += 1
+                    row_valid = False
                 else:
                     seen_local_vids.add(vstr)
                 prev_sid = seen_variant_ids_global.get(vstr)
                 if prev_sid is not None and prev_sid != sid:
                     cross_source_duplicate_variants += 1
+                    row_valid = False
                 else:
                     seen_variant_ids_global[vstr] = sid
 
-            origin = str(v.get("origin") or v.get("source_type") or "")
-            if origin == "paper_transfer":
+            # 2. Strict origin check
+            origin = str(v.get("origin") or "")
+            if origin not in _ALLOWED_ORIGINS:
+                invalid_origin_variants += 1
+                row_valid = False
+            elif origin == "paper_transfer":
                 n_paper += 1
             elif origin == "self_generated":
                 n_self += 1
 
-            nc = v.get("n_correct_hybrid")
-            nd = v.get("n_total_hybrid", v.get("n_attempts", 16))
-            if nc is None:
-                missing_pretest_variants += 1
+            # 3. Strict pretest denominator (actual T-023 field `n_scored`; NEVER default to 16!)
+            nd_raw = v.get("n_scored")
+            if nd_raw is None:
+                missing_pretest_denom_variants += 1
+                row_valid = False
+                nd = None
             else:
-                corrects.append(int(nc))
-            if nd is None or int(nd) != 16:
-                invalid_pre_denom_variants += 1
+                nd = int(nd_raw)
+                if nd != 16:
+                    invalid_pre_denom_variants += 1
+                    row_valid = False
+
+            # 4. Strict pretest numerator `n_correct_hybrid` in [0, n_scored]
+            nc_raw = v.get("n_correct_hybrid")
+            if nc_raw is None:
+                missing_pretest_numerator_variants += 1
+                row_valid = False
+            else:
+                nc = int(nc_raw)
+                upper = nd if nd is not None else 16
+                if nc < 0 or nc > upper:
+                    out_of_range_pretest_variants += 1
+                    row_valid = False
+                else:
+                    corrects.append(nc)
 
         paper_count_dist[n_paper] += 1
         selfgen_count_dist[n_self] += 1
-        if n_paper >= 1:
+        if row_valid and n_paper >= 1:
             author_single_available += 1
-        if n_paper >= 1 and n_self >= 1:
+        if row_valid and n_paper >= 1 and n_self >= 1:
             pairable_author_plus_selfgen += 1
-        if len(variants) >= 3:
+        if row_valid and len(variants) >= 3:
             triple_plus_groups += 1
 
-        if len(corrects) >= 2:
+        if row_valid and len(corrects) >= 2:
             span = max(corrects) - min(corrects)
             if len(set(corrects)) < len(corrects):
                 tie_groups += 1
@@ -238,30 +288,53 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
                 range_buckets["8+"] += 1
 
     missing_sources = len(pool_ids - seen_sources)
-    overlap_dev500 = len(pool_ids & dev500_ids) if dev500_checked else None
-    pool_ok = (
-        pool_whitelist_duplicates == 0
-        and duplicate_sources_in_t023 == 0
-        and missing_sources == 0
-        and cross_source_duplicate_variants == 0
-        and within_source_duplicate_variants == 0
-        and missing_pretest_variants == 0
-        and invalid_pre_denom_variants == 0
-        and (overlap_dev500 == 0 if dev500_checked else True)
+    overlap_dev500 = len(pool_ids & dev500_ids)
+    pool_size_ok = (expected_pool_size is None) or (len(pool_ids) == expected_pool_size)
+
+    unverified_fields = (missing_pretest_denom_variants > 0) or (missing_variant_id_variants > 0)
+    has_errors = (
+        not pool_size_ok
+        or pool_whitelist_duplicates > 0
+        or duplicate_sources_in_t023 > 0
+        or missing_sources > 0
+        or missing_variant_id_variants > 0
+        or invalid_origin_variants > 0
+        or cross_source_duplicate_variants > 0
+        or within_source_duplicate_variants > 0
+        or missing_pretest_numerator_variants > 0
+        or missing_pretest_denom_variants > 0
+        or invalid_pre_denom_variants > 0
+        or out_of_range_pretest_variants > 0
+        or overlap_dev500 > 0
     )
+    if not has_errors:
+        status = "OK"
+    elif unverified_fields and not (
+        not pool_size_ok or duplicate_sources_in_t023 > 0 or missing_sources > 0
+        or cross_source_duplicate_variants > 0 or out_of_range_pretest_variants > 0 or overlap_dev500 > 0
+    ):
+        status = "UNVERIFIED"
+    else:
+        status = "FAIL"
+
     return {
-        "status": "OK" if pool_ok else "FAIL",
-        "ok": pool_ok,
+        "status": status,
+        "ok": status == "OK",
+        "expected_pool_size": expected_pool_size,
+        "pool_size_ok": pool_size_ok,
         "pool_ids_unique": len(pool_ids),
         "pool_whitelist_duplicates": pool_whitelist_duplicates,
         "unique_matched_in_t023": len(seen_sources),
         "duplicate_sources_in_t023": duplicate_sources_in_t023,
         "missing_sources_in_t023": missing_sources,
+        "missing_variant_id_variants": missing_variant_id_variants,
+        "invalid_origin_variants": invalid_origin_variants,
         "cross_source_duplicate_variants": cross_source_duplicate_variants,
         "within_source_duplicate_variants": within_source_duplicate_variants,
-        "missing_pretest_variants": missing_pretest_variants,
+        "missing_pretest_numerator_variants": missing_pretest_numerator_variants,
+        "missing_pretest_denom_variants": missing_pretest_denom_variants,
         "invalid_pre_denom_variants": invalid_pre_denom_variants,
-        "dev500_checked": dev500_checked,
+        "out_of_range_pretest_variants": out_of_range_pretest_variants,
         "overlap_dev500": overlap_dev500,
         "author_single_available": author_single_available,
         "pairable_author_plus_selfgen": pairable_author_plus_selfgen,
@@ -294,6 +367,8 @@ def run_preflight(
     teacher_model_dir: Path | None = None,
     judge_model_dir: Path | None = None,
     student_model_dir: Path | None = None,
+    expected_pool_size: int | None = DEFAULT_EXPECTED_POOL_SIZE,
+    require_dev500_manifest: bool = True,
 ) -> dict[str, Any]:
     t_dir = teacher_model_dir or Path(DEFAULT_TEACHER_WEIGHT_DIR)
     j_dir = judge_model_dir or (base_dir / "weights/Qwen3.6-27B")
@@ -317,7 +392,11 @@ def run_preflight(
     )
     env_status = "OK" if graders_ok else "FAIL"
     weights_status = "OK" if all(m["ready"] for m in models.values()) else "FAIL"
-    pool_audit = _audit_training_pool(base_dir)
+    pool_audit = _audit_training_pool(
+        base_dir,
+        expected_pool_size=expected_pool_size,
+        require_dev500_manifest=require_dev500_manifest,
+    )
     pool_status = pool_audit["status"]
 
     data_usage = shutil.disk_usage(str(base_dir)) if base_dir.exists() else None
@@ -331,11 +410,13 @@ def run_preflight(
         quota_line = "unavailable"
 
     overall_ok = (env_status == "OK") and (weights_status == "OK") and (pool_status == "OK")
+    rc = 0 if overall_ok else 2
     return {
         "env_status": env_status,
         "weights_status": weights_status,
         "pool_status": pool_status,
         "overall_status": "PREFLIGHT_OK" if overall_ok else "PREFLIGHT_FAIL",
+        "rc": rc,
         "models": models,
         "packages": packages,
         "graders_match_author": graders_ok,
@@ -347,29 +428,32 @@ def run_preflight(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="T-084 Stage 0 Pro 5000 read-only CPU preflight (v2)")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="T-084 Stage 0 Pro 5000 read-only CPU preflight (v3)")
     parser.add_argument("--base", default="/data/users/zhujie/bzhang/a_group_pro5000")
     parser.add_argument("--teacher-model-dir", default=DEFAULT_TEACHER_WEIGHT_DIR)
     parser.add_argument("--judge-model-dir", default=DEFAULT_JUDGE_WEIGHT_DIR)
     parser.add_argument("--student-model-dir", default=DEFAULT_STUDENT_WEIGHT_DIR)
-    args = parser.parse_args()
+    parser.add_argument("--expected-pool-size", type=int, default=DEFAULT_EXPECTED_POOL_SIZE)
+    args = parser.parse_args(argv)
     res = run_preflight(
         Path(args.base),
         teacher_model_dir=Path(args.teacher_model_dir),
         judge_model_dir=Path(args.judge_model_dir),
         student_model_dir=Path(args.student_model_dir),
+        expected_pool_size=args.expected_pool_size,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     print(f"status: {res['overall_status']}")
-    print("rc: 0")
+    print(f"rc: {res['rc']}")
     print("calls: 0")
     print("failures: 0")
     print(f"env_status: {res['env_status']}")
     print(f"weights_status: {res['weights_status']}")
     print(f"pool_status: {res['pool_status']}")
     print(f"qwen38_27b_ready: {res['models']['Qwen3.8-27B']['ready']}")
+    return int(res["rc"])
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

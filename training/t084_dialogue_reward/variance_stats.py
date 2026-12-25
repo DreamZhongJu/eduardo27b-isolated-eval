@@ -1,4 +1,4 @@
-"""Offline group-level reward variance, fingerprint-verified paired comparison, and reproducibility."""
+"""Offline group-level reward variance, arm/fingerprint-verified paired comparison, and reproducibility."""
 from __future__ import annotations
 
 import math
@@ -8,7 +8,7 @@ from statistics import pvariance
 from typing import Any, Mapping, Sequence
 
 from .config import DEFAULT_TAU_GRID
-from .persistence import LessonRecord
+from .persistence import LessonRecord, validate_arm_allocations
 
 
 def population_sd(values: Sequence[float]) -> float:
@@ -171,25 +171,30 @@ def compute_paired_comparison_from_records(
     orig_lessons: Sequence[LessonRecord],
     new_lessons: Sequence[LessonRecord],
     *,
+    expected_orig_arm: str = "author_16",
+    expected_new_arm: str = "pair_8_8",
     tau: float = 0.01,
     n_bootstrap: int = 2000,
     seed: int = 42,
     group_size: int = 16,
     expected_budget: int = 16,
 ) -> dict[str, Any]:
-    """Paired comparison verifying exact classroom key, lesson_fingerprint, gate_status, and budget (串课拒收)."""
-    def _group_by_key(recs: Sequence[LessonRecord]) -> dict[tuple[int, int, str], list[LessonRecord]]:
-        g: dict[tuple[int, int, str], list[LessonRecord]] = defaultdict(list)
+    """Paired comparison verifying exact arm allocations, classroom key, fingerprint, gate, and budget."""
+    def _group_by_key(recs: Sequence[LessonRecord], expected_arm: str) -> dict[tuple[str, int, int, str], list[LessonRecord]]:
+        g: dict[tuple[str, int, int, str], list[LessonRecord]] = defaultdict(list)
         for r in recs:
             if r.record_status != "complete":
                 continue
-            g[(r.step, r.prompt_slot, r.source_id)].append(r)
+            if r.arm != expected_arm:
+                raise ValueError(f"Arm mismatch: expected {expected_arm}, got {r.arm}")
+            validate_arm_allocations(r.arm, r.variant_allocations, expected_total_budget=expected_budget)
+            g[(r.run_id, r.step, r.prompt_slot, r.source_id)].append(r)
         for k in g:
             g[k].sort(key=lambda r: r.lesson_slot)
         return dict(g)
 
-    g_orig = _group_by_key(orig_lessons)
-    g_new = _group_by_key(new_lessons)
+    g_orig = _group_by_key(orig_lessons, expected_orig_arm)
+    g_new = _group_by_key(new_lessons, expected_new_arm)
     shared_keys = sorted(set(g_orig) & set(g_new))
 
     low_to_distinct = 0
@@ -245,6 +250,8 @@ def compute_paired_comparison_from_records(
     if n == 0:
         return {
             "status": "未测",
+            "orig_arm": expected_orig_arm,
+            "new_arm": expected_new_arm,
             "n_paired_groups": 0,
             "tau": tau,
             "low_to_distinct": 0,
@@ -270,6 +277,8 @@ def compute_paired_comparison_from_records(
 
     return {
         "status": "OK",
+        "orig_arm": expected_orig_arm,
+        "new_arm": expected_new_arm,
         "n_paired_groups": n,
         "tau": tau,
         "low_to_distinct": low_to_distinct,
