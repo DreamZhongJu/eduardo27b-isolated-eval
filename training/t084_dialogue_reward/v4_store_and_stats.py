@@ -1,7 +1,14 @@
-"""Sidecar disk persistence (0700/0600, no-overwrite), offline upstream replay, and single-variant group stats.
+"""Sidecar disk persistence (0700/0600, no-overwrite), offline upstream replay, and full-key group stats.
 
-All offline reward recomputation calls unmodified upstream eduardo.reward_function.eduardo_reward_func
-directly via DiskReplayAsyncClient (zero external model calls, zero re-implemented reward formulas).
+Rework 1 updates (per Inbox #14):
+- Grouping uses the FULL group key: (run_id, step, prompt_slot, source_id).
+- Within every group, all 16 lessons MUST agree on problem, answer, variant_id, variant_origin,
+  transfer_problem, transfer_answer, pre_correct, pre_denom, pre_solve_rate, AND
+  pre_solve_rate == pre_correct / pre_denom. Violations exclude the group from N and fail reconstruction.
+- student_failed / teacher_failed lessons keep their original online_score on disk, and exclude the
+  entire group from N under tech_failed_groups.
+- max_user_turns / max_response_length / end_of_conversation are normal endings and remain in N.
+- Reward replay keeps tokenizer=None (matching veRL 0.7.1 naive.py:67-73 and T-017).
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ from typing import Any
 
 from .v4_boundary import CURRENT_LESSON_CTX, DiskReplayAsyncClient
 from .v4_config import (
+    CLASSROOM_TECH_FAILURE_REASONS,
     DEFAULT_JUDGE_SERVED_MODEL,
     PROTOCOL_LABEL,
     T084V4Config,
@@ -59,6 +67,51 @@ def _write_jsonl_0600(path: Path, rows: list[dict[str, Any]]) -> tuple[str, int]
     return _atomic_write_text_0600(path, text, allow_overwrite=False)
 
 
+def _group_key_of_lesson_row(row: dict[str, Any]) -> tuple[str, int, int, str]:
+    return (
+        str(row["run_id"]),
+        int(row["step"]),
+        int(row["prompt_slot"]),
+        str(row["source_id"]),
+    )
+
+
+def _validate_group_metadata_rows(rows: list[dict[str, Any]]) -> list[str]:
+    """Check within-group metadata homogeneity and pretest arithmetic on persisted disk rows."""
+    errors: list[str] = []
+    if not rows:
+        return errors
+
+    def _sig(r: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            r.get("problem"),
+            r.get("answer"),
+            r.get("variant_id"),
+            r.get("variant_origin"),
+            r.get("transfer_problem"),
+            r.get("transfer_answer"),
+            int(r["pre_correct"]),
+            int(r["pre_denom"]),
+            float(r["pre_solve_rate_transfer"]),
+        )
+
+    ref_sig = _sig(rows[0])
+    for r in rows:
+        pre_c = int(r["pre_correct"])
+        pre_d = int(r["pre_denom"])
+        pre_r = float(r["pre_solve_rate_transfer"])
+        if r.get("variant_origin") != "paper_transfer":
+            errors.append(f"invalid_origin:{r.get('variant_origin')!r}")
+        if pre_d <= 0 or not (0 <= pre_c <= pre_d):
+            errors.append(f"invalid_pretest_fraction:{pre_c}/{pre_d}")
+        elif abs(pre_r - (pre_c / pre_d)) > 1e-12:
+            errors.append(f"pretest_rate_mismatch:{pre_r}!={pre_c}/{pre_d}")
+        if _sig(r) != ref_sig:
+            errors.append("within_group_metadata_mismatch")
+            break
+    return errors
+
+
 class V4DiskStore:
     """0700/0600 sidecar shard store for T-084 v4 single-variant protocol."""
 
@@ -69,7 +122,7 @@ class V4DiskStore:
         self.manifest_path = self.root_dir / "manifest.json"
         if not self.manifest_path.exists():
             init_manifest = {
-                "schema_version": "t084_v4_single_variant_v1",
+                "schema_version": "t084_v4_single_variant_v2",
                 "protocol_label": PROTOCOL_LABEL,
                 "shards": {},
             }
@@ -197,7 +250,6 @@ class V4DiskStore:
 def _population_sd(values: list[float]) -> float:
     if not values:
         return 0.0
-    # Exact tie guard: bit-identical scores must yield exact 0.0 (no float rounding drift).
     first = values[0]
     if all(v == first for v in values):
         return 0.0
@@ -283,6 +335,7 @@ async def _replay_lessons_with_upstream(
             }
             tok = CURRENT_LESSON_CTX.set({"lesson_key": lk})
             try:
+                # Keep tokenizer=None to match veRL 0.7.1 naive.py:67-73 and T-017.
                 out = await erf.eduardo_reward_func(
                     data_source="bigmath",
                     solution_str=None,
@@ -341,7 +394,7 @@ def reconstruct_v4_from_disk(
     run_dir: Path,
     *,
     cfg: T084V4Config,
-    planned_groups: list[str] | None = None,
+    planned_groups: list[str] | list[tuple[str, int, int, str]] | None = None,
 ) -> dict[str, Any]:
     """Read persisted disk shards and verify full reconstruction via real upstream eduardo_reward_func."""
     validate_v4_config(cfg)
@@ -352,7 +405,6 @@ def reconstruct_v4_from_disk(
     lessons, votes, trials, integrity_errors = store.load_all(include_incomplete=False)
     interrupted_shards = store.get_interrupted_shards()
 
-    # Check duplicate lesson_keys, skipped_gate trial contamination, and view consistency
     seen_keys: set[tuple[str, int, int, str, int]] = set()
     duplicate_lesson_keys: list[list[Any]] = []
     gated_trial_violations: list[list[Any]] = []
@@ -365,11 +417,13 @@ def reconstruct_v4_from_disk(
     import eduardo.utils as eu
 
     view_mismatches: list[str] = []
+    by_full_group: dict[tuple[str, int, int, str], list[dict[str, Any]]] = {}
     for les in lessons:
         lk = tuple(les["lesson_key"])
         if lk in seen_keys:
             duplicate_lesson_keys.append(list(lk))
         seen_keys.add(lk)
+        by_full_group.setdefault(_group_key_of_lesson_row(les), []).append(les)
 
         if not les.get("finish_reason"):
             missing_fields.append(f"{lk}:missing_finish_reason")
@@ -378,7 +432,6 @@ def reconstruct_v4_from_disk(
                 missing_fields.append(f"{lk}:gated_lesson_has_measured_fields")
             if trials_by_lesson.get(lk):
                 gated_trial_violations.append(list(lk))
-        # Re-verify visible history via upstream strip_teacher_controls
         expected_view = [
             {**m, "content": eu.strip_teacher_controls(m.get("content") or "")}
             if m.get("role") == "assistant"
@@ -387,6 +440,12 @@ def reconstruct_v4_from_disk(
         ]
         if expected_view != les.get("student_judge_view"):
             view_mismatches.append(f"{lk}:student_judge_view_mismatch")
+
+    group_metadata_errors: dict[str, list[str]] = {}
+    for gk, rows in by_full_group.items():
+        errs = _validate_group_metadata_rows(rows)
+        if errs:
+            group_metadata_errors[repr(gk)] = errs
 
     replay = asyncio.run(
         _replay_lessons_with_upstream(lessons=lessons, votes=votes, trials=trials, cfg=cfg)
@@ -404,6 +463,7 @@ def reconstruct_v4_from_disk(
         and not gated_trial_violations
         and not missing_fields
         and not view_mismatches
+        and not group_metadata_errors
         and not replay["score_mismatches"]
         and not replay["judge_replay_mismatches"]
         and not replay["student_replay_mismatches"]
@@ -419,6 +479,7 @@ def reconstruct_v4_from_disk(
         "gated_trial_violations": gated_trial_violations,
         "missing_fields": missing_fields,
         "view_mismatches": view_mismatches,
+        "group_metadata_errors": group_metadata_errors,
         "interrupted_shards": interrupted_shards,
         "replay": replay,
         "stats": stats,
@@ -428,57 +489,106 @@ def reconstruct_v4_from_disk(
 def compute_v4_group_stats(
     run_dir: Path,
     *,
-    planned_groups: list[str] | None = None,
+    planned_groups: list[str] | list[tuple[str, int, int, str]] | None = None,
     taus: tuple[float, ...] = (0.01, 0.02, 0.05),
 ) -> dict[str, Any]:
-    """Compute single-variant offline group-variance & gate-rejection stats strictly from disk."""
+    """Compute single-variant offline group-variance & gate-rejection stats strictly by full group key.
+
+    Full group key: (run_id, step, prompt_slot, source_id).
+    Supports planned_groups given either as full 4-tuples or as source_id strings (when given as
+    source_id strings, multiple distinct full keys sharing one source_id are flagged as cross-run
+    conflicts and NEVER merged).
+    """
     store = V4DiskStore(run_dir)
     completed_lessons, _, _, _ = store.load_all(include_incomplete=False)
     all_lessons, _, _, _ = store.load_all(include_incomplete=True)
     interrupted_shards = store.get_interrupted_shards()
 
-    # Track groups present only in incomplete/interrupted shards
-    completed_sources = {str(l["source_id"]) for l in completed_lessons}
-    incomplete_only_sources = {
-        str(l["source_id"]) for l in all_lessons if str(l["source_id"]) not in completed_sources
-    }
-
-    by_source: dict[str, list[dict[str, Any]]] = {}
+    by_full_key: dict[tuple[str, int, int, str], list[dict[str, Any]]] = {}
     for les in completed_lessons:
-        by_source.setdefault(str(les["source_id"]), []).append(les)
+        by_full_key.setdefault(_group_key_of_lesson_row(les), []).append(les)
 
-    planned = list(planned_groups) if planned_groups is not None else sorted(set(by_source) | incomplete_only_sources)
-    planned_set = set(planned)
+    all_full_keys = {_group_key_of_lesson_row(l) for l in all_lessons}
+    incomplete_only_full_keys = all_full_keys - set(by_full_key)
 
-    missing_groups: list[str] = []
-    interrupted_groups: list[str] = []
-    incomplete_groups: list[str] = []
-    duplicate_slot_groups: list[str] = []
-    tech_failed_groups: list[str] = []
-    valid_groups: dict[str, list[dict[str, Any]]] = {}
+    by_source_full_keys: dict[str, list[tuple[str, int, int, str]]] = {}
+    for gk in sorted(by_full_key):
+        by_source_full_keys.setdefault(gk[3], []).append(gk)
+    incomplete_only_sources = {gk[3] for gk in incomplete_only_full_keys if gk[3] not in by_source_full_keys}
 
-    for sid in planned:
-        if sid not in by_source:
-            if sid in incomplete_only_sources:
-                interrupted_groups.append(sid)
-            else:
-                missing_groups.append(sid)
-            continue
-        group_rows = by_source[sid]
+    use_full_tuple_plan = bool(planned_groups and isinstance(planned_groups[0], tuple))
+    if planned_groups is None:
+        planned_items: list[Any] = sorted(all_full_keys)
+        use_full_tuple_plan = True
+    else:
+        planned_items = list(planned_groups)
+
+    missing_groups: list[Any] = []
+    interrupted_groups: list[Any] = []
+    incomplete_groups: list[Any] = []
+    duplicate_slot_groups: list[Any] = []
+    metadata_mismatch_groups: list[Any] = []
+    cross_run_conflict_groups: list[Any] = []
+    tech_failed_groups: list[Any] = []
+    valid_groups: dict[Any, list[dict[str, Any]]] = {}
+
+    matched_full_keys: set[tuple[str, int, int, str]] = set()
+
+    for pid in planned_items:
+        if use_full_tuple_plan:
+            gk = tuple(pid)
+            if gk not in by_full_key:
+                if gk in incomplete_only_full_keys:
+                    interrupted_groups.append(gk)
+                else:
+                    missing_groups.append(gk)
+                continue
+            matched_full_keys.add(gk)
+            group_rows = by_full_key[gk]
+            out_label: Any = gk
+        else:
+            sid = str(pid)
+            fks = by_source_full_keys.get(sid, [])
+            if not fks:
+                if sid in incomplete_only_sources:
+                    interrupted_groups.append(sid)
+                else:
+                    missing_groups.append(sid)
+                continue
+            if len(fks) > 1:
+                # Multiple (run_id, step, prompt_slot) for same source_id -> NEVER merge!
+                cross_run_conflict_groups.append(sid)
+                incomplete_groups.append(sid)
+                for fk in fks:
+                    matched_full_keys.add(fk)
+                continue
+            gk = fks[0]
+            matched_full_keys.add(gk)
+            group_rows = by_full_key[gk]
+            out_label = sid
+
         slots = [int(r["lesson_slot"]) for r in group_rows]
         if len(slots) != len(set(slots)):
-            duplicate_slot_groups.append(sid)
+            duplicate_slot_groups.append(out_label)
             continue
         if set(slots) != set(range(16)):
-            incomplete_groups.append(sid)
+            incomplete_groups.append(out_label)
             continue
-        if any(bool(r.get("tech_failed")) for r in group_rows):
-            tech_failed_groups.append(sid)
+        if _validate_group_metadata_rows(group_rows):
+            metadata_mismatch_groups.append(out_label)
             continue
-        valid_groups[sid] = sorted(group_rows, key=lambda r: int(r["lesson_slot"]))
+        if any(
+            bool(r.get("tech_failed"))
+            or bool(r.get("classroom_tech_failed"))
+            or (str(r.get("finish_reason") or "") in CLASSROOM_TECH_FAILURE_REASONS)
+            for r in group_rows
+        ):
+            tech_failed_groups.append(out_label)
+            continue
 
-    # Any extra unexpected sources in completed shards
-    extra_unplanned = sorted(set(by_source) - planned_set)
+        valid_groups[out_label] = sorted(group_rows, key=lambda r: int(r["lesson_slot"]))
+
+    extra_unplanned = sorted(set(by_full_key) - matched_full_keys)
 
     n_valid = len(valid_groups)
     exact_tie_n = 0
@@ -493,12 +603,12 @@ def compute_v4_group_stats(
     no_leak_rejected_lessons = 0
     teaching_rejected_lessons = 0
     any_gate_rejected_lessons = 0
-    group_sds: dict[str, float] = {}
+    group_sds: dict[Any, float] = {}
 
-    for sid, rows in sorted(valid_groups.items()):
+    for label, rows in sorted(valid_groups.items(), key=lambda kv: str(kv[0])):
         scores = [float(r["online_score"]) for r in rows]
         sd = _population_sd(scores)
-        group_sds[sid] = sd
+        group_sds[label] = sd
 
         if sd == 0.0:
             exact_tie_n += 1
@@ -509,7 +619,6 @@ def compute_v4_group_stats(
             if sd <= t:
                 within_tau_incl[tk] += 1
 
-        # Lesson-level gate rejection counts (separate no_leak, teaching, and any)
         n_gated_in_group = 0
         for r in rows:
             total_valid_lessons += 1
@@ -534,7 +643,6 @@ def compute_v4_group_stats(
             if all(p == 0.0 for p in post_rates):
                 all_measured_all_wrong_groups += 1
 
-        # Efficiency-only spread: base correctness+gate+judge identical across all 16 lessons, yet sd > 0
         base_terms = [
             float(r["reward_components"]["r_correctness"])
             + float(r["reward_components"]["r_gate"])
@@ -551,12 +659,15 @@ def compute_v4_group_stats(
         "protocol_label": PROTOCOL_LABEL,
         "scope_note": "Fixed native Qwen3.8-27B initial policy on this pool only; does not imply training zero-gradient or teaching gain.",
         "judge_model": DEFAULT_JUDGE_SERVED_MODEL,
-        "planned_groups": len(planned),
+        "group_key_fields": ["run_id", "step", "prompt_slot", "source_id"],
+        "planned_groups": len(planned_items),
         "N": n_valid,
         "missing_groups": len(missing_groups),
         "interrupted_groups": len(interrupted_groups),
         "incomplete_groups": len(incomplete_groups),
         "duplicate_slot_groups": len(duplicate_slot_groups),
+        "metadata_mismatch_groups": len(metadata_mismatch_groups),
+        "cross_run_conflict_groups": len(cross_run_conflict_groups),
         "tech_failed_groups": len(tech_failed_groups),
         "extra_unplanned_groups": len(extra_unplanned),
         "interrupted_shards_count": len(interrupted_shards),

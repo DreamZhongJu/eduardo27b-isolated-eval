@@ -1,13 +1,13 @@
-"""T-084 v4 read-only CPU preflight for Qwen3.8-27B teacher, Qwen4-35B-A3B judge, and Llama-3.1-8B student.
+"""T-084 v4 read-only CPU preflight (Rework 1 per Inbox #14).
 
-Key v4 changes per Task Card v4 & Inbox #13:
-- Judge defaults to $BASE/weights/Qwen4-35B-A3B (accepts symlink per Worker Guide #25;
-  NEVER asserts realpath under /dev/shm).
-- Shard verification dynamically reads model.safetensors.index.json weight_map
-  (removes v3's hardcoded 15-shard assumption for Qwen3.6-27B).
-- Strictly rejects wrong models (e.g. dense 27B or Llama in Qwen4 slot), broken symlinks,
-  missing/empty shards, and mismatched math-verify / latex2sympy2-extended versions.
-- Does NOT re-run the already-verified 1,389 / 1,080 dataset overlap audit.
+Strict Qwen4 & index-integrity rules:
+- Symlinks are evaluated strictly by their RESOLVED target directory (never trust symlink name alone),
+  while still accepting valid symlinks outside /dev/shm (per Worker Guide #25).
+- Judge slot accepts ONLY Qwen4 (explicit 'qwen4' in config model_type/architectures and no non-Qwen4
+  tokens such as qwen3/30b/27b/llama in resolved dir name or config). All other Qwen MoE models
+  (e.g. Qwen3-30B-A3B / qwen3_moe) are strictly rejected as WRONG_MODEL.
+- Missing model.safetensors.index.json reports status='UNVERIFIED' (未核) with ready=False
+  (NEVER reports ready=True without verified shard index).
 """
 
 from __future__ import annotations
@@ -44,8 +44,8 @@ def _extract_dtype(cfg: dict[str, Any]) -> str | None:
     return str(val).lower() if val is not None else None
 
 
-def _check_role_identity(role: str, model_dir: Path, resolved: Path, cfg: dict[str, Any]) -> tuple[bool, str | None]:
-    """Validate that config.json + directory metadata match the required role model."""
+def _check_role_identity(role: str, resolved: Path, cfg: dict[str, Any]) -> tuple[bool, str | None]:
+    """Validate identity strictly from RESOLVED directory name and config.json."""
     model_type = str(cfg.get("model_type") or "").lower()
     text_cfg = cfg.get("text_config") or {}
     text_model_type = str(text_cfg.get("model_type") or "").lower()
@@ -58,42 +58,31 @@ def _check_role_identity(role: str, model_dir: Path, resolved: Path, cfg: dict[s
         or text_cfg.get("num_local_experts")
         or 0
     )
-    names_low = f"{model_dir.name.lower()} {resolved.name.lower()}"
+    resolved_name_low = resolved.name.lower()
+    all_cfg_tokens = " ".join([model_type, text_model_type, *archs_low])
 
     if role == "judge":
-        # Must be Qwen4-35B-A3B (MoE / qwen4); strictly forbid 27B dense or Llama.
-        for bad in ("qwen3.6", "qwen3_6", "qwen3.8", "qwen3_8", "27b", "llama"):
-            if bad in names_low:
-                return False, f"wrong_model_name_for_qwen4_judge:{bad}"
-        if "llama" in model_type or any("llama" in a for a in archs_low):
-            return False, f"wrong_model_type_for_qwen4_judge:{model_type}"
-        is_qwen = (
-            "qwen" in model_type
-            or "qwen" in text_model_type
-            or any("qwen" in a for a in archs_low)
-        )
-        is_qwen4_or_moe = (
+        # Judge MUST be Qwen4 ONLY. Other Qwen MoE (e.g. Qwen3-30B-A3B / qwen3_moe) MUST be rejected.
+        for bad in ("qwen3", "qwen2", "27b", "30b", "llama", "deepseek", "mistral"):
+            if bad in resolved_name_low or bad in all_cfg_tokens:
+                return False, f"wrong_model_for_qwen4_judge:{bad}"
+        has_qwen4 = (
             "qwen4" in model_type
             or "qwen4" in text_model_type
-            or "moe" in model_type
-            or "moe" in text_model_type
-            or any(("qwen4" in a or "moe" in a) for a in archs_low)
-            or (isinstance(num_experts, int) and num_experts > 1)
+            or any("qwen4" in a for a in archs_low)
         )
-        if not (is_qwen and is_qwen4_or_moe):
+        if not has_qwen4:
             return (
                 False,
-                f"wrong_model_architecture_for_qwen4_judge:model_type={model_type!r},text_model_type={text_model_type!r},archs={archs!r},num_experts={num_experts!r}",
+                f"non_qwen4_model_for_judge:model_type={model_type!r},text_model_type={text_model_type!r},archs={archs!r},resolved={resolved.name!r}",
             )
         return True, None
 
     if role == "teacher":
-        for bad in ("qwen3.6", "qwen3_6", "qwen4", "llama", "eduardo-27b", "4b"):
-            if bad in names_low:
-                return False, f"wrong_model_name_for_qwen38_teacher:{bad}"
-        if "llama" in model_type or any("llama" in a for a in archs_low):
-            return False, f"wrong_model_type_for_qwen38_teacher:{model_type}"
-        if "moe" in model_type or (isinstance(num_experts, int) and num_experts > 1):
+        for bad in ("qwen3.6", "qwen3_6", "qwen4", "llama", "eduardo-27b", "4b", "30b"):
+            if bad in resolved_name_low or bad in all_cfg_tokens:
+                return False, f"wrong_model_for_qwen38_teacher:{bad}"
+        if "moe" in all_cfg_tokens or (isinstance(num_experts, int) and num_experts > 1):
             return False, f"unexpected_moe_for_qwen38_teacher:model_type={model_type!r}"
         is_qwen = (
             "qwen" in model_type
@@ -118,7 +107,11 @@ def inspect_model_dir_v4(
     *,
     fallback_expected_shards: int | None = None,
 ) -> dict[str, Any]:
-    """Read-only verification of model dir, symlink health, config identity, bf16 dtype, and index shards."""
+    """Read-only verification of model dir, resolved identity, bf16 dtype, and index shards.
+
+    NOTE: Missing model.safetensors.index.json NEVER passes as ready=True; it returns
+    status='UNVERIFIED' (未核) with ready=False.
+    """
     p = Path(model_dir)
     is_symlink = p.is_symlink()
     if is_symlink and not p.exists():
@@ -129,7 +122,7 @@ def inspect_model_dir_v4(
             "exists": False,
             "ready": False,
             "status": "BROKEN_SYMLINK",
-            "reason": f"broken_symlink:{p}",
+            "reasons": [f"broken_symlink:{p}"],
             "resolved": None,
         }
     if not p.exists() or not p.is_dir():
@@ -140,7 +133,7 @@ def inspect_model_dir_v4(
             "exists": False,
             "ready": False,
             "status": "MISSING",
-            "reason": f"missing_dir:{p}",
+            "reasons": [f"missing_dir:{p}"],
             "resolved": None,
         }
 
@@ -165,7 +158,7 @@ def inspect_model_dir_v4(
             "exists": True,
             "ready": False,
             "status": "INCOMPLETE",
-            "reason": "missing_config_json",
+            "reasons": ["missing_config_json"],
             "resolved": str(resolved),
         }
 
@@ -179,33 +172,39 @@ def inspect_model_dir_v4(
             "exists": True,
             "ready": False,
             "status": "INVALID_CONFIG",
-            "reason": f"invalid_config_json:{exc}",
+            "reasons": [f"invalid_config_json:{exc}"],
             "resolved": str(resolved),
         }
 
-    identity_ok, identity_err = _check_role_identity(role, p, resolved, cfg)
+    identity_ok, identity_err = _check_role_identity(role, resolved, cfg)
     dtype = _extract_dtype(cfg)
     dtype_ok = (dtype == "bfloat16") if dtype is not None else True
 
-    # Shard verification: ALWAYS prefer model.safetensors.index.json weight_map
     missing_shards: list[str] = []
     empty_shards: list[str] = []
-    index_used = False
-    if idx_path.is_file():
-        index_used = True
-        idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
-        wmap = idx_obj.get("weight_map") or {}
-        expected_shard_names = sorted(set(wmap.values()))
-        expected_shards = len(expected_shard_names)
-        present_shards = 0
-        for sname in expected_shard_names:
-            sp = resolved / sname
-            if not sp.is_file():
-                missing_shards.append(sname)
-            elif sp.stat().st_size <= 0:
-                empty_shards.append(sname)
-            else:
-                present_shards += 1
+    index_used = idx_path.is_file()
+    index_valid = False
+    expected_shards: int | None = None
+    present_shards = 0
+
+    if index_used:
+        try:
+            idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
+            wmap = idx_obj.get("weight_map")
+            if isinstance(wmap, dict) and len(wmap) > 0:
+                index_valid = True
+                expected_shard_names = sorted(set(str(v) for v in wmap.values()))
+                expected_shards = len(expected_shard_names)
+                for sname in expected_shard_names:
+                    sp = resolved / sname
+                    if not sp.is_file():
+                        missing_shards.append(sname)
+                    elif sp.stat().st_size <= 0:
+                        empty_shards.append(sname)
+                    else:
+                        present_shards += 1
+        except Exception:
+            index_valid = False
     else:
         found = sorted(f for f in resolved.glob("*.safetensors") if f.is_file())
         empty_shards = [f.name for f in found if f.stat().st_size <= 0]
@@ -213,10 +212,13 @@ def inspect_model_dir_v4(
         expected_shards = fallback_expected_shards
 
     shards_ok = (
-        present_shards > 0
+        index_used
+        and index_valid
+        and present_shards > 0
         and not missing_shards
         and not empty_shards
-        and (expected_shards is None or present_shards == expected_shards)
+        and expected_shards is not None
+        and present_shards == expected_shards
     )
 
     tpl_has_enable_thinking = False
@@ -243,12 +245,14 @@ def inspect_model_dir_v4(
         reasons.append(identity_err)
     if not dtype_ok:
         reasons.append(f"dtype_mismatch:{dtype!r}")
+    if not index_used:
+        reasons.append("missing_safetensors_index_unverified")
+    elif not index_valid:
+        reasons.append("invalid_safetensors_index")
     if missing_shards:
         reasons.append(f"missing_shards:{len(missing_shards)}")
     if empty_shards:
         reasons.append(f"empty_shards:{len(empty_shards)}")
-    if expected_shards is not None and present_shards != expected_shards:
-        reasons.append(f"shard_count_mismatch:{present_shards}/{expected_shards}")
     if present_shards == 0:
         reasons.append("no_safetensors_shards")
 
@@ -265,6 +269,8 @@ def inspect_model_dir_v4(
         status = "WRONG_MODEL"
     elif not dtype_ok:
         status = "WRONG_DTYPE"
+    elif not index_used:
+        status = "UNVERIFIED"
     elif ready:
         status = "OK"
     else:
@@ -284,6 +290,7 @@ def inspect_model_dir_v4(
         "tokenizer_config_json": tok_cfg_path.is_file(),
         "generation_config_json": gen_cfg_path.is_file(),
         "index_json": index_used,
+        "index_valid": index_valid,
         "chat_template_jinja": tpl_path.is_file(),
         "tpl_has_enable_thinking": tpl_has_enable_thinking,
         "tpl_has_think_tag": tpl_has_think_tag,
@@ -310,9 +317,9 @@ def run_v4_preflight(
     s_dir = student_model_dir or (base_dir / "weights" / "Meta-Llama-3.1-8B-Instruct")
 
     models = {
-        "Qwen3.8-27B": inspect_model_dir_v4("teacher", t_dir, fallback_expected_shards=18),
-        "Qwen4-35B-A3B": inspect_model_dir_v4("judge", j_dir, fallback_expected_shards=None),
-        "Meta-Llama-3.1-8B-Instruct": inspect_model_dir_v4("student", s_dir, fallback_expected_shards=4),
+        "Qwen3.8-27B": inspect_model_dir_v4("teacher", t_dir),
+        "Qwen4-35B-A3B": inspect_model_dir_v4("judge", j_dir),
+        "Meta-Llama-3.1-8B-Instruct": inspect_model_dir_v4("student", s_dir),
     }
 
     packages = get_grader_package_versions()
@@ -350,7 +357,7 @@ def run_v4_preflight(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="T-084 v4 Stage 0 read-only CPU preflight")
+    parser = argparse.ArgumentParser(description="T-084 v4 Stage 0 read-only CPU preflight (Rework 1)")
     parser.add_argument("--base", default=DEFAULT_BASE_DIR)
     parser.add_argument("--teacher-model-dir", default=DEFAULT_TEACHER_WEIGHT_DIR)
     parser.add_argument("--judge-model-dir", default=DEFAULT_JUDGE_WEIGHT_DIR)

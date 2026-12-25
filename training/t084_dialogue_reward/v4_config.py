@@ -4,7 +4,7 @@ Protocol: "Eduardo 单题协议，Qwen4 裁判"
 - Teacher: native Qwen/Qwen3.8-27B (BF16, /dev/shm/zhujie_a_group/weights/Qwen3.8-27B), thinking ON
 - Student: frozen Meta-Llama-3.1-8B-Instruct (BF16), native template, omit_teacher_turns=True
 - Judge: local Qwen/Qwen4-35B-A3B ($BASE/weights/Qwen4-35B-A3B, served as qwen4-35b-a3b), thinking OFF
-- Upstream: unmodified EduardoRL@e8c89b7293e65e632149571b16a1c2d4e33c77fe
+- Upstream: unmodified EduardoRL@e8c89b7293e65e632149571b16a1c2d4e33c77fe + veRL v0.7.1 (bec9ef7)
 """
 
 from __future__ import annotations
@@ -32,14 +32,30 @@ T017_SOURCE_COMMIT = "526ee983679e9406f3eb517eefb972f4ed214f82"
 UPSTREAM_EDUARDO_COMMIT = "e8c89b7293e65e632149571b16a1c2d4e33c77fe"
 T039_V2_COMMIT = "280285a1"
 T048_QWEN4_COMMIT = "fbd8c4f527d7177854b2aedd7c20df00a8eb18a7"
+VERL_V071_TOOL_AGENT_LOOP_COMMIT = "bec9ef7"
+VERL_V071_TOOL_AGENT_LOOP_SHA256 = "2abfe16521dadef9d79aa95a2165714092f3c6643402ec7da1ae8465c6e469b8"
 
 REQUIRED_MATH_VERIFY_VERSION = "0.8.0"
 REQUIRED_LATEX2SYMPY2_EXTENDED_VERSION = "1.10.2"
 
+CLASSROOM_TECH_FAILURE_REASONS = frozenset({"student_failed", "teacher_failed"})
+NORMAL_CLASSROOM_FINISH_REASONS = frozenset(
+    {
+        "end_of_conversation",
+        "max_user_turns",
+        "max_assistant_turns",
+        "max_turns",
+        "max_response_length",
+        "context_budget",
+    }
+)
+
 _FORBIDDEN_JUDGE_TOKENS = (
     "qwen3.6",
     "qwen3_6",
+    "qwen3",
     "27b",
+    "30b",
     "judge-local",
     "llama",
     "gemini",
@@ -141,7 +157,7 @@ class T084V4Config:
 
 
 def validate_v4_config(cfg: T084V4Config) -> None:
-    """Strictly enforce T-084 v4 + Inbox #13 model, precision, and control-variable locks."""
+    """Strictly enforce T-084 v4 + Inbox #13/#14 model, precision, and control-variable locks."""
     if cfg.protocol_label != PROTOCOL_LABEL:
         raise ValueError(f"protocol_label must be {PROTOCOL_LABEL!r}, got {cfg.protocol_label!r}")
 
@@ -153,7 +169,6 @@ def validate_v4_config(cfg: T084V4Config) -> None:
         if dtype != "bfloat16":
             raise ValueError(f"{role}_dtype must be 'bfloat16', got {dtype!r}")
 
-    # Teacher identity lock
     t_id_low = cfg.teacher_model_id.lower()
     t_dir_low = str(cfg.teacher_model_dir).lower()
     if "qwen3.8-27b" not in t_id_low or "qwen3.8-27b" not in t_dir_low:
@@ -164,7 +179,6 @@ def validate_v4_config(cfg: T084V4Config) -> None:
         if bad in t_id_low or bad in t_dir_low:
             raise ValueError(f"Forbidden teacher model token {bad!r} in teacher config")
 
-    # Judge identity lock (Qwen4-35B-A3B ONLY, NO 27B fallback!)
     j_id_low = cfg.judge_model_id.lower()
     j_dir_low = str(cfg.judge_model_dir).lower()
     j_srv_low = cfg.judge_served_model.lower()
@@ -178,7 +192,7 @@ def validate_v4_config(cfg: T084V4Config) -> None:
         )
     for bad in _FORBIDDEN_JUDGE_TOKENS:
         if bad in j_id_low or bad in j_dir_low or bad in j_srv_low:
-            raise ValueError(f"Forbidden judge model token {bad!r} (no 27B/fallback allowed)")
+            raise ValueError(f"Forbidden judge model token {bad!r} (no 27B/other-MoE fallback allowed)")
     if cfg.judge_enable_thinking is not False:
         raise ValueError("judge_enable_thinking must be False for Qwen4 gate judge")
     if cfg.eval_judge_model != "":
@@ -186,11 +200,9 @@ def validate_v4_config(cfg: T084V4Config) -> None:
     if cfg.judge_tp != 2 or abs(cfg.judge_gpu_memory_utilization - 0.90) > 1e-9 or cfg.judge_max_model_len != 32768:
         raise ValueError("Qwen4 judge serving must lock TP=2, gpu_memory_utilization=0.90, max_model_len=32768")
 
-    # Student identity lock
     if "llama-3.1-8b-instruct" not in cfg.student_model_id.lower():
         raise ValueError(f"Student must lock Meta-Llama-3.1-8B-Instruct, got {cfg.student_model_id!r}")
 
-    # Original author budgets & protocol locks
     if not cfg.teacher_enable_thinking:
         raise ValueError("teacher_enable_thinking must be True")
     if cfg.max_tokens_per_turn != 150 or cfg.max_thinking_tokens_per_turn != 512:
@@ -208,7 +220,6 @@ def validate_v4_config(cfg: T084V4Config) -> None:
     if cfg.agnes_concurrency != 0:
         raise ValueError("Agnes concurrency must be 0")
 
-    # Strict control variables
     for name in (
         "use_cs_bsp",
         "use_four_line_state",
@@ -352,33 +363,28 @@ def build_qwen4_vllm_launch_cmd(
 
 T017_TO_V4_DIFF_SUMMARY: tuple[dict[str, str], ...] = (
     {
-        "source": "T-017@526ee983 training/a_group_pro5000/stage3_formal.py:298-302,371,470-480",
+        "source": "T-017@526ee983 training/a_group_pro5000/stage3_formal.py:298-302,366,371,470-480 & stage2_pilot.py:188-201",
         "v4_target": "v4_config.py + v4_preflight.py + v4_runner.py",
-        "change": "Stop trainer launch; replace 4B tutor with /dev/shm/.../Qwen3.8-27B; replace Qwen3.6-27B judge-local with Qwen4-35B-A3B (T-048 vllm-qwen4, BF16, TP=2, 0.90, 32768, served-model-name qwen4-35b-a3b); remove EDUARDO_CONV_DIR=/dev/null and write full 0700/0600 sidecar.",
+        "change": "Stop trainer launch; replace 4B tutor with /dev/shm/.../Qwen3.8-27B; replace Qwen3.6-27B judge-local with Qwen4-35B-A3B (T-048 vllm-qwen4, BF16, TP=2, 0.90, 32768, served-model-name qwen4-35b-a3b); inherit eduardo_interaction_config.yaml (min_teacher_turns_before_eoc=3, overriding only student_model/api_base/concurrency); remove EDUARDO_CONV_DIR=/dev/null.",
     },
     {
-        "source": "T-017@526ee983 training/a_group_pro5000/pro5000_config.py:49-79,186-232",
-        "v4_target": "v4_config.py::T084V4Config & build_eduardo_reward_kwargs",
-        "change": "Keep exact author reward_kwargs (n=16, attempts=16, 150+512=662, temp=1.15/0.6/0.6, votes=3, hard_gate=True, gate_penalty=0.2, omit_teacher_turns=True, test_on_transfer=True, eoc_bonus=0.0, think_reward=0.0, eval_judge_model=''); override teacher MODEL_PATH and judge_model='qwen4-35b-a3b'.",
+        "source": "EduardoRL@e8c89b7 eduardo/eduardo_agent_loop.py::EduardoAgentLoop + veRL v0.7.1 (bec9ef7) tool_agent_loop.py",
+        "v4_target": "v4_runner.py::load_eduardo_agent_loop & run_fixed_teacher_classroom",
+        "change": "Directly execute unmodified EduardoAgentLoop + ToolAgentLoop state machine (real token budget 8192, turn-11 termination before message append, trailing empty user turn on EoC). On Pro 5000 imports real verl==0.7.1; on cu04 CPU loads pinned verl_v0.7.1_tool_agent_loop.py (SHA-256 verified) with thin import stubs. Unrewarded turns and finish_reason stored on sidecar only without mutating messages.",
     },
     {
         "source": "EduardoRL@e8c89b7 eduardo/process_dataset.py::_row & eduardo_interaction.py::EduardoInteraction",
         "v4_target": "v4_runner.py::run_fixed_teacher_classroom",
-        "change": "Called directly unmodified for initial prompt, extra_info, student perspective flip, <end_of_conversation> stop, and classroom student turns.",
+        "change": "Called directly unmodified for initial prompt, extra_info, student perspective flip, min_teacher_turns_before_eoc=3 EoC gate, and classroom student turns.",
     },
     {
-        "source": "EduardoRL@e8c89b7 eduardo/eduardo_agent_loop.py::EduardoAgentLoop (lines 16-21)",
-        "v4_target": "v4_runner.py (cu04 CPU import gap documented)",
-        "change": "Unmodified upstream EduardoAgentLoop imports verl.experimental.agent_loop (not installed on cu04 CPU; verl==0.7.1 exists on Pro 5000 pro5000-fast). Stage 0 CPU synthesis keeps exact per-turn hard cap 150+512=662 and calls EduardoInteraction directly without replacing upstream reward/grading logic.",
-    },
-    {
-        "source": "EduardoRL@e8c89b7 eduardo/reward_function.py::eduardo_reward_func + judge_quality.py + correctness.py + utils.py",
-        "v4_target": "v4_runner.py + v4_boundary.py + v4_store_and_stats.py",
-        "change": "Called directly unmodified for both online collection and offline disk replay; sidecar recording and T-039 v2 request coalescing attach solely at eduardo.utils._CLIENT_CACHE boundary.",
+        "source": "EduardoRL@e8c89b7 eduardo/reward_function.py::eduardo_reward_func (tokenizer=None, matching veRL 0.7.1 naive.py:67-73)",
+        "v4_target": "v4_boundary.py + v4_runner.py + v4_store_and_stats.py",
+        "change": "Called directly unmodified with tokenizer=None for both online collection and offline disk replay; sidecar recording and T-039 v2 request coalescing attach solely at eduardo.utils._CLIENT_CACHE boundary.",
     },
     {
         "source": "T-039@280285a1 v2 request batching",
         "v4_target": "v4_boundary.py::BoundaryAsyncClient (speedup=off|v2)",
-        "change": "Port ONLY identical-request n-coalescing, out-of-order choice alignment, missing/duplicate index rejection, failed-slot retry isolation, and per-vote/per-attempt 1% stop gate. Exclude routeA2 hybrid reward, ladders, and extra prompts.",
+        "change": "Port ONLY identical-request n-coalescing, out-of-order choice alignment, missing/duplicate index rejection, failed-slot retry isolation, and per-vote/per-attempt 1% stop gate.",
     },
 )
