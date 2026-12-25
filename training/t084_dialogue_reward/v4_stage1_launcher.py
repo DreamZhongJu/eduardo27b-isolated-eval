@@ -221,12 +221,16 @@ class ManagedVllmServices:
         log_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(log_dir, 0o700)
 
-        py_fast = str(self.base_dir / "envs" / "pro5000-fast" / "bin" / "python")
+        fast_env_dir = self.base_dir / "envs" / "pro5000-fast"
+        py_fast = str(fast_env_dir / "bin" / "python")
         base_env = {
             k: v
             for k, v in os.environ.items()
             if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "cuda_visible_devices")
         }
+        cur_ld = base_env.get("LD_LIBRARY_PATH", "")
+        base_env["LD_LIBRARY_PATH"] = f"{fast_env_dir}/lib:{cur_ld}" if cur_ld else f"{fast_env_dir}/lib"
+        base_env["PATH"] = f"{fast_env_dir}/bin:{base_env.get('PATH', '')}"
         base_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         base_env["VLLM_API_KEY"] = self.api_key
         base_env["HF_HUB_OFFLINE"] = "1"
@@ -252,8 +256,9 @@ class ManagedVllmServices:
         _spawn("teacher_0", build_teacher_vllm_cmd(python_exe=py_fast, model_dir=self.cfg.teacher_model_dir, served_model=teacher_served, port=ports[0], max_model_len=self.cfg.max_model_len), f"{g[0]},{g[1]}")
         _spawn("teacher_1", build_teacher_vllm_cmd(python_exe=py_fast, model_dir=self.cfg.teacher_model_dir, served_model=teacher_served, port=ports[1], max_model_len=self.cfg.max_model_len), f"{g[2]},{g[3]}")
 
-        q4_env_extra, q4_cmd = build_qwen4_vllm_launch_cmd(self.cfg, port=ports[2], language_model_only=False)
-        q4_env_extra = dict(q4_env_extra, LD_LIBRARY_PATH=f"{self.cfg.judge_vllm_env}/lib:{os.environ.get('LD_LIBRARY_PATH', '')}")
+        # Mirror T-048 run_stage1.sh:197-199,203 (--language-model-only skips VL encoder profiling on Blackwell)
+        q4_env_extra, q4_cmd = build_qwen4_vllm_launch_cmd(self.cfg, port=ports[2], language_model_only=True)
+        q4_env_extra = dict(q4_env_extra, LD_LIBRARY_PATH=f"{self.cfg.judge_vllm_env}/lib:{base_env['LD_LIBRARY_PATH']}")
         _spawn("judge_qwen4", q4_cmd, f"{g[4]},{g[5]}", q4_env_extra)
 
         _spawn("student_0", build_student_vllm_cmd(python_exe=py_fast, model_dir=self.cfg.student_model_dir, served_model=self.cfg.student_served_model, port=ports[3]), str(g[6]))
