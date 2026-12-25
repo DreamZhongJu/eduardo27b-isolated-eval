@@ -1169,5 +1169,55 @@ class TestT084V4SingleVariant(unittest.TestCase):
             eu._CLIENT_CACHE.pop("t10_sentinel", None)
             eu._CONCURRENCY_SEMAPHORES.pop("judge", None)
 
+    def test_11_inbox17_finalize_failure_keeps_group_results(self) -> None:
+        """One lesson failing in finalize_interaction must not lose the other lessons' results."""
+        import eduardo.utils as eu
+        from training.t084_dialogue_reward import v4_runner as runner_mod
+        from training.t084_dialogue_reward.v4_boundary import CURRENT_LESSON_CTX
+
+        def _kw(slot: int) -> dict:
+            async def _stu(p: dict):
+                await asyncio.sleep(0.001)
+                return [(0, f"reply_slot_{slot}")]
+
+            return dict(
+                cfg=T084V4Config(), run_id="r_fin", step=1, prompt_slot=0, source_id="src_fin", lesson_slot=slot,
+                problem="Solve x+2=5.", answer="3", pre_solve_rate_original=0.25, variant=_make_variant(),
+                teacher_transport=lambda p: "<think>p</think>" + ("Hint?" if p["turn_idx"] < 3 else "Good! <end_of_conversation>"),
+                student_interaction_transport=_stu, tokenizer=_TestChatTokenizer(), retry_override=FAST_RETRY,
+            )
+
+        def _run() -> list:
+            return asyncio.run(run_fixed_teacher_classrooms([_kw(i) for i in range(3)]))
+
+        baseline = _run()
+        cache_before, sems_before = dict(eu._CLIENT_CACHE), dict(eu._CONCURRENCY_SEMAPHORES)
+        injected = OSError("synthetic finalize failure")
+        original = runner_mod._ObservingInteractionProxy.finalize_interaction
+        finalized: list[int] = []
+
+        async def _finalize(self_obj, instance_id):
+            await original(self_obj, instance_id)
+            slot = CURRENT_LESSON_CTX.get()["lesson_key"][-1]
+            finalized.append(slot)
+            if slot == 1:
+                raise injected
+
+        runner_mod._ObservingInteractionProxy.finalize_interaction = _finalize
+        try:
+            res = _run()
+        finally:
+            runner_mod._ObservingInteractionProxy.finalize_interaction = original
+
+        self.assertEqual(sorted(finalized), [0, 1, 2])
+        self.assertEqual(len(res), 3)
+        self.assertIs(res[1], injected)
+        for i in (0, 2):
+            self.assertEqual(res[i][0], baseline[i][0])
+        self.assertEqual(eu._CLIENT_CACHE, cache_before)
+        self.assertEqual(eu._CONCURRENCY_SEMAPHORES, sems_before)
+        self.assertEqual([r[0] for r in _run()], [r[0] for r in baseline])  # next batch still works
+
+
 if __name__ == "__main__":
     unittest.main()

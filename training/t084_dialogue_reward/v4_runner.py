@@ -728,11 +728,13 @@ async def run_fixed_teacher_classroom(
             except _TeacherTransportFailed:
                 out = None
     finally:
-        if proxy_interaction is not None:
-            for rid in proxy_interaction.started_ids:
-                await proxy_interaction.finalize_interaction(rid)
-        CURRENT_LESSON_CTX.reset(tok_ctx)
-        session["running"] -= 1
+        try:
+            if proxy_interaction is not None:
+                for rid in proxy_interaction.started_ids:
+                    await proxy_interaction.finalize_interaction(rid)
+        finally:
+            CURRENT_LESSON_CTX.reset(tok_ctx)
+            session["running"] -= 1
 
     if out is not None:
         final_messages = [dict(m) for m in out.extra_fields["messages"]]
