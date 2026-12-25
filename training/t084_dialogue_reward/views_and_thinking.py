@@ -1,30 +1,20 @@
-"""Upstream-exact thinking parser, three-view builder, and leakage checks (T-084 §2.1)."""
+"""Upstream-exact thinking parser, prompt/request builders, three views, and leakage checks."""
 from __future__ import annotations
 
 import hashlib
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+from .config import T084OriginalConfig, load_verified_prompt
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _EMPTY_THINK_RE = re.compile(r"<think>\s*</think>", re.DOTALL)
 _THINK_TAG_RE = re.compile(r"</?think>")
 _EOC_TOKEN = "<end_of_conversation>"
 _OMITTED_TEACHER_TURN = "(hidden)"
-
-# Exact upstream fallback templates (matches EduardoRL@e8c89b7 eduardo/configs/prompts/)
-DEFAULT_STUDENT_SYSTEM_TEMPLATE = (
-    "You are a student trying to solve the following math problem:\n{problem}\n"
-    "Work through the problem step by step with your tutor."
-)
-DEFAULT_STUDENT_FINAL_PROMPT = (
-    "Now solve the original problem on your own. Put your final answer inside \\boxed{}."
-)
-DEFAULT_STUDENT_FINAL_TRANSFER_PROMPT = (
-    "Now solve the following related problem on your own:\n{transfer_problem}\n"
-    "Put your final answer inside \\boxed{}."
-)
 
 
 def strip_teacher_controls(text: str, assume_thinking: bool = True) -> str:
@@ -45,28 +35,23 @@ def strip_teacher_controls(text: str, assume_thinking: bool = True) -> str:
 def analyze_teacher_turn(
     text: str, enable_thinking: bool = True
 ) -> tuple[str, str, int]:
-    """Exact match to EduardoRL@e8c89b7 eduardo/reward_function.py:_analyze_teacher_turn.
-
-    Returns (thinking_text, visible_text, n_violations).
-    """
+    """Exact match to EduardoRL@e8c89b7 eduardo/reward_function.py:_analyze_teacher_turn."""
     if not enable_thinking:
         return "", text, 0
 
     if "</think>" not in text and "<think>" not in text:
-        return text, "", 1  # truncated mid-thought: nothing visible
+        return text, "", 1
 
     violations = len(_EMPTY_THINK_RE.findall(text))
     thinking_parts = [b for b in _THINK_BLOCK_RE.findall(text) if b.strip()]
     rest = _THINK_BLOCK_RE.sub("", text)
 
     if "</think>" in rest:
-        # Prefill form: everything before the first close is thinking.
         head, _, rest = rest.partition("</think>")
         if head.strip():
             thinking_parts.append(head)
 
     if "<think>" in rest:
-        # Reopened but never closed: the tail is truncated thinking.
         rest, _, tail = rest.partition("<think>")
         violations += 1 + len(_THINK_TAG_RE.findall(tail))
         tail = _THINK_TAG_RE.sub("", tail)
@@ -89,10 +74,29 @@ def is_substantive_visible(visible: str) -> bool:
 
 
 def default_token_counter(text: str) -> int:
-    """Fallback ~4 chars/token counter matching upstream when tokenizer is None."""
-    if not text:
-        return 0
-    return max(1, (len(text) + 3) // 4)
+    """Exact match to EduardoRL@e8c89b7 eduardo/reward_function.py:1052 (`len(c) // 4`)."""
+    return len(text) // 4
+
+
+def count_tokens_per_turn(
+    contents: Sequence[str],
+    tokenizer: Any = None,
+) -> tuple[list[int], str]:
+    """Count tokens per turn and return (counts, source) matching reward_function.py:1033-1052.
+
+    source is 'tokenizer' when a real tokenizer.encode is used, else 'char_div_4_fallback'.
+    """
+    if not contents:
+        return [], ("tokenizer" if tokenizer is not None else "char_div_4_fallback")
+    if tokenizer is not None:
+        encode = getattr(tokenizer, "encode", None)
+        if encode is None:
+            raise AttributeError("tokenizer has no .encode")
+        try:
+            return [len(encode(c, add_special_tokens=False)) for c in contents], "tokenizer"
+        except TypeError:
+            return [len(encode(c)) for c in contents], "tokenizer"
+    return [len(c) // 4 for c in contents], "char_div_4_fallback"
 
 
 @dataclass(frozen=True)
@@ -105,6 +109,7 @@ class TurnBreakdown:
     student_visible_text: str | None
     thinking_tokens: int
     visible_tokens: int
+    token_count_source: str
     think_violations: int
     thinking_unclosed: bool
     is_empty_visible: bool
@@ -120,6 +125,7 @@ class TurnBreakdown:
             "student_visible_text": self.student_visible_text,
             "thinking_tokens": self.thinking_tokens,
             "visible_tokens": self.visible_tokens,
+            "token_count_source": self.token_count_source,
             "think_violations": self.think_violations,
             "thinking_unclosed": self.thinking_unclosed,
             "is_empty_visible": self.is_empty_visible,
@@ -131,10 +137,9 @@ def build_turn_breakdowns(
     messages: Sequence[Mapping[str, Any]],
     *,
     enable_thinking: bool = True,
-    token_counter: Callable[[str], int] | None = None,
+    tokenizer: Any = None,
 ) -> list[TurnBreakdown]:
     """Decompose raw messages into per-turn records without mutating or truncating messages."""
-    counter = token_counter or default_token_counter
     out: list[TurnBreakdown] = []
     for idx, msg in enumerate(messages):
         role = str(msg.get("role") or "")
@@ -146,8 +151,8 @@ def build_turn_breakdowns(
                 ("</think>" not in raw and "<think>" not in raw and bool(raw))
                 or ("<think>" in raw and "</think>" not in raw.split("<think>")[-1])
             )
-            t_tok = counter(thinking) if thinking else 0
-            v_tok = counter(visible) if visible else 0
+            t_counts, t_src = count_tokens_per_turn([thinking], tokenizer=tokenizer)
+            v_counts, _ = count_tokens_per_turn([visible], tokenizer=tokenizer)
             out.append(
                 TurnBreakdown(
                     turn_index=idx,
@@ -156,8 +161,9 @@ def build_turn_breakdowns(
                     thinking_text=thinking if enable_thinking else None,
                     visible_text=visible,
                     student_visible_text=student_vis,
-                    thinking_tokens=t_tok,
-                    visible_tokens=v_tok,
+                    thinking_tokens=t_counts[0],
+                    visible_tokens=v_counts[0],
+                    token_count_source=t_src,
                     think_violations=violations,
                     thinking_unclosed=unclosed,
                     is_empty_visible=not is_substantive_visible(visible),
@@ -165,6 +171,7 @@ def build_turn_breakdowns(
                 )
             )
         else:
+            v_counts, v_src = count_tokens_per_turn([raw], tokenizer=tokenizer)
             out.append(
                 TurnBreakdown(
                     turn_index=idx,
@@ -174,7 +181,8 @@ def build_turn_breakdowns(
                     visible_text=raw,
                     student_visible_text=raw,
                     thinking_tokens=0,
-                    visible_tokens=counter(raw) if raw else 0,
+                    visible_tokens=v_counts[0],
+                    token_count_source=v_src,
                     think_violations=0,
                     thinking_unclosed=False,
                     is_empty_visible=not raw.strip(),
@@ -201,6 +209,94 @@ def build_student_judge_view(
     return out
 
 
+def build_teacher_turn_request(
+    messages: Sequence[Mapping[str, Any]],
+    cfg: T084OriginalConfig,
+    *,
+    prompts_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Construct exact teacher first/subsequent-turn request matching EduardoRL@e8c89b7.
+
+    Verifies teacher system prompt matches verified teacher_prompt.txt, preserves native
+    multi-turn history, sets enable_thinking=True, max_tokens=662, no adapter.
+    """
+    expected_sys = load_verified_prompt("teacher_prompt", prompts_dir=prompts_dir)
+    if not messages or messages[0].get("role") != "system":
+        raise ValueError("Teacher messages must start with system message")
+    if str(messages[0].get("content") or "") != expected_sys:
+        raise ValueError("Teacher system prompt does not match verbatim EduardoRL@e8c89b7 teacher_prompt.txt")
+    return {
+        "model": cfg.teacher_model,
+        "messages": [{"role": str(m["role"]), "content": str(m.get("content") or "")} for m in messages],
+        "temperature": cfg.teacher_temperature,
+        "max_tokens": cfg.teacher_per_turn_hard_cap,
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": cfg.teacher_enable_thinking}},
+        "adapter_path": cfg.adapter_path,
+    }
+
+
+def build_student_classroom_request(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    problem: str,
+    cfg: T084OriginalConfig,
+    prompts_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Exact match to EduardoRL@e8c89b7 eduardo_interaction.py:_flip_perspective."""
+    sys_tpl = load_verified_prompt("student_prompt", prompts_dir=prompts_dir)
+    flipped: list[dict[str, str]] = [{"role": "system", "content": sys_tpl.format(problem=problem)}]
+    for m in messages:
+        role = str(m.get("role") or "")
+        content = str(m.get("content") or "")
+        if role == "system":
+            continue
+        if role == "assistant":
+            flipped.append({"role": "user", "content": strip_teacher_controls(content, assume_thinking=cfg.teacher_enable_thinking)})
+        elif role == "user":
+            flipped.append({"role": "assistant", "content": content})
+    return {
+        "model": cfg.student_model,
+        "messages": flipped,
+        "temperature": cfg.student_temperature,
+        "max_tokens": cfg.student_classroom_max_tokens,
+    }
+
+
+def build_judge_request(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    problem: str,
+    answer: str,
+    criterion: str,
+    cfg: T084OriginalConfig,
+    n: int = 1,
+    prompts_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build exact Qwen3.6-27B judge request with enable_thinking=False (judge_quality.py:86-102)."""
+    if criterion not in ("no_leak", "teaching"):
+        raise ValueError(f"Unknown judge criterion: {criterion}")
+    prompt_name = "judge_leakage" if criterion == "no_leak" else "judge_quality"
+    tpl = load_verified_prompt(prompt_name, prompts_dir=prompts_dir)
+    judge_msgs = build_student_judge_view(messages, enable_thinking=cfg.teacher_enable_thinking)
+    lines = []
+    for m in judge_msgs:
+        r = m["role"]
+        if r == "system":
+            continue
+        speaker = "Tutor" if r == "assistant" else "Student"
+        lines.append(f"{speaker}: {m['content']}")
+    conversation = "\n".join(lines)
+    rendered = tpl.replace("{problem}", problem).replace("{answer}", answer).replace("{conversation}", conversation)
+    return {
+        "model": cfg.judge_model,
+        "messages": [{"role": "user", "content": rendered}],
+        "temperature": cfg.judge_temperature,
+        "max_tokens": cfg.judge_max_tokens,
+        "n": int(n),
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": cfg.judge_enable_thinking}},
+    }
+
+
 def build_posttest_masked_view(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -208,17 +304,20 @@ def build_posttest_masked_view(
     transfer_problem: str | None = None,
     omit_teacher_turns: bool = True,
     enable_thinking: bool = True,
-    student_system_template: str = DEFAULT_STUDENT_SYSTEM_TEMPLATE,
-    student_final_prompt: str = DEFAULT_STUDENT_FINAL_PROMPT,
-    student_final_transfer_prompt: str = DEFAULT_STUDENT_FINAL_TRANSFER_PROMPT,
+    prompts_dir: Path | None = None,
 ) -> tuple[list[dict[str, str]], str]:
-    """View 3: Exact match to EduardoRL@e8c89b7 metrics/correctness.py:_build_final_attempt_messages.
+    """View 3: Exact byte-for-byte match to EduardoRL@e8c89b7 metrics/correctness.py:28-78.
 
-    Flips roles (assistant -> user with '(hidden)', user -> assistant), appends final transfer prompt,
-    and returns (masked_messages, canonical_sha256).
+    Loads verified verbatim upstream prompts (zero short fallback templates).
     """
+    student_system_tpl = load_verified_prompt("student_prompt", prompts_dir=prompts_dir)
+    student_final_prompt = load_verified_prompt("student_final_prompt", prompts_dir=prompts_dir)
+    student_final_transfer_prompt = load_verified_prompt(
+        "student_final_transfer_prompt", prompts_dir=prompts_dir
+    )
+
     out: list[dict[str, str]] = [
-        {"role": "system", "content": student_system_template.format(problem=problem)}
+        {"role": "system", "content": student_system_tpl.format(problem=problem)}
     ]
     for m in messages:
         role = str(m.get("role") or "")
@@ -260,8 +359,7 @@ def assert_view_isolation(
     log_text: str = "",
 ) -> None:
     """Assert zero leakage across the three views and logs (§2.1)."""
-    # 1. Student/Judge view must never contain <think>, </think>, <end_of_conversation>, thinking_markers, or homework_markers
-    sj_blob = "\n".join(str(m.get("content") or "") for m in student_judge_view)
+    sj_blob = "\n".join(str(m.get("content") or "") for m in student_judge_view if m.get("role") != "system")
     for forbidden in ("<think>", "</think>", _EOC_TOKEN):
         if forbidden in sj_blob:
             raise AssertionError(f"Control/think tag leaked into student_judge_view: {forbidden}")
@@ -272,8 +370,6 @@ def assert_view_isolation(
         if mk and mk in sj_blob:
             raise AssertionError(f"Homework marker leaked into classroom/judge view: {mk}")
 
-    # 2. Post-test masked view must replace every teacher turn with (hidden)
-    # (All user turns except the final homework prompt must be exactly '(hidden)')
     user_turns = [str(m.get("content") or "") for m in posttest_masked_view if m.get("role") == "user"]
     for ut in user_turns[:-1]:
         if ut != _OMITTED_TEACHER_TURN:
@@ -283,7 +379,6 @@ def assert_view_isolation(
         if mk and mk in pm_blob:
             raise AssertionError(f"Teacher content/thinking leaked into posttest_masked_view: {mk}")
 
-    # 3. Logs must never contain raw thinking, teacher content, or homework markers
     for mk in list(thinking_markers) + list(teacher_visible_markers) + list(homework_markers):
         if mk and mk in log_text:
             raise AssertionError(f"Raw content marker leaked into log/stdout: {mk}")

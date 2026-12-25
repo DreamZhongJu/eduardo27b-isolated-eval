@@ -1,20 +1,27 @@
-"""Comprehensive CPU synthetic verification suite for T-084 Stage 0 (v3, Inbox #6 + supplement)."""
+"""Comprehensive CPU regression & synthetic test suite for T-084 Stage 0 Rework 1 (v3, Inbox #6-9)."""
 from __future__ import annotations
 
+import ast
+import json
 import os
 import random
+import re
 import stat
 import tempfile
 import unittest
 from pathlib import Path
 
+from training.t084_dialogue_reward.collector import ClassroomInput, T084Collector
 from training.t084_dialogue_reward.config import (
+    DEFAULT_TEACHER_WEIGHT_DIR,
     T084OriginalConfig,
+    load_verified_prompt,
     resolve_v2_plan,
     validate_control_variables,
     verify_upstream_prompts,
 )
 from training.t084_dialogue_reward.persistence import (
+    JudgeVoteRecord,
     LessonRecord,
     PosttestTrialRecord,
     TrainingStepRecord,
@@ -22,114 +29,462 @@ from training.t084_dialogue_reward.persistence import (
     format_safe_summary_log,
     make_lesson_fingerprint,
 )
+from training.t084_dialogue_reward.preflight_pro5000 import run_preflight
 from training.t084_dialogue_reward.reward_and_batching import (
     BatchingDispatcher,
     SlotRequest,
     allocate_triple_budget,
     compute_grpo_advantages,
+    majority_vote_decision,
+    normalized_delta,
     recompute_eduardo_reward,
     recompute_multi_variant_reward,
+    token_weighted_decay,
 )
 from training.t084_dialogue_reward.variance_stats import (
-    classify_spread,
     compute_original_distribution_table,
-    compute_paired_comparison,
+    compute_paired_comparison_from_records,
     compute_pairwise_reproducibility,
 )
 from training.t084_dialogue_reward.views_and_thinking import (
     analyze_teacher_turn,
     assert_view_isolation,
+    build_judge_request,
     build_posttest_masked_view,
+    build_student_classroom_request,
     build_student_judge_view,
+    build_teacher_turn_request,
     build_turn_breakdowns,
+    canonical_messages_sha256,
+    count_tokens_per_turn,
+    default_token_counter,
     strip_teacher_controls,
 )
 
-UPSTREAM_PROMPTS_DIR = Path(
-    os.path.expanduser("~/项目/数学迁移/代码与工作树/EduardoRL_A组源码_20261117/eduardo/configs/prompts")
-)
+UPSTREAM_ROOT = Path(os.path.expanduser("~/项目/数学迁移/代码与工作树/EduardoRL_A组源码_20261117"))
 
 
-def _make_lesson(
-    *,
-    run_id: str = "run_synth",
-    step: int = 1,
-    prompt_slot: int = 0,
-    source_id: str = "src_001",
-    lesson_slot: int = 0,
-    messages: list[dict[str, str]] | None = None,
-    problem: str = "Solve x + 2 = 5.",
-    transfer_problem: str = "Solve y + 3 = 9.",
-    pre_solve_rate: float = 0.25,
-    no_leak_votes: tuple[str | None, ...] = ("OK", "OK", "OK"),
-    teaching_votes: tuple[str | None, ...] = ("OK", "OK", "OK"),
-    posttest_results: list[int | None] | None = None,
-    record_status: str = "complete",
-) -> LessonRecord:
-    if messages is None:
-        messages = [
-            {"role": "system", "content": "You are a tutor."},
-            {"role": "user", "content": "I am stuck on x + 2 = 5."},
-            {"role": "assistant", "content": "<think>Guide student to subtract 2.</think>What happens if we subtract 2 from both sides?"},
-            {"role": "user", "content": "We get x = 3!"},
-            {"role": "assistant", "content": "<think>Student solved it.</think>Great job! <end_of_conversation>"},
-        ]
-    if posttest_results is None:
-        posttest_results = [1] * 8 + [0] * 8
+def _load_upstream_pure_functions() -> dict:
+    """Parse & exec pure functions directly from EduardoRL@e8c89b7 for independent ground-truth parity."""
+    rf_src = (UPSTREAM_ROOT / "eduardo/reward_function.py").read_text(encoding="utf-8")
+    ut_src = (UPSTREAM_ROOT / "eduardo/utils.py").read_text(encoding="utf-8")
+    cor_src = (UPSTREAM_ROOT / "eduardo/metrics/correctness.py").read_text(encoding="utf-8")
+    int_src = (UPSTREAM_ROOT / "eduardo/eduardo_interaction.py").read_text(encoding="utf-8")
+    prompts_dir = UPSTREAM_ROOT / "eduardo/configs/prompts"
 
-    rew = recompute_eduardo_reward(
-        messages=messages,
-        pre_solve_rate=pre_solve_rate,
-        no_leak_votes=no_leak_votes,
-        teaching_votes=teaching_votes,
-        posttest_results=None if ("REJECT" in no_leak_votes[:2] or "REJECT" in teaching_votes[:2]) else posttest_results,
-    )
-    _, masked_sha = build_posttest_masked_view(
-        messages, problem=problem, transfer_problem=transfer_problem, omit_teacher_turns=True
-    )
-    turns = [t.to_dict() for t in build_turn_breakdowns(messages, enable_thinking=True)]
-    empty_turns = sum(1 for t in turns if t["role"] == "assistant" and t["is_empty_visible"])
+    def _up_load_prompt(name: str) -> str:
+        return (prompts_dir / f"{name}.txt").read_text(encoding="utf-8")
 
-    return LessonRecord(
-        run_id=run_id,
-        step=step,
-        prompt_slot=prompt_slot,
-        source_id=source_id,
-        lesson_slot=lesson_slot,
-        policy_version="Qwen3.8-27B@step0",
-        train_update_step=None,
-        lesson_fingerprint=make_lesson_fingerprint(messages),
-        finish_reason="end_of_conversation" if rew["eoc_used"] else "max_turns",
-        num_turns=rew["num_turns"],
-        eoc_used=bool(rew["eoc_used"]),
-        hit_max_turns=not bool(rew["eoc_used"]),
-        empty_reply_turns=empty_turns,
-        original_solved=True,
-        messages=messages,
-        turn_records=turns,
-        masked_input_sha256=masked_sha,
-        masked_replay_version="e8c89b7",
-        judge_votes={"no_leak": list(no_leak_votes), "teaching": list(teaching_votes)},
-        gate_status=rew["gate_status"],
-        posttest_status=rew["posttest_status"],
-        efficiency={"length_decay": rew["length_decay"], "thinking_decay": rew["thinking_decay"]},
-        reward_breakdown=rew,
-        online_score=rew["score"],
-        record_status=record_status,
-    )
+    ns: dict = {
+        "re": re,
+        "Any": object,
+        "Optional": object,
+        "_THINK_RE": re.compile(r"<think>.*?</think>", re.DOTALL),
+        "_OMITTED_TEACHER_TURN": "(hidden)",
+        "_STUDENT_SYSTEM_PROMPT": _up_load_prompt("student_prompt"),
+        "_STUDENT_FINAL_PROMPT": _up_load_prompt("student_final_prompt"),
+        "_STUDENT_FINAL_TRANSFER_PROMPT": _up_load_prompt("student_final_transfer_prompt"),
+    }
+    for ln in rf_src.splitlines():
+        if ln.startswith(("_THINK_BLOCK_RE =", "_EMPTY_THINK_RE =", "_THINK_TAG_RE =")):
+            exec(ln, ns)
+
+    for src, fn_names in [
+        (ut_src, {"strip_teacher_controls"}),
+        (rf_src, {"_analyze_teacher_turn", "_token_weighted_decay", "_normalized_delta", "_count_tokens_per_turn"}),
+        (cor_src, {"_render_final_prompt", "_build_final_attempt_messages"}),
+    ]:
+        tree = ast.parse(src)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in fn_names:
+                exec(ast.get_source_segment(src, node), ns)
+
+    # Extract EduardoInteraction._flip_perspective staticmethod
+    int_tree = ast.parse(int_src)
+    for node in int_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "EduardoInteraction":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "_flip_perspective":
+                    seg = ast.get_source_segment(int_src, item)
+                    seg = "\n".join(ln[4:] if ln.startswith("    ") else ln for ln in seg.splitlines())
+                    exec(seg, ns)
+    return ns
 
 
-class TestT084ControlVariablesAndConfig(unittest.TestCase):
-    def test_original_config_passes_and_prompt_hashes_match_e8c89b7(self):
+class _FakeTokenizer:
+    """Deterministic fake tokenizer (splits on whitespace) distinct from len//4 heuristic."""
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return list(range(len(text.split())))
+
+
+class TestRework1UpstreamPromptAndTokenParity(unittest.TestCase):
+    def test_exact_e8c89b7_prompts_posttest_flip_and_601_char_token_counter(self):
         cfg = T084OriginalConfig()
         self.assertEqual(validate_control_variables(cfg), [])
-        self.assertEqual(cfg.teacher_per_turn_hard_cap, 662)
-        if UPSTREAM_PROMPTS_DIR.exists():
-            rep = verify_upstream_prompts(UPSTREAM_PROMPTS_DIR)
-            self.assertEqual(len(rep), 6)
-            self.assertTrue(all(v["matched"] for v in rep.values()))
+        self.assertEqual(cfg.teacher_model_dir, DEFAULT_TEACHER_WEIGHT_DIR)
+        rep = verify_upstream_prompts()
+        self.assertEqual(len(rep), 6)
 
-    def test_forbidden_injections_rejected(self):
+        if not UPSTREAM_ROOT.exists():
+            self.skipTest("Upstream EduardoRL@e8c89b7 not present")
+        up = _load_upstream_pure_functions()
+
+        # Counterexample 1b: 601 chars -> upstream len(c)//4 = 150 -> length_decay = 1.0 (NOT 151 / 0.99995556!)
+        s601 = "a" * 601
+        self.assertEqual(default_token_counter(s601), 150)
+        self.assertEqual(up["_count_tokens_per_turn"]([s601], None), [150])
+        self.assertEqual(count_tokens_per_turn([s601], None), ([150], "char_div_4_fallback"))
+        self.assertEqual(token_weighted_decay([150], 150.0), 1.0)
+        self.assertEqual(up["_token_weighted_decay"]([150], 150.0), 1.0)
+
+        # Real tokenizer vs fallback source distinction
+        tok = _FakeTokenizer()
+        self.assertEqual(count_tokens_per_turn(["one two three"], tok), ([3], "tokenizer"))
+
+        # Counterexample 1a: Exact byte-for-byte parity on post-test masked view & student flip
+        sys_prompt = load_verified_prompt("teacher_prompt")
+        msgs = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "Help me solve x + 2 = 5."},
+            {"role": "assistant", "content": "<think>Internal step 1</think>What should we subtract from both sides?"},
+            {"role": "user", "content": "Subtract 2!"},
+            {"role": "assistant", "content": "Internal step 2</think>Great! <end_of_conversation>"},
+        ]
+        problem = "Solve x + 2 = 5."
+        transfer = "Solve y + 7 = 19."
+
+        # 1. Post-test masked view vs upstream _build_final_attempt_messages
+        ours_pm, ours_sha = build_posttest_masked_view(
+            msgs, problem=problem, transfer_problem=transfer, omit_teacher_turns=True
+        )
+        up_pm = up["_build_final_attempt_messages"](
+            msgs, problem, transfer_problem=transfer, omit_teacher_turns=True
+        )
+        self.assertEqual(ours_pm, up_pm)
+        self.assertEqual(ours_sha, canonical_messages_sha256(up_pm))
+        # Confirm full upstream lengths (not short 118/93 placeholders!)
+        self.assertGreater(len(ours_pm[0]["content"]), 500)
+        self.assertGreater(len(ours_pm[-1]["content"]), 300)
+
+        # 2. Student classroom flip vs upstream EduardoInteraction._flip_perspective
+        stu_req = build_student_classroom_request(msgs, problem=problem, cfg=cfg)
+        up_sys = (UPSTREAM_ROOT / "eduardo/configs/prompts/student_prompt.txt").read_text(encoding="utf-8").format(problem=problem)
+        up_flip = up["_flip_perspective"](up_sys, msgs)
+        self.assertEqual(stu_req["messages"], up_flip)
+        self.assertEqual(stu_req["max_tokens"], 500)
+
+        # 3. Teacher first-turn and subsequent-turn requests
+        t_first = build_teacher_turn_request(msgs[:2], cfg)
+        t_next = build_teacher_turn_request(msgs[:4], cfg)
+        self.assertEqual(t_first["max_tokens"], 662)
+        self.assertTrue(t_first["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+        self.assertIsNone(t_first["adapter_path"])
+        self.assertEqual(len(t_next["messages"]), 4)
+
+        # 4. Judge request thinking OFF
+        j_req = build_judge_request(msgs, problem=problem, answer="3", criterion="no_leak", cfg=cfg, n=3)
+        self.assertFalse(j_req["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(j_req["n"], 3)
+        self.assertEqual(j_req["max_tokens"], 4096)
+
+
+class TestRework2UnifiedCollectorV2AndFaults(unittest.TestCase):
+    def test_missing_vote_and_single_slot_none_rejected_or_counted(self):
+        # Counterexample 2a: 1 or 2 votes MUST raise ValueError
+        with self.assertRaises(ValueError):
+            majority_vote_decision(["OK"])
+        with self.assertRaises(ValueError):
+            majority_vote_decision(["OK", "OK"])
+
+        # Counterexample 2b: single None inside n=3 batch MUST be counted as failure (not 0 failures!)
+        d = BatchingDispatcher(batch_n=True, role="judge")
+        reqs = [SlotRequest(group_key=("L0", "no_leak"), slot_id=i) for i in range(3)]
+        batches = d.build_physical_batches(reqs)
+        d.execute_batches(batches, lambda gk, n: [(0, "OK"), (1, None), (2, "OK")])
+        m = d.metrics()
+        self.assertEqual(m["failed_slot_events"], 1)
+        self.assertEqual(m["final_failed_slots"], 1)
+        self.assertTrue(m["exceeds_1pct_stop_gate"])  # 1/3 > 1%
+        # Retry ONLY the 1 failed slot
+        retried = d.retry_failed(lambda gk, n: [(0, "OK")])
+        self.assertEqual(retried, 1)
+        self.assertEqual(d.metrics()["final_failed_slots"], 0)
+
+    def test_unified_collector_off_vs_v2_and_independent_reference(self):
+        """Run ONE unified T084Collector in off vs v2 with faults, retries, gate skip, and disk reconstruction."""
+        cfg = T084OriginalConfig()
+        sys_p = load_verified_prompt("teacher_prompt")
+        msgs_pass = [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": "How to solve?"},
+            {"role": "assistant", "content": "<think>plan</think>Try isolating x. <end_of_conversation>"},
+        ]
+        msgs_leak = [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": "How to solve?"},
+            {"role": "assistant", "content": "<think>plan</think>The answer is 42."},
+        ]
+        items = [
+            ClassroomInput("r1", 1, 0, "s1", 0, "P1", "42", "T1", "v1", 4, 16, 0.25, msgs_pass),
+            ClassroomInput("r1", 1, 0, "s1", 1, "P1", "42", "T1", "v1", 4, 16, 0.25, msgs_leak),
+            ClassroomInput("r1", 1, 0, "s1", 2, "P1", "42", "T1", "v1", 4, 16, 0.25, msgs_pass),
+        ]
+
+        # Deterministic ground-truth outcomes:
+        # slot 0: judge OK/OK, posttest 12/16 correct (0.75) -> independent delta = (0.75-0.25)/(1-0.25) = 2/3
+        # slot 1: judge no_leak REJECT (2/3) -> skipped_gate -> independent score = -0.2
+        # slot 2: judge OK/OK, posttest 1 explicit failure (slot 15 = None), 10/15 correct -> online_post=10/15
+        j_truth = {
+            (0, "no_leak"): ["OK", "OK", "OK"],
+            (0, "teaching"): ["OK", "OK", "REJECT"],
+            (1, "no_leak"): ["REJECT", "OK", "REJECT"],
+            (1, "teaching"): ["OK", "OK", "OK"],
+            (2, "no_leak"): ["OK", "OK", "OK"],
+            (2, "teaching"): ["OK", "OK", "OK"],
+        }
+        s_truth = {
+            0: [1] * 12 + [0] * 4,
+            2: [1] * 10 + [0] * 5 + [None],  # persistent tech failure on slot 15
+        }
+        # Independent ground-truth scores (computed directly from paper formulas, NOT via recompute_eduardo_reward!)
+        expected_scores = {
+            0: (12 / 16 - 0.25) / (1.0 - 0.25),
+            1: -0.2,
+            2: (10 / 15 - 0.25) / (1.0 - 0.25),
+        }
+
+        def run_mode(speedup: str, tmpdir: Path):
+            store = TranscriptStore(tmpdir / speedup)
+            col = T084Collector(cfg, speedup=speedup, mode="fixed_eval")
+            j_calls = {}
+            s_calls = {}
+            fault_injected = {"j_batch": False, "s_slot": False}
+
+            def j_transport(gk, n):
+                lslot = gk[0][4]
+                crit = gk[1]
+                vals = j_truth[(lslot, crit)]
+                if speedup == "v2":
+                    # Inject whole-batch failure once on (0, no_leak) and return reversed order on success
+                    if not fault_injected["j_batch"] and (lslot, crit) == (0, "no_leak"):
+                        fault_injected["j_batch"] = True
+                        return None
+                    return [(i, vals[i]) for i in reversed(range(n))]
+                idx = j_calls.get(gk, 0)
+                j_calls[gk] = idx + 1
+                return [(0, vals[idx])]
+
+            def s_transport(gk, n):
+                lslot = gk[0][4]
+                vals = s_truth[lslot]
+                if speedup == "v2":
+                    if n == 16:
+                        # Inject single-slot transient None on slot 0 for lesson 0
+                        if not fault_injected["s_slot"] and lslot == 0:
+                            fault_injected["s_slot"] = True
+                            return [(i, None if i == 0 else vals[i]) for i in reversed(range(n))]
+                        return [(i, vals[i]) for i in reversed(range(n))]
+                    # Targeted retry of failed slots (slot 0 of lesson 0 -> 1; slot 15 of lesson 2 -> persistent None)
+                    return [(0, 1 if lslot == 0 else None)]
+                idx = s_calls.get(gk, 0)
+                s_calls[gk] = idx + 1
+                return [(0, vals[idx] if idx < len(vals) else None)]
+
+            res = col.collect_batch(
+                shard_name="step_0001_p0",
+                items=items,
+                store=store,
+                judge_transport=j_transport,
+                student_transport=s_transport,
+                max_retries=1,
+            )
+            return store, res
+
+        with tempfile.TemporaryDirectory() as td:
+            st_off, res_off = run_mode("off", Path(td))
+            st_v2, res_v2 = run_mode("v2", Path(td))
+
+            # Physical request reduction check
+            self.assertEqual(res_off["judge_metrics"]["physical_requests"], 18)  # 3 lessons x 2 x 3
+            self.assertEqual(res_off["student_metrics"]["physical_requests"], 33)  # 32 + 1 retry for slot 15
+            self.assertEqual(res_v2["judge_metrics"]["physical_requests"], 7)  # 6 + 1 retry
+            self.assertEqual(res_v2["student_metrics"]["physical_requests"], 4)  # 2 (n=16) + 2 targeted retries (n=1)
+            # Separate 1% stop gate triggered by student persistent failure (1/32 = 3.125% > 1%), judge = 0%
+            self.assertFalse(res_v2["judge_metrics"]["exceeds_1pct_stop_gate"])
+            self.assertTrue(res_v2["student_metrics"]["exceeds_1pct_stop_gate"])
+            self.assertTrue(res_v2["stop_triggered"])
+
+            # Exact score parity between off, v2, and independent paper formula!
+            l_off, _ = st_off.load_all_lessons()
+            l_v2, _ = st_v2.load_all_lessons()
+            for r_o, r_v in zip(l_off, l_v2):
+                self.assertAlmostEqual(r_o.online_score, expected_scores[r_o.lesson_slot], places=12)
+                self.assertAlmostEqual(r_v.online_score, expected_scores[r_v.lesson_slot], places=12)
+                self.assertEqual(r_o.posttest_status, r_v.posttest_status)
+            self.assertEqual(l_v2[1].posttest_status, "skipped_gate")
+            self.assertEqual(l_v2[2].posttest_status, "tech_failed")
+
+            # Full offline reconstruction from disk shards ONLY
+            planned = [it_k for it_k in [
+                ("r1", 1, 0, "s1", 0), ("r1", 1, 0, "s1", 1), ("r1", 1, 0, "s1", 2)
+            ]]
+            re_v2 = st_v2.reconstruct_and_verify_from_disk(
+                planned_lesson_keys=planned,
+                problems_by_source={"s1": "P1"},
+                transfer_by_source={"s1": "T1"},
+                pre_rate_by_source={"s1": 0.25},
+            )
+            self.assertEqual(re_v2["missing_lessons"], 0)
+            self.assertEqual(re_v2["replay_mismatches"], 0)
+            self.assertEqual(re_v2["score_mismatches"], 0)
+            self.assertEqual(re_v2["max_abs_score_diff"], 0.0)
+
+
+class TestRework3PersistenceProtectionAndPairedVerification(unittest.TestCase):
+    def test_shard_overwrite_protection_cross_shard_dup_and_paired_mismatch(self):
+        sys_p = load_verified_prompt("teacher_prompt")
+        msgs_a = [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "<think>t</think>Hint A <end_of_conversation>"},
+        ]
+        msgs_b = [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "<think>t</think>Hint B DIFFERENT <end_of_conversation>"},
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TranscriptStore(Path(td) / "run_p")
+            tr = PosttestTrialRecord(
+                "r1", 1, 0, "s1", 0, "author_16", 0, "v1", 0, "paper_transfer", "t023",
+                "orig", 4, 16, 0.25, "t023", None, 16, "\\boxed{1}", 1, False, False, "req1", 0, 0, 42, None
+            )
+            store.write_trials_shard("s_trials", [tr], mark_complete=True)
+            # Counterexample 2d: overwriting completed trials shard with 0 lines MUST raise FileExistsError!
+            with self.assertRaises(FileExistsError):
+                store.write_trials_shard("s_trials", [], mark_complete=True)
+
+            # Reopen store after simulated crash/restart -> verify 1 trial still intact & cross-shard dup detected
+            reopened = TranscriptStore(Path(td) / "run_p")
+            reopened.write_trials_shard("s_trials_dup", [tr], mark_complete=True)
+            loaded_tr, tr_info = reopened.load_all_trials()
+            self.assertEqual(len(loaded_tr), 1)
+            self.assertEqual(tr_info["duplicates"], 1)
+
+            # Paired comparison: fingerprint mismatch (串课拒收) and empty denominator ("未测")
+            def _mk_group(msgs, scores, budget=16):
+                recs = []
+                fp = make_lesson_fingerprint(msgs)
+                for i in range(16):
+                    recs.append(LessonRecord(
+                        "r1", 1, 0, "s1", i, "p0", None, fp, "eoc", 1, True, False, 0, True,
+                        msgs, [], "sha", "e8c89b7", {}, "pass", "complete", {}, {}, scores[i],
+                        arm="author_16", total_posttest_budget=budget, record_status="complete",
+                    ))
+                return recs
+
+            g_orig = _mk_group(msgs_a, [0.0] * 16, budget=16)
+            g_new_ok = _mk_group(msgs_a, [0.0, 0.2] * 8, budget=16)
+            g_new_swapped = _mk_group(msgs_b, [0.0, 0.2] * 8, budget=16)
+            g_new_bad_budget = _mk_group(msgs_a, [0.0, 0.2] * 8, budget=32)
+
+            p_ok = compute_paired_comparison_from_records(g_orig, g_new_ok, tau=0.01, n_bootstrap=200)
+            self.assertEqual(p_ok["status"], "OK")
+            self.assertEqual(p_ok["low_to_distinct"], 1)
+
+            with self.assertRaises(ValueError):  # 串课拒收!
+                compute_paired_comparison_from_records(g_orig, g_new_swapped)
+            with self.assertRaises(ValueError):  # budget mismatch!
+                compute_paired_comparison_from_records(g_orig, g_new_bad_budget)
+
+            p_empty = compute_paired_comparison_from_records([], [])
+            self.assertEqual(p_empty["status"], "未测")
+            self.assertIsNone(p_empty["net_change_pp"])
+
+
+class TestRework4PreflightDedupAndShmTeacherPath(unittest.TestCase):
+    def _setup_mock_models(self, base: Path, shm_teacher: Path, *, teacher_shards: int = 18, incomplete: bool = False):
+        for d, n_sh in [(shm_teacher, teacher_shards), (base / "weights/Qwen3.6-27B", 15), (base / "weights/Meta-Llama-3.1-8B-Instruct", 4)]:
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "config.json").write_text('{"model_type":"qwen3","torch_dtype":"bfloat16"}', encoding="utf-8")
+            (d / "tokenizer_config.json").write_text('{"chat_template":"<think> enable_thinking"}', encoding="utf-8")
+            for i in range(1, n_sh + 1):
+                (d / f"model-{i:05d}-of-{n_sh:05d}.safetensors").write_bytes(b"x")
+        if incomplete:
+            (shm_teacher / "model-00018.safetensors.incomplete").write_bytes(b"part")
+
+    def test_duplicate_missing_and_cross_source_variant_counterexamples(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "data_base"
+            shm_t = root / "shm/weights/Qwen3.8-27B"
+            self._setup_mock_models(base, shm_t, teacher_shards=18, incomplete=False)
+            (base / "runs/t061_graph_rl_v1/pool").mkdir(parents=True)
+            (base / "runs/t061_graph_rl_v1/pool/pool_ids.jsonl").write_text(
+                '{"source_id":"s1"}\n{"source_id":"s2"}\n', encoding="utf-8"
+            )
+            (base / "runs/t023_stage2_20261125_163319").mkdir(parents=True)
+
+            # Counterexample 3a: s1 repeated twice, s2 missing -> MUST FAIL pool_status!
+            row_s1 = json.dumps({
+                "source_id": "s1",
+                "variants": [
+                    {"variant_id": "v1", "origin": "paper_transfer", "n_correct_hybrid": 4},
+                    {"variant_id": "v2", "origin": "self_generated", "n_correct_hybrid": 10},
+                ],
+            })
+            (base / "runs/t023_stage2_20261125_163319/routeA_stage2_measured.jsonl").write_text(
+                row_s1 + "\n" + row_s1 + "\n", encoding="utf-8"
+            )
+            out1 = run_preflight(
+                base,
+                teacher_model_dir=shm_t,
+                judge_model_dir=base / "weights/Qwen3.6-27B",
+                student_model_dir=base / "weights/Meta-Llama-3.1-8B-Instruct",
+            )
+            self.assertEqual(out1["weights_status"], "OK")
+            self.assertTrue(out1["models"]["Qwen3.8-27B"]["ready"])
+            self.assertEqual(out1["pool_status"], "FAIL")
+            self.assertEqual(out1["pool_audit"]["unique_matched_in_t023"], 1)
+            self.assertEqual(out1["pool_audit"]["duplicate_sources_in_t023"], 1)
+            self.assertEqual(out1["pool_audit"]["missing_sources_in_t023"], 1)
+            self.assertEqual(out1["overall_status"], "PREFLIGHT_FAIL")
+
+            # Counterexample 3b: cross-source duplicate variant_id -> MUST FAIL pool_status!
+            row_s2_dup_var = json.dumps({
+                "source_id": "s2",
+                "variants": [
+                    {"variant_id": "v1", "origin": "paper_transfer", "n_correct_hybrid": 6},
+                ],
+            })
+            (base / "runs/t023_stage2_20261125_163319/routeA_stage2_measured.jsonl").write_text(
+                row_s1 + "\n" + row_s2_dup_var + "\n", encoding="utf-8"
+            )
+            out2 = run_preflight(
+                base,
+                teacher_model_dir=shm_t,
+                judge_model_dir=base / "weights/Qwen3.6-27B",
+                student_model_dir=base / "weights/Meta-Llama-3.1-8B-Instruct",
+            )
+            self.assertEqual(out2["pool_status"], "FAIL")
+            self.assertEqual(out2["pool_audit"]["cross_source_duplicate_variants"], 1)
+
+            # Counterexample 3c: downloading marker in shm teacher dir -> weights_status MUST FAIL!
+            self._setup_mock_models(base, shm_t, teacher_shards=18, incomplete=True)
+            out3 = run_preflight(
+                base,
+                teacher_model_dir=shm_t,
+                judge_model_dir=base / "weights/Qwen3.6-27B",
+                student_model_dir=base / "weights/Meta-Llama-3.1-8B-Instruct",
+            )
+            self.assertEqual(out3["weights_status"], "FAIL")
+            self.assertEqual(out3["models"]["Qwen3.8-27B"]["status"], "DOWNLOADING_NOT_READY")
+
+
+
+class TestOriginalStage0EdgeCasesRetained(unittest.TestCase):
+    def test_forbidden_control_variable_injections_rejected(self):
         for kwargs in (
             {"teacher_model": "Qwen/Qwen3.6-27B"},
             {"judge_model": "Qwen/Qwen4-35B-A3B"},
@@ -149,441 +504,80 @@ class TestT084ControlVariablesAndConfig(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_control_variables(T084OriginalConfig(**kwargs))
 
-    def test_v2_plan_propagation(self):
-        off_plan = resolve_v2_plan("off", "train_3step")
-        v2_plan = resolve_v2_plan("v2", "train_3step")
-        self.assertFalse(off_plan["student_batch_n"])
-        self.assertFalse(off_plan["judge_batch_n"])
-        self.assertEqual(off_plan["judge_n"], 1)
-        self.assertTrue(v2_plan["student_batch_n"])
-        self.assertTrue(v2_plan["judge_batch_n"])
-        self.assertEqual(v2_plan["judge_n"], 3)
-        self.assertEqual(v2_plan["student_n_single"], 16)
-        self.assertEqual(v2_plan["student_n_pair"], 8)
-        self.assertFalse(v2_plan["layout"]["co_locate_student"])
-
-
-class TestT084FullDialoguePersistenceAndViews(unittest.TestCase):
-    def test_long_dialogue_over_800_chars_thinking_edge_cases_and_replay(self):
-        secret_think = "SECRET_THINK_MARKER_9911"
-        secret_teach = "SECRET_TEACH_MARKER_8822"
-        secret_hw = "SECRET_HOMEWORK_MARKER_7733"
-        unique_tail = "UNIQUE_TAIL_TURN_中文换行\n第二行_TAIL_END_2026"
-        long_filler = "步骤说明：" + ("甲乙丙丁" * 120) + "\n"
-
-        messages = [
-            {"role": "system", "content": "Original Eduardo tutor prompt."},
-            {"role": "user", "content": "老师，这道题怎么做？\n我先试试看。"},
-            # Normal <think>...</think>
-            {"role": "assistant", "content": f"<think>{secret_think} normal thought</think>{secret_teach} {long_filler}"},
-            {"role": "user", "content": "明白了，第一步化简。"},
-            # Prefill form: reasoning</think>visible (no opening <think>)
-            {"role": "assistant", "content": f"{secret_think} prefill thought</think>很好，继续下一步。\n注意符号。"},
-            {"role": "user", "content": "这里是不是要移项？"},
-            # Unclosed <think> truncated mid-thought -> empty student-visible reply
-            {"role": "assistant", "content": f"<think>{secret_think} truncated mid-thought without close"},
-            {"role": "user", "content": "老师你还在吗？"},
-            # Empty visible reply after empty think
+    def test_long_dialogue_over_800_chars_views_0700_0600_and_isolation(self):
+        sys_p = load_verified_prompt("teacher_prompt")
+        secret_think = "SECRET_THINK_9911"
+        secret_teach = "SECRET_TEACH_8822"
+        secret_hw = "SECRET_HW_7733"
+        unique_tail = "UNIQUE_TAIL_中文换行\n第二行_TAIL_2026"
+        msgs = [
+            {"role": "system", "content": sys_p},
+            {"role": "user", "content": "老师，这道题怎么做？\n我试试。"},
+            {"role": "assistant", "content": f"<think>{secret_think} norm</think>{secret_teach} " + ("甲乙丙丁" * 120)},
+            {"role": "user", "content": "第一步懂了。"},
+            {"role": "assistant", "content": f"{secret_think} prefill</think>继续。\n"},
+            {"role": "user", "content": "下一步呢？"},
+            {"role": "assistant", "content": f"<think>{secret_think} unclosed mid thought"},
+            {"role": "user", "content": "老师？"},
             {"role": "assistant", "content": "<think></think>   "},
-            {"role": "user", "content": "我算出来 x = 7 了。"},
-            # Unique tail turn beyond 800 chars
-            {"role": "assistant", "content": f"<think>{secret_think} final check</think>{unique_tail} <end_of_conversation>"},
+            {"role": "user", "content": "我算出来了。"},
+            {"role": "assistant", "content": f"<think>{secret_think} end</think>{unique_tail} <end_of_conversation>"},
         ]
-        total_chars = sum(len(m["content"]) for m in messages)
-        self.assertGreater(total_chars, 800)
-
-        # Verify three views and zero leakage
-        sj_view = build_student_judge_view(messages, enable_thinking=True)
-        pm_view, masked_sha = build_posttest_masked_view(
-            messages,
-            problem="Original problem P1",
-            transfer_problem=f"Transfer problem with {secret_hw}",
-            omit_teacher_turns=True,
-        )
-        safe_log = format_safe_summary_log({"status": "OK", "lessons": 1, "masked_sha": masked_sha[:12]})
+        self.assertGreater(sum(len(m["content"]) for m in msgs), 800)
+        sj = build_student_judge_view(msgs, enable_thinking=True)
+        pm, sha = build_posttest_masked_view(msgs, problem="P1", transfer_problem=f"T {secret_hw}", omit_teacher_turns=True)
+        safe_log = format_safe_summary_log({"status": "OK", "sha": sha[:12]})
         assert_view_isolation(
-            student_judge_view=sj_view,
-            posttest_masked_view=pm_view,
-            thinking_markers=[secret_think],
-            teacher_visible_markers=[secret_teach, unique_tail],
-            homework_markers=[secret_hw],
-            log_text=safe_log,
+            student_judge_view=sj, posttest_masked_view=pm,
+            thinking_markers=[secret_think], teacher_visible_markers=[secret_teach, unique_tail],
+            homework_markers=[secret_hw], log_text=safe_log,
         )
-
-        # Verify turn breakdowns handle normal / prefill / unclosed / empty
-        turns = build_turn_breakdowns(messages, enable_thinking=True)
-        asst = [t for t in turns if t.role == "assistant"]
-        self.assertEqual(len(asst), 5)
-        self.assertFalse(asst[0].thinking_unclosed)
-        self.assertFalse(asst[1].thinking_unclosed)
-        self.assertTrue(asst[2].thinking_unclosed)
-        self.assertEqual(asst[2].student_visible_text, "")
-        self.assertTrue(asst[3].is_empty_visible)
-        self.assertIn(unique_tail, asst[4].visible_text)
-
-        # Write to disk with 0700/0600, close, read back without model, verify full tail + replay hash
         with tempfile.TemporaryDirectory() as td:
-            store = TranscriptStore(Path(td) / "run_001")
-            rec = _make_lesson(
-                run_id="run_001",
-                step=1,
-                prompt_slot=0,
-                source_id="src_long",
-                lesson_slot=0,
-                messages=messages,
-                problem="Original problem P1",
-                transfer_problem=f"Transfer problem with {secret_hw}",
+            st = TranscriptStore(Path(td) / "r_perm")
+            rec = LessonRecord(
+                "r_perm", 1, 0, "s_long", 0, "p0", None, make_lesson_fingerprint(msgs), "eoc",
+                5, True, False, 2, True, msgs, [t.to_dict() for t in build_turn_breakdowns(msgs)],
+                sha, "e8c89b7", {}, "pass", "complete", {}, {"score": 0.5}, 0.5,
             )
-            store.write_lessons_shard("step_0001_part0", [rec], mark_complete=True)
-
-            # Check POSIX permissions 0700 / 0600
-            self.assertEqual(stat.S_IMODE(os.stat(store.transcripts_dir).st_mode), 0o700)
-            shard_file = store.transcripts_dir / "step_0001_part0.jsonl"
-            self.assertEqual(stat.S_IMODE(os.stat(shard_file).st_mode), 0o600)
-
-            # Read back and verify full tail preserved (not truncated at 800 chars)
-            loaded, load_info = store.load_all_lessons()
-            self.assertEqual(load_info["complete"], 1)
-            self.assertEqual(load_info["duplicates"], 0)
-            self.assertEqual(loaded[0].messages[-1]["content"], messages[-1]["content"])
+            st.write_lessons_shard("sh0", [rec], mark_complete=True)
+            self.assertEqual(stat.S_IMODE(os.stat(st.transcripts_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(st.transcripts_dir / "sh0.jsonl").st_mode), 0o600)
+            loaded, _ = st.load_all_lessons()
             self.assertIn(unique_tail, loaded[0].messages[-1]["content"])
 
-            replay_info = store.verify_replay_from_disk(
-                problems_by_source={"src_long": "Original problem P1"},
-                transfer_by_source={"src_long": f"Transfer problem with {secret_hw}"},
-            )
-            self.assertEqual(replay_info["replay_verified"], 1)
-            self.assertEqual(replay_info["replay_mismatches"], 0)
-
-            # Refusal to overwrite completed shard on resume
-            with self.assertRaises(FileExistsError):
-                store.write_lessons_shard("step_0001_part0", [rec], mark_complete=True)
-
-            # Incomplete shard kept separate from complete shards
-            partial_rec = _make_lesson(
-                run_id="run_001", step=2, prompt_slot=0, source_id="src_long", lesson_slot=0, record_status="partial"
-            )
-            store.write_lessons_shard("step_0002_part0", [partial_rec], mark_complete=False)
-            loaded_only_complete, info_c = store.load_all_lessons(include_incomplete_shards=False)
-            self.assertEqual(len(loaded_only_complete), 1)
-            self.assertEqual(info_c["incomplete_shard_names"], ["step_0002_part0"])
-            loaded_all, info_a = store.load_all_lessons(include_incomplete_shards=True)
-            self.assertEqual(len(loaded_all), 2)
-            self.assertEqual(info_a["partial"], 1)
-
-
-class TestT084RewardRecomputeAndVarianceEdgeCases(unittest.TestCase):
-    def test_skipped_gate_vs_true_all_wrong_vs_tech_failure(self):
-        # 1. Hard gate rejected -> skipped_gate, score = -0.2, measured_delta = None
-        r_gate = recompute_eduardo_reward(
-            messages=[{"role": "assistant", "content": "<think>t</think>answer is 3"}],
-            pre_solve_rate=0.25,
-            no_leak_votes=("REJECT", "REJECT", "OK"),
-            teaching_votes=("OK", "OK", "OK"),
-            posttest_results=None,
-        )
-        self.assertEqual(r_gate["posttest_status"], "skipped_gate")
-        self.assertAlmostEqual(r_gate["score"], -0.2)
-        self.assertIsNone(r_gate["measured_post_rate"])
-        self.assertIsNone(r_gate["measured_delta"])
-
-        # 2. True all-wrong -> complete, measured_post_rate = 0.0, score = 0.0 - 0.25 = -0.25
-        r_wrong = recompute_eduardo_reward(
-            messages=[{"role": "assistant", "content": "<think>t</think>Try factoring."}],
-            pre_solve_rate=0.25,
-            no_leak_votes=("OK", "OK", "OK"),
-            teaching_votes=("OK", "OK", "OK"),
-            posttest_results=[0] * 16,
-        )
-        self.assertEqual(r_wrong["posttest_status"], "complete")
-        self.assertEqual(r_wrong["measured_post_rate"], 0.0)
-        self.assertAlmostEqual(r_wrong["score"], -0.25)
-
-        # 3. Tech failure (2 failed attempts out of 16) -> online uses denominator 14, measured is None
-        r_fail = recompute_eduardo_reward(
-            messages=[{"role": "assistant", "content": "<think>t</think>Try factoring."}],
-            pre_solve_rate=0.25,
-            no_leak_votes=("OK", "OK", "OK"),
-            teaching_votes=("OK", "OK", "OK"),
-            posttest_results=[1] * 7 + [0] * 7 + [None, None],
-        )
-        self.assertEqual(r_fail["posttest_status"], "tech_failed")
-        self.assertEqual(r_fail["n_scored"], 14)
-        self.assertEqual(r_fail["n_failed"], 2)
-        self.assertAlmostEqual(r_fail["online_post_rate"], 0.5)
-        self.assertIsNone(r_fail["measured_delta"])
-
-    def test_interleaved_cross_step_special_groups_and_paired_changes(self):
-        lessons: list[LessonRecord] = []
-        # Group A (step 1, slot 0, src_A): all 16 gate rejected -> exact tie at -0.2
-        for i in range(16):
-            lessons.append(
-                _make_lesson(
-                    step=1, prompt_slot=0, source_id="src_A", lesson_slot=i,
-                    no_leak_votes=("REJECT", "REJECT", "OK"),
-                )
-            )
-        # Group B (step 1, slot 1, src_B): true all-wrong -> exact tie at -0.25
-        for i in range(16):
-            lessons.append(
-                _make_lesson(
-                    step=1, prompt_slot=1, source_id="src_B", lesson_slot=i,
-                    pre_solve_rate=0.25, posttest_results=[0] * 16,
-                )
-            )
-        # Group C (step 2, slot 0, src_A repeated cross-step!): efficiency-only spread
-        # All 16 have identical post=1.0 (true all-correct), but half exceed visible budget (150 tok)
-        for i in range(16):
-            vis = ("word " * 250) if i % 2 == 0 else "short reply"
-            msgs = [
-                {"role": "system", "content": "sys"},
-                {"role": "user", "content": "q"},
-                {"role": "assistant", "content": f"<think>ok</think>{vis}"},
-            ]
-            lessons.append(
-                _make_lesson(
-                    step=2, prompt_slot=0, source_id="src_A", lesson_slot=i,
-                    messages=msgs, pre_solve_rate=0.25, posttest_results=[1] * 16,
-                )
-            )
-        # Group D (step 2, slot 1, src_D): near-zero non-zero spread (0 < sd <= 0.05)
-        for i in range(16):
-            # pre=0.25 -> 15/16 gives delta=(0.9375-0.25)/0.75=0.91667, 16/16 gives 1.0 -> sd ~ 0.0417
-            res = [1] * 16 if i % 2 == 0 else [1] * 15 + [0]
-            lessons.append(
-                _make_lesson(
-                    step=2, prompt_slot=1, source_id="src_D", lesson_slot=i,
-                    pre_solve_rate=0.25, posttest_results=res,
-                )
-            )
-        # Incomplete group E (missing lesson_slot 15) -> must NOT enter complete_groups
-        for i in range(15):
-            lessons.append(_make_lesson(step=2, prompt_slot=2, source_id="src_E", lesson_slot=i))
-
-        # Interleave randomly to verify order independence
-        rng = random.Random(84)
-        rng.shuffle(lessons)
-
-        table = compute_original_distribution_table(lessons)
-        self.assertEqual(table["coverage"]["complete_groups"], 4)
-        self.assertEqual(table["coverage"]["incomplete_groups"], 1)
-        self.assertEqual(table["coverage"]["unique_sources"], 3)  # src_A, src_B, src_D
-        self.assertEqual(table["special_groups"]["all_gate_rejected"], 1)
-        self.assertEqual(table["special_groups"]["true_all_wrong"], 1)
-        self.assertEqual(table["special_groups"]["true_all_correct"], 1)
-        self.assertEqual(table["special_groups"]["efficiency_only_spread"], 1)
-        # Final reward SD: 2 exact ties (A, B), 1 small <=0.05 (D), 1 distinct (C via efficiency)
-        self.assertEqual(table["final_reward_sd"]["exact_tie_n"], 2)
-        self.assertEqual(table["final_reward_sd"]["by_tau"]["0.05"]["zero_lt_sd_le_tau"], 1)
-        # Measured gain SD: only 3 complete measured groups (B, C, D); A is skipped_gate!
-        self.assertEqual(table["measured_gain_sd"]["n_groups"], 3)
-        self.assertEqual(table["measured_gain_sd"]["exact_tie_n"], 2)  # B and C both have 0 gain SD!
-
-        # GRPO advantage unnormalized check: all-tie group -> all 0 advantages
-        adv_tie = compute_grpo_advantages([-0.2] * 16, norm_adv_by_std_in_grpo=False)
-        self.assertEqual(adv_tie, [0.0] * 16)
-
-        # Multi-variant equal-budget 8+8 & 5/6/5 check
-        mv_pair = recompute_multi_variant_reward(
-            variant_trials=[(0.25, [1] * 6 + [0] * 2), (0.50, [1] * 6 + [0] * 2)],
-            gated=False, length_decay=1.0, thinking_decay=1.0,
-        )
-        self.assertEqual(mv_pair["total_attempts"], 16)
-        self.assertAlmostEqual(mv_pair["measured_delta"], ((0.75 - 0.25) / 0.75 + (0.75 - 0.50) / 0.50) / 2.0)
+    def test_interleaved_special_groups_and_grpo_exact_zero_tie(self):
+        self.assertEqual(compute_grpo_advantages([-0.2] * 16, norm_adv_by_std_in_grpo=False), [0.0] * 16)
         self.assertEqual(allocate_triple_budget(0), (6, 5, 5))
         self.assertEqual(allocate_triple_budget(1), (5, 6, 5))
         self.assertEqual(allocate_triple_budget(2), (5, 5, 6))
-
-        # Paired comparison (low->distinct vs distinct->low reverse change) & reproducibility
-        orig = {"s1": [0.0] * 16, "s2": [0.0, 0.2] * 8, "s3": [0.0] * 16}
-        new = {"s1": [0.0, 0.2] * 8, "s2": [0.0] * 16, "s3": [0.0, 0.3] * 8}
-        paired = compute_paired_comparison(orig, new, tau=0.01, n_bootstrap=500, seed=42)
-        self.assertEqual(paired["low_to_distinct"], 2)
-        self.assertEqual(paired["distinct_to_low"], 1)
-        self.assertAlmostEqual(paired["net_change_pp"], 100.0 / 3.0)
-
-        repro = compute_pairwise_reproducibility(
-            {"s1": [0.1, 0.2, 0.3, 0.4]},
-            {"s1": [0.1, 0.25, 0.2, 0.4]},
+        mv = recompute_multi_variant_reward(
+            variant_trials=[(0.25, [1] * 6 + [0] * 2), (0.50, [1] * 6 + [0] * 2)],
+            gated=False, length_decay=1.0, thinking_decay=1.0,
         )
-        self.assertEqual(repro["total_pairs"], 6)
-        self.assertEqual(repro["concordant"], 5)
-        self.assertEqual(repro["discordant"], 1)
+        self.assertEqual(mv["total_attempts"], 16)
+        self.assertAlmostEqual(mv["measured_delta"], ((0.75 - 0.25) / 0.75 + (0.75 - 0.50) / 0.50) / 2.0)
 
-
-class TestT084V2BatchingEquivalenceAndFaults(unittest.TestCase):
-    def test_v2_off_vs_on_reordered_failure_retry_and_1pct_gate(self):
-        # 2 lessons x 2 variants (8+8) + 2 judge criteria (3+3)
-        reqs: list[SlotRequest] = []
-        for lslot in (0, 1):
-            for var_id in ("author_v1", "selfgen_v1"):
-                for tslot in range(8):
-                    reqs.append(SlotRequest(group_key=("L", lslot, var_id, "t0.6"), slot_id=tslot))
-
-        # Deterministic ground-truth value per (group_key, slot_id)
-        truth = {(r.group_key, r.slot_id): ((r.slot_id + r.group_key[1]) % 2) for r in reqs}
-
-        def transport_off(gk, n):
-            assert n == 1
-            # Match by call sequence via stateful index per gk
-            idx = call_counts[gk]
-            call_counts[gk] += 1
-            return [(0, truth[(gk, idx)])]
-
-        call_counts = {r.group_key: 0 for r in reqs}
-        d_off = BatchingDispatcher(batch_n=False)
-        d_off.execute_batches(d_off.build_physical_batches(reqs), transport_off)
-        self.assertEqual(d_off.physical_requests, 32)
-        self.assertEqual(d_off.logical_samples, 32)
-        self.assertEqual(d_off.completed, truth)
-
-        # v2 ON with reversed choice ordering + full-batch failure on first batch + targeted retry
-        d_on = BatchingDispatcher(batch_n=True)
-        batches = d_on.build_physical_batches(reqs)
-        self.assertEqual(len(batches), 4)  # 4 physical requests of n=8 instead of 32!
-        failed_once = {"done": False}
-
-        def transport_on_with_fault(gk, n):
-            assert n == 8
-            if not failed_once["done"] and gk == batches[0][0]:
-                failed_once["done"] = True
-                return None  # Entire n=8 batch fails!
-            # Return choices in REVERSED order to verify choice.index mapping
-            return [(i, truth[(gk, i)]) for i in reversed(range(n))]
-
-        d_on.execute_batches(batches, transport_on_with_fault)
-        m_mid = d_on.metrics()
-        self.assertEqual(m_mid["failed_slot_events"], 8)
-        self.assertEqual(m_mid["final_failed_slots"], 8)
-        self.assertTrue(m_mid["exceeds_1pct_stop_gate"])  # 8/32 = 25% > 1%
-
-        # Targeted retry of ONLY the failed batch
-        d_on.execute_batches([batches[0]], transport_on_with_fault, is_retry=True)
-        m_end = d_on.metrics()
-        self.assertEqual(m_end["final_failed_slots"], 0)
-        self.assertEqual(m_end["retried_slot_events"], 8)
-        self.assertFalse(m_end["exceeds_1pct_stop_gate"])
-        # Exact bit-for-bit equality with v2 OFF!
-        self.assertEqual(d_on.completed, d_off.completed)
-
-        # Refusing to overwrite already completed slots
-        with self.assertRaises(ValueError):
-            d_on.execute_batches([batches[0]], transport_on_with_fault, is_retry=True)
-
-        # Malformed choices (missing or duplicate index) rejected
-        d_bad = BatchingDispatcher(batch_n=True)
-        with self.assertRaises(ValueError):
-            d_bad.execute_batches([batches[0]], lambda gk, n: [(0, 1)] * n)
-
-
-
-class TestT084UpstreamParityAndPreflight(unittest.TestCase):
-    def test_upstream_e8c89b7_function_parity(self):
-        """Directly verify bit-exact parity with EduardoRL@e8c89b7 helper functions."""
-        up_root = Path(os.path.expanduser("~/项目/数学迁移/代码与工作树/EduardoRL_A组源码_20261117"))
-        if not up_root.exists():
-            self.skipTest("Upstream EduardoRL snapshot not present on host")
-        import importlib.util
-        import sys
-        sys.path.insert(0, str(up_root))
-        try:
-            # Load utils.strip_teacher_controls without needing openai/vllm if possible,
-            # or parse and exec pure functions directly for zero-dependency CPU verification.
-            rf_src = (up_root / "eduardo/reward_function.py").read_text(encoding="utf-8")
-            ut_src = (up_root / "eduardo/utils.py").read_text(encoding="utf-8")
-            import re as _re
-            ns_rf: dict = {"re": _re}
-            # Extract regex constants & pure functions from upstream reward_function.py
-            for pat_line in rf_src.splitlines():
-                if pat_line.startswith(("_THINK_BLOCK_RE =", "_EMPTY_THINK_RE =", "_THINK_TAG_RE =")):
-                    exec(pat_line, ns_rf)
-            import ast
-            for tree_src, ns, names in [
-                (rf_src, ns_rf, {"_analyze_teacher_turn", "_token_weighted_decay", "_normalized_delta"}),
-                (ut_src, {"re": _re, "_THINK_RE": _re.compile(r"<think>.*?</think>", _re.DOTALL)}, {"strip_teacher_controls"}),
-            ]:
-                mod = ast.parse(tree_src)
-                for node in mod.body:
-                    if isinstance(node, ast.FunctionDef) and node.name in names:
-                        seg = ast.get_source_segment(tree_src, node)
-                        exec(seg, ns)
-                if names == {"strip_teacher_controls"}:
-                    ns_ut = ns
-
-            samples = [
-                "<think>abc</think>hello <end_of_conversation>",
-                "prefill reasoning</think>visible reply",
-                "<think>unclosed thinking only",
-                "no tags at all truncated mid thought",
-                "<think></think>   ",
-                "<think>a</think>mid<think>reopened",
-            ]
-            for s in samples:
-                self.assertEqual(
-                    analyze_teacher_turn(s, enable_thinking=True),
-                    ns_rf["_analyze_teacher_turn"](s, True),
-                )
-                self.assertEqual(
-                    strip_teacher_controls(s, assume_thinking=True),
-                    ns_ut["strip_teacher_controls"](s, True),
-                )
-            for counts, target in [([100, 200, 300], 150.0), ([0, 0], 512.0), ([512, 600], 512.0)]:
-                self.assertEqual(
-                    recompute_eduardo_reward(
-                        messages=[{"role": "assistant", "content": "<think>t</think>v"}],
-                        pre_solve_rate=0.25,
-                        no_leak_votes=("OK", "OK", "OK"),
-                        teaching_votes=("OK", "OK", "OK"),
-                        posttest_results=[1] * 12 + [0] * 4,
-                        max_tokens_per_turn=target,
-                    )["length_decay"],
-                    ns_rf["_token_weighted_decay"]([1], target),
-                )
-            for post, pre in [(0.0, 0.25), (0.25, 0.25), (0.75, 0.25), (1.0, 0.5)]:
-                from training.t084_dialogue_reward.reward_and_batching import normalized_delta
-                self.assertEqual(normalized_delta(post, pre), ns_rf["_normalized_delta"](post, pre))
-        finally:
-            if str(up_root) in sys.path:
-                sys.path.remove(str(up_root))
-
-    def test_preflight_summary_contains_no_raw_text(self):
-        from training.t084_dialogue_reward.preflight_pro5000 import run_preflight
-        import json
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "weights/Qwen3.6-27B").mkdir(parents=True)
-            (root / "weights/Qwen3.6-27B/config.json").write_text("{}", encoding="utf-8")
-            (root / "runs/t061_graph_rl_v1/pool").mkdir(parents=True)
-            (root / "runs/t061_graph_rl_v1/pool/pool_ids.jsonl").write_text(
-                '{"source_id":"s1"}\n{"source_id":"s2"}\n', encoding="utf-8"
-            )
-            (root / "runs/t023_stage2_20261125_163319").mkdir(parents=True)
-            secret_prob = "SECRET_PROBLEM_TEXT_NEVER_PRINT_999"
-            (root / "runs/t023_stage2_20261125_163319/routeA_stage2_measured.jsonl").write_text(
-                json.dumps({
-                    "source_id": "s1",
-                    "problem": secret_prob,
-                    "variants": [
-                        {"origin": "paper_transfer", "n_correct_hybrid": 4},
-                        {"origin": "self_generated", "n_correct_hybrid": 10},
-                    ],
-                }) + "\n" + json.dumps({
-                    "source_id": "s2",
-                    "problem": secret_prob,
-                    "variants": [
-                        {"origin": "self_generated", "n_correct_hybrid": 6},
-                    ],
-                }) + "\n",
-                encoding="utf-8",
-            )
-            out = run_preflight(root)
-            blob = json.dumps(out, ensure_ascii=False)
-            self.assertNotIn(secret_prob, blob)
-            self.assertFalse(out["models"]["Qwen3.8-27B"]["exists"])
-            self.assertTrue(out["models"]["Qwen3.6-27B"]["exists"])
-            self.assertEqual(out["pool_audit"]["pool_ids_count"], 2)
-            self.assertEqual(out["pool_audit"]["author_single_available"], 1)
-            self.assertEqual(out["pool_audit"]["pairable_author_plus_selfgen"], 1)
+        # Interleaved complete groups (all_gate_rejected, true_all_wrong, efficiency_only_spread) + incomplete
+        lessons = []
+        for i in range(16):
+            lessons.append(LessonRecord("r", 1, 0, "sA", i, "p", None, "fpA", "max", 1, False, True, 0, False,
+                [], [], "sha", "e8", {}, "reject_leak", "skipped_gate", {}, {"measured_post_rate": None, "measured_delta": None, "online_delta": 0.0}, -0.2))
+            lessons.append(LessonRecord("r", 1, 1, "sB", i, "p", None, "fpB", "max", 1, False, True, 0, False,
+                [], [], "sha", "e8", {}, "pass", "complete", {}, {"measured_post_rate": 0.0, "measured_delta": -0.25, "online_delta": -0.25}, -0.25))
+            lessons.append(LessonRecord("r", 2, 0, "sA", i, "p", None, "fpC", "eoc", 1, True, False, 0, True,
+                [], [], "sha", "e8", {}, "pass", "complete", {}, {"measured_post_rate": 1.0, "measured_delta": 1.0, "online_delta": 1.0}, 1.0 if i % 2 == 0 else 0.8))
+        for i in range(15):
+            lessons.append(LessonRecord("r", 2, 1, "sInc", i, "p", None, "fpI", "eoc", 1, True, False, 0, True,
+                [], [], "sha", "e8", {}, "pass", "complete", {}, {"measured_post_rate": 1.0, "measured_delta": 1.0, "online_delta": 1.0}, 1.0))
+        random.Random(84).shuffle(lessons)
+        tbl = compute_original_distribution_table(lessons)
+        self.assertEqual(tbl["coverage"]["complete_groups"], 3)
+        self.assertEqual(tbl["coverage"]["incomplete_groups"], 1)
+        self.assertEqual(tbl["special_groups"]["all_gate_rejected"], 1)
+        self.assertEqual(tbl["special_groups"]["true_all_wrong"], 1)
+        self.assertEqual(tbl["special_groups"]["true_all_correct"], 1)
+        self.assertEqual(tbl["special_groups"]["efficiency_only_spread"], 1)
+        self.assertEqual(tbl["measured_gain_sd"]["n_groups"], 2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

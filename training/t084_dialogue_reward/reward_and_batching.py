@@ -7,7 +7,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .views_and_thinking import (
     analyze_teacher_turn,
-    default_token_counter,
+    count_tokens_per_turn,
     is_substantive_visible,
 )
 
@@ -35,13 +35,18 @@ def token_weighted_decay(
     return weighted / total
 
 
-def majority_vote_decision(votes: Sequence[str | None]) -> tuple[str, int]:
-    """Majority vote over 3 judge votes; None (tech failure) counts as REJECT (upstream judge_quality.py:120)."""
-    if not votes:
-        raise ValueError("votes cannot be empty")
+def majority_vote_decision(
+    votes: Sequence[str | None], *, expected_votes: int = 3
+) -> tuple[str, int]:
+    """Majority vote requiring exact ``expected_votes`` slots (missing vote raises ValueError)."""
+    if len(votes) != expected_votes:
+        raise ValueError(f"Expected exactly {expected_votes} judge votes, got {len(votes)}")
+    for v in votes:
+        if v not in ("OK", "REJECT", None):
+            raise ValueError(f"Invalid judge vote value: {v!r}")
     n_failed = sum(1 for v in votes if v is None)
     n_reject = sum(1 for v in votes if v != "OK")
-    decision = "REJECT" if n_reject > (len(votes) / 2.0) else "OK"
+    decision = "REJECT" if n_reject > (expected_votes / 2.0) else "OK"
     return decision, n_failed
 
 
@@ -72,19 +77,16 @@ def recompute_eduardo_reward(
     max_thinking_tokens_per_turn: float = 512.0,
     eoc_bonus: float = 0.0,
     think_reward: float = 0.0,
+    expected_votes: int = 3,
     expected_attempts: int = 16,
-    token_counter: Callable[[str], int] | None = None,
+    tokenizer: Any = None,
+    recorded_thinking_counts: Sequence[int] | None = None,
+    recorded_visible_counts: Sequence[int] | None = None,
+    token_count_source: str | None = None,
 ) -> dict[str, Any]:
-    """Offline bit-exact recomputation of EduardoRL@e8c89b7 reward_function.py.
-
-    Strictly separates:
-      - hard-gate skipped post-test (`posttest_status='skipped_gate'`, measured values = None)
-      - true all-wrong (`posttest_status='complete'`, `measured_post_rate=0.0`)
-      - technical failure (`posttest_status='tech_failed'`, online value preserved separately)
-    """
-    counter = token_counter or default_token_counter
-    no_leak, leak_vote_fails = majority_vote_decision(no_leak_votes)
-    teaching, teach_vote_fails = majority_vote_decision(teaching_votes)
+    """Offline bit-exact recomputation of EduardoRL@e8c89b7 reward_function.py."""
+    no_leak, leak_vote_fails = majority_vote_decision(no_leak_votes, expected_votes=expected_votes)
+    teaching, teach_vote_fails = majority_vote_decision(teaching_votes, expected_votes=expected_votes)
     pedagogy_violated = (no_leak == "REJECT") or (teaching == "REJECT")
     gated = judge_hard_gate and pedagogy_violated
     gate_status = classify_gate_status(
@@ -108,8 +110,12 @@ def recompute_eduardo_reward(
     else:
         if posttest_results is None or len(posttest_results) != expected_attempts:
             raise ValueError(
-                f"Expected {expected_attempts} posttest_results for ungated lesson, got {None if posttest_results is None else len(posttest_results)}"
+                f"Expected {expected_attempts} posttest_results for ungated lesson, "
+                f"got {None if posttest_results is None else len(posttest_results)}"
             )
+        for x in posttest_results:
+            if x not in (0, 1, None):
+                raise ValueError(f"Invalid posttest result value: {x!r}")
         n_failed = sum(1 for x in posttest_results if x is None)
         scored = [int(x) for x in posttest_results if x is not None]
         n_scored = len(scored)
@@ -135,8 +141,20 @@ def recompute_eduardo_reward(
     ]
     num_turns = len(teacher_contents)
     turn_analyses = [analyze_teacher_turn(c, enable_thinking=enable_thinking) for c in teacher_contents]
-    thinking_counts = [counter(th) if th else 0 for th, _, _ in turn_analyses]
-    visible_counts = [counter(vis) if vis else 0 for _, vis, _ in turn_analyses]
+
+    if recorded_thinking_counts is not None and recorded_visible_counts is not None:
+        if len(recorded_thinking_counts) != num_turns or len(recorded_visible_counts) != num_turns:
+            raise ValueError("recorded token count length mismatch with teacher num_turns")
+        thinking_counts = [int(x) for x in recorded_thinking_counts]
+        visible_counts = [int(x) for x in recorded_visible_counts]
+        tok_src = token_count_source or "recorded"
+    else:
+        thinking_counts, tok_src = count_tokens_per_turn(
+            [th for th, _, _ in turn_analyses], tokenizer=tokenizer
+        )
+        visible_counts, _ = count_tokens_per_turn(
+            [vis for _, vis, _ in turn_analyses], tokenizer=tokenizer
+        )
 
     length_decay = token_weighted_decay(visible_counts, max_tokens_per_turn)
     thinking_decay = token_weighted_decay(thinking_counts, max_thinking_tokens_per_turn)
@@ -190,13 +208,15 @@ def recompute_eduardo_reward(
         "r_think": float(r_think),
         "num_turns": num_turns,
         "eoc_used": int(eoc_used),
+        "thinking_tokens_per_turn": thinking_counts,
+        "visible_tokens_per_turn": visible_counts,
+        "token_count_source": tok_src,
         "thinking_tokens_total": sum(thinking_counts),
         "visible_tokens_total": sum(visible_counts),
     }
 
 
 def allocate_triple_budget(source_index: int) -> tuple[int, int, int]:
-    """Equal-budget 16-attempt split for 3 variants: 5/6/5 with extra attempt rotated by source_index."""
     base = [5, 5, 5]
     base[source_index % 3] += 1
     return (base[0], base[1], base[2])
@@ -211,7 +231,6 @@ def recompute_multi_variant_reward(
     gate_penalty: float = 0.2,
     expected_total_budget: int = 16,
 ) -> dict[str, Any]:
-    """Compute per-variant normalized gain first, then equal-weight average, with same gate & efficiency."""
     if gated:
         return {
             "score": -float(gate_penalty),
@@ -232,10 +251,7 @@ def recompute_multi_variant_reward(
         post = (sum(scored) / len(scored)) if scored else 0.0
         per_deltas.append(normalized_delta(post, pre))
     agg_delta = sum(per_deltas) / len(per_deltas)
-    if agg_delta > 0.0:
-        score = agg_delta * length_decay * thinking_decay
-    else:
-        score = agg_delta
+    score = (agg_delta * length_decay * thinking_decay) if agg_delta > 0.0 else agg_delta
     return {
         "score": float(score),
         "posttest_status": "tech_failed" if any_failed else "complete",
@@ -248,7 +264,6 @@ def recompute_multi_variant_reward(
 def compute_grpo_advantages(
     scores: Sequence[float], *, norm_adv_by_std_in_grpo: bool = False
 ) -> list[float]:
-    """Eduardo GRPO advantage (norm_adv_by_std_in_grpo=False -> pure mean-centering)."""
     if not scores:
         return []
     if len(set(scores)) == 1:
@@ -266,16 +281,16 @@ def compute_grpo_advantages(
 
 @dataclass(frozen=True)
 class SlotRequest:
-    """One logical sampling slot (either a judge vote or a student post-test attempt)."""
-    group_key: tuple[Any, ...]  # Must uniquely identify (lesson_key, criterion_or_variant, sampling_sig)
+    group_key: tuple[Any, ...]
     slot_id: int
 
 
 class BatchingDispatcher:
-    """T-039 v2 request batching (student_batch_n / judge_batch_n) with strict slot isolation & accounting."""
+    """T-039 v2 request batching with strict slot isolation, single-slot None failure, and 1% stop gate."""
 
-    def __init__(self, *, batch_n: bool) -> None:
+    def __init__(self, *, batch_n: bool, role: str = "student") -> None:
         self.batch_n = bool(batch_n)
+        self.role = role
         self.logical_samples = 0
         self.physical_requests = 0
         self.n_distribution: Counter[int] = Counter()
@@ -283,11 +298,19 @@ class BatchingDispatcher:
         self.retried_slot_events = 0
         self.completed: dict[tuple[tuple[Any, ...], int], Any] = {}
         self.failed: set[tuple[tuple[Any, ...], int]] = set()
+        self.choice_meta: dict[tuple[tuple[Any, ...], int], dict[str, Any]] = {}
+        self._req_seq = 0
 
     def build_physical_batches(
         self, requests: Sequence[SlotRequest]
     ) -> list[tuple[tuple[Any, ...], tuple[int, ...]]]:
-        """Group requests ONLY when batch_n=True and group_key is strictly identical."""
+        seen_all: set[tuple[tuple[Any, ...], int]] = set()
+        for r in requests:
+            rk = (r.group_key, r.slot_id)
+            if rk in seen_all:
+                raise ValueError(f"Duplicate slot request: {rk}")
+            seen_all.add(rk)
+
         if not self.batch_n:
             return [(r.group_key, (r.slot_id,)) for r in requests]
         grouped: dict[tuple[Any, ...], list[int]] = {}
@@ -296,8 +319,6 @@ class BatchingDispatcher:
             if r.group_key not in grouped:
                 grouped[r.group_key] = []
                 order.append(r.group_key)
-            if r.slot_id in grouped[r.group_key]:
-                raise ValueError(f"Duplicate slot_id {r.slot_id} in group {r.group_key}")
             grouped[r.group_key].append(r.slot_id)
         return [(gk, tuple(grouped[gk])) for gk in order]
 
@@ -308,14 +329,10 @@ class BatchingDispatcher:
         *,
         is_retry: bool = False,
     ) -> None:
-        """Send physical batches to transport(group_key, n) -> [(choice_index, value), ...] or None on failure.
-
-        - Validates choice indices are a permutation of 0..n-1 (supports reversed/out-of-order choices).
-        - Full batch failure (`None`) marks all `n` slots as failed and counts `n` failed slot events.
-        - Refuses to overwrite an already completed slot.
-        """
         for gk, slots in batches:
             n = len(slots)
+            self._req_seq += 1
+            req_id = f"{self.role}_req_{self._req_seq:06d}"
             self.physical_requests += 1
             self.n_distribution[n] += 1
             if is_retry:
@@ -330,8 +347,14 @@ class BatchingDispatcher:
             choices = transport(gk, n)
             if choices is None:
                 self.failed_slot_events += n
-                for s in slots:
+                for idx, s in enumerate(slots):
                     self.failed.add((gk, s))
+                    prev = self.choice_meta.get((gk, s), {})
+                    self.choice_meta[(gk, s)] = {
+                        "request_id": req_id,
+                        "choice_index": idx,
+                        "retries": int(prev.get("retries", 0)) + (1 if is_retry else 0),
+                    }
                 continue
 
             indices = [idx for idx, _ in choices]
@@ -340,13 +363,44 @@ class BatchingDispatcher:
 
             for idx, val in choices:
                 slot = slots[idx]
-                self.completed[(gk, slot)] = val
-                self.failed.discard((gk, slot))
+                prev = self.choice_meta.get((gk, slot), {})
+                self.choice_meta[(gk, slot)] = {
+                    "request_id": req_id,
+                    "choice_index": idx,
+                    "retries": int(prev.get("retries", 0)) + (1 if is_retry else 0),
+                }
+                if val is None:
+                    self.failed_slot_events += 1
+                    self.failed.add((gk, slot))
+                else:
+                    self.completed[(gk, slot)] = val
+                    self.failed.discard((gk, slot))
+
+    def retry_failed(
+        self,
+        transport: Callable[[tuple[Any, ...], int], Sequence[tuple[int, Any]] | None],
+    ) -> int:
+        if not self.failed:
+            return 0
+        pending = sorted(self.failed, key=lambda x: (str(x[0]), x[1]))
+        reqs = [SlotRequest(group_key=gk, slot_id=s) for gk, s in pending]
+        batches = self.build_physical_batches(reqs)
+        self.execute_batches(batches, transport, is_retry=True)
+        return len(reqs)
+
+    def get_slot_value(self, group_key: tuple[Any, ...], slot_id: int) -> Any:
+        k = (group_key, slot_id)
+        if k in self.completed:
+            return self.completed[k]
+        if k in self.failed:
+            return None
+        raise KeyError(f"Missing unscheduled slot: {k}")
 
     def metrics(self) -> dict[str, Any]:
         final_failed = len(self.failed)
         rate = (final_failed / self.logical_samples) if self.logical_samples > 0 else 0.0
         return {
+            "role": self.role,
             "batch_n": self.batch_n,
             "logical_samples": self.logical_samples,
             "physical_requests": self.physical_requests,

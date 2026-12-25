@@ -1,4 +1,4 @@
-"""Offline group-level reward variance, paired comparison, and reproducibility statistics."""
+"""Offline group-level reward variance, fingerprint-verified paired comparison, and reproducibility."""
 from __future__ import annotations
 
 import math
@@ -44,7 +44,6 @@ def _quantile(sorted_vals: Sequence[float], q: float) -> float | None:
 def group_lessons(
     lessons: Sequence[LessonRecord],
 ) -> dict[tuple[str, int, int, str], list[LessonRecord]]:
-    """Group by (run_id, step, prompt_slot, source_id) — separates cross-step & in-step repeats."""
     groups: dict[tuple[str, int, int, str], list[LessonRecord]] = defaultdict(list)
     for rec in lessons:
         if rec.record_status != "complete":
@@ -62,7 +61,6 @@ def compute_original_distribution_table(
     taus: Sequence[float] = DEFAULT_TAU_GRID,
     group_size: int = 16,
 ) -> dict[str, Any]:
-    """Compute coverage, original final-reward SD distribution, and measured-gain SD distribution."""
     total_records = len(lessons)
     complete_records = [r for r in lessons if r.record_status == "complete"]
     partial_records = total_records - len(complete_records)
@@ -109,7 +107,6 @@ def compute_original_distribution_table(
             if all(p == 0.0 for p in measured_posts):
                 true_all_wrong += 1
 
-        # Efficiency-only spread: identical gate_status & identical online_delta across all 16 lessons, yet reward SD > 0
         if (
             r_sd > 0.0
             and len({r.gate_status for r in recs}) == 1
@@ -127,14 +124,15 @@ def compute_original_distribution_table(
             le_tau = exact_tie + small
             by_tau[str(tau)] = {
                 "zero_lt_sd_le_tau": small,
-                "zero_lt_sd_le_tau_pct": (100.0 * small / n) if n else 0.0,
+                "zero_lt_sd_le_tau_pct": (100.0 * small / n) if n else None,
                 "sd_le_tau": le_tau,
-                "sd_le_tau_pct": (100.0 * le_tau / n) if n else 0.0,
+                "sd_le_tau_pct": (100.0 * le_tau / n) if n else None,
             }
         return {
+            "status": "OK" if n > 0 else "未测",
             "n_groups": n,
             "exact_tie_n": exact_tie,
-            "exact_tie_pct": (100.0 * exact_tie / n) if n else 0.0,
+            "exact_tie_pct": (100.0 * exact_tie / n) if n else None,
             "by_tau": by_tau,
             "quantiles": {
                 "min": _quantile(s_sorted, 0.0),
@@ -169,26 +167,63 @@ def compute_original_distribution_table(
     }
 
 
-def compute_paired_comparison(
-    orig_groups: Mapping[str, Sequence[float]],
-    new_groups: Mapping[str, Sequence[float]],
+def compute_paired_comparison_from_records(
+    orig_lessons: Sequence[LessonRecord],
+    new_lessons: Sequence[LessonRecord],
     *,
     tau: float = 0.01,
     n_bootstrap: int = 2000,
     seed: int = 42,
     group_size: int = 16,
+    expected_budget: int = 16,
 ) -> dict[str, Any]:
-    """Paired comparison on identical source_id & identical classrooms under same total budget."""
-    shared_ids = sorted(set(orig_groups) & set(new_groups))
+    """Paired comparison verifying exact classroom key, lesson_fingerprint, gate_status, and budget (串课拒收)."""
+    def _group_by_key(recs: Sequence[LessonRecord]) -> dict[tuple[int, int, str], list[LessonRecord]]:
+        g: dict[tuple[int, int, str], list[LessonRecord]] = defaultdict(list)
+        for r in recs:
+            if r.record_status != "complete":
+                continue
+            g[(r.step, r.prompt_slot, r.source_id)].append(r)
+        for k in g:
+            g[k].sort(key=lambda r: r.lesson_slot)
+        return dict(g)
+
+    g_orig = _group_by_key(orig_lessons)
+    g_new = _group_by_key(new_lessons)
+    shared_keys = sorted(set(g_orig) & set(g_new))
+
     low_to_distinct = 0
     distinct_to_low = 0
     stay_low = 0
     stay_distinct = 0
     diffs: list[int] = []
 
-    for sid in shared_ids:
-        c_orig = classify_spread(orig_groups[sid], tau, expected_n=group_size)
-        c_new = classify_spread(new_groups[sid], tau, expected_n=group_size)
+    for gk in shared_keys:
+        ro = g_orig[gk]
+        rn = g_new[gk]
+        if len(ro) != group_size or len(rn) != group_size:
+            continue
+        if [r.lesson_slot for r in ro] != list(range(group_size)) or [r.lesson_slot for r in rn] != list(range(group_size)):
+            raise ValueError(f"Non-canonical lesson slots in paired group {gk}")
+
+        for a, b in zip(ro, rn):
+            if a.lesson_fingerprint != b.lesson_fingerprint:
+                raise ValueError(
+                    f"Classroom mismatch (串课拒收) at {gk} slot {a.lesson_slot}: "
+                    f"{a.lesson_fingerprint} != {b.lesson_fingerprint}"
+                )
+            if a.gate_status != b.gate_status:
+                raise ValueError(
+                    f"Gate status mismatch at {gk} slot {a.lesson_slot}: {a.gate_status} != {b.gate_status}"
+                )
+            if a.total_posttest_budget != expected_budget or b.total_posttest_budget != expected_budget:
+                raise ValueError(
+                    f"Post-test budget mismatch at {gk} slot {a.lesson_slot}: "
+                    f"{a.total_posttest_budget} vs {b.total_posttest_budget} (expected {expected_budget})"
+                )
+
+        c_orig = classify_spread([r.online_score for r in ro], tau, expected_n=group_size)
+        c_new = classify_spread([r.online_score for r in rn], tau, expected_n=group_size)
         if c_orig == "incomplete" or c_new == "incomplete":
             continue
         low_orig = c_orig in ("tie", "small")
@@ -207,10 +242,23 @@ def compute_paired_comparison(
             diffs.append(0)
 
     n = len(diffs)
-    net_pp = (100.0 * sum(diffs) / n) if n else 0.0
+    if n == 0:
+        return {
+            "status": "未测",
+            "n_paired_groups": 0,
+            "tau": tau,
+            "low_to_distinct": 0,
+            "distinct_to_low": 0,
+            "stay_low": 0,
+            "stay_distinct": 0,
+            "net_change_pp": None,
+            "bootstrap_95ci_pp": [None, None],
+        }
+
+    net_pp = 100.0 * sum(diffs) / n
     rng = random.Random(seed)
     boot_vals: list[float] = []
-    if n > 0 and n_bootstrap > 0:
+    if n_bootstrap > 0:
         for _ in range(n_bootstrap):
             s = sum(diffs[rng.randrange(n)] for _ in range(n))
             boot_vals.append(100.0 * s / n)
@@ -221,6 +269,7 @@ def compute_paired_comparison(
         ci_low, ci_high = None, None
 
     return {
+        "status": "OK",
         "n_paired_groups": n,
         "tau": tau,
         "low_to_distinct": low_to_distinct,
@@ -236,7 +285,6 @@ def compute_pairwise_reproducibility(
     scores_a: Mapping[str, Sequence[float]],
     scores_b: Mapping[str, Sequence[float]],
 ) -> dict[str, Any]:
-    """Pairwise ranking reproducibility across independent student re-scoring."""
     concordant = 0
     discordant = 0
     tie_either = 0
@@ -258,12 +306,23 @@ def compute_pairwise_reproducibility(
                     concordant += 1
                 else:
                     discordant += 1
+    if total_pairs == 0:
+        return {
+            "status": "未测",
+            "total_pairs": 0,
+            "concordant": 0,
+            "discordant": 0,
+            "tie_either": 0,
+            "concordance_rate_non_tie": None,
+            "tie_rate": None,
+        }
     non_tie = concordant + discordant
     return {
+        "status": "OK",
         "total_pairs": total_pairs,
         "concordant": concordant,
         "discordant": discordant,
         "tie_either": tie_either,
         "concordance_rate_non_tie": (concordant / non_tie) if non_tie else None,
-        "tie_rate": (tie_either / total_pairs) if total_pairs else None,
+        "tie_rate": tie_either / total_pairs,
     }

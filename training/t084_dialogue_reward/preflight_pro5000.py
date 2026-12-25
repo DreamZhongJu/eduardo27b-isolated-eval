@@ -1,15 +1,23 @@
-"""Pro 5000 read-only CPU preflight for T-084 Stage 0 (summary numbers ONLY; zero text output)."""
+"""Pro 5000 read-only CPU preflight for T-084 Stage 0 (v2: shm teacher path, dedup/missing checks, zero text output)."""
 from __future__ import annotations
 
 import argparse
 import importlib.metadata
 import json
-import os
 import shutil
 import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+from .config import (
+    DEFAULT_JUDGE_WEIGHT_DIR,
+    DEFAULT_STUDENT_WEIGHT_DIR,
+    DEFAULT_TEACHER_WEIGHT_DIR,
+    QWEN38_27B_EXPECTED_SHARDS,
+)
+
+_DOWNLOAD_MARKER_SUFFIXES = (".incomplete", ".part", ".tmp", ".lock")
 
 
 def _pkg_ver(name: str) -> str | None:
@@ -19,47 +27,119 @@ def _pkg_ver(name: str) -> str | None:
         return None
 
 
-def _check_model_dir(path: Path) -> dict[str, Any]:
+def _check_model_dir(path: Path, *, expected_shards: int | None = None) -> dict[str, Any]:
     exists = path.exists()
-    resolved = str(path.resolve()) if exists else None
-    cfg_exists = (path / "config.json").exists() if exists else False
-    tpl_exists = (path / "chat_template.jinja").exists() if exists else False
-    tok_cfg = (path / "tokenizer_config.json").exists() if exists else False
-    shards = len(list(path.glob("*.safetensors"))) if exists else 0
+    if not exists:
+        return {
+            "path": str(path),
+            "exists": False,
+            "ready": False,
+            "status": "MISSING",
+            "resolved": None,
+            "safetensors_shards": 0,
+            "expected_shards": expected_shards,
+        }
+
+    resolved = str(path.resolve())
+    downloading_markers = [
+        p.name for p in path.iterdir()
+        if any(p.name.endswith(suf) for suf in _DOWNLOAD_MARKER_SUFFIXES)
+    ]
+    cfg_path = path / "config.json"
+    tok_cfg_path = path / "tokenizer_config.json"
+    gen_cfg_path = path / "generation_config.json"
+    tpl_path = path / "chat_template.jinja"
+    shards = sorted(path.glob("model-*.safetensors"))
+    if not shards:
+        shards = sorted(path.glob("*.safetensors"))
+
+    cfg_meta: dict[str, Any] = {}
+    if cfg_path.exists():
+        try:
+            c = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_meta = {
+                "model_type": c.get("model_type"),
+                "architectures": c.get("architectures"),
+                "torch_dtype": c.get("torch_dtype") or c.get("dtype"),
+                "max_position_embeddings": c.get("max_position_embeddings"),
+            }
+        except Exception:
+            cfg_meta = {"parse_error": True}
+
+    tpl_has_enable_thinking = None
+    tpl_has_think_tag = None
+    if tpl_path.exists():
+        try:
+            t_txt = tpl_path.read_text(encoding="utf-8")
+            tpl_has_enable_thinking = "enable_thinking" in t_txt
+            tpl_has_think_tag = "<think>" in t_txt
+        except Exception:
+            pass
+    elif tok_cfg_path.exists():
+        try:
+            tc = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+            ct = str(tc.get("chat_template") or "")
+            if ct:
+                tpl_has_enable_thinking = "enable_thinking" in ct
+                tpl_has_think_tag = "<think>" in ct
+        except Exception:
+            pass
+
+    shard_ok = True if expected_shards is None else (len(shards) == expected_shards)
+    ready = (
+        not downloading_markers
+        and cfg_path.exists()
+        and tok_cfg_path.exists()
+        and shard_ok
+        and len(shards) > 0
+    )
+    status = "DOWNLOADING_NOT_READY" if downloading_markers else ("OK" if ready else "INCOMPLETE")
     return {
         "path": str(path),
-        "exists": exists,
+        "exists": True,
+        "ready": ready,
+        "status": status,
         "resolved": resolved,
-        "config_json": cfg_exists,
-        "tokenizer_config_json": tok_cfg,
-        "chat_template_jinja": tpl_exists,
-        "safetensors_shards": shards,
+        "downloading_markers": downloading_markers,
+        "config_json": cfg_path.exists(),
+        "generation_config_json": gen_cfg_path.exists(),
+        "tokenizer_config_json": tok_cfg_path.exists(),
+        "chat_template_jinja": tpl_path.exists(),
+        "tpl_has_enable_thinking": tpl_has_enable_thinking,
+        "tpl_has_think_tag": tpl_has_think_tag,
+        "config_meta": cfg_meta,
+        "safetensors_shards": len(shards),
+        "expected_shards": expected_shards,
     }
 
 
 def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
-    """Read-only summary of T-061 1,389 pool_ids joined with T-023 measured variants (ZERO text printed)."""
+    """Read-only unique-ID audit of T-061 1,389 pool_ids joined with T-023 measured variants (ZERO text printed)."""
     pool_ids_path = base_dir / "runs/t061_graph_rl_v1/pool/pool_ids.jsonl"
     t023_path = base_dir / "runs/t023_stage2_20261125_163319/routeA_stage2_measured.jsonl"
     dev500_path = base_dir / "runs/t054_w2_inventory_v1/dev500_ids.jsonl"
     if not pool_ids_path.exists() or not t023_path.exists():
         return {
+            "status": "UNVERIFIED",
             "ok": False,
             "pool_ids_exists": pool_ids_path.exists(),
             "t023_measured_exists": t023_path.exists(),
         }
 
-    pool_ids: set[str] = set()
+    pool_ids_raw: list[str] = []
     for ln in pool_ids_path.read_text(encoding="utf-8").splitlines():
         if not ln.strip():
             continue
         obj = json.loads(ln)
         sid = obj.get("source_id") or obj.get("id") or obj.get("problem_id")
         if sid is not None:
-            pool_ids.add(str(sid))
+            pool_ids_raw.append(str(sid))
+    pool_ids = set(pool_ids_raw)
+    pool_whitelist_duplicates = len(pool_ids_raw) - len(pool_ids)
 
     dev500_ids: set[str] = set()
-    if dev500_path.exists():
+    dev500_checked = dev500_path.exists()
+    if dev500_checked:
         for ln in dev500_path.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
@@ -68,16 +148,22 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
             if sid is not None:
                 dev500_ids.add(str(sid))
 
-    # Join with T-023 measured jsonl (read only metadata fields: source_id, origin, n_correct_hybrid/p_new)
+    seen_sources: set[str] = set()
+    duplicate_sources_in_t023 = 0
+    seen_variant_ids_global: dict[str, str] = {}
+    cross_source_duplicate_variants = 0
+    within_source_duplicate_variants = 0
+    missing_pretest_variants = 0
+    invalid_pre_denom_variants = 0
+
     var_count_dist: Counter[int] = Counter()
     paper_count_dist: Counter[int] = Counter()
     selfgen_count_dist: Counter[int] = Counter()
     range_buckets: Counter[str] = Counter()
     tie_groups = 0
-    matched_sources = 0
+    author_single_available = 0
     pairable_author_plus_selfgen = 0
     triple_plus_groups = 0
-    author_single_available = 0
 
     for ln in t023_path.read_text(encoding="utf-8").splitlines():
         if not ln.strip():
@@ -86,23 +172,46 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
         sid = str(row.get("source_id") or "")
         if sid not in pool_ids:
             continue
-        matched_sources += 1
-        variants = row.get("variants") or []
-        n_var = len(variants)
-        var_count_dist[n_var] += 1
+        if sid in seen_sources:
+            duplicate_sources_in_t023 += 1
+            continue  # Never double-count duplicate source rows!
+        seen_sources.add(sid)
 
+        variants = row.get("variants") or []
+        var_count_dist[len(variants)] += 1
+        seen_local_vids: set[str] = set()
         n_paper = 0
         n_self = 0
         corrects: list[int] = []
+
         for v in variants:
+            vid = v.get("variant_id") or v.get("candidate_id") or v.get("id")
+            if vid is not None:
+                vstr = str(vid)
+                if vstr in seen_local_vids:
+                    within_source_duplicate_variants += 1
+                else:
+                    seen_local_vids.add(vstr)
+                prev_sid = seen_variant_ids_global.get(vstr)
+                if prev_sid is not None and prev_sid != sid:
+                    cross_source_duplicate_variants += 1
+                else:
+                    seen_variant_ids_global[vstr] = sid
+
             origin = str(v.get("origin") or v.get("source_type") or "")
             if origin == "paper_transfer":
                 n_paper += 1
             elif origin == "self_generated":
                 n_self += 1
+
             nc = v.get("n_correct_hybrid")
-            if nc is not None:
+            nd = v.get("n_total_hybrid", v.get("n_attempts", 16))
+            if nc is None:
+                missing_pretest_variants += 1
+            else:
                 corrects.append(int(nc))
+            if nd is None or int(nd) != 16:
+                invalid_pre_denom_variants += 1
 
         paper_count_dist[n_paper] += 1
         selfgen_count_dist[n_self] += 1
@@ -110,7 +219,7 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
             author_single_available += 1
         if n_paper >= 1 and n_self >= 1:
             pairable_author_plus_selfgen += 1
-        if n_var >= 3:
+        if len(variants) >= 3:
             triple_plus_groups += 1
 
         if len(corrects) >= 2:
@@ -128,14 +237,36 @@ def _audit_training_pool(base_dir: Path) -> dict[str, Any]:
             else:
                 range_buckets["8+"] += 1
 
+    missing_sources = len(pool_ids - seen_sources)
+    overlap_dev500 = len(pool_ids & dev500_ids) if dev500_checked else None
+    pool_ok = (
+        pool_whitelist_duplicates == 0
+        and duplicate_sources_in_t023 == 0
+        and missing_sources == 0
+        and cross_source_duplicate_variants == 0
+        and within_source_duplicate_variants == 0
+        and missing_pretest_variants == 0
+        and invalid_pre_denom_variants == 0
+        and (overlap_dev500 == 0 if dev500_checked else True)
+    )
     return {
-        "ok": True,
-        "pool_ids_count": len(pool_ids),
-        "matched_in_t023": matched_sources,
-        "overlap_dev500": len(pool_ids & dev500_ids),
+        "status": "OK" if pool_ok else "FAIL",
+        "ok": pool_ok,
+        "pool_ids_unique": len(pool_ids),
+        "pool_whitelist_duplicates": pool_whitelist_duplicates,
+        "unique_matched_in_t023": len(seen_sources),
+        "duplicate_sources_in_t023": duplicate_sources_in_t023,
+        "missing_sources_in_t023": missing_sources,
+        "cross_source_duplicate_variants": cross_source_duplicate_variants,
+        "within_source_duplicate_variants": within_source_duplicate_variants,
+        "missing_pretest_variants": missing_pretest_variants,
+        "invalid_pre_denom_variants": invalid_pre_denom_variants,
+        "dev500_checked": dev500_checked,
+        "overlap_dev500": overlap_dev500,
         "author_single_available": author_single_available,
         "pairable_author_plus_selfgen": pairable_author_plus_selfgen,
         "triple_plus_groups": triple_plus_groups,
+        "triple_author_selection_rule": "sort paper_transfer variants by variant_id ascending, pick index 0 for single/pair; retain both for 5/6/5",
         "variant_count_dist": dict(sorted(var_count_dist.items())),
         "paper_transfer_count_dist": dict(sorted(paper_count_dist.items())),
         "self_generated_count_dist": dict(sorted(selfgen_count_dist.items())),
@@ -157,12 +288,21 @@ def _check_t017_history(base_dir: Path) -> dict[str, Any]:
     }
 
 
-def run_preflight(base_dir: Path) -> dict[str, Any]:
-    weights_dir = base_dir / "weights"
+def run_preflight(
+    base_dir: Path,
+    *,
+    teacher_model_dir: Path | None = None,
+    judge_model_dir: Path | None = None,
+    student_model_dir: Path | None = None,
+) -> dict[str, Any]:
+    t_dir = teacher_model_dir or Path(DEFAULT_TEACHER_WEIGHT_DIR)
+    j_dir = judge_model_dir or (base_dir / "weights/Qwen3.6-27B")
+    s_dir = student_model_dir or (base_dir / "weights/Meta-Llama-3.1-8B-Instruct")
+
     models = {
-        "Qwen3.8-27B": _check_model_dir(weights_dir / "Qwen3.8-27B"),
-        "Qwen3.6-27B": _check_model_dir(weights_dir / "Qwen3.6-27B"),
-        "Meta-Llama-3.1-8B-Instruct": _check_model_dir(weights_dir / "Meta-Llama-3.1-8B-Instruct"),
+        "Qwen3.8-27B": _check_model_dir(t_dir, expected_shards=QWEN38_27B_EXPECTED_SHARDS),
+        "Qwen3.6-27B": _check_model_dir(j_dir, expected_shards=15),
+        "Meta-Llama-3.1-8B-Instruct": _check_model_dir(s_dir, expected_shards=4),
     }
     packages = {
         "math-verify": _pkg_ver("math-verify"),
@@ -170,7 +310,16 @@ def run_preflight(base_dir: Path) -> dict[str, Any]:
         "verl": _pkg_ver("verl"),
         "vllm": _pkg_ver("vllm"),
         "torch": _pkg_ver("torch"),
+        "transformers": _pkg_ver("transformers"),
     }
+    graders_ok = (
+        packages["math-verify"] == "0.8.0" and packages["latex2sympy2-extended"] == "1.10.2"
+    )
+    env_status = "OK" if graders_ok else "FAIL"
+    weights_status = "OK" if all(m["ready"] for m in models.values()) else "FAIL"
+    pool_audit = _audit_training_pool(base_dir)
+    pool_status = pool_audit["status"]
+
     data_usage = shutil.disk_usage(str(base_dir)) if base_dir.exists() else None
     shm_usage = shutil.disk_usage("/dev/shm") if Path("/dev/shm").exists() else None
 
@@ -181,32 +330,45 @@ def run_preflight(base_dir: Path) -> dict[str, Any]:
     except Exception:
         quota_line = "unavailable"
 
+    overall_ok = (env_status == "OK") and (weights_status == "OK") and (pool_status == "OK")
     return {
+        "env_status": env_status,
+        "weights_status": weights_status,
+        "pool_status": pool_status,
+        "overall_status": "PREFLIGHT_OK" if overall_ok else "PREFLIGHT_FAIL",
         "models": models,
         "packages": packages,
-        "graders_match_author": (
-            packages["math-verify"] == "0.8.0" and packages["latex2sympy2-extended"] == "1.10.2"
-        ),
+        "graders_match_author": graders_ok,
         "disk_data_free_gib": round(data_usage.free / (1024**3), 2) if data_usage else None,
         "disk_shm_free_gib": round(shm_usage.free / (1024**3), 2) if shm_usage else None,
         "quota_summary": quota_line,
-        "pool_audit": _audit_training_pool(base_dir),
+        "pool_audit": pool_audit,
         "t017_history": _check_t017_history(base_dir),
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="T-084 Stage 0 Pro 5000 read-only CPU preflight")
+    parser = argparse.ArgumentParser(description="T-084 Stage 0 Pro 5000 read-only CPU preflight (v2)")
     parser.add_argument("--base", default="/data/users/zhujie/bzhang/a_group_pro5000")
+    parser.add_argument("--teacher-model-dir", default=DEFAULT_TEACHER_WEIGHT_DIR)
+    parser.add_argument("--judge-model-dir", default=DEFAULT_JUDGE_WEIGHT_DIR)
+    parser.add_argument("--student-model-dir", default=DEFAULT_STUDENT_WEIGHT_DIR)
     args = parser.parse_args()
-    res = run_preflight(Path(args.base))
+    res = run_preflight(
+        Path(args.base),
+        teacher_model_dir=Path(args.teacher_model_dir),
+        judge_model_dir=Path(args.judge_model_dir),
+        student_model_dir=Path(args.student_model_dir),
+    )
     print(json.dumps(res, ensure_ascii=False, indent=2))
-    q38_ok = res["models"]["Qwen3.8-27B"]["exists"]
-    print(f"status: {'PREFLIGHT_OK' if res['graders_match_author'] else 'PREFLIGHT_CHECK_NEEDED'}")
+    print(f"status: {res['overall_status']}")
     print("rc: 0")
     print("calls: 0")
     print("failures: 0")
-    print(f"qwen38_27b_present: {q38_ok}")
+    print(f"env_status: {res['env_status']}")
+    print(f"weights_status: {res['weights_status']}")
+    print(f"pool_status: {res['pool_status']}")
+    print(f"qwen38_27b_ready: {res['models']['Qwen3.8-27B']['ready']}")
 
 
 if __name__ == "__main__":
