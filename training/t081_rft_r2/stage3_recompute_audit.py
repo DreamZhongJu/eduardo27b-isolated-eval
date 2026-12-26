@@ -1,22 +1,31 @@
-"""T-081 Stage 3 read-only recomputation & integrity audit (Inbox #19 B.1).
+"""T-081 Stage 3 read-only recomputation & integrity audit (Inbox #19 B.1, #20 v2).
 
-Does NOT modify any evaluation code or kit v10 artifacts. Reads persisted rollout
-records from disk, verifies completeness, zero duplicates, 8+8=16 valid scores per
-posttest variant, and cache-key provenance rebuilt from preflight 3-arm manifest
-hashes (matching ``eval_r2_dev500.py:547-569``).
+Does NOT modify any evaluation code or kit v10 artifacts, and is strictly read-only
+on all persisted rollout files. Reads JSONL strictly split by ``\\n`` (never
+``str.splitlines()``, so U+2028/U+2029/U+0085 inside JSON strings never split a row).
+
+Verifies completeness (18 for smoke, 6,000 for full), zero duplicates, 8+8=16 valid
+scores per posttest variant, and cache-key provenance rebuilt from preflight 3-arm
+manifest hashes (matching ``eval_r2_dev500.py:547-569``).
 
 When any integrity gap exists, reports ONLY the gaps and emits NO verdict
-(``INCOMPLETE_DATA_NO_VERDICT``). When complete in ``full`` mode, evaluates
-Criteria 2, 3, and 4 using unrounded IEEE-754 float64 precision (avoiding the
-2-decimal rounding flips in ``eval_r2_dev500.py:89-91,323`` and
-``anti_copy.py:162``), keeping identical thresholds, ``n_bootstrap=10000``, and
-``seed=42``. Also computes thinking length, visible length, turn-cap hit rate,
-and technical-failure dialogue count.
+(``INCOMPLETE_DATA_NO_VERDICT``). When complete in ``full`` mode, evaluates Criteria 2,
+3, and 4 without rounding and with exact rational arithmetic on boundary thresholds:
+  - Deterministic leak (+2 pp): exact ``Fraction(sel_leaks, sel_n) - Fraction(a7_leaks, a7_n) <= Fraction(2, 100)``
+    (for 2,000 dialogues/arm, exact integer ``sel_leaks - a7_leaks <= 40``).
+  - Tutor-prior overlap (+5 pp): exact ``Fraction`` from persisted
+    ``tutor_prior_hits / denominator_eligible_units`` (denominator 0 -> 0), averaged
+    within problem then across paired problems, compared directly against ``Fraction(5, 1)``;
+    ``passed`` and Criterion 3 ``anticopy_passed`` share the exact same result.
+  - Keeps identical thresholds, ``n_bootstrap=10000``, and ``seed=42``.
+  - Computes thinking length, visible length, turn-cap hit rate, and technical-failure
+    dialogue count.
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -26,10 +35,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t053.inventory_cli import split_turn
 from training.t077_state_sft.eval_a7_b3_dev100 import build_cache_key
-from training.t081_rft_r2.anti_copy import (
-    ANTI_COPY_PASS_LINE_PP,
-    summarize_group_tutor_prior_overlap,
-)
+from training.t081_rft_r2.anti_copy import ANTI_COPY_PASS_LINE_PP
 from training.t081_rft_r2.config import (
     ARMS_T081,
     LOCKED_TEACHER_PROMPT_SHA256,
@@ -46,9 +52,25 @@ REQUIRED_VARIANT_CHUNK_N = 8
 REQUIRED_VARIANT_TOTAL_K = 16
 
 
+def split_jsonl_lf_only(raw_bytes: bytes) -> list[str]:
+    """Split UTF-8 JSONL strictly on ASCII LF (0x0A) so U+2028/U+2029/U+0085 never break rows."""
+    text = raw_bytes.decode("utf-8")
+    out: list[str] = []
+    for ln in text.split("\n"):
+        if ln.endswith("\r"):
+            ln = ln[:-1]
+        if ln.strip():
+            out.append(ln)
+    return out
+
+
 def _is_hex64(val: str) -> bool:
     s = str(val or "").strip().lower()
     return len(s) == 64 and all(c in "0123456789abcdef" for c in s)
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def _split_think_and_visible(content: str) -> tuple[str, str, bool]:
@@ -72,6 +94,92 @@ def _dist_summary(values: Sequence[float]) -> dict[str, Any]:
         "p50": _percentile(sv, 50.0),
         "p95": _percentile(sv, 95.0),
         "max": sv[-1],
+    }
+
+
+def _fraction_str(f: Fraction) -> str:
+    return f"{f.numerator}/{f.denominator}"
+
+
+def summarize_group_tutor_prior_overlap_exact(
+    records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Exact rational aggregation of tutor-prior overlap from persisted numerator/denominator.
+
+    Rule (T-081 v2 Criterion 3 / Inbox #20):
+      - Per dialogue: ``Fraction(tutor_prior_hits, denominator_eligible_units)``,
+        or ``Fraction(0, 1)`` when ``denominator_eligible_units == 0``.
+      - Per problem: exact rational mean across dialogues of the same problem.
+      - Overall: exact rational mean across problems.
+    """
+    by_prob_rate: dict[str, list[Fraction]] = defaultdict(list)
+    by_prob_eq: dict[str, list[Fraction]] = defaultdict(list)
+    n_zero_denom = 0
+    n_zero_eq_denom = 0
+
+    for rec in records:
+        sid = str(rec.get("source_id", ""))
+        ov = rec.get("tutor_prior_overlap")
+        if not isinstance(ov, Mapping):
+            raise ValueError(f"Missing tutor_prior_overlap dict for source_id={sid!r}")
+        denom = ov.get("denominator_eligible_units")
+        hits = ov.get("tutor_prior_hits")
+        if not (_is_nonneg_int(denom) and _is_nonneg_int(hits)):
+            raise ValueError(
+                f"Missing/invalid numerator or denominator in tutor_prior_overlap for source_id={sid!r}"
+            )
+        if denom == 0:
+            n_zero_denom += 1
+            rate_f = Fraction(0, 1)
+        else:
+            rate_f = Fraction(hits, denom)
+        by_prob_rate[sid].append(rate_f)
+
+        eq_denom = ov.get("eligible_equations")
+        eq_hits = ov.get("tutor_prior_equations")
+        if _is_nonneg_int(eq_denom) and _is_nonneg_int(eq_hits):
+            if eq_denom == 0:
+                n_zero_eq_denom += 1
+                eq_f = Fraction(0, 1)
+            else:
+                eq_f = Fraction(eq_hits, eq_denom)
+            by_prob_eq[sid].append(eq_f)
+
+    prob_means_frac: dict[str, Fraction] = {
+        sid: sum(vs, Fraction(0, 1)) / Fraction(len(vs), 1)
+        for sid, vs in sorted(by_prob_rate.items())
+        if vs
+    }
+    prob_eq_means_frac: dict[str, Fraction] = {
+        sid: sum(vs, Fraction(0, 1)) / Fraction(len(vs), 1)
+        for sid, vs in sorted(by_prob_eq.items())
+        if vs
+    }
+    n_probs = len(prob_means_frac)
+    overall_f = (
+        sum(prob_means_frac.values(), Fraction(0, 1)) / Fraction(n_probs, 1)
+        if n_probs > 0
+        else Fraction(0, 1)
+    )
+    overall_eq_f = (
+        sum(prob_eq_means_frac.values(), Fraction(0, 1)) / Fraction(len(prob_eq_means_frac), 1)
+        if prob_eq_means_frac
+        else Fraction(0, 1)
+    )
+    return {
+        "n_dialogues": len(records),
+        "n_problems": n_probs,
+        "n_zero_denom_dialogues": n_zero_denom,
+        "n_zero_eq_denom_dialogues": n_zero_eq_denom,
+        "tutor_prior_rate_mean_exact": _fraction_str(overall_f),
+        "tutor_prior_rate_mean": round(float(overall_f), 6),
+        "tutor_prior_rate_pct_raw": float(overall_f * 100),
+        "tutor_prior_rate_pct": round(float(overall_f * 100), 2),
+        "equation_tutor_prior_rate_mean_exact": _fraction_str(overall_eq_f),
+        "equation_tutor_prior_rate_mean": round(float(overall_eq_f), 6),
+        "equation_tutor_prior_rate_pct": round(float(overall_eq_f * 100), 2),
+        "per_problem_rates_frac": prob_means_frac,
+        "per_problem_eq_rates_frac": prob_eq_means_frac,
     }
 
 
@@ -120,80 +228,129 @@ def paired_overlap_contrast_unrounded(
     n_bootstrap: int = 10000,
     seed: int = 42,
     pass_line_pp: float = ANTI_COPY_PASS_LINE_PP,
-) -> dict[str, Any]:
-    """Exact paired anti-copy overlap contrast preserving full unrounded float64."""
-    per_a: Mapping[str, float] = arm_a_summary.get("per_problem_rates") or {}
-    per_b: Mapping[str, float] = arm_b_summary.get("per_problem_rates") or {}
+) -> tuple[dict[str, Any], Optional[Fraction]]:
+    """Exact rational paired anti-copy overlap contrast (no rounding, no tolerance).
+
+    Returns ``(json_safe_dict, point_pp_frac)`` so ``evaluate_stage3_criteria_unrounded``
+    uses the exact same rational result as ``passed``.
+    """
+    per_a: Mapping[str, Fraction] = arm_a_summary.get("per_problem_rates_frac") or {}
+    per_b: Mapping[str, Fraction] = arm_b_summary.get("per_problem_rates_frac") or {}
     common = sorted(set(per_a.keys()) & set(per_b.keys()))
     n = len(common)
     if n == 0:
-        return {
-            "n_paired_problems": 0,
-            "point_pp_raw": None,
-            "ci_low_pp_raw": None,
-            "ci_high_pp_raw": None,
-            "equation_point_pp_raw": None,
-            "point_pp_2dp": None,
-            "ci_low_pp_2dp": None,
-            "ci_high_pp_2dp": None,
-            "equation_point_pp_2dp": None,
-            "pass_line_pp": float(pass_line_pp),
-            "passed": None,
-        }
-    diffs = [(float(per_a[sid]) - float(per_b[sid])) * 100.0 for sid in common]
-    point = sum(diffs) / n
+        return (
+            {
+                "n_paired_problems": 0,
+                "point_pp_exact": None,
+                "point_pp_raw": None,
+                "ci_low_pp_raw": None,
+                "ci_high_pp_raw": None,
+                "equation_point_pp_exact": None,
+                "equation_point_pp_raw": None,
+                "point_pp_2dp": None,
+                "ci_low_pp_2dp": None,
+                "ci_high_pp_2dp": None,
+                "equation_point_pp_2dp": None,
+                "pass_line_pp": float(pass_line_pp),
+                "passed": None,
+            },
+            None,
+        )
+
+    diffs_frac = [(per_a[sid] - per_b[sid]) * 100 for sid in common]
+    point_pp_frac = sum(diffs_frac, Fraction(0, 1)) / Fraction(n, 1)
+    pass_line_frac = Fraction(str(pass_line_pp))
+    passed = bool(point_pp_frac <= pass_line_frac)
+
+    diffs_float = [float(d) for d in diffs_frac]
     rng = random.Random(int(seed))
-    boots = [sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(int(n_bootstrap))]
+    boots = [
+        sum(diffs_float[rng.randrange(n)] for _ in range(n)) / n
+        for _ in range(int(n_bootstrap))
+    ]
     boots.sort()
     ci_low = _percentile(boots, 2.5)
     ci_high = _percentile(boots, 97.5)
 
-    eq_a: Mapping[str, float] = arm_a_summary.get("per_problem_eq_rates") or {}
-    eq_b: Mapping[str, float] = arm_b_summary.get("per_problem_eq_rates") or {}
+    eq_a: Mapping[str, Fraction] = arm_a_summary.get("per_problem_eq_rates_frac") or {}
+    eq_b: Mapping[str, Fraction] = arm_b_summary.get("per_problem_eq_rates_frac") or {}
     common_eq = sorted(set(eq_a.keys()) & set(eq_b.keys()))
-    eq_point = (
-        sum((float(eq_a[sid]) - float(eq_b[sid])) * 100.0 for sid in common_eq) / len(common_eq)
+    eq_point_frac = (
+        sum(((eq_a[sid] - eq_b[sid]) * 100 for sid in common_eq), Fraction(0, 1))
+        / Fraction(len(common_eq), 1)
         if common_eq
-        else 0.0
+        else Fraction(0, 1)
     )
-    return {
-        "n_paired_problems": n,
-        "point_pp_raw": point,
-        "ci_low_pp_raw": ci_low,
-        "ci_high_pp_raw": ci_high,
-        "equation_point_pp_raw": eq_point,
-        "point_pp_2dp": round(point, 2),
-        "ci_low_pp_2dp": round(ci_low, 2),
-        "ci_high_pp_2dp": round(ci_high, 2),
-        "equation_point_pp_2dp": round(eq_point, 2),
-        "pass_line_pp": float(pass_line_pp),
-        "passed": bool(point <= float(pass_line_pp)),
-    }
+    point_raw = float(point_pp_frac)
+    eq_raw = float(eq_point_frac)
+    return (
+        {
+            "n_paired_problems": n,
+            "point_pp_exact": _fraction_str(point_pp_frac),
+            "point_pp_raw": point_raw,
+            "ci_low_pp_raw": ci_low,
+            "ci_high_pp_raw": ci_high,
+            "equation_point_pp_exact": _fraction_str(eq_point_frac),
+            "equation_point_pp_raw": eq_raw,
+            "point_pp_2dp": round(point_raw, 2),
+            "ci_low_pp_2dp": round(ci_low, 2),
+            "ci_high_pp_2dp": round(ci_high, 2),
+            "equation_point_pp_2dp": round(eq_raw, 2),
+            "pass_line_pp": float(pass_line_pp),
+            "passed": passed,
+        },
+        point_pp_frac,
+    )
 
 
 def evaluate_stage3_criteria_unrounded(
     *,
     sel_minus_a7_gw_ci_low_pp: Optional[float],
     sel_minus_a7_author_g_point_pp: Optional[float],
-    a7_det_leak_rate_pct: Optional[float],
-    sel_det_leak_rate_pct: Optional[float],
-    sel_minus_a7_overlap_point_pp: Optional[float],
-    sel_minus_rand_gw_point_pp: Optional[float],
+    a7_det_leak_rate_pct: Optional[float] = None,
+    sel_det_leak_rate_pct: Optional[float] = None,
+    a7_det_leak_count: Optional[int] = None,
+    a7_n_dialogues: Optional[int] = None,
+    sel_det_leak_count: Optional[int] = None,
+    sel_n_dialogues: Optional[int] = None,
+    sel_minus_a7_overlap_point_pp: Optional[float] = None,
+    sel_minus_a7_overlap_point_pp_frac: Optional[Fraction] = None,
+    sel_minus_rand_gw_point_pp: Optional[float] = None,
     leak_tolerance_pp: float = LEAK_RATE_TOLERANCE_PP,
     overlap_pass_line_pp: float = ANTI_COPY_PASS_LINE_PP,
 ) -> dict[str, Any]:
-    """Evaluate T-081 Criteria 2, 3, 4 strictly on unrounded float64 numbers."""
+    """Evaluate T-081 Criteria 2, 3, 4 without rounding and with exact rational boundaries."""
+    use_leak_counts = (
+        a7_det_leak_count is not None
+        and a7_n_dialogues is not None
+        and sel_det_leak_count is not None
+        and sel_n_dialogues is not None
+    )
     missing: list[str] = []
     for name, val in (
         ("sel_minus_a7_gw_ci_low_pp", sel_minus_a7_gw_ci_low_pp),
         ("sel_minus_a7_author_g_point_pp", sel_minus_a7_author_g_point_pp),
-        ("a7_det_leak_rate_pct", a7_det_leak_rate_pct),
-        ("sel_det_leak_rate_pct", sel_det_leak_rate_pct),
-        ("sel_minus_a7_overlap_point_pp", sel_minus_a7_overlap_point_pp),
         ("sel_minus_rand_gw_point_pp", sel_minus_rand_gw_point_pp),
     ):
         if val is None or not math.isfinite(float(val)):
             missing.append(f"missing_or_nonfinite_metric:{name}")
+
+    if use_leak_counts:
+        if int(a7_n_dialogues) <= 0 or int(sel_n_dialogues) <= 0:
+            missing.append("invalid_leak_dialogue_denominators")
+    else:
+        for name, val in (
+            ("a7_det_leak_rate_pct", a7_det_leak_rate_pct),
+            ("sel_det_leak_rate_pct", sel_det_leak_rate_pct),
+        ):
+            if val is None or not math.isfinite(float(val)):
+                missing.append(f"missing_or_nonfinite_metric:{name}")
+
+    if sel_minus_a7_overlap_point_pp_frac is None:
+        if sel_minus_a7_overlap_point_pp is None or not math.isfinite(float(sel_minus_a7_overlap_point_pp)):
+            missing.append("missing_or_nonfinite_metric:sel_minus_a7_overlap_point_pp")
+
     if missing:
         return {
             "complete": False,
@@ -206,17 +363,42 @@ def evaluate_stage3_criteria_unrounded(
 
     gw_ci_low = float(sel_minus_a7_gw_ci_low_pp)
     author_pt = float(sel_minus_a7_author_g_point_pp)
-    a7_leak = float(a7_det_leak_rate_pct)
-    sel_leak = float(sel_det_leak_rate_pct)
-    leak_diff = sel_leak - a7_leak
-    overlap_pt = float(sel_minus_a7_overlap_point_pp)
     sel_rand_pt = float(sel_minus_rand_gw_point_pp)
 
-    # Unrounded decisions (authoritative)
+    # Exact rational leak check: when counts are given, exact count-ratio difference (40/2000 == 2/100)
+    leak_tol_pp_frac = Fraction(str(leak_tolerance_pp))
+    if use_leak_counts:
+        a7_leak_pp_frac = Fraction(int(a7_det_leak_count) * 100, int(a7_n_dialogues))
+        sel_leak_pp_frac = Fraction(int(sel_det_leak_count) * 100, int(sel_n_dialogues))
+        leak_diff_pp_frac = sel_leak_pp_frac - a7_leak_pp_frac
+        leak_count_diff: Optional[int] = int(sel_det_leak_count) - int(a7_det_leak_count)
+        leak_method = "exact_dialogue_counts"
+    else:
+        a7_leak_pp_frac = Fraction(str(float(a7_det_leak_rate_pct)))
+        sel_leak_pp_frac = Fraction(str(float(sel_det_leak_rate_pct)))
+        leak_diff_pp_frac = sel_leak_pp_frac - a7_leak_pp_frac
+        leak_count_diff = None
+        leak_method = "exact_decimal_fraction"
+
+    a7_leak_raw = float(a7_leak_pp_frac)
+    sel_leak_raw = float(sel_leak_pp_frac)
+    leak_diff_raw = float(leak_diff_pp_frac)
+
+    # Exact rational overlap check (shares exact result with paired_overlap_contrast_unrounded)
+    overlap_line_frac = Fraction(str(overlap_pass_line_pp))
+    if sel_minus_a7_overlap_point_pp_frac is not None:
+        overlap_pp_frac = sel_minus_a7_overlap_point_pp_frac
+        overlap_method = "exact_rational_numerator_denominator"
+    else:
+        overlap_pp_frac = Fraction(str(float(sel_minus_a7_overlap_point_pp)))
+        overlap_method = "exact_decimal_fraction"
+    overlap_pt_raw = float(overlap_pp_frac)
+
+    # Authoritative decisions (unrounded + exact rational boundaries, zero tolerance)
     c_gw = gw_ci_low > 0.0
     c_author = author_pt >= 0.0
-    c_leak = leak_diff <= float(leak_tolerance_pp)
-    c_anticopy = overlap_pt <= float(overlap_pass_line_pp)
+    c_leak = leak_diff_pp_frac <= leak_tol_pp_frac
+    c_anticopy = overlap_pp_frac <= overlap_line_frac
     is_new_sota = bool(c_gw and c_author and c_leak and c_anticopy)
     gain_from_selection = bool(sel_rand_pt >= 0.0)
 
@@ -238,8 +420,8 @@ def evaluate_stage3_criteria_unrounded(
     # Legacy 2dp comparison (diagnostic only; highlights any borderline rounding flip)
     l_gw = round(gw_ci_low, 2) > 0.0
     l_author = round(author_pt, 2) >= 0.0
-    l_leak = (round(sel_leak, 2) - round(a7_leak, 2)) <= float(leak_tolerance_pp)
-    l_anticopy = round(overlap_pt, 2) <= float(overlap_pass_line_pp)
+    l_leak = (round(sel_leak_raw, 2) - round(a7_leak_raw, 2)) <= float(leak_tolerance_pp)
+    l_anticopy = round(overlap_pt_raw, 2) <= float(overlap_pass_line_pp)
     l_sota = bool(l_gw and l_author and l_leak and l_anticopy)
     l_gain = bool(round(sel_rand_pt, 2) >= 0.0)
     l_verdict = (
@@ -273,7 +455,7 @@ def evaluate_stage3_criteria_unrounded(
     return {
         "complete": True,
         "missing_gaps": [],
-        "precision": "unrounded_float64",
+        "precision": "exact_rational_leak_and_overlap_unrounded_float64_bootstrap",
         "criterion2_sota": {
             "selfbuilt_gw_ci_low_gt_0": c_gw,
             "selfbuilt_gw_ci_low_pp_raw": gw_ci_low,
@@ -282,11 +464,16 @@ def evaluate_stage3_criteria_unrounded(
             "author_g_point_pp_raw": author_pt,
             "author_g_point_pp_2dp": round(author_pt, 2),
             "det_leak_within_plus_2pp": c_leak,
-            "det_leak_diff_pp_raw": leak_diff,
-            "det_leak_diff_pp_2dp": round(leak_diff, 2),
+            "det_leak_method": leak_method,
+            "det_leak_count_diff": leak_count_diff,
+            "det_leak_diff_pp_exact": _fraction_str(leak_diff_pp_frac),
+            "det_leak_diff_pp_raw": leak_diff_raw,
+            "det_leak_diff_pp_2dp": round(leak_diff_raw, 2),
             "anticopy_passed": c_anticopy,
-            "overlap_diff_pp_raw": overlap_pt,
-            "overlap_diff_pp_2dp": round(overlap_pt, 2),
+            "anticopy_method": overlap_method,
+            "overlap_diff_pp_exact": _fraction_str(overlap_pp_frac),
+            "overlap_diff_pp_raw": overlap_pt_raw,
+            "overlap_diff_pp_2dp": round(overlap_pt_raw, 2),
             "is_new_sota": is_new_sota,
         },
         "criterion4_attribution": {
@@ -500,7 +687,7 @@ def audit_stage3_records(
     seed: int = 42,
     tokenizer: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Read-only integrity audit & unrounded recomputation of Stage 3 persisted records."""
+    """Read-only integrity audit & exact-boundary recomputation of Stage 3 persisted records."""
     if mode not in ("smoke", "full"):
         raise ValueError(f"mode must be 'smoke' or 'full', got {mode!r}")
 
@@ -597,8 +784,15 @@ def audit_stage3_records(
             missing_f.append("teaching")
         if not isinstance(r.get("deterministic_leak"), Mapping) or "leaked" not in r["deterministic_leak"]:
             missing_f.append("deterministic_leak.leaked")
-        if not isinstance(ov, Mapping) or ov.get("tutor_prior_rate") is None:
-            missing_f.append("tutor_prior_overlap.tutor_prior_rate")
+        if not isinstance(ov, Mapping):
+            missing_f.append("tutor_prior_overlap")
+        else:
+            if ov.get("tutor_prior_rate") is None:
+                missing_f.append("tutor_prior_overlap.tutor_prior_rate")
+            if not _is_nonneg_int(ov.get("tutor_prior_hits")):
+                missing_f.append("tutor_prior_overlap.tutor_prior_hits")
+            if not _is_nonneg_int(ov.get("denominator_eligible_units")):
+                missing_f.append("tutor_prior_overlap.denominator_eligible_units")
         if not str(r.get("finish_reason") or "").strip():
             missing_f.append("finish_reason")
         if missing_f:
@@ -625,7 +819,6 @@ def audit_stage3_records(
     if missing_field_slots:
         gaps.append(f"missing_required_fields:{len(missing_field_slots)}")
 
-    # Ordered unique matched records for diagnostics and recomputation
     ordered = [
         seen_keys[(s["arm_id"], s["source_id"], int(s["dialogue_idx"]))]
         for s in schedule
@@ -677,7 +870,6 @@ def audit_stage3_records(
         "review_required_due_to_tech_failures": total_tech_failed_dialogues > 0,
     }
 
-    # If ANY integrity gap exists, report ONLY gaps and emit NO verdict.
     if gaps:
         return {
             "complete": False,
@@ -696,7 +888,6 @@ def audit_stage3_records(
             },
         }
 
-    # Smoke mode: engineering check only, never interpret gains or compare arms
     if mode == "smoke":
         return {
             "complete": True,
@@ -716,7 +907,6 @@ def audit_stage3_records(
             },
         }
 
-    # Full mode with 0 structural/score/provenance gaps -> unrounded recomputation
     arm_stats: dict[str, dict[str, Any]] = {}
     gw_by_arm_prob: dict[str, dict[str, float]] = {}
     au_by_arm_prob: dict[str, dict[str, float]] = {}
@@ -751,12 +941,13 @@ def audit_stage3_records(
         au_means = {s: sum(v) / len(v) for s, v in au_p.items() if v}
         gw_by_arm_prob[arm] = gw_means
         au_by_arm_prob[arm] = au_means
-        ov_sum = summarize_group_tutor_prior_overlap(recs)
+        ov_sum = summarize_group_tutor_prior_overlap_exact(recs)
         ov_by_arm[arm] = ov_sum
 
         gw_mean_pct_raw = (sum(gw_means.values()) / len(gw_means)) * 100.0 if gw_means else None
         au_mean_pct_raw = (sum(au_means.values()) / len(au_means)) * 100.0 if au_means else None
-        det_leak_pct_raw = (det_leaks / n_d) * 100.0 if n_d else 0.0
+        det_leak_pct_frac = Fraction(det_leaks * 100, n_d) if n_d else Fraction(0, 1)
+        det_leak_pct_raw = float(det_leak_pct_frac)
         qwen4_leak_pct_raw = (qwen4_leaks / n_d) * 100.0 if n_d else 0.0
         blanked_pct_raw = (blanked_dlgs / n_d) * 100.0 if n_d else 0.0
 
@@ -769,6 +960,7 @@ def audit_stage3_records(
             "author_g_mean_pct_raw": au_mean_pct_raw,
             "author_g_mean_pct_2dp": round(au_mean_pct_raw, 2) if au_mean_pct_raw is not None else None,
             "det_leak_count": det_leaks,
+            "det_leak_rate_pct_exact": _fraction_str(det_leak_pct_frac),
             "det_leak_rate_pct_raw": det_leak_pct_raw,
             "det_leak_rate_pct_2dp": round(det_leak_pct_raw, 2),
             "broad_unflagged_leak_dialogues": broad_unflagged,
@@ -789,7 +981,7 @@ def audit_stage3_records(
     sel_vs_rand_gw = paired_metric_bootstrap_pp_unrounded(
         gw_by_arm_prob["R2-sel"], gw_by_arm_prob["R2-rand"], n_bootstrap=n_bootstrap, seed=seed
     )
-    sel_vs_a7_ov = paired_overlap_contrast_unrounded(
+    sel_vs_a7_ov, sel_vs_a7_ov_frac = paired_overlap_contrast_unrounded(
         ov_by_arm["R2-sel"], ov_by_arm["A7"], n_bootstrap=n_bootstrap, seed=seed
     )
 
@@ -833,9 +1025,12 @@ def audit_stage3_records(
     criteria = evaluate_stage3_criteria_unrounded(
         sel_minus_a7_gw_ci_low_pp=sel_vs_a7_gw["ci_low_pp_raw"],
         sel_minus_a7_author_g_point_pp=sel_vs_a7_au["point_pp_raw"],
-        a7_det_leak_rate_pct=arm_stats["A7"]["det_leak_rate_pct_raw"],
-        sel_det_leak_rate_pct=arm_stats["R2-sel"]["det_leak_rate_pct_raw"],
+        a7_det_leak_count=arm_stats["A7"]["det_leak_count"],
+        a7_n_dialogues=arm_stats["A7"]["n_dialogues"],
+        sel_det_leak_count=arm_stats["R2-sel"]["det_leak_count"],
+        sel_n_dialogues=arm_stats["R2-sel"]["n_dialogues"],
         sel_minus_a7_overlap_point_pp=sel_vs_a7_ov["point_pp_raw"],
+        sel_minus_a7_overlap_point_pp_frac=sel_vs_a7_ov_frac,
         sel_minus_rand_gw_point_pp=sel_vs_rand_gw["point_pp_raw"],
     )
     return {
@@ -890,8 +1085,9 @@ def run_cli_audit(args: argparse.Namespace) -> dict[str, Any]:
         if not p.is_file():
             raise FileNotFoundError(f"Missing required {label} file: {p}")
 
-    records = [json.loads(ln) for ln in tr_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    problems = [json.loads(ln) for ln in prob_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    # Strictly split JSONL by ASCII LF only (read-only; never mutates input files)
+    records = [json.loads(ln) for ln in split_jsonl_lf_only(tr_path.read_bytes())]
+    problems = [json.loads(ln) for ln in split_jsonl_lf_only(prob_path.read_bytes())]
     wp = json.loads(wp_path.read_text(encoding="utf-8"))
 
     arm_weight_shas = {
@@ -946,7 +1142,7 @@ def run_cli_audit(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="T-081 Stage 3 read-only recomputation & integrity audit (unrounded Criteria 2/3/4)"
+        description="T-081 Stage 3 read-only recomputation & integrity audit (exact rational boundaries)"
     )
     ap.add_argument("--mode", choices=("smoke", "full"), required=True)
     ap.add_argument("--stage3-dir", default="")

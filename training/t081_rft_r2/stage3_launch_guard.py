@@ -1,4 +1,4 @@
-"""T-081 Stage 3 Dev-500 single-launch guard & same-batch Wave 1 -> Wave 2 gate (Inbox #19 B.2).
+"""T-081 Stage 3 Dev-500 single-launch guard & same-batch Wave 1 -> Wave 2 gate (Inbox #19 B.2, #20 v2).
 
 Guarantees:
   1. Fixed default ``RUN_DIR`` (``<work_root>/run_v1``) and ``OUT_DIR`` (``<run_dir>/stage3_full``).
@@ -7,9 +7,16 @@ Guarantees:
      formal artifact or existing marker immediately stops with rc=2 (never deletes/overwrites
      or auto-resumes on re-paste).
   3. Wave 1 (``A7,R2-sel``) and Wave 2 (``R2-rand``) share the same ``batch_id``.
-  4. Before Wave 2 starts, verifies the persisted transcripts belong STRICTLY to THIS batch's
-     Wave 1: matching ``batch_id``, valid state, zero duplicate keys, zero wrong cache keys,
-     zero unexpected / pre-existing Wave 2 keys, and complete Wave 1 slot coverage.
+  4. Reads JSONL strictly split by ``\\n`` (never ``str.splitlines()``).
+  5. After Wave 1 exits and all Wave 1 records are verified complete/unique/exact-key,
+     BEFORE authorizing Wave 2, checks for U+2028, U+2029, and U+0085. If any exist:
+       - preserves the untouched original under a separate backup filename;
+       - writes an equivalent JSON-escaped version to a temporary file;
+       - re-reads the temporary file using kit v10's exact ``splitlines()`` method and
+         verifies record-by-record equality with the original;
+       - atomically replaces the transcripts file and records both original and rewritten
+         SHA-256 hashes in the batch marker;
+       - stops (rc=2, refusing Wave 2) if ANY verification step fails.
 """
 from __future__ import annotations
 
@@ -20,7 +27,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 import uuid
 
 from training.t077_state_sft.eval_a7_b3_dev100 import build_cache_key
@@ -32,10 +39,27 @@ from training.t081_rft_r2.config import (
 from training.t081_rft_r2.eval_r2_dev500 import build_three_arm_interleaved_schedule
 
 T081_WORK_ROOT = Path("/dev/shm/zhujie_a_group/t081_work")
-
 WAVE1_ARMS: tuple[str, ...] = ("A7", "R2-sel")
 WAVE2_ARMS: tuple[str, ...] = ("R2-rand",)
 LAUNCH_MARKER_FILENAME = "stage3_full_launch.lock.json"
+
+SPECIAL_LINE_SEPARATORS: tuple[tuple[str, str, str], ...] = (
+    ("\u2028", "\\u2028", "U+2028"),
+    ("\u2029", "\\u2029", "U+2029"),
+    ("\u0085", "\\u0085", "U+0085"),
+)
+
+
+def split_jsonl_lf_only(raw_bytes: bytes) -> list[str]:
+    """Split UTF-8 JSONL strictly on ASCII LF (0x0A) so U+2028/U+2029/U+0085 never break rows."""
+    text = raw_bytes.decode("utf-8")
+    out: list[str] = []
+    for ln in text.split("\n"):
+        if ln.endswith("\r"):
+            ln = ln[:-1]
+        if ln.strip():
+            out.append(ln)
+    return out
 
 
 def resolve_fixed_full_paths(work_root: Path = T081_WORK_ROOT) -> dict[str, Path]:
@@ -208,7 +232,7 @@ def bind_batch_spec(
         clean_shas[arm] = got
 
     raw_probs = problems_jsonl.read_bytes()
-    probs = [json.loads(ln) for ln in raw_probs.decode("utf-8").splitlines() if ln.strip()]
+    probs = [json.loads(ln) for ln in split_jsonl_lf_only(raw_probs)]
     problem_ids = sorted(str(p["source_id"]) for p in probs)
     if not problem_ids:
         return {"ok": False, "reason": "EMPTY_PROBLEMS_LIST"}
@@ -277,14 +301,22 @@ def _verify_transcripts_against_expected(
         return {"ok": False, "reason": "MISSING_TRANSCRIPTS_FILE", "path": str(transcripts_path)}
 
     raw = transcripts_path.read_bytes()
-    lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+    lines = split_jsonl_lf_only(raw)
     seen: set[tuple[str, str, int]] = set()
     duplicates: list[list[Any]] = []
     unexpected: list[list[Any]] = []
     wrong_keys: list[dict[str, Any]] = []
 
     for idx, ln in enumerate(lines):
-        r = json.loads(ln)
+        try:
+            r = json.loads(ln)
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "reason": "MALFORMED_JSONL",
+                "line_index": idx,
+                "error": str(exc),
+            }
         key = (str(r.get("arm_id")), str(r.get("source_id")), int(r.get("dialogue_idx", -1)))
         if key not in expected_ck:
             unexpected.append([key[0], key[1], key[2], idx])
@@ -337,12 +369,166 @@ def _verify_transcripts_against_expected(
     }
 
 
+def sanitize_wave1_transcripts_if_needed(
+    transcripts_path: Path,
+    *,
+    batch_id: str,
+    transform_fn: Optional[Callable[[str], str]] = None,
+) -> dict[str, Any]:
+    """Escape literal U+2028/U+2029/U+0085 to equivalent JSON escapes before kit v10 Wave 2 reads.
+
+    Steps (Inbox #20 / Audit Section 2 Item 2):
+      1. Detect U+2028, U+2029, U+0085 in UTF-8 decoded Wave 1 transcripts.
+      2. If none present, leave file untouched.
+      3. If present:
+         - Preserve untouched original under ``<name>.wave1_orig.<batch_id>.bak`` (O_CREAT|O_EXCL, 0600)
+           and verify backup SHA-256 matches original.
+         - Write escaped text to temp file in the same directory (0600, fsync).
+         - Re-read temp file with kit v10's exact ``splitlines()`` method and assert
+           record-by-record parsed equality with original LF-split records and zero residual special chars.
+         - Only if every check passes, atomically replace ``transcripts_path`` via ``os.replace``
+           and verify final on-disk SHA-256.
+         - If any step fails, clean up temp file, leave original untouched, and return ``ok=False``.
+    """
+    orig_bytes = transcripts_path.read_bytes()
+    orig_sha256 = hashlib.sha256(orig_bytes).hexdigest()
+    orig_text = orig_bytes.decode("utf-8")
+
+    counts = {label: orig_text.count(ch) for ch, _, label in SPECIAL_LINE_SEPARATORS}
+    if sum(counts.values()) == 0:
+        return {
+            "ok": True,
+            "sanitized": False,
+            "special_char_counts": counts,
+            "original_sha256": orig_sha256,
+            "sanitized_sha256": orig_sha256,
+            "backup_path": None,
+        }
+
+    orig_lines = split_jsonl_lf_only(orig_bytes)
+    orig_records = [json.loads(ln) for ln in orig_lines]
+
+    backup_path = transcripts_path.with_name(f"{transcripts_path.name}.wave1_orig.{batch_id}.bak")
+    if os.path.lexists(backup_path):
+        return {
+            "ok": False,
+            "reason": "SANITIZE_BACKUP_ALREADY_EXISTS",
+            "backup_path": str(backup_path),
+            "original_sha256": orig_sha256,
+        }
+    try:
+        bfd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(bfd, "wb") as bf:
+            bf.write(orig_bytes)
+            bf.flush()
+            os.fsync(bf.fileno())
+    except OSError as exc:
+        return {
+            "ok": False,
+            "reason": "SANITIZE_BACKUP_WRITE_FAILED",
+            "error": str(exc),
+            "original_sha256": orig_sha256,
+        }
+    if hashlib.sha256(backup_path.read_bytes()).hexdigest() != orig_sha256:
+        return {
+            "ok": False,
+            "reason": "SANITIZE_BACKUP_HASH_MISMATCH",
+            "backup_path": str(backup_path),
+            "original_sha256": orig_sha256,
+        }
+
+    if transform_fn is not None:
+        sanitized_text = transform_fn(orig_text)
+    else:
+        sanitized_text = orig_text
+        for ch, esc, _ in SPECIAL_LINE_SEPARATORS:
+            sanitized_text = sanitized_text.replace(ch, esc)
+    sanitized_bytes = sanitized_text.encode("utf-8")
+    expected_sanitized_sha256 = hashlib.sha256(sanitized_bytes).hexdigest()
+
+    tmp_path = transcripts_path.with_name(f".{transcripts_path.name}.sanitize_tmp.{os.getpid()}")
+    try:
+        tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(tfd, "wb") as tf:
+            tf.write(sanitized_bytes)
+            tf.flush()
+            os.fsync(tf.fileno())
+
+        # Re-read temp file using kit v10's exact eval_r2_dev500.py:563 read method (splitlines)
+        v10_text = tmp_path.read_text(encoding="utf-8")
+        residual = {label: v10_text.count(ch) for ch, _, label in SPECIAL_LINE_SEPARATORS}
+        if sum(residual.values()) != 0:
+            return {
+                "ok": False,
+                "reason": "SANITIZE_VERIFICATION_FAILED",
+                "detail": f"residual_special_chars:{residual}",
+                "backup_path": str(backup_path),
+                "original_sha256": orig_sha256,
+            }
+        v10_lines = [ln for ln in v10_text.splitlines() if ln.strip()]
+        v10_records = [json.loads(ln) for ln in v10_lines]
+        if len(v10_records) != len(orig_records):
+            return {
+                "ok": False,
+                "reason": "SANITIZE_VERIFICATION_FAILED",
+                "detail": f"record_count_mismatch:{len(v10_records)}!={len(orig_records)}",
+                "backup_path": str(backup_path),
+                "original_sha256": orig_sha256,
+            }
+        for i, (r_orig, r_new) in enumerate(zip(orig_records, v10_records)):
+            if r_orig != r_new:
+                return {
+                    "ok": False,
+                    "reason": "SANITIZE_VERIFICATION_FAILED",
+                    "detail": f"parsed_record_mismatch_at_index:{i}",
+                    "backup_path": str(backup_path),
+                    "original_sha256": orig_sha256,
+                }
+
+        os.replace(tmp_path, transcripts_path)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": "SANITIZE_VERIFICATION_FAILED",
+            "detail": str(exc),
+            "backup_path": str(backup_path),
+            "original_sha256": orig_sha256,
+        }
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    actual_after_sha256 = hashlib.sha256(transcripts_path.read_bytes()).hexdigest()
+    if actual_after_sha256 != expected_sanitized_sha256:
+        return {
+            "ok": False,
+            "reason": "SANITIZE_FINAL_HASH_MISMATCH",
+            "expected_sha256": expected_sanitized_sha256,
+            "actual_sha256": actual_after_sha256,
+            "backup_path": str(backup_path),
+            "original_sha256": orig_sha256,
+        }
+
+    return {
+        "ok": True,
+        "sanitized": True,
+        "special_char_counts": counts,
+        "original_sha256": orig_sha256,
+        "sanitized_sha256": actual_after_sha256,
+        "backup_path": str(backup_path),
+    }
+
+
 def verify_wave1_before_wave2(
     *,
     work_root: Path = T081_WORK_ROOT,
     batch_id: str,
+    sanitize_transform_fn: Optional[Callable[[str], str]] = None,
 ) -> dict[str, Any]:
-    """Ensure Wave 2 ONLY continues THIS batch's verified Wave 1 (stops on wrong/duplicate/missing keys)."""
+    """Ensure Wave 2 ONLY continues THIS batch's verified Wave 1, escaping U+2028/U+2029/U+0085 if present."""
     paths = resolve_fixed_full_paths(work_root)
     marker = paths["marker"]
     if not marker.is_file():
@@ -363,12 +549,25 @@ def verify_wave1_before_wave2(
     if not chk["ok"]:
         return {"ok": False, "batch_id": batch_id, **chk}
 
+    san = sanitize_wave1_transcripts_if_needed(
+        paths["transcripts"],
+        batch_id=str(batch_id),
+        transform_fn=sanitize_transform_fn,
+    )
+    if not san["ok"]:
+        return {"ok": False, "batch_id": batch_id, **san}
+
     state.update(
         {
             "status": "WAVE2_AUTHORIZED",
             "wave1_verified": True,
             "wave1_records_count": chk["records_count"],
-            "wave1_transcripts_sha256": chk["transcripts_sha256"],
+            "wave1_sanitized": bool(san["sanitized"]),
+            "wave1_special_line_sep_counts": san["special_char_counts"],
+            "wave1_original_backup_path": san["backup_path"],
+            "wave1_original_transcripts_sha256": san["original_sha256"],
+            "wave1_sanitized_transcripts_sha256": san["sanitized_sha256"],
+            "wave1_transcripts_sha256": san["sanitized_sha256"],
             "wave1_verified_at_utc": datetime.now(timezone.utc).isoformat(),
         }
     )
@@ -378,7 +577,12 @@ def verify_wave1_before_wave2(
         "reason": "WAVE2_AUTHORIZED",
         "batch_id": batch_id,
         "wave1_records_count": chk["records_count"],
-        "wave1_transcripts_sha256": chk["transcripts_sha256"],
+        "wave1_sanitized": bool(san["sanitized"]),
+        "wave1_special_line_sep_counts": san["special_char_counts"],
+        "wave1_original_backup_path": san["backup_path"],
+        "wave1_original_transcripts_sha256": san["original_sha256"],
+        "wave1_sanitized_transcripts_sha256": san["sanitized_sha256"],
+        "wave1_transcripts_sha256": san["sanitized_sha256"],
     }
 
 
