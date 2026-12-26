@@ -47,8 +47,10 @@ PRO5000_DIR = Path(__file__).resolve().parents[1] / "a_group_pro5000"
 EXPECTED_GPU_INDICES = tuple(range(8))
 GPU_IDLE_MEM_LIMIT_MIB = 500
 EXPECTED_SMOKE_ORDER_SHA256 = "fd7e416a28c1f2c8b2dd7fced07205a18d6b7eb81ccca8c27038b3a57f2f2bd0"
-MIN_DATA_FREE_GIB = 15.0
-MIN_SHM_FREE_GIB = 80.0
+ESTIMATED_SHM_PEAK_GIB = float(tcfg.T074_HYPERPARAMS["estimated_shm_peak_gib"])
+SHM_SAFETY_MARGIN_GIB = float(tcfg.T074_HYPERPARAMS["shm_safety_margin_gib"])
+MIN_SHM_FREE_GIB = float(tcfg.T074_HYPERPARAMS["min_shm_free_gib"])
+MIN_DATA_FREE_GIB = float(tcfg.T074_HYPERPARAMS["min_data_free_gib"])
 
 
 def pick_free_ports(preferred: Sequence[int]) -> list[int]:
@@ -338,6 +340,7 @@ def preflight_smoke_inputs(
     student_dir: Path = tcfg.STUDENT_MODEL_DIR,
     qwen4_dir: Path = tcfg.QWEN4_JUDGE_DIR,
     check_disk: bool = True,
+    disk_info_fn: Callable[[], dict[str, Any]] = check_data_quota_gib,
 ) -> dict[str, Any]:
     """Verify clean run_dir, 24-problem manifest hash, read-only weights, and disk/quota."""
     stale_markers = (
@@ -378,10 +381,18 @@ def preflight_smoke_inputs(
 
     disk_info: dict[str, Any] = {}
     if check_disk:
-        disk_info = check_data_quota_gib()
-        if disk_info["df_shm_free_gib"] < MIN_SHM_FREE_GIB:
-            raise RuntimeError(f"/dev/shm free {disk_info['df_shm_free_gib']} GiB < {MIN_SHM_FREE_GIB} GiB")
-        rem_data = disk_info.get("quota_rem_gib", disk_info["df_data_free_gib"])
+        disk_info = dict(disk_info_fn())
+        disk_info["estimated_shm_peak_gib"] = ESTIMATED_SHM_PEAK_GIB
+        disk_info["shm_safety_margin_gib"] = SHM_SAFETY_MARGIN_GIB
+        disk_info["min_shm_free_gib"] = MIN_SHM_FREE_GIB
+        disk_info["min_data_free_gib"] = MIN_DATA_FREE_GIB
+        disk_info["ray_object_store_memory_bytes"] = int(tcfg.T074_HYPERPARAMS["ray_object_store_memory_bytes"])
+        if float(disk_info["df_shm_free_gib"]) < MIN_SHM_FREE_GIB:
+            raise RuntimeError(
+                f"/dev/shm free {disk_info['df_shm_free_gib']} GiB < {MIN_SHM_FREE_GIB} GiB "
+                f"(estimated_peak={ESTIMATED_SHM_PEAK_GIB} + margin={SHM_SAFETY_MARGIN_GIB})"
+            )
+        rem_data = float(disk_info.get("quota_rem_gib", disk_info["df_data_free_gib"]))
         if rem_data < MIN_DATA_FREE_GIB:
             raise RuntimeError(f"/data remaining {rem_data} GiB < {MIN_DATA_FREE_GIB} GiB")
 
@@ -436,7 +447,7 @@ def _terminate_pg(pid: int, grace_s: float = 15.0) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher (kit v4)")
+    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher (kit v6)")
     ap.add_argument("--base", type=Path, default=tcfg.BASE)
     ap.add_argument("--run-dir", type=Path, default=None)
     ap.add_argument("--steps", type=int, default=int(tcfg.T074_HYPERPARAMS["stage1_v2_gate_steps"]))
@@ -455,7 +466,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir = (
         Path(args.run_dir)
         if args.run_dir is not None
-        else (tcfg.RUN_DIR / "smoke" / f"smoke_v5_{time.strftime('%Y%m%d_%H%M%S')}")
+        else (tcfg.RUN_DIR / "smoke" / f"smoke_v6_{time.strftime('%Y%m%d_%H%M%S')}")
     )
     ports = pick_free_ports([18961, 18962, 18971, 18972, 18981])
     help_text = ""

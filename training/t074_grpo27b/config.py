@@ -141,6 +141,15 @@ T074_HYPERPARAMS: dict[str, Any] = {
     "lambda_len": 0.0,
     "beta_bin": 0.0,
     "w_g": 0.0,
+    # Space & memory-disk control (kit v6, inbox #10)
+    "checkpoint_save_contents": ["extra"],   # LoRA-only (no 27B full FSDP shards)
+    "checkpoint_load_contents": ["extra"],
+    "model_use_shm": False,                  # never copy 51 GiB weights to /dev/shm/verl-cache
+    "ray_object_store_memory_bytes": 8 * 1024 ** 3,  # explicit 8 GiB cap (never 30% RAM default)
+    "estimated_shm_peak_gib": 16.0,          # 8 Ray + 2 LoRA ckpt + 3 vLLM/NCCL + 2 sync + 1 misc
+    "shm_safety_margin_gib": 20.0,           # inbox #10: peak + 20 GiB
+    "min_shm_free_gib": 36.0,                # 16.0 + 20.0
+    "min_data_free_gib": 5.0,                # inbox #10: ~20 MiB write -> 5 GiB quota floor
 }
 
 # 8-GPU layout for 27B LoRA GRPO on RTX PRO 5000 (8 x 72 GiB)
@@ -302,6 +311,7 @@ def build_t074_overrides(
         f"++data.apply_chat_template_kwargs.preserve_thinking={str(bool(hp['preserve_thinking'])).lower()}",
         # Model & LoRA (read-only SFT merged + language-only LoRA)
         f"actor_rollout_ref.model.path={model_path}",
+        f"actor_rollout_ref.model.use_shm={str(bool(hp['model_use_shm'])).lower()}",
         "actor_rollout_ref.model.trust_remote_code=true",
         f"actor_rollout_ref.model.enable_gradient_checkpointing={str(bool(hp['enable_gradient_checkpointing'])).lower()}",
         f"actor_rollout_ref.model.lora_rank={int(hp['lora_rank'])}",
@@ -337,8 +347,8 @@ def build_t074_overrides(
         f"actor_rollout_ref.actor.optim.override_optimizer_config.eps={hp['adam_eps']}",
         f"actor_rollout_ref.actor.fsdp_config.param_offload={str(bool(hp['param_offload'])).lower()}",
         f"actor_rollout_ref.actor.fsdp_config.optimizer_offload={str(bool(hp['optimizer_offload'])).lower()}",
-        "actor_rollout_ref.actor.checkpoint.save_contents=[model,extra]",
-        "actor_rollout_ref.actor.checkpoint.load_contents=[model,extra]",
+        f"actor_rollout_ref.actor.checkpoint.save_contents=[{','.join(hp['checkpoint_save_contents'])}]",
+        f"actor_rollout_ref.actor.checkpoint.load_contents=[{','.join(hp['checkpoint_load_contents'])}]",
         # Rollout: vLLM async + LoRA sync via safetensors & layered_summon
         "actor_rollout_ref.rollout.name=vllm",
         "actor_rollout_ref.rollout.mode=async",
@@ -393,6 +403,7 @@ def build_t074_overrides(
         # Ray & transcript persistence (worker rule 20)
         "++ray_kwargs.ray_init.address=local",
         f"++ray_kwargs.ray_init._temp_dir={raytmp}",
+        f"++ray_kwargs.ray_init.object_store_memory={int(hp['ray_object_store_memory_bytes'])}",
         f"++ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={conv_dir}",
         f"++ray_kwargs.ray_init.runtime_env.env_vars.T074_WORK_DIR={work_dir}",
     ]
@@ -458,6 +469,35 @@ def verify_resolved_config(cfg: Any, *, check_verl_registry: bool = False) -> di
         if val is not False:
             raise ValueError(f"Disabled feature {flag} must be False, got {val!r}")
 
+    raw_save_contents = _get(cfg, "actor_rollout_ref.actor.checkpoint.save_contents")
+    if isinstance(raw_save_contents, str):
+        save_contents = [x.strip() for x in raw_save_contents.strip("[]").split(",") if x.strip()]
+    elif raw_save_contents is None:
+        save_contents = []
+    else:
+        save_contents = [str(x).strip() for x in raw_save_contents if str(x).strip()]
+    forbidden_save = [x for x in ("model", "optimizer", "hf_model") if x in save_contents]
+    if forbidden_save:
+        raise ValueError(
+            f"T-074 kit v6 forbids full-model/optimizer checkpoint saving ({forbidden_save}); "
+            f"got save_contents={save_contents!r}"
+        )
+
+    model_use_shm = _get(cfg, "actor_rollout_ref.model.use_shm", False)
+    if model_use_shm is True or str(model_use_shm).lower() == "true":
+        raise ValueError(f"Resolved actor_rollout_ref.model.use_shm must be False, got {model_use_shm!r}")
+
+    raw_obj_store = _get(cfg, "ray_kwargs.ray_init.object_store_memory")
+    if raw_obj_store is None:
+        raise ValueError("Resolved ray_kwargs.ray_init.object_store_memory must be explicitly set (not None)")
+    obj_store_bytes = int(raw_obj_store)
+    max_obj_store = int(T074_HYPERPARAMS["ray_object_store_memory_bytes"])
+    if obj_store_bytes <= 0 or obj_store_bytes > max_obj_store:
+        raise ValueError(
+            f"Resolved ray_kwargs.ray_init.object_store_memory={obj_store_bytes} "
+            f"must be in (0, {max_obj_store}]"
+        )
+
     resolved_fn_name = "not_checked"
     if check_verl_registry:
         from verl.trainer.ppo.core_algos import (
@@ -480,4 +520,7 @@ def verify_resolved_config(cfg: Any, *, check_verl_registry: bool = False) -> di
         "lora_rank": lora_rank,
         "preserve_thinking": preserve_think,
         "omit_teacher_turns": omit_teacher,
+        "checkpoint_save_contents": save_contents,
+        "model_use_shm": False,
+        "ray_object_store_memory_bytes": obj_store_bytes,
     }

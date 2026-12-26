@@ -1026,5 +1026,325 @@ class TestT074KitV5OnlineRewardAndAudit(unittest.TestCase):
             jdg_srv.server_close()
 
 
+
+class TestT074KitV6SpaceAndCheckpointControl(unittest.TestCase):
+    """Kit v6 (inbox #10): LoRA-only ckpt save/reload, disk/quota boundaries, Ray object_store_memory."""
+
+    def test_lora_only_checkpoint_save_and_reload_verification(self) -> None:
+        import json
+
+        class _FakeLoRAModule:
+            def __init__(self) -> None:
+                self.peft_config = {
+                    "default": {
+                        "peft_type": "LORA",
+                        "r": 32,
+                        "lora_alpha": 64,
+                        "target_modules": {"q_proj", "v_proj"},
+                    }
+                }
+                self._params = {
+                    "_fsdp_wrapped_module.base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight": [
+                        [0.25, -0.5],
+                        [0.125, 0.75],
+                    ],
+                    "_fsdp_wrapped_module.base_model.model.layers.0.self_attn.q_proj.lora_B.default.weight": [
+                        [0.01, -0.02],
+                        [0.03, 0.04],
+                    ],
+                    "base_model.model.layers.0.self_attn.q_proj.base_layer.weight": [[9.0, 9.0]],
+                }
+
+            def named_parameters(self):
+                return list(self._params.items())
+
+        class _FakeNativeTrainer:
+            def __init__(self, ckpt_root: Path, mod: _FakeLoRAModule, *, write_builtin: bool, write_bad_shard: bool = False) -> None:
+                self.actor_rollout_wg = mod
+                self.global_steps = 3
+                self.config = {
+                    "trainer": {"default_local_dir": str(ckpt_root)},
+                    "ray_kwargs": {"ray_init": {"object_store_memory": int(tcfg.T074_HYPERPARAMS["ray_object_store_memory_bytes"])}},
+                }
+                self._write_builtin = write_builtin
+                self._write_bad_shard = write_bad_shard
+
+            def init_workers(self):
+                return "ok"
+
+            def _save_checkpoint(self):
+                step_dir = Path(self.config["trainer"]["default_local_dir"]) / f"global_step_{self.global_steps}"
+                actor_dir = step_dir / "actor"
+                (actor_dir / "huggingface").mkdir(parents=True, exist_ok=True)
+                (actor_dir / "extra_state_world_size_4_rank_0.pt").write_bytes(b"extra")
+                (actor_dir / "fsdp_config.json").write_text("{}", encoding="utf-8")
+                if self._write_bad_shard:
+                    (actor_dir / "model_world_size_4_rank_0.pt").write_bytes(b"full27b")
+                if self._write_builtin:
+                    lora_dir = actor_dir / "lora_adapter"
+                    lora_dir.mkdir(parents=True, exist_ok=True)
+                    payload = {
+                        te.normalize_lora_param_key(k): v
+                        for k, v in self.actor_rollout_wg.named_parameters()
+                        if "lora_" in k
+                    }
+                    (lora_dir / "adapter_model.safetensors").write_text(json.dumps(payload), encoding="utf-8")
+                    (lora_dir / "adapter_config.json").write_text(json.dumps({"r": 32, "lora_alpha": 64}), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # Case 1: veRL built-in lora_adapter present -> verifies exact reload match, 0 full shards
+            audit1 = base / "audit1.jsonl"
+            mod1 = _FakeLoRAModule()
+            bound1 = te.bound_t074_trainer(_FakeNativeTrainer, audit_jsonl=audit1)
+            tr1 = bound1(base / "ckpt1", mod1, write_builtin=True)
+            tr1._save_checkpoint()
+            rows1 = [json.loads(l) for l in audit1.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(rows1[-1]["event"], "lora_ckpt_save_load_verify")
+            self.assertEqual(rows1[-1]["save_method"], "verl_builtin_lora_adapter")
+            self.assertTrue(rows1[-1]["reload_exact_match"])
+            self.assertEqual(rows1[-1]["max_abs_diff"], 0.0)
+            self.assertEqual(rows1[-1]["tensors_checked"], 2)
+            self.assertEqual(rows1[-1]["full_model_shards_found"], 0)
+
+            # Case 2: veRL built-in lora_adapter missing -> standalone fallback export + reload match
+            audit2 = base / "audit2.jsonl"
+            mod2 = _FakeLoRAModule()
+            bound2 = te.bound_t074_trainer(_FakeNativeTrainer, audit_jsonl=audit2)
+            tr2 = bound2(base / "ckpt2", mod2, write_builtin=False)
+            tr2._save_checkpoint()
+            rows2 = [json.loads(l) for l in audit2.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(rows2[-1]["save_method"], "fallback_standalone_lora_export")
+            self.assertTrue(rows2[-1]["reload_exact_match"])
+            self.assertEqual(rows2[-1]["max_abs_diff"], 0.0)
+            cfg_saved = json.loads((base / "ckpt2" / "global_step_3" / "actor" / "lora_adapter" / "adapter_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_saved["target_modules"], ["q_proj", "v_proj"])
+
+            # Case 3: Tampering saved adapter weight -> reload verification detects mismatch
+            adapter_p = base / "ckpt1" / "global_step_3" / "actor" / "lora_adapter" / "adapter_model.safetensors"
+            tampered = json.loads(adapter_p.read_text(encoding="utf-8"))
+            first_k = sorted(tampered.keys())[0]
+            tampered[first_k][0][0] += 0.5
+            adapter_p.write_text(json.dumps(tampered), encoding="utf-8")
+            bad_rec = te.verify_lora_checkpoint_save_and_reload(
+                mod1,
+                actor_local_path=base / "ckpt1" / "global_step_3" / "actor",
+                step_ckpt_dir=base / "ckpt1" / "global_step_3",
+            )
+            self.assertFalse(bad_rec["reload_exact_match"])
+            self.assertAlmostEqual(bad_rec["max_abs_diff"], 0.5)
+
+            # Case 4: Accidental 27B full-model shard -> raises RuntimeError
+            audit3 = base / "audit3.jsonl"
+            bound3 = te.bound_t074_trainer(_FakeNativeTrainer, audit_jsonl=audit3)
+            tr3 = bound3(base / "ckpt3", _FakeLoRAModule(), write_builtin=True, write_bad_shard=True)
+            with self.assertRaises(RuntimeError):
+                tr3._save_checkpoint()
+
+            # Case 5: Real torch.bfloat16 + safetensors.torch save/reload when installed
+            try:
+                import torch
+                import safetensors.torch  # noqa: F401
+            except Exception:
+                torch = None
+            if torch is not None:
+                class _RealTorchLoRAMod:
+                    def __init__(self) -> None:
+                        self.peft_config = {"default": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "target_modules": {"q_proj"}}}
+                        self._p = {
+                            "base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight": torch.randn(4, 8, dtype=torch.bfloat16),
+                            "base_model.model.layers.0.self_attn.q_proj.lora_B.default.weight": torch.randn(8, 4, dtype=torch.bfloat16),
+                        }
+                    def named_parameters(self):
+                        return list(self._p.items())
+
+                rmod = _RealTorchLoRAMod()
+                rstep = base / "ckpt_torch" / "global_step_3"
+                ractor = rstep / "actor"
+                ractor.mkdir(parents=True, exist_ok=True)
+                rrec = te.verify_lora_checkpoint_save_and_reload(rmod, actor_local_path=ractor, step_ckpt_dir=rstep)
+                self.assertEqual(rrec["save_method"], "fallback_standalone_lora_export")
+                self.assertTrue(rrec["reload_exact_match"])
+                self.assertEqual(rrec["max_abs_diff"], 0.0)
+                self.assertGreater(rrec["adapter_bytes"], 0)
+                self.assertEqual(rrec["full_model_shards_found"], 0)
+
+    def test_disk_and_quota_threshold_boundaries(self) -> None:
+        import json
+
+        self.assertEqual(s1.ESTIMATED_SHM_PEAK_GIB, 16.0)
+        self.assertEqual(s1.SHM_SAFETY_MARGIN_GIB, 20.0)
+        self.assertEqual(s1.MIN_SHM_FREE_GIB, 36.0)
+        self.assertEqual(s1.MIN_DATA_FREE_GIB, 5.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest_dir = root / "manifests"
+            manifest_dir.mkdir()
+            ids = [f"smoke_{i:02d}" for i in range(24)]
+            (manifest_dir / "smoke_24_ids.jsonl").write_text(
+                "".join(json.dumps({"source_id": sid}) + "\n" for sid in ids),
+                encoding="utf-8",
+            )
+            sha = ps.sha256_id_list(ids)
+            (manifest_dir / "manifest_summary.json").write_text(json.dumps({"smoke_order_sha256": sha}), encoding="utf-8")
+            sft_dir = root / "sft"
+            sft_dir.mkdir()
+            for shard in tcfg.EXPECTED_SFT_SHARD_SHA256:
+                (sft_dir / shard).write_bytes(b"fake")
+            stu_dir = root / "student"
+            stu_dir.mkdir()
+            q4_dir = root / "qwen4"
+            q4_dir.mkdir()
+
+            def _run(shm_free: float, quota_rem: float) -> dict:
+                return s1.preflight_smoke_inputs(
+                    run_dir=root / f"run_{shm_free}_{quota_rem}",
+                    manifest_dir=manifest_dir,
+                    expected_smoke_sha256=sha,
+                    sft_dir=sft_dir,
+                    student_dir=stu_dir,
+                    qwen4_dir=q4_dir,
+                    check_disk=True,
+                    disk_info_fn=lambda: {
+                        "df_shm_free_gib": shm_free,
+                        "df_data_free_gib": 417.27,
+                        "quota_rem_gib": quota_rem,
+                    },
+                )
+
+            # Exact boundary pass (36.00 GiB shm, 5.00 GiB quota) and current Pro 5000 values (61.56 / 9.77)
+            ok_edge = _run(36.00, 5.00)
+            self.assertEqual(ok_edge["disk"]["min_shm_free_gib"], 36.0)
+            self.assertEqual(ok_edge["disk"]["min_data_free_gib"], 5.0)
+            ok_live = _run(61.56, 9.77)
+            self.assertTrue(ok_live["weights_ok"])
+
+            # Just below shm boundary (35.99 GiB) -> fails
+            with self.assertRaises(RuntimeError):
+                _run(35.99, 9.77)
+
+            # Just below quota boundary (4.99 GiB) -> fails
+            with self.assertRaises(RuntimeError):
+                _run(61.56, 4.99)
+
+    def test_ray_object_store_memory_propagates_to_ray_init(self) -> None:
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            expected_bytes = int(tcfg.T074_HYPERPARAMS["ray_object_store_memory_bytes"])
+            self.assertEqual(expected_bytes, 8 * 1024 ** 3)
+
+            ovs = tcfg.build_t074_overrides(
+                work_dir=p / "work",
+                ckpt_dir=p / "ckpt",
+                raytmp=p / "raytmp",
+                train_parquet=p / "train.parquet",
+                val_parquet=p / "val.parquet",
+                interaction_config=p / "inter.yaml",
+                agent_loop_config=p / "loop.yaml",
+                conv_dir=p / "conv",
+                total_steps=3,
+                save_freq=3,
+            )
+            self.assertIn(f"++ray_kwargs.ray_init.object_store_memory={expected_bytes}", ovs)
+            self.assertIn("actor_rollout_ref.actor.checkpoint.save_contents=[extra]", ovs)
+            self.assertIn("actor_rollout_ref.model.use_shm=false", ovs)
+
+            # Parse overrides into nested dict & confirm verification rejects missing/bad values
+            nested = TestT074ConfigAndEntrypoint()._parse_overrides_to_nested(ovs)
+            verified = tcfg.verify_resolved_config(nested, check_verl_registry=False)
+            self.assertEqual(verified["checkpoint_save_contents"], ["extra"])
+            self.assertEqual(verified["ray_object_store_memory_bytes"], expected_bytes)
+
+            # Forbidden save_contents=[model,extra] must fail
+            nested["actor_rollout_ref"]["actor"]["checkpoint"]["save_contents"] = ["model", "extra"]
+            with self.assertRaises(ValueError):
+                tcfg.verify_resolved_config(nested, check_verl_registry=False)
+            nested["actor_rollout_ref"]["actor"]["checkpoint"]["save_contents"] = ["extra"]
+
+            # Missing ray object_store_memory must fail
+            nested["ray_kwargs"]["ray_init"].pop("object_store_memory")
+            with self.assertRaises(ValueError):
+                tcfg.verify_resolved_config(nested, check_verl_registry=False)
+            nested["ray_kwargs"]["ray_init"]["object_store_memory"] = expected_bytes
+
+            # End-to-end propagation through run_trainer -> main_ppo.run_ppo -> ray.init(**kwargs)
+            captured_ray_init: dict = {}
+
+            fake_ray = types.ModuleType("ray")
+            fake_ray.is_initialized = lambda: False
+            fake_ray.init = lambda **kw: captured_ray_init.update(kw)
+            fake_ray.remote = lambda **rkw: (lambda cls: cls)
+
+            fake_main_ppo = types.ModuleType("verl.trainer.main_ppo")
+
+            class _StubTaskRunner:
+                def run(self, config):
+                    return "ran"
+
+            class _StubRayPPOTrainer:
+                pass
+
+            def _fake_run_ppo(cfg, task_runner_class=None):
+                ray_init_kwargs = cfg["ray_kwargs"]["ray_init"]
+                fake_ray.init(**dict(ray_init_kwargs))
+
+            fake_main_ppo.TaskRunner = _StubTaskRunner
+            fake_main_ppo.RayPPOTrainer = _StubRayPPOTrainer
+            fake_main_ppo.run_ppo = _fake_run_ppo
+
+            fake_verl = types.ModuleType("verl")
+            fake_verl_trainer = types.ModuleType("verl.trainer")
+            fake_verl_trainer.main_ppo = fake_main_ppo
+            fake_verl.trainer = fake_verl_trainer
+
+            old_mods = {k: sys.modules.get(k) for k in ("ray", "verl", "verl.trainer", "verl.trainer.main_ppo")}
+            old_compose = te.compose_hydra_config
+            old_verify = tcfg.verify_resolved_config
+            old_build_al = None
+            import training.t074_grpo27b.agent_loop_t074 as al_mod
+            old_build_al = al_mod.build_agent_loop_class
+            try:
+                sys.modules["ray"] = fake_ray
+                sys.modules["verl"] = fake_verl
+                sys.modules["verl.trainer"] = fake_verl_trainer
+                sys.modules["verl.trainer.main_ppo"] = fake_main_ppo
+
+                def _fake_compose(*, eduardo_config_dir, overrides, config_name="eduardo_base"):
+                    d = TestT074ConfigAndEntrypoint()._parse_overrides_to_nested(list(overrides))
+                    d["ray_kwargs"]["ray_init"]["object_store_memory"] = int(d["ray_kwargs"]["ray_init"]["object_store_memory"])
+                    return d
+
+                te.compose_hydra_config = _fake_compose
+                tcfg.verify_resolved_config = lambda cfg, check_verl_registry=False: old_verify(cfg, check_verl_registry=False)
+                al_mod.build_agent_loop_class = lambda: None
+
+                res = te.run_trainer(
+                    eduardo_config_dir=p / "edu_cfg",
+                    work_dir=p / "work",
+                    ckpt_dir=p / "ckpt",
+                    raytmp=p / "raytmp",
+                    train_parquet=p / "train.parquet",
+                    val_parquet=p / "val.parquet",
+                    total_steps=3,
+                    save_freq=3,
+                    check_only=False,
+                )
+                self.assertEqual(res["status"], "TRAIN_DONE")
+                self.assertEqual(captured_ray_init.get("object_store_memory"), expected_bytes)
+                self.assertEqual(captured_ray_init.get("address"), "local")
+            finally:
+                te.compose_hydra_config = old_compose
+                tcfg.verify_resolved_config = old_verify
+                al_mod.build_agent_loop_class = old_build_al
+                for k, old in old_mods.items():
+                    if old is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old
+
 if __name__ == "__main__":
     unittest.main()

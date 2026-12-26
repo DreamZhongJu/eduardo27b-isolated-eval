@@ -113,6 +113,7 @@ def summarize_smoke_run(
 ) -> dict[str, Any]:
     """Compute all Stage 1 empirical metrics + 3 offline reward diagnostics."""
     step0_rows = [r for r in step_audit_rows if r.get("event") == "step0_lora_init"]
+    ckpt_rows = [r for r in step_audit_rows if r.get("event") == "lora_ckpt_save_load_verify"]
     update_rows = [r for r in step_audit_rows if r.get("event") == "step_update_audit"]
     update_rows.sort(key=lambda r: int(r.get("step", 0)))
 
@@ -243,6 +244,8 @@ def summarize_smoke_run(
         },
         "reward_diagnostics": diag,
         "stage2_lr_recommendation": stage2_lr_rec,
+        "ray_object_store": ({"configured_object_store_memory_bytes": step0_rows[0].get("configured_object_store_memory_bytes"), "actual_cluster_object_store_memory_bytes": step0_rows[0].get("actual_cluster_object_store_memory_bytes")} if step0_rows and step0_rows[0].get("configured_object_store_memory_bytes") is not None else None),
+        "lora_ckpt_verify": ckpt_rows[-1] if ckpt_rows else None,
     }
 
 
@@ -294,6 +297,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"overall_reject_rate: {g['overall_reject_rate']}")
     print(f"reject_rate_stop_triggered: {g['reject_rate_stop_triggered']}")
     print(f"stage2_lr_recommendation: {summary['stage2_lr_recommendation']}")
+    rc_obj = summary.get("ray_object_store") or {}
+    if rc_obj:
+        print(f"ray_object_store_configured_bytes: {rc_obj.get('configured_object_store_memory_bytes')}")
+        print(f"ray_object_store_actual_bytes: {rc_obj.get('actual_cluster_object_store_memory_bytes')}")
+    lv = summary.get("lora_ckpt_verify") or {}
+    if lv:
+        print(f"lora_ckpt_save_method: {lv.get('save_method')}")
+        print(f"lora_ckpt_reload_exact_match: {lv.get('reload_exact_match')}")
+        print(f"lora_ckpt_max_abs_diff: {lv.get('max_abs_diff')}")
+        print(f"lora_ckpt_adapter_bytes: {lv.get('adapter_bytes')}")
+        print(f"lora_ckpt_total_bytes: {lv.get('total_ckpt_bytes')}")
+        print(f"lora_ckpt_full_model_shards: {lv.get('full_model_shards_found')}")
     print(f"diag_available: {d.get('available')}")
     if d.get("available"):
         print(f"diag_usable_groups: {d['usable_groups']}/{d['groups']}")
