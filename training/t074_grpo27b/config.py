@@ -7,6 +7,7 @@ entrypoints are recorded in ``LEGACY_DIFFS`` for Stage 0 review.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -368,6 +369,7 @@ def build_t074_overrides(
         f"actor_rollout_ref.rollout.max_num_batched_tokens={int(hp['max_model_len'])}",
         "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1",
         "actor_rollout_ref.rollout.agent.num_workers=2",
+        "actor_rollout_ref.rollout.agent.default_agent_loop=t074_agent",
         f"actor_rollout_ref.rollout.agent.agent_loop_config_path={agent_loop_config}",
         "actor_rollout_ref.rollout.multi_turn.enable=true",
         "actor_rollout_ref.rollout.multi_turn.format=hermes",
@@ -406,6 +408,11 @@ def build_t074_overrides(
         f"++ray_kwargs.ray_init.object_store_memory={int(hp['ray_object_store_memory_bytes'])}",
         f"++ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={conv_dir}",
         f"++ray_kwargs.ray_init.runtime_env.env_vars.T074_WORK_DIR={work_dir}",
+        *(
+            [f"++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH={os.environ['PYTHONPATH']}"]
+            if os.environ.get("PYTHONPATH")
+            else []
+        ),
     ]
 
 

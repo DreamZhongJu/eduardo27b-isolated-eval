@@ -1426,5 +1426,168 @@ class TestT074KitV7QuotaAndSystemOutputParsing(unittest.TestCase):
         self.assertEqual(details["mem_by_gpu"], {i: 0 for i in range(8)})
         self.assertEqual(details["compute_apps"], [])
 
+
+class TestT074KitV8Qwen4AndDownstreamPlumbing(unittest.TestCase):
+    """Kit v8 (inbox #13): T-081-aligned Qwen4 launch, auto error snippet, agent_loop/reward migration."""
+
+    def test_qwen4_cmd_and_env_match_t081_pro5000_precedent(self) -> None:
+        qwen4_py = Path("/data/users/zhujie/bzhang/a_group_pro5000/envs/vllm-qwen4/bin/python")
+        help_text = (
+            "usage: api_server [--reasoning-parser qwen4] [--moe-backend triton] "
+            "[--disable-flashinfer-autotune] [--language-model-only]"
+        )
+        cmd = s1.build_qwen4_vllm_cmd(qwen4_py, port=18981, help_text=help_text)
+        self.assertIn("--language-model-only", cmd)
+        self.assertIn("--moe-backend", cmd)
+        self.assertEqual(cmd[cmd.index("--moe-backend") + 1], "triton")
+        self.assertIn("--reasoning-parser", cmd)
+        self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "qwen4")
+        self.assertIn("--disable-flashinfer-autotune", cmd)
+        self.assertIn("--trust-remote-code", cmd)
+        self.assertIn("--enable-prefix-caching", cmd)
+        self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], "2")
+        self.assertEqual(cmd[cmd.index("--gpu-memory-utilization") + 1], "0.9")
+
+        base_env = {
+            "LD_LIBRARY_PATH": "/data/users/zhujie/bzhang/a_group_pro5000/envs/pro5000-fast/lib",
+            "PYTHONPATH": "/tmp/kit:/data/users/zhujie/bzhang/a_group_pro5000/source/EduardoRL",
+            "PATH": "/data/users/zhujie/bzhang/a_group_pro5000/envs/pro5000-fast/bin:/usr/bin",
+            "VLLM_API_KEY": "tok123",
+        }
+        qenv = s1.build_qwen4_vllm_env(base_env, qwen4_py, cuda_visible_devices="4,5")
+        self.assertEqual(qenv["CUDA_VISIBLE_DEVICES"], "4,5")
+        self.assertEqual(qenv["VLLM_USE_FLASHINFER_SAMPLER"], "0")
+        self.assertEqual(qenv["PYTHONPATH"], "")
+        self.assertTrue(
+            qenv["LD_LIBRARY_PATH"].startswith(
+                "/data/users/zhujie/bzhang/a_group_pro5000/envs/vllm-qwen4/lib:"
+            )
+        )
+        self.assertTrue(
+            qenv["PATH"].startswith(
+                "/data/users/zhujie/bzhang/a_group_pro5000/envs/vllm-qwen4/bin:"
+            )
+        )
+        self.assertEqual(qenv["VLLM_API_KEY"], "tok123")
+
+        plan = s1.build_service_plan(
+            py_exe=Path("/data/users/zhujie/bzhang/a_group_pro5000/envs/pro5000-fast/bin/python"),
+            qwen4_py=qwen4_py,
+            work_dir=Path("/tmp/smoke_v8"),
+            ports=[18961, 18962, 18971, 18972, 18981],
+            help_text=help_text,
+        )
+        q_svc = next(s for s in plan["services"] if s["name"] == "qwen4_judge")
+        self.assertEqual(q_svc.get("env_mode"), "qwen4_isolated")
+        self.assertIn("--language-model-only", q_svc["cmd"])
+
+    def test_extract_earliest_error_snippet_captures_real_v7_ptx_error_and_redacts_prose(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "qwen4_judge.log"
+            log.write_text(
+                "\n".join(
+                    [
+                        "INFO startup ok",
+                        "INFO loading weights",
+                        "(Worker_TP1 pid=1) ERROR 12-27 21:44:56 WorkerProc hit an exception.",
+                        "Traceback (most recent call last):",
+                        '  File "gpu_worker.py", line 825, in determine_available_memory',
+                        "    self.model_runner.profile_run()",
+                        '  File "model_runner.py", line 1118, in profile_run',
+                        "    self.model_state.encoder_runner.profile_encoder_cache()",
+                        *[f'  File "frame_{i}.py", line {i}, in f{i}' for i in range(25)],
+                        '{"problem": "Find x such that x^2=4", "messages": [{"role": "user", "content": "secret"}]}',
+                        "RuntimeError: Worker failed with error 'CUDA error: the provided PTX was compiled with an unsupported toolchain. (cudaErrorUnsupportedPtxVersion)'",
+                        "Later noisy line",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            summary = s1.format_failure_summary(
+                run_dir=Path(td),
+                error_message="Service qwen4_judge exited early with rc=1",
+                failed_logs=[("qwen4_judge", "qwen4_judge.log")],
+            )
+            self.assertIn("===FAILURE_SUMMARY_BEGIN===", summary)
+            self.assertIn("===FAILURE_SUMMARY_END===", summary)
+            self.assertIn("profile_encoder_cache", summary)
+            self.assertIn("cudaErrorUnsupportedPtxVersion", summary)
+            self.assertNotIn("Find x such that", summary)
+            self.assertNotIn("secret", summary)
+
+    def test_agent_loop_yaml_registers_callable_factory_for_both_names_and_reward_migration(self) -> None:
+        import training.t074_grpo27b.agent_loop_t074 as al_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            _, al_yaml = te.write_t074_yaml_configs(work_dir=p)
+            txt = al_yaml.read_text(encoding="utf-8")
+            self.assertIn("- name: t074_agent", txt)
+            self.assertIn("- name: eduardo_agent", txt)
+            self.assertIn("training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop", txt)
+            self.assertNotIn("build_agent_loop_class", txt)
+
+            captured = {}
+
+            class _FakeLoop:
+                def __init__(self, *args, **kwargs):
+                    captured["args"] = args
+                    captured["kwargs"] = kwargs
+
+            old_build = al_mod.build_agent_loop_class
+            try:
+                al_mod.build_agent_loop_class = lambda: _FakeLoop
+                inst = al_mod.create_t074_agent_loop(
+                    trainer_config="cfg", server_manager="sm", name="eduardo_agent"
+                )
+                self.assertIsInstance(inst, _FakeLoop)
+                self.assertEqual(captured["kwargs"]["trainer_config"], "cfg")
+                self.assertEqual(captured["kwargs"]["name"], "eduardo_agent")
+            finally:
+                al_mod.build_agent_loop_class = old_build
+
+            post_mig = {"reward": {"custom_reward_function": {"reward_kwargs": {"per_turn_max_tokens": 4192}}}}
+            self.assertEqual(al_mod.resolve_per_turn_max_tokens(post_mig), 4192)
+            pre_mig = {"custom_reward_function": {"reward_kwargs": {"per_turn_max_tokens": 4192}}}
+            self.assertEqual(al_mod.resolve_per_turn_max_tokens(pre_mig), 4192)
+
+            overrides = tcfg.build_t074_overrides(
+                work_dir=p / "work",
+                ckpt_dir=p / "ckpt",
+                raytmp=p / "raytmp",
+                train_parquet=p / "train.parquet",
+                val_parquet=p / "val.parquet",
+                interaction_config=p / "i.yaml",
+                agent_loop_config=al_yaml,
+                conv_dir=p / "conv",
+                total_steps=3,
+                save_freq=3,
+            )
+            self.assertIn("actor_rollout_ref.rollout.agent.default_agent_loop=t074_agent", overrides)
+            cfg_dict = TestT074ConfigAndEntrypoint()._parse_overrides_to_nested(overrides)
+            migrated = te.migrate_and_preserve_t074_reward_config(cfg_dict)
+            self.assertEqual(
+                migrated["reward"]["custom_reward_function"]["path"],
+                "pkg://training.t074_grpo27b.reward_t074",
+            )
+            self.assertEqual(
+                migrated["reward"]["custom_reward_function"]["name"],
+                "t074_reward_func",
+            )
+            self.assertEqual(
+                migrated["custom_reward_function"]["reward_kwargs"]["per_turn_max_tokens"],
+                4192,
+            )
+            self.assertEqual(
+                migrated["custom_reward_function"]["reward_kwargs"]["max_tokens_per_turn"],
+                4192,
+            )
+            self.assertEqual(
+                migrated["custom_reward_function"]["reward_kwargs"]["max_thinking_tokens_per_turn"],
+                0,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

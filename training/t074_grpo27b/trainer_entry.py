@@ -17,6 +17,8 @@ Responsibilities:
 from __future__ import annotations
 
 import argparse
+import copy
+import importlib
 import json
 import math
 import os
@@ -770,13 +772,71 @@ def write_t074_yaml_configs(
         "\n".join(
             [
                 "- name: t074_agent",
-                "  _target_: training.t074_grpo27b.agent_loop_t074.build_agent_loop_class",
+                "  _target_: training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop",
+                "- name: eduardo_agent",
+                "  _target_: training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop",
                 "",
             ]
         ),
         encoding="utf-8",
     )
     return interaction_path, agent_loop_path
+
+
+
+def migrate_and_preserve_t074_reward_config(cfg: Any) -> Any:
+    """Align with veRL 0.7.1 ``RewardLoopWorker`` (same migration as ``pro5000_trainer_entry.py``).
+
+    1. Calls ``auto_set_device(cfg)`` and ``migrate_legacy_reward_impl(cfg)`` when running
+       with real veRL/OmegaConf so ``cfg.reward.custom_reward_function`` binds to
+       ``pkg://training.t074_grpo27b.reward_t074:t074_reward_func``.
+    2. Restores ``cfg.custom_reward_function.reward_kwargs`` budget keys (4192/4192/0)
+       deleted by veRL migration so ``EduardoAgentLoop.__init__`` and ``T074AgentLoop``
+       always see the locked 4,192 per-turn cap.
+    3. Verifies the migrated custom reward target resolves to callable ``t074_reward_func``.
+    """
+    expected_path = "pkg://training.t074_grpo27b.reward_t074"
+    expected_name = "t074_reward_func"
+    per_turn = int(tcfg.T074_HYPERPARAMS["per_turn_max_tokens"])
+    budgets = {
+        "per_turn_max_tokens": per_turn,
+        "max_tokens_per_turn": per_turn,
+        "max_thinking_tokens_per_turn": 0,
+    }
+
+    if isinstance(cfg, dict):
+        crf = cfg.get("custom_reward_function") or {}
+        if crf:
+            cfg.setdefault("reward", {})["custom_reward_function"] = copy.deepcopy(crf)
+        migrated = cfg.get("reward", {}).get("custom_reward_function") or {}
+        rf_path = migrated.get("path")
+        rf_name = migrated.get("name")
+        if rf_path != expected_path or rf_name != expected_name:
+            raise ValueError(f"Migrated reward function mismatch: path={rf_path!r} name={rf_name!r}")
+        cfg["custom_reward_function"] = {"reward_kwargs": dict(budgets)}
+    else:
+        from omegaconf import open_dict
+        try:
+            from verl.trainer.main_ppo import auto_set_device
+            auto_set_device(cfg)
+        except Exception:
+            pass
+        from verl.experimental.reward_loop import migrate_legacy_reward_impl
+
+        cfg = migrate_legacy_reward_impl(cfg)
+        migrated = cfg.reward.custom_reward_function
+        rf_path = migrated.get("path")
+        rf_name = migrated.get("name")
+        if rf_path != expected_path or rf_name != expected_name:
+            raise ValueError(f"Migrated reward function mismatch: path={rf_path!r} name={rf_name!r}")
+        with open_dict(cfg):
+            cfg.custom_reward_function = {"reward_kwargs": dict(budgets)}
+
+    mod = importlib.import_module("training.t074_grpo27b.reward_t074")
+    fn = getattr(mod, expected_name, None)
+    if not callable(fn):
+        raise ValueError(f"T-074 reward function is not callable: {expected_path}:{expected_name}")
+    return cfg
 
 
 def run_trainer(
@@ -815,6 +875,7 @@ def run_trainer(
 
     cfg = compose_hydra_config(eduardo_config_dir=eduardo_config_dir, overrides=overrides)
     verified = tcfg.verify_resolved_config(cfg, check_verl_registry=True)
+    cfg = migrate_and_preserve_t074_reward_config(cfg)
 
     audit_jsonl = work_dir / "t074_step_audit.jsonl"
     meta_path = work_dir / "t074_resolved_config_audit.json"

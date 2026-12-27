@@ -106,6 +106,31 @@ def build_student_vllm_cmd(
     ]
 
 
+def build_qwen4_vllm_env(
+    base_env: Mapping[str, str],
+    qwen4_py: Path,
+    *,
+    cuda_visible_devices: str = "4,5",
+) -> dict[str, str]:
+    """Build isolated environment for ``vllm-qwen4`` matching T-081/T-061 Pro 5000 precedents.
+
+    Sets ``VLLM_USE_FLASHINFER_SAMPLER=0``, prepends ``vllm-qwen4/lib`` to ``LD_LIBRARY_PATH``,
+    prepends ``vllm-qwen4/bin`` to ``PATH``, and clears ``PYTHONPATH`` so ``pro5000-fast``
+    or kit packages never leak into the ``vllm-qwen4`` venv.
+    """
+    env = dict(base_env)
+    qwen4_bin = qwen4_py.parent
+    qwen4_lib = qwen4_bin.parent / "lib"
+    old_ld = env.get("LD_LIBRARY_PATH", "")
+    old_path = env.get("PATH", "/usr/bin:/bin")
+    env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
+    env["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
+    env["PYTHONPATH"] = ""
+    env["LD_LIBRARY_PATH"] = f"{qwen4_lib}:{old_ld}" if old_ld else str(qwen4_lib)
+    env["PATH"] = f"{qwen4_bin}:{old_path}" if old_path else str(qwen4_bin)
+    return env
+
+
 def build_qwen4_vllm_cmd(
     qwen4_py: Path,
     *,
@@ -115,6 +140,7 @@ def build_qwen4_vllm_cmd(
     gpu_mem_util: float = 0.90,
     help_text: str = "",
 ) -> list[str]:
+    """Build Qwen4-35B-A3B vLLM CLI matching T-081's working Pro 5000 launch."""
     cmd = [
         str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server",
         "--model", str(model_dir),
@@ -129,12 +155,14 @@ def build_qwen4_vllm_cmd(
         "--trust-remote-code",
         "--enable-prefix-caching",
     ]
-    if "--moe-backend" in help_text:
-        cmd += ["--moe-backend", "triton"]
     if "--reasoning-parser" in help_text and "qwen4" in help_text:
         cmd += ["--reasoning-parser", "qwen4"]
+    if "--moe-backend" in help_text:
+        cmd += ["--moe-backend", "triton"]
     if "--disable-flashinfer-autotune" in help_text:
         cmd.append("--disable-flashinfer-autotune")
+    if "--language-model-only" in help_text:
+        cmd.append("--language-model-only")
     return cmd
 
 
@@ -208,6 +236,7 @@ def build_service_plan(
             {
                 "name": "qwen4_judge",
                 "cuda_visible_devices": "4,5",
+                "env_mode": "qwen4_isolated",
                 "health_urls": [f"{j0_root}/health"],
                 "cmd": build_qwen4_vllm_cmd(qwen4_py, port=j0, help_text=help_text),
                 "log": "qwen4_judge.log",
@@ -510,8 +539,100 @@ def _terminate_pg(pid: int, grace_s: float = 15.0) -> None:
             time.sleep(0.25)
 
 
+_ERROR_START_RE = re.compile(
+    r"(Traceback \(most recent call last\):|\bERROR\b|RuntimeError:|CUDA error|ValueError:|"
+    r"TypeError:|AssertionError:|OutOfMemoryError|FileNotFoundError:|ModuleNotFoundError:|"
+    r"ImportError:|GateTimeoutError:|Exception:|\bOOM\b)"
+)
+_ROOT_CAUSE_RE = re.compile(
+    r"(RuntimeError:|CUDA error|cudaError\w+|ValueError:|TypeError:|AssertionError:|"
+    r"OutOfMemoryError|FileNotFoundError:|ModuleNotFoundError:|ImportError:|"
+    r"GateTimeoutError:|KeyError:|AttributeError:|EngineDeadError|Worker failed with error|"
+    r"Failed to start|Address already in use)"
+)
+_SENSITIVE_PROSE_RE = re.compile(
+    r'("messages"\s*:|"raw_prompt"\s*:|"problem"\s*:|"ground_truth"\s*:|'
+    r'"transfer_problem"\s*:|"student_response"\s*:|"teacher_turn"\s*:|'
+    r'<think>|\\boxed\{)'
+)
+
+
+def _sanitize_error_line(line: str, *, max_chars: int = 240) -> str:
+    clean = line.rstrip("\r\n")
+    if _SENSITIVE_PROSE_RE.search(clean):
+        return "[REDACTED_DIALOGUE_OR_PROBLEM_LINE]"
+    if len(clean) > max_chars:
+        return clean[: max_chars - 14] + "...[truncated]"
+    return clean
+
+
+def extract_earliest_error_snippet(
+    log_path: Path,
+    *,
+    max_head_lines: int = 15,
+    max_root_lines: int = 10,
+) -> list[str]:
+    """Extract earliest failure block + root-cause error lines without problem/dialogue text."""
+    p = Path(log_path)
+    if not p.is_file():
+        return [f"(log missing: {p.name})"]
+    raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not raw_lines:
+        return [f"(log empty: {p.name})"]
+
+    first_idx: Optional[int] = None
+    for idx, line in enumerate(raw_lines):
+        if _ERROR_START_RE.search(line):
+            first_idx = idx
+            break
+
+    out: list[str] = []
+    seen_idx: set[int] = set()
+    if first_idx is None:
+        start = max(0, len(raw_lines) - max_head_lines)
+        for i in range(start, len(raw_lines)):
+            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i])}")
+        return out
+
+    end_head = min(len(raw_lines), first_idx + max_head_lines)
+    for i in range(first_idx, end_head):
+        out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i])}")
+        seen_idx.add(i)
+
+    root_hits: list[int] = []
+    for i in range(first_idx, len(raw_lines)):
+        if i not in seen_idx and _ROOT_CAUSE_RE.search(raw_lines[i]):
+            root_hits.append(i)
+            if len(root_hits) >= max_root_lines:
+                break
+    if root_hits:
+        out.append("--- earliest_root_cause_lines ---")
+        for i in root_hits:
+            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i])}")
+    return out
+
+
+def format_failure_summary(
+    *,
+    run_dir: Path,
+    error_message: str,
+    failed_logs: Sequence[tuple[str, str]],
+) -> str:
+    """Format sanitized failure summary block for launcher stdout & progress checker."""
+    lines = [
+        "===FAILURE_SUMMARY_BEGIN===",
+        f"failure_reason: {_sanitize_error_line(error_message)}",
+    ]
+    for label, log_name in failed_logs:
+        lines.append(f"--- failed_service: {label} ({log_name}) ---")
+        for snippet_line in extract_earliest_error_snippet(run_dir / log_name):
+            lines.append(snippet_line)
+    lines.append("===FAILURE_SUMMARY_END===")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher (kit v6)")
+    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher (kit v8)")
     ap.add_argument("--base", type=Path, default=tcfg.BASE)
     ap.add_argument("--run-dir", type=Path, default=None)
     ap.add_argument("--steps", type=int, default=int(tcfg.T074_HYPERPARAMS["stage1_v2_gate_steps"]))
@@ -522,7 +643,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise ValueError(f"Stage 1 smoke steps must be 2 or 3, got {args.steps}")
 
     base = Path(args.base).resolve()
-    py_exe = Path(sys.executable).resolve()
+    py_exe = Path(sys.executable)
     qwen4_py = base / "envs" / "vllm-qwen4" / "bin" / "python"
     if not qwen4_py.is_file():
         qwen4_py = py_exe
@@ -530,20 +651,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir = (
         Path(args.run_dir)
         if args.run_dir is not None
-        else (tcfg.RUN_DIR / "smoke" / f"smoke_v6_{time.strftime('%Y%m%d_%H%M%S')}")
+        else (tcfg.RUN_DIR / "smoke" / f"smoke_v8_{time.strftime('%Y%m%d_%H%M%S')}")
     )
     ports = pick_free_ports([18961, 18962, 18971, 18972, 18981])
     help_text = ""
     if not args.check_only and qwen4_py.is_file():
-        try:
-            help_text = subprocess.check_output(
-                [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
-                text=True,
-                stderr=subprocess.STDOUT,
-                timeout=30,
-            )
-        except Exception:
-            help_text = ""
+        qwen4_probe_env = build_qwen4_vllm_env(os.environ, qwen4_py, cuda_visible_devices="")
+        help_text = subprocess.check_output(
+            [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
+            env=qwen4_probe_env,
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=60,
+        )
 
     plan = build_service_plan(
         py_exe=py_exe,
@@ -650,11 +770,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     rc = 1
+    failure_msg = ""
+    failed_logs: list[tuple[str, str]] = []
+    svc_log_map = {svc["name"]: svc["log"] for svc in plan["services"]}
     try:
         # 3. Launch backends (student_0, student_1, qwen4_judge) + serving_proxy
         for svc in plan["services"]:
-            svc_env = dict(base_env)
-            svc_env["CUDA_VISIBLE_DEVICES"] = svc["cuda_visible_devices"]
+            if svc.get("env_mode") == "qwen4_isolated":
+                svc_env = build_qwen4_vllm_env(
+                    base_env,
+                    qwen4_py,
+                    cuda_visible_devices=svc["cuda_visible_devices"],
+                )
+            else:
+                svc_env = dict(base_env)
+                svc_env["CUDA_VISIBLE_DEVICES"] = svc["cuda_visible_devices"]
             fh = (run_dir / svc["log"]).open("ab")
             try:
                 p = subprocess.Popen(
@@ -702,11 +832,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             rc = trainer_proc.wait()
             trainer_proc = None
+        if rc != 0:
+            failure_msg = f"trainer_entry exited with rc={rc}"
+            failed_logs.append(("trainer", "trainer.log"))
+            for name, p in procs:
+                if p.poll() is not None and p.returncode != 0:
+                    failed_logs.append((name, svc_log_map[name]))
+    except Exception as exc:
+        rc = 1
+        failure_msg = f"{type(exc).__name__}: {exc}"
+        for name, p in procs:
+            if p.poll() is not None and p.returncode != 0:
+                failed_logs.append((name, svc_log_map[name]))
+        if not failed_logs:
+            for svc in plan["services"]:
+                if (run_dir / svc["log"]).is_file():
+                    failed_logs.append((svc["name"], svc["log"]))
     finally:
         _cleanup()
 
     after_ok, after_reason, after_details = check_gpus_idle()
-    sr.main(["--work-dir", str(run_dir), "--steps", str(args.steps)])
+    try:
+        sr.main(["--work-dir", str(run_dir), "--steps", str(args.steps)])
+    except Exception as exc:
+        print(f"smoke_report_error: {type(exc).__name__}: {exc}")
     print(f"run_dir: {run_dir}")
     print(f"status: {'T074_SMOKE_DONE' if rc == 0 else 'T074_SMOKE_FAILED'}")
     print(f"rc: {rc}")
@@ -715,6 +864,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"gpus_after_ok: {after_ok}")
     print(f"gpus_after_reason: {after_reason}")
     print(f"gpus_after: {after_details['mem_by_gpu']}")
+    if rc != 0:
+        print(
+            format_failure_summary(
+                run_dir=run_dir,
+                error_message=failure_msg or f"non-zero rc={rc}",
+                failed_logs=failed_logs,
+            ),
+            flush=True,
+        )
     return int(rc)
 
 

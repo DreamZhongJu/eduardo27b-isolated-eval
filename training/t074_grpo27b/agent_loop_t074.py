@@ -13,15 +13,34 @@ from typing import Any
 PER_TURN_MAX_TOKENS_REQUIRED = 4192
 
 
+def _extract_reward_kwargs(config: Any) -> dict[str, Any]:
+    """Read reward_kwargs from either post-migration ``reward.custom_reward_function``
+    or legacy ``custom_reward_function`` (compatible with veRL 0.7.1 migration)."""
+    def _get(obj: Any, key: str) -> Any:
+        if obj is None:
+            return None
+        if isinstance(obj, dict):
+            return obj.get(key)
+        getter = getattr(obj, "get", None)
+        if callable(getter):
+            return getter(key, None)
+        return getattr(obj, key, None)
+
+    for path in (
+        ("reward", "custom_reward_function", "reward_kwargs"),
+        ("custom_reward_function", "reward_kwargs"),
+    ):
+        cur = config
+        for part in path:
+            cur = _get(cur, part)
+        if cur:
+            return dict(cur)
+    return {}
+
+
 def resolve_per_turn_max_tokens(config: Any) -> int:
     """Resolve and validate T-074 per-turn token cap (must be 4,192, never 662)."""
-    reward_kwargs = {}
-    if isinstance(config, dict):
-        reward_kwargs = config.get("custom_reward_function", {}).get("reward_kwargs", {}) or {}
-    else:
-        crf = getattr(config, "custom_reward_function", None)
-        if crf is not None:
-            reward_kwargs = getattr(crf, "reward_kwargs", {}) or {}
+    reward_kwargs = _extract_reward_kwargs(config)
     val = int(reward_kwargs.get("per_turn_max_tokens", 0) or 0)
     if val != PER_TURN_MAX_TOKENS_REQUIRED:
         raise ValueError(
@@ -55,3 +74,13 @@ def build_agent_loop_class() -> type:
             return out
 
     return T074AgentLoop
+
+
+def create_t074_agent_loop(*args: Any, **kwargs: Any) -> Any:
+    """Hydra ``_target_`` factory invoked by veRL ``AgentLoopWorker._run_agent_loop``.
+
+    veRL passes ``trainer_config``, ``server_manager``, ``tokenizer``, ``processor``,
+    ``dataset_cls``, ``data_config`` (plus YAML ``name``) via ``hydra.utils.instantiate``.
+    """
+    cls = build_agent_loop_class()
+    return cls(*args, **kwargs)
