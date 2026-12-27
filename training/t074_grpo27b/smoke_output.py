@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 import re
 from typing import Callable, Sequence
@@ -211,6 +213,79 @@ def checkpoint_flags(run_dir: Path, emit: Callable) -> None:
             emit(f"lora_ckpt_full_model_shards: {n}")
 
 
+_RESULT = "t074_launcher_result.json"
+
+
+def publish_result(run_dir: Path, rc: int, record: list[str]) -> None:
+    """Atomically publish only the launcher's own public fields, separate from its log."""
+    tmp = tempfile.NamedTemporaryFile(mode="w", dir=run_dir, delete=False, encoding="utf-8")
+    try:
+        with tmp:
+            json.dump([run_dir.stat().st_ino, rc, record], tmp)
+        os.replace(tmp.name, run_dir / _RESULT)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def _result_lines(run_dir: Path):
+    path = run_dir / _RESULT
+    if path.is_symlink():
+        raise ValueError()
+    if path.exists():
+        if not path.is_file() or path.stat().st_size > 262144:
+            raise ValueError()
+        inode, rc, record = json.loads(path.read_text(encoding="utf-8"))
+        if type(inode) is not int or inode != run_dir.stat().st_ino:
+            raise ValueError()
+        if type(rc) is not int or not -255 <= rc <= 255 or not isinstance(record, list):
+            raise ValueError()
+        lines = "\n".join(record).splitlines()
+        # Only a complete independent result for this run can establish success.
+        expected = ["status: T074_SMOKE_FAILED" if rc else "status: T074_SMOKE_DONE",
+                    f"rc: {rc}", "calls: 0", f"failures: {int(rc != 0)}"]
+        terminal = [line for line in lines if line.startswith(("status:", "rc:", "calls:", "failures:"))]
+        if terminal != expected:
+            raise ValueError()
+        if not rc:
+            if lines[-4:] != expected or any(line.startswith(("failure_", "failed_service:", "==="))
+                                             for line in lines):
+                raise ValueError()
+            return lines
+        return _complete_failure(lines, lines.index(expected[0]))
+
+    # Bootstrap and input failures may precede creation of the run directory.
+    # Log text alone can never prove success. Stop at the first failed receipt.
+    log = run_dir.with_name(run_dir.name + "_launcher.log")
+    if log.is_symlink() or not log.is_file():
+        return None
+    lines = []
+    with log.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\r\n")
+            if line.startswith("status:"):
+                if lines:
+                    break
+                if line not in ("status: T074_SMOKE_FAILED", "status: GPU_BUSY_ABORT"):
+                    raise ValueError()
+            elif not lines:
+                continue
+            lines.append(line)
+            if line == "===FAILURE_SUMMARY_END===":
+                break
+    return _complete_failure(lines) if lines else []
+
+
+def _complete_failure(output, start=0):
+    lines = output[start:]
+    if (len(lines) < 8 or not re.fullmatch(r"rc: -?[1-9][0-9]{0,2}", lines[1])
+            or lines[2:4] != ["calls: 0", "failures: 1"]
+            or lines.count("===FAILURE_SUMMARY_BEGIN===") != 1
+            or lines[-1] != "===FAILURE_SUMMARY_END==="
+            or not any(x.startswith("failure_stage: ") for x in lines)):
+        raise ValueError()
+    return output
+
+
 def progress(base: Path, run_dir: Path | None, emit: Callable) -> int:
     """Read only fixed paths. Never source the lock or replay the launcher summary."""
     if run_dir is None:
@@ -232,38 +307,47 @@ def progress(base: Path, run_dir: Path | None, emit: Callable) -> int:
     if run_dir.is_symlink():
         raise ValueError()
     counts(run_dir, emit)
-    log = run_dir.with_name(run_dir.name + "_launcher.log")
-    if log.is_symlink() or not log.is_file():
+    lines = _result_lines(run_dir)
+    if lines is None:
         emit("status: LOG_UNAVAILABLE")
         return 1
     fields, services = {}, {}
     stage, reason = "bootstrap", "message withheld"
-    with log.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            key, sep, val = line.rstrip("\r\n").partition(": ")
-            if not sep:
-                continue
-            if key in _FLAGS and val in _FLAGS[key]:
-                fields[key] = val
-            elif key == "rc" and re.fullmatch(r"-?[0-9]{1,3}", val) and -255 <= int(val) <= 255:
-                fields[key] = int(val)
-            elif key == "incomplete_steps" and re.fullmatch(r"[0-3]/[23]", val):
-                fields[key] = val
-            elif key == "lora_ckpt_full_model_shards" and re.fullmatch(r"[0-9]{1,3}", val):
-                fields[key] = int(val)
-            elif key == "failure_stage" and val in STAGES:
-                stage = val
-            elif key == "smoke_report_error":
-                fields[key] = safe_reason(val)
-            elif key == "failure_reason":
-                reason = safe_reason(val)
-            elif key == "failed_service":
-                name, _, code = val.partition(" rc=")
-                if name in SERVICES:
-                    services[name] = int(code) if re.fullmatch(r"-?[0-9]{1,3}", code) else None
+    seen = set()
+    for line in lines:
+        key, sep, val = line.rstrip("\r\n").partition(": ")
+        if not sep:
+            continue
+        if key in (*_FLAGS, "rc", "failure_stage", "failure_reason", "calls", "failures",
+                   "incomplete_steps", "lora_ckpt_full_model_shards", "smoke_report_error"):
+            if key in seen:
+                raise ValueError()
+            seen.add(key)
+        if key in _FLAGS and val in _FLAGS[key]:
+            fields[key] = val
+        elif key == "rc" and re.fullmatch(r"-?[0-9]{1,3}", val) and -255 <= int(val) <= 255:
+            fields[key] = int(val)
+        elif key == "incomplete_steps" and re.fullmatch(r"[0-3]/[23]", val):
+            fields[key] = val
+        elif key == "lora_ckpt_full_model_shards" and re.fullmatch(r"[0-9]{1,3}", val):
+            fields[key] = int(val)
+        elif key == "failure_stage" and val in STAGES:
+            stage = val
+        elif key == "smoke_report_error":
+            fields[key] = safe_reason(val)
+        elif key == "failure_reason":
+            reason = safe_reason(val)
+        elif key == "failed_service":
+            name, _, code = val.partition(" rc=")
+            if name in SERVICES:
+                if name in services:
+                    raise ValueError()
+                services[name] = int(code) if re.fullmatch(r"-?[0-9]{1,3}", code) else None
     if "status" not in fields:
         emit("status: NO_FINAL_FLAGS_YET")
         return 0
+    if "rc" not in fields:
+        raise ValueError()
     for k, v in fields.items():
         emit(f"{k}: {v}")
     if fields["status"] in ("T074_SMOKE_FAILED", "GPU_BUSY_ABORT"):

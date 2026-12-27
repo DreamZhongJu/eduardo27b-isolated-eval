@@ -6,7 +6,11 @@
 # Keep interpreter startup, shell errors and native writes off the public channel.
 exec 3>&1 >/dev/null 2>&1
 set -euo pipefail
-trap 'printf "status: T074_SMOKE_FAILED\nrc: 1\ncalls: 0\nfailures: 1\nfailure_stage: bootstrap\n" >&3' ERR
+bootstrap_failed() {
+    printf 'status: T074_SMOKE_FAILED\nrc: %d\ncalls: 0\nfailures: 1\n===FAILURE_SUMMARY_BEGIN===\nfailure_stage: bootstrap\nfailure_reason: bootstrap failed\n===FAILURE_SUMMARY_END===\n' "$1" >&3
+    exit "$1"
+}
+trap 'bootstrap_failed "$?"' ERR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -24,6 +28,11 @@ export TORCHINDUCTOR_CACHE_DIR="${BASE}/torchinductor_cache" VLLM_CACHE_ROOT="${
 export XDG_CACHE_HOME="${BASE}/xdg_cache"
 
 test -x "${PY_EXE}"
+# A successful exec keeps the launcher PID and signal handling. Bash may exit
+# without ERR/EXIT on execve failure, so handle only the failed exec below.
+trap - ERR
+shopt -s execfail
+set +e
 exec "${PY_EXE}" -B -c '
 import os
 os.set_inheritable(3, False)
@@ -32,7 +41,19 @@ with os.fdopen(3, "w") as output:
         from training.t074_grpo27b.stage1_smoke import main
         rc = main(output=output)
     except BaseException:
-        output.write("status: T074_SMOKE_FAILED\nrc: 1\ncalls: 0\nfailures: 1\nfailure_stage: bootstrap\n")
+        output.write("status: T074_SMOKE_FAILED\nrc: 1\ncalls: 0\nfailures: 1\n"
+                     "===FAILURE_SUMMARY_BEGIN===\nfailure_stage: bootstrap\n"
+                     "failure_reason: bootstrap failed\n===FAILURE_SUMMARY_END===\n")
         rc = 1
 raise SystemExit(rc)
 ' --base "${BASE}" "$@"
+rc=$?
+# Bash 5.0 with execfail reports 126 for a missing shebang interpreter,
+# whereas the original errexit launcher reported command-not-found (127).
+if [[ $rc == 126 && -f $PY_EXE ]]; then
+    IFS= read -r -n 256 header < "$PY_EXE"
+    if [[ $header =~ ^#![[:space:]]*([^[:space:]]+) && ! -e ${BASH_REMATCH[1]} ]]; then
+        rc=127
+    fi
+fi
+bootstrap_failed "$rc"

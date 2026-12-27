@@ -644,6 +644,7 @@ def count_completed_steps(run_dir: Path) -> int:
 
 class _State:
     stage = "arguments"
+    result_dir: Optional[Path] = None
 
 
 def main(argv: Optional[Sequence[str]] = None, *, output=None) -> int:
@@ -651,12 +652,15 @@ def main(argv: Optional[Sequence[str]] = None, *, output=None) -> int:
     state = _State()
     stream = sys.stdout if output is None else output
 
+    record = []
+
     def emit(value: str) -> None:
+        record.append(value)
         print(value, file=stream, flush=True)
 
     with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
         try:
-            return _launch(argv, emit, state)
+            rc = _launch(argv, emit, state)
         except BaseException as exc:
             rc = 130 if isinstance(exc, KeyboardInterrupt) else 1
             if isinstance(exc, SystemExit) and type(exc.code) is int and 0 <= exc.code <= 255:
@@ -668,7 +672,12 @@ def main(argv: Optional[Sequence[str]] = None, *, output=None) -> int:
             public.receipt(emit, status, rc)
             emit(format_failure_summary(run_dir=Path("."), stage=state.stage,
                                         error_message=public.exception_reason(exc), failed_logs=[]))
-            return rc
+        if state.result_dir is not None:
+            try:
+                public.publish_result(state.result_dir, rc, record)
+            except OSError:
+                emit("result_receipt: unavailable")
+        return rc
 
 
 def _launch(argv, emit, state) -> int:
@@ -780,6 +789,7 @@ def _launch(argv, emit, state) -> int:
     state.stage = "inputs"
     pre = preflight_smoke_inputs(run_dir=run_dir)
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state.result_dir = run_dir
     if qwen4_py.is_file():
         state.stage = "judge_probe"
         help_text = probe_qwen4_help(qwen4_py)
@@ -927,9 +937,12 @@ def _launch(argv, emit, state) -> int:
         try:
             if rc != 0:
                 for name, proc in procs:
-                    if proc.poll() is not None and proc.returncode != 0:
-                        service_rc[name] = proc.returncode
-                if current and (not service_rc or current == "trainer" or state.stage == "service_start"):
+                    # _wait_health checks every backend, including zero exits. The
+                    # current URL can belong to a different, perfectly healthy service.
+                    code = proc.poll()
+                    if code is not None and (code != 0 or state.stage == "health"):
+                        service_rc[name] = code
+                if current and (current == "trainer" or state.stage == "service_start"):
                     service_rc.setdefault(current, None)
                 failed_logs = [(name, public.SERVICES[name]) for name in service_rc if name in public.SERVICES]
         finally:

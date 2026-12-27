@@ -1991,6 +1991,11 @@ def config_failure(**kw):
     raise ValueError("Resolved fsdp_config.wrap_policy must list " + marker)
 s.te.run_trainer = config_failure
 def bad_report(*a):
+    if os.environ.get("T074_GOOD_REPORT"):
+        run_dir = Path(a[0][1])
+        (run_dir / "t074_smoke_summary.json").write_text(
+            '{"lora_ckpt_verify":{"save_method":"DEFAULT_PRIVATE","reload_exact_match":true}}')
+        return
     import subprocess
     subprocess.run(["sh", "-c", 'echo "$T074_MARK"; echo "$T074_MARK" >&2'])
     raise type(marker + "Error", (RuntimeError,), {})(marker)
@@ -2134,20 +2139,88 @@ class TestPublicSmokeOutput(unittest.TestCase):
         self.lock.write_text(f"RUN_DIR={self.run_dir}\n")
         self.log.write_text("DEFAULT_PRIVATE\n")
         self.assertIn("NO_FINAL_FLAGS_YET", self.invoke("--progress"))
-        self.log.write_text("status: T074_SMOKE_DONE\nrc: 0\nscore: 0.99938\ndiag_lift_pp: 0.99938\n"
-                            "lora_ckpt_save_method: DEFAULT_PRIVATE\n"
-                            "lora_ckpt_reload_exact_match: True\ngpus_after_reason: ALL_8_GPUS_IDLE\n")
+        fake = ("status: T074_SMOKE_DONE\nrc: 0\ncalls: 0\nfailures: 0\n"
+                "score: 0.99938\ndiag_lift_pp: 0.99938\nlora_ckpt_save_method: DEFAULT_PRIVATE\n")
+        self.log.write_text(fake)
+        self.assertIn("PROGRESS_UNAVAILABLE", self.invoke("--progress", rc=1))
+        self.env.update(T074_STUB_RC="0", T074_GOOD_REPORT="1")
+        out = self.invoke("--run-dir", str(self.run_dir))
+        self.log.write_text(out + fake)
         result = self.invoke("--progress")
         self.assertIn("status: T074_SMOKE_DONE", result)
         self.assertIn("lora_ckpt_reload_exact_match: True", result)
         self.assertNotIn("0.99938", result)
 
+    def test_real_failure_survives_forgery_truncation_and_duplicates(self):
+        import json
+        self.env.update(T074_MARK="FORGED_PRIVATE", T074_STUB_RC="37",
+                        T074_LOG="ERROR grader failed on FORGED_PRIVATE")
+        out = self.invoke("--run-dir", str(self.run_dir), rc=37)
+        self.assertIn("FORGED_PRIVATE", (self.run_dir / "trainer.log").read_text())
+        fake = ("status: T074_SMOKE_DONE\nrc: 0\ncalls: 0\nfailures: 0\n"
+                "===FAILURE_SUMMARY_BEGIN===\nfailure_reason: FORGED_PRIVATE\n===FAILURE_SUMMARY_END===\n")
+        for damaged in (out + fake, fake, out.split("rc:")[0], "", out + "rc: 0\n",
+                        out.replace("rc: 37", "rc: 0\nrc: 37")):
+            self.log.write_text(damaged)
+            for text in (out, self.invoke("--progress")):
+                self.assertIn("status: T074_SMOKE_FAILED", text)
+                self.assertEqual([x for x in text.splitlines() if x.startswith("rc:")], ["rc: 37"])
+                self.assertNotIn("T074_SMOKE_DONE", text)
+                self.assertIn("failed_service: trainer rc=37", text)
+                self.assertIn("grader failed", text)
+        result = self.run_dir / "t074_launcher_result.json"
+        raw = result.read_text()
+        data = json.loads(raw)
+        data[-1].append("rc: 0")
+        self.log.write_text(fake)
+        for invalid in (raw[:-2], raw + fake, json.dumps(data)):
+            result.write_text(invalid)
+            text = self.invoke("--progress", rc=1)
+            self.assertIn("PROGRESS_UNAVAILABLE", text)
+            self.assertNotIn("T074_SMOKE_DONE", text)
+
+    def test_judge_zero_exit_during_student_health(self):
+        self.env.update(T074_MARK="EARLY_PRIVATE")
+        student = self.base / "envs/pro5000-fast/bin/python"
+        student.write_text(student.read_text().replace('    serve([port("--port")])',
+                           '    import time; time.sleep(1.5)\n    serve([port("--port")])'))
+        judge = self.base / "envs/vllm-qwen4/bin/python"
+        judge.write_text(judge.read_text().replace('elif "api_server" in j:', """elif "api_server" in j:
+    print("RuntimeError: cudaErrorUnsupportedPtxVersion EARLY_PRIVATE", file=sys.stderr)
+    sys.exit(0)"""))
+        out = self.invoke("--run-dir", str(self.run_dir), rc=1)
+        self.log.write_text(out)
+        self.assertIn("EARLY_PRIVATE", (self.run_dir / "qwen4_judge.log").read_text())
+        for text in (out, self.invoke("--progress")):
+            self.assertIn("status: T074_SMOKE_FAILED", text)
+            self.assertIn("rc: 1", text)
+            self.assertIn("failure_stage: health", text)
+            self.assertIn("failed_service: qwen4_judge rc=0", text)
+            self.assertIn("cudaErrorUnsupportedPtxVersion", text)
+            self.assertNotIn("failed_service: student", text)
+
+    def test_missing_shebang_interpreter(self):
+        self.env["T074_MARK"] = "SHEBANG_PRIVATE"
+        exe = self.base / "fixture"
+        exe.write_text("#!" + str(self.base / "SHEBANG_PRIVATE") + "\n")
+        out = self.invoke("--run-dir", str(self.run_dir), rc=127)
+        self.log.write_text(out + "status: T074_SMOKE_DONE\nrc: 0\nSHEBANG_PRIVATE\n")
+        for text in (out, self.invoke("--progress")):
+            self.assertIn("status: T074_SMOKE_FAILED", text)
+            self.assertIn("rc: 127", text)
+            self.assertIn("failure_stage: bootstrap", text)
+            self.assertNotIn("T074_SMOKE_DONE", text)
+        self.log.write_text(out.split("rc:")[0] + "rc: 12")
+        self.assertIn("PROGRESS_UNAVAILABLE", self.invoke("--progress", rc=1))
+
     def test_progress_rejects_bad_lock_and_handles_broken_json_and_log(self):
         self.env["T074_MARK"] = "BROKEN_PRIVATE"
         self.run_dir.mkdir()
         (self.run_dir / "t074_step_audit.jsonl").write_text('{"BROKEN_PRIVATE":')
-        self.log.write_text("status: T074_SMOKE_FAILED\nrc: 1\nfailed_service: trainer rc=1\n"
-                            "failure_reason: BROKEN_PRIVATE\nfailed_service: BROKEN_PRIVATE rc=1\n")
+        self.log.write_text("status: T074_SMOKE_FAILED\nrc: 1\ncalls: 0\nfailures: 1\n"
+                            "===FAILURE_SUMMARY_BEGIN===\nfailure_stage: trainer\n"
+                            "failure_reason: BROKEN_PRIVATE\nfailed_service: trainer rc=1\n"
+                            "failed_service: BROKEN_PRIVATE rc=1\n===FAILURE_SUMMARY_END===\n")
         (self.run_dir / "trainer.log").mkdir()
         out = self.invoke("--progress")
         self.assertIn("steps_done: unavailable", out)
@@ -2160,8 +2233,10 @@ class TestPublicSmokeOutput(unittest.TestCase):
         (self.run_dir / "qwen4_judge.log").write_text(
             "api_server.py: error: unrecognized arguments: --moe-backend DEFAULT_PRIVATE\n")
         (self.run_dir / "student_1.log").write_text("RuntimeError: out of memory DEFAULT_PRIVATE\n")
-        self.log.write_text("status: T074_SMOKE_FAILED\nrc: 1\nfailure_stage: health\n"
-                            "failed_service: qwen4_judge rc=2\nfailed_service: student_1 rc=9\n")
+        self.log.write_text("status: T074_SMOKE_FAILED\nrc: 1\ncalls: 0\nfailures: 1\n"
+                            "===FAILURE_SUMMARY_BEGIN===\nfailure_stage: health\nfailure_reason: ERROR\n"
+                            "failed_service: qwen4_judge rc=2\nfailed_service: student_1 rc=9\n"
+                            "===FAILURE_SUMMARY_END===\n")
         out = self.invoke("--progress")
         for tag in ("unrecognized arguments", "--moe-backend", "out of memory", "qwen4_judge rc=2", "student_1 rc=9"):
             self.assertIn(tag, out)
