@@ -57,6 +57,7 @@ chmod 700 "${RUN_DIR}"
 
 # shellcheck source=lib_release.sh
 source "${CODE_ROOT}/training/t085_attribution/lib_release.sh"
+T085_RELEASE_RECEIPT="${RUN_DIR}/release_receipt.txt"
 
 check_8_gpus() {
   "${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}"
@@ -64,22 +65,24 @@ check_8_gpus() {
 
 cleanup() {
   local rc=$?
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE
   set +e
+  t085_say "release_start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) rc=${rc}"
   if ! t085_release_all check_8_gpus; then
-    echo "ERROR: release incomplete, check the GPUs by hand"
+    t085_say "ERROR: release incomplete, check the GPUs by hand"
     (( rc == 0 )) && rc=90
   fi
   if (( rc != 0 && ${#T085_PGIDS[@]} > 0 )); then
     "${PY_EXE}" -B "${CODE_ROOT}/training/t085_attribution/log_first_error.py" "${RUN_DIR}/logs"
   fi
-  echo "stage1_exit_code: ${rc}"
+  t085_say "stage1_exit_code: ${rc}"
   exit "${rc}"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+trap 'exit 141' PIPE  # "| tee" died: without this bash is killed on its next echo and never releases
 
 pick_ports() {
   "${PY_EXE}" -B - "$1" <<'PY'

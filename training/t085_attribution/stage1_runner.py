@@ -130,6 +130,13 @@ def _is_slot_valid_and_complete(rec: Optional[Mapping[str, Any]]) -> bool:
         return False
 
 
+def _raw_assume_thinking(rec: Mapping[str, Any]) -> Any:
+    """None only when the key is absent; an explicit null must not pass as "absent" (补审二规则 3)."""
+    if "assume_thinking" not in rec:
+        return None
+    return "null" if rec["assume_thinking"] is None else rec["assume_thinking"]
+
+
 def _load_source_dialogues_and_N(
     *,
     t053_stage3_jsonl: Path,
@@ -164,7 +171,7 @@ def _load_source_dialogues_and_N(
                 "source_id": sid,
                 "dialogue_idx": didx,
                 "messages": list(rec["messages"]),
-                "assume_thinking": rec.get("assume_thinking"),
+                "assume_thinking": _raw_assume_thinking(rec),
             }
             n_records_by_arm[arm].append(
                 {
@@ -199,7 +206,7 @@ def _load_source_dialogues_and_N(
                 "source_id": sid,
                 "dialogue_idx": didx,
                 "messages": list(rec["messages"]),
-                "assume_thinking": rec.get("assume_thinking"),
+                "assume_thinking": _raw_assume_thinking(rec),
             }
             n_records_by_arm["Echo"].append(
                 {
@@ -660,15 +667,18 @@ async def run_stage1_pipeline(
     )
     exclusion_out: Optional[dict[str, Any]] = None
     if registry is not None:
-        exclusion_out = compute_t085_descriptive_exclusion_stats(
-            records_by_arm_mode,
-            exclude_keys_by_arm={
-                a: [(str(k[0]), int(k[1])) for k in registry["descriptive_exclusion_keys"][a]]
-                for a in T085_ARMS_ORDER
-            },
-            n_boot=n_boot,
-            expected_source_ids=all_sids,
-        )
+        try:
+            exclusion_out = compute_t085_descriptive_exclusion_stats(
+                records_by_arm_mode,
+                exclude_keys_by_arm={
+                    a: [(str(k[0]), int(k[1])) for k in registry["descriptive_exclusion_keys"][a]]
+                    for a in T085_ARMS_ORDER
+                },
+                n_boot=n_boot,
+                expected_source_ids=all_sids,
+            )
+        except ValueError as exc:  # descriptive only: must never hold back the main result
+            exclusion_out = {"error": str(exc)[:300]}
 
     total_calls = (
         int(smoke_T["calls"]) + int(smoke_B["calls"]) + int(full_T["calls"]) + int(full_B["calls"])
@@ -880,6 +890,13 @@ def _build_synthetic_dataset(
     return prob_by_id, dialogues_by_arm, n_records_by_arm
 
 
+SYNTHETIC_RULE_TURN_CHARS: tuple[tuple[str, str, int, int, int, int], ...] = (
+    ("A7", "nonfinal_seen", 1, 0, 110, 65),
+    ("Eduardo", "final_unseen", 0, 1, 27, 19),
+    ("Eduardo", "final_unseen", 0, 1, 38, 30),
+)
+
+
 def synthetic_gate_expected(num_problems: int, dialogues_per_problem: int) -> dict[str, Any]:
     n = num_problems * dialogues_per_problem
     return {
@@ -888,6 +905,8 @@ def synthetic_gate_expected(num_problems: int, dialogues_per_problem: int) -> di
         "attempts_per_arm_mode": n * 3 * EXPECTED_POSTTEST_K,
         "protocol_block_turns": (("A7", "nonfinal_seen", 1, 0),),
         "multi_close_turns": (("Eduardo", "final_unseen", 0, 1), ("Eduardo", "final_unseen", 0, 1)),
+        "teacher_turns_by_bucket": {"final_unseen": 2, "nonfinal_seen": 3 * n},
+        "rule_turn_chars": SYNTHETIC_RULE_TURN_CHARS,
         "affected_dialogues": {"A7": 1, "Eduardo": 2, "Echo": 0},
     }
 
@@ -954,7 +973,9 @@ def _print_machine_receipt(summary: Mapping[str, Any]) -> None:
         ]
         print(f"b_minus_t_opposite_direction: {','.join(opposite) or 'none'}")
     ex = summary.get("descriptive_exclusion_stats")
-    if ex:
+    if ex and "error" in ex:
+        print(f"descriptive_exclusion: not_computed {ex['error']}")
+    elif ex:
         esb = ex["tracks"]["selfbuilt_gw"]["net_truncated"]
         print(
             f"descriptive_exclusion: removed={json.dumps(ex['excluded_keys_spec_counts'])} "
@@ -1005,6 +1026,7 @@ async def _run_async(args: argparse.Namespace) -> int:
             assume_thinking_by_arm={
                 a: [None if a == "Echo" else True] * len(dialogues_by_arm[a]) for a in T085_ARMS_ORDER
             },
+            n_records_by_arm=n_records_by_arm,
             tokenizer=_SyntheticTokenizer(),
             expected=synthetic_gate_expected(int(args.synthetic_problems), int(args.synthetic_dialogues_per_problem)),
             require_runtime_deps=False,
@@ -1071,6 +1093,9 @@ async def _run_async(args: argparse.Namespace) -> int:
         if run_dir.resolve() == src_dir.resolve():
             raise ValueError(f"HARD STOP: run_dir must not equal source dir {src_dir}")
 
+    if args.mode == "pregpu-gate":
+        # An unexplained earlier stop must be refused here, not after 7 servers hold all 8 GPUs.
+        FailureLedger(run_dir, abort_threshold=TECH_FAIL_ABORT_THRESHOLD).precheck()
     verify_author_correctness_module()
     verify_weight_dir_no_hash(
         base_path / "weights" / "Meta-Llama-3.1-8B-Instruct",
@@ -1114,6 +1139,7 @@ async def _run_async(args: argparse.Namespace) -> int:
             assume_thinking_by_arm={
                 a: [d["assume_thinking"] for d in dialogues_by_arm[a].values()] for a in T085_ARMS_ORDER
             },
+            n_records_by_arm=n_records_by_arm,
             tokenizer=AutoTokenizer.from_pretrained(
                 str(base_path / "weights" / "Meta-Llama-3.1-8B-Instruct"),
                 local_files_only=True,
@@ -1204,7 +1230,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return asyncio.run(_run_async(args))
-    except (RuntimeError, AssertionError) as exc:
+    except (RuntimeError, AssertionError, ValueError) as exc:
         _print_stop_receipt(Path(args.run_dir), exc)
         return 4
 

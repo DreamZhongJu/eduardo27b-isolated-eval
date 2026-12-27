@@ -7,7 +7,8 @@ math-verify is not installable on cu04, so only its version metadata is faked; t
 falls through to the judge for answers that are not string-equal.
 
   python e2e_cu04.py prepare  <root> <env_python> <eduardo_src>
-  python e2e_cu04.py scenario <root> <name>      full | sigint | sigterm | judge_crash | bad_turn | resume
+  python e2e_cu04.py scenario <root> <name>      full | sigint | sigterm | sigint_tee | pipe_dead |
+                                                 hold | judge_crash | bad_turn | resume | resume_sigint
 Not part of the release kit.
 """
 from __future__ import annotations
@@ -176,6 +177,20 @@ def prepare(root: Path, env_python: Path, eduardo_src: Path) -> None:
     def teacher(arm: str, sid: str, d: int, idx: int) -> dict:
         return [m for m in get[(arm, sid, d)] if m["role"] == "assistant"][idx]
 
+    from eduardo.utils import strip_teacher_controls
+    from training.t085_attribution.posttest_v5_frozen import sanitize_dialogue_for_posttest as v5_clean
+
+    def pad(template: str, v5_len: int, seen_len: int) -> str:
+        """Same two lengths as the registered Pro 5000 turn."""
+        def lens(raw: str) -> tuple:
+            v5_text = v5_clean([{"role": "assistant", "content": raw}])[0]["content"]
+            return len(v5_text), len(strip_teacher_controls(raw, assume_thinking=True))
+        x = "x" * (v5_len - lens(template.format("", ""))[0])
+        y = "y" * (seen_len - lens(template.format(x, ""))[1])
+        raw = template.format(x, y)
+        assert lens(raw) == (v5_len, seen_len), (lens(raw), v5_len, seen_len)
+        return raw
+
     # Eduardo dialogue 0 needs final teacher turns 10 and 7.
     get[("Eduardo", "syn:011", 0)].extend(
         [{"role": "user", "content": "own work"}, {"role": "assistant", "content": "p</think>Eduardo_T hint"}]
@@ -184,10 +199,13 @@ def prepare(root: Path, env_python: Path, eduardo_src: Path) -> None:
     spare = [k for k in order if k not in longer and k[1] not in ("syn:010", "syn:011")]
     for k in spare[: 8037 - total]:
         get[k].extend([{"role": "user", "content": "own work"}, {"role": "assistant", "content": f"p</think>{k[0]}_T hint"}])
-    teacher("Eduardo", "syn:010", 0, 10)["content"] = "plan</think>second plan is private</think>\nWell done."
-    teacher("Eduardo", "syn:011", 0, 7)["content"] = "plan</think>second plan is private</think>"
-    teacher("A7", "syn:020", 1, 4)["content"] = (
-        "plan</think>A7_T hint\n<cs_bsp_protocol>\n[Phase] x\nordinary private line\n</cs_bsp_protocol>\nNext?"
+    for k in spare[-4:]:  # four dialogues end on a student turn, as in the real 1196 / 6841 split
+        get[k].append({"role": "user", "content": "own work"})
+    teacher("Eduardo", "syn:010", 0, 10)["content"] = pad("plan</think>second plan is private{}</think>\nWell done.", 95, 103)
+    teacher("Eduardo", "syn:011", 0, 7)["content"] = pad("plan</think>second plan is private{}\n</think>", 92, 101)
+    teacher("A7", "syn:020", 1, 4)["content"] = pad(
+        "plan</think>A7_T hint\n<cs_bsp_protocol>\n[Phase] x{1}\nordinary private line{0}\n</cs_bsp_protocol>\nNext?",
+        532, 832,
     )
     for s, d, t in ((30, 0, 2), (20, 0, 0), (31, 0, 0), (32, 1, 0), (33, 1, 0), (34, 1, 0), (35, 2, 2)):
         teacher("A7", f"syn:{s:03d}", d, t)["content"] = "plan</think>A7_T hint <think>extra</think> go on"
@@ -210,6 +228,34 @@ def prepare(root: Path, env_python: Path, eduardo_src: Path) -> None:
         for r in lines["Echo"]
     ))
     print("prepared; teacher turns:", sum(sum(m["role"] == "assistant" for m in r["messages"]) for v in lines.values() for r in v))
+
+
+def piped_scenario(name: str, env: dict, log: Path, run_dir: Path, state: Path) -> int:
+    """run_stage1.sh 2>&1 | tee log: tee dies first, by Ctrl-C or while the servers are still loading."""
+    t0 = time.time()
+    tee = subprocess.Popen(["tee", str(log)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    proc = subprocess.Popen(
+        ["bash", str(REPO / "training" / "t085_attribution" / "run_stage1.sh")],
+        env=env, stdout=tee.stdin, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+    tee.stdin.close()
+    ckpt = run_dir / "full" / "transcripts" / "A7_T.jsonl"
+    ready = ckpt.is_file if name == "sigint_tee" else lambda: len(list(state.glob("*.gpu"))) >= 1
+    while proc.poll() is None and not ready():
+        time.sleep(0.1)
+    started = len(list(state.glob("*.gpu")))
+    tee.send_signal(signal.SIGINT)
+    tee.wait()
+    if name == "sigint_tee":
+        os.killpg(proc.pid, signal.SIGINT)
+    rc = proc.wait()
+    alive = [p.name for p in state.glob("*.gpu") if Path("/proc", p.stem).exists()]
+    print(f"scenario: {name} exit_code={rc} seconds={time.time() - t0:.0f} "
+          f"workers_when_tee_died={started} fake_gpu_workers_alive={len(alive)}")
+    print((run_dir / "release_receipt.txt").read_text())
+    return 0
 
 
 def scenario(root: Path, name: str) -> int:
@@ -240,9 +286,14 @@ def scenario(root: Path, name: str) -> int:
     )
     if name == "judge_crash":
         env["T085_FAKE_JUDGE_CRASH"] = "1"
-    if name in ("sigint", "sigterm"):
+    if name in ("sigint", "sigterm", "sigint_tee"):
         env["T085_FAKE_DELAY"] = "0.3"
+    if name == "hold":  # an earlier stop with no written fault and fix
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "ABORT_HOLD.json").write_text('{"hold_id": "hold_x", "reason": "synthetic"}')
     log = root / f"{name}.log"
+    if name in ("sigint_tee", "pipe_dead"):
+        return piped_scenario(name, env, log, run_dir, state)
     t0 = time.time()
     with log.open("w") as f:
         proc = subprocess.Popen(
@@ -264,6 +315,7 @@ def scenario(root: Path, name: str) -> int:
                 print("note: the launcher had already exited one second after the first signal")
         rc = proc.wait()
     alive = [p.name for p in state.glob("*.gpu") if Path("/proc", p.stem).exists()]
+    print(f"servers_ever_started={len(list(state.glob('*.gpu')))}")
     print(f"scenario: {name} exit_code={rc} seconds={time.time() - t0:.0f} fake_gpu_workers_alive={len(alive)}")
     return 0
 

@@ -14,7 +14,7 @@ import json
 import os
 from pathlib import Path
 import time
-from typing import Any, Optional
+from typing import Any
 
 MIN_CALLS_MIDFLIGHT: int = 3000
 MIN_FAILURES_MIDFLIGHT: int = 50
@@ -67,9 +67,24 @@ class FailureLedger:
         return out
 
     # -- lifecycle ----------------------------------------------------------------------------
+    def precheck(self) -> None:
+        """Before any GPU is used: would ``start_run`` refuse? Resolves nothing and starts no run."""
+        if self.hold_path.is_file():
+            self._read_resolved_hold_or_raise()
+            return  # a written fault and fix clears the earlier failures when the run starts
+        probe = FailureLedger(self.run_dir, abort_threshold=self.abort_threshold)
+        probe._load_events()
+        probe._check_pending()
+
     def start_run(self) -> None:
         if self.hold_path.is_file():
             self._resolve_hold_or_raise()
+        self._load_events()
+        self.runs_seen += 1
+        self._append({"event": "run_start", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        self._check_pending()
+
+    def _load_events(self) -> None:
         for ev in self._events():
             kind = ev.get("event")
             key = (str(ev.get("phase", "")), str(ev.get("mode", "")))
@@ -85,13 +100,13 @@ class FailureLedger:
                 self.pending.pop(key, None)
             elif kind == "hold_resolved":
                 self.pending.clear()
-        self.runs_seen += 1
-        self._append({"event": "run_start", "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+    def _check_pending(self) -> None:
         for (phase, mode) in list(self.pending):
             if phase == "full":
                 self._check_across_restarts(phase, mode)
 
-    def _resolve_hold_or_raise(self) -> None:
+    def _read_resolved_hold_or_raise(self) -> str:
         hold = json.loads(self.hold_path.read_text(encoding="utf-8"))
         hold_id = str(hold["hold_id"])
         note = self.note_path.read_text(encoding="utf-8") if self.note_path.is_file() else ""
@@ -101,6 +116,10 @@ class FailureLedger:
                 f"上次停报 {hold_id} 还没写故障和修法，不能续跑。请在 {self.note_path} 写三行："
                 f"“停报编号：{hold_id}”“故障：…”“修法：…”"
             )
+        return hold_id
+
+    def _resolve_hold_or_raise(self) -> None:
+        hold_id = self._read_resolved_hold_or_raise()
         archive = self.run_dir / "abort_holds"
         archive.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.replace(self.note_path, archive / f"{hold_id}.md")
@@ -173,8 +192,3 @@ class FailureLedger:
             "cumulative_failures": self.cumulative[1],
             "cumulative_tech_fail_rate": (self.cumulative[1] / self.cumulative[0]) if self.cumulative[0] else 0.0,
         }
-
-
-def load_hold(run_dir: Path) -> Optional[dict[str, Any]]:
-    p = Path(run_dir) / "ABORT_HOLD.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None

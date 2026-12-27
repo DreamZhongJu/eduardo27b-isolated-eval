@@ -26,6 +26,7 @@ from training.t085_attribution.posttest import (
     count_visible_dialogue_tokens,
     verify_posttest_messages_integrity,
 )
+from training.t085_attribution.failure_ledger import AbortHoldError, FailureLedger
 from training.t085_attribution.pregpu_gate import (
     load_and_verify_registry,
     lock_registry,
@@ -36,6 +37,7 @@ from training.t085_attribution.stage1_runner import (
     _SyntheticOpenAIClient,
     _SyntheticTokenizer,
     _build_synthetic_dataset,
+    _raw_assume_thinking,
     run_stage1_pipeline,
     synthetic_gate_expected,
 )
@@ -102,17 +104,21 @@ class TestCleaningRules(unittest.TestCase):
 
 
 class TestPreGpuGate(unittest.TestCase):
+    def _n(self) -> Any:
+        return _build_synthetic_dataset(num_problems=4, dialogues_per_problem=2, with_rule_turns=True)[2]
+
     def _data(self) -> tuple[Any, Any]:
         probs, dlgs, _ = _build_synthetic_dataset(num_problems=4, dialogues_per_problem=2, with_rule_turns=True)
         return probs, dlgs
 
-    def _gate(self, probs: Any, dlgs: Any, *, assume: Optional[Mapping[str, Any]] = None, limit: int = 12288) -> Any:
+    def _gate(self, probs: Any, dlgs: Any, *, assume: Optional[Mapping[str, Any]] = None, limit: int = 12288, n: Any = None) -> Any:
         base = {a: [None if a == "Echo" else True] * len(dlgs[a]) for a in T085_ARMS_ORDER}
         return asyncio.run(
             run_pregpu_gate(
                 prob_by_id=probs,
                 dialogues_by_arm=dlgs,
                 assume_thinking_by_arm={**base, **(assume or {})},
+                n_records_by_arm=n or self._n(),
                 tokenizer=_SyntheticTokenizer(),
                 expected=synthetic_gate_expected(4, 2),
                 require_runtime_deps=False,
@@ -167,6 +173,36 @@ class TestPreGpuGate(unittest.TestCase):
         probs, dlgs = self._data()
         del dlgs["Echo"][("syn_p003", 1)]
         self.assertIn("1_dialogues_complete", self._gate(probs, dlgs)["failed_checks"])
+
+    def test_same_position_on_another_problem_and_moved_turn_stop(self) -> None:
+        probs, dlgs = self._data()  # other text at the registered position
+        dlgs["A7"][("syn_p000", 1)]["messages"][2]["content"] = (
+            "plan</think>Something else entirely.\n<cs_bsp_protocol>\nline\n</cs_bsp_protocol>"
+        )
+        self.assertEqual(self._gate(probs, dlgs)["failed_checks"], ["3_rule_turn_lengths_as_registered"])
+        probs, dlgs = self._data()  # a seen turn becomes a final one, total unchanged
+        dlgs["Echo"][("syn_p003", 0)]["messages"].pop()
+        self.assertIn("1_teacher_turns_complete", self._gate(probs, dlgs)["failed_checks"])
+
+    def test_bad_n_records_stop_before_gpu(self) -> None:
+        probs, dlgs = self._data()
+        for change in ("missing", "duplicate", "failed"):
+            n = self._n()
+            if change == "missing":
+                n["Echo"].pop()
+            elif change == "duplicate":
+                n["A7"].append(dict(n["A7"][0]))
+            else:
+                n["Eduardo"][0]["tech_failed"] = True
+            with self.subTest(change):
+                self.assertEqual(self._gate(probs, dlgs, n=n)["failed_checks"], ["1_n_records_ok"])
+
+    def test_explicit_null_is_not_absent(self) -> None:
+        self.assertIsNone(_raw_assume_thinking({}))
+        self.assertIs(_raw_assume_thinking({"assume_thinking": True}), True)
+        probs, dlgs = self._data()
+        echo = [None] * 7 + [_raw_assume_thinking({"assume_thinking": None})]
+        self.assertIn("1_assume_thinking", self._gate(probs, dlgs, assume={"Echo": echo})["failed_checks"])
 
     def test_assume_thinking_and_length(self) -> None:
         probs, dlgs = self._data()
@@ -356,6 +392,31 @@ class TestStage1StopRules(unittest.TestCase):
                 else:
                     with self.assertRaises(AbortHoldError):
                         led.start_run()
+
+    def test_unexplained_stop_is_refused_before_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            FailureLedger(run).precheck()  # nothing yet
+            led = FailureLedger(run)
+            led.start_run()
+            led.record(phase="full", mode="T", arm="A7", calls=100, failures=5)
+            with self.assertRaises(AbortHoldError):
+                led.check_pass_end("full", "T")
+            hold_id = json.loads((run / "ABORT_HOLD.json").read_text(encoding="utf-8"))["hold_id"]
+            with self.assertRaises(AbortHoldError):
+                FailureLedger(run).precheck()
+            (run / "FAULT_FIX_NOTE.md").write_text(f"停报编号：{hold_id}\n故障：x\n修法：y\n", encoding="utf-8")
+            FailureLedger(run).precheck()
+            self.assertTrue((run / "ABORT_HOLD.json").is_file())  # resolved only when the run starts
+            FailureLedger(run).start_run()
+            self.assertFalse((run / "ABORT_HOLD.json").is_file())
+        with tempfile.TemporaryDirectory() as td:  # killed run over the line, no hold written yet
+            run = Path(td)
+            led = FailureLedger(run)
+            led.start_run()
+            led.record(phase="full", mode="T", arm="A7", calls=4000, failures=60)
+            with self.assertRaises(AbortHoldError):
+                FailureLedger(run).precheck()
 
     def test_first_error_is_earliest_and_hides_requests(self) -> None:
         log = "INFO start\nERROR root cause PTX\nprompt: 'secret item'\n" + "x\n" * 40 + "RuntimeError: outer"

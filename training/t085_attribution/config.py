@@ -61,6 +61,14 @@ EXPECTED_MULTI_CLOSE_TURNS: tuple[tuple[str, str, int, int], ...] = (
     ("Eduardo", "final_unseen", 0, 10),
 )
 EXPECTED_AFFECTED_DIALOGUES: dict[str, int] = {"A7": 8, "Eduardo": 2, "Echo": 0}
+# From the same Pro 5000 receipt (subclassify-v1). The two lengths (chars the student saw, chars left by
+# v5) tie each registered position to one concrete turn without publishing its problem id.
+EXPECTED_TEACHER_TURNS_BY_BUCKET: dict[str, int] = {"final_unseen": 1196, "nonfinal_seen": 6841}
+EXPECTED_RULE_TURN_CHARS: tuple[tuple[str, str, int, int, int, int], ...] = (
+    ("A7", "nonfinal_seen", 1, 4, 832, 532),
+    ("Eduardo", "final_unseen", 0, 7, 101, 92),
+    ("Eduardo", "final_unseen", 0, 10, 103, 95),
+)
 
 EXPECTED_DEV100_PROBLEMS: int = 100
 EXPECTED_DIALOGUES_PER_PROBLEM: int = 4

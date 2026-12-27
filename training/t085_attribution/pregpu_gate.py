@@ -26,6 +26,8 @@ from training.t085_attribution.config import (
     EXPECTED_POSTTEST_CHUNK_N,
     EXPECTED_POSTTEST_K,
     EXPECTED_PROTOCOL_BLOCK_TURNS,
+    EXPECTED_RULE_TURN_CHARS,
+    EXPECTED_TEACHER_TURNS_BY_BUCKET,
     EXPECTED_TEACHER_TURNS_TOTAL,
     LOCKED_STUDENT_FINAL_MAX_TOKENS,
     LOCKED_STUDENT_FINAL_TEMP,
@@ -49,6 +51,7 @@ from training.t085_attribution.preflight_1200_check import (
     _has_residual_private_or_control_tag,
     _has_unclosed_tag,
 )
+from training.t085_attribution.stats import TRACK_FIELD_MAP, validate_and_align_records
 from training.t085_attribution.subclassify_1200_anomalies import _check_thinking_leak_in_tb
 
 REGISTRY_NAME = "locked_registry.json"
@@ -218,11 +221,34 @@ def _negative_controls(sample: Mapping[str, Any], author_strip: Callable[..., st
 DEFAULT_EXPECTED: dict[str, Any] = {
     "dialogues_per_arm": EXPECTED_DIALOGUES_PER_ARM,
     "teacher_turns_total": EXPECTED_TEACHER_TURNS_TOTAL,
+    "teacher_turns_by_bucket": EXPECTED_TEACHER_TURNS_BY_BUCKET,
     "attempts_per_arm_mode": EXPECTED_ATTEMPTS_PER_ARM_MODE,
     "protocol_block_turns": EXPECTED_PROTOCOL_BLOCK_TURNS,
     "multi_close_turns": EXPECTED_MULTI_CLOSE_TURNS,
+    "rule_turn_chars": EXPECTED_RULE_TURN_CHARS,
     "affected_dialogues": EXPECTED_AFFECTED_DIALOGUES,
 }
+
+
+def check_n_records(
+    n_records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    source_ids: Sequence[str],
+    dialogues_per_problem: int,
+) -> list[str]:
+    """Same strict validation the statistics apply to N, run before any GPU is used."""
+    issues: list[str] = []
+    for track in TRACK_FIELD_MAP:
+        diag = validate_and_align_records(
+            {(a, "N"): list(n_records_by_arm[a]) for a in T085_ARMS_ORDER},
+            track=track,
+            modes=("N",),
+            expected_source_ids=list(source_ids),
+            expected_dialogues_per_problem=dialogues_per_problem,
+            strict=False,
+        )["diagnostics"]
+        issues.extend(f"{track}:{x}" for x in diag["issues"])
+    return issues
 
 
 async def run_pregpu_gate(
@@ -230,6 +256,7 @@ async def run_pregpu_gate(
     prob_by_id: Mapping[str, Mapping[str, Any]],
     dialogues_by_arm: Mapping[str, Mapping[tuple[str, int], Mapping[str, Any]]],
     assume_thinking_by_arm: Mapping[str, Sequence[Any]],
+    n_records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
     tokenizer: Any,
     expected: Mapping[str, Any] = DEFAULT_EXPECTED,
     require_runtime_deps: bool = True,
@@ -362,12 +389,23 @@ async def run_pregpu_gate(
     n_dlg = {a: len(dialogues_by_arm[a]) for a in T085_ARMS_ORDER}
     want = int(expected["dialogues_per_arm"])
     turns_total = sum(sum(v.values()) for v in turns.values())
+    turns_by_bucket = {b: sum(turns[a][b] for a in T085_ARMS_ORDER) for b in ("final_unseen", "nonfinal_seen")}
+    rule_turn_chars = sorted(
+        (r["arm"], r["bucket"], r["dialogue_idx"], r["teacher_turn_idx"], r["seen_chars"], r["v5_chars"])
+        for r in registered
+        if r["rules"]
+    )
+    n_issues = check_n_records(
+        n_records_by_arm, source_ids=sorted(prob_by_id), dialogues_per_problem=max(1, want // max(1, len(prob_by_id)))
+    )
     want_protocol = sorted(tuple(x) for x in expected["protocol_block_turns"])
     want_multi = sorted(tuple(x) for x in expected["multi_close_turns"])
     total_faults = {k: sum(faults[a][k] for a in T085_ARMS_ORDER) for k in TURN_FAULTS}
     checks = {
         "1_dialogues_complete": all(n_dlg[a] == want for a in T085_ARMS_ORDER),
-        "1_teacher_turns_complete": turns_total == int(expected["teacher_turns_total"]),
+        "1_teacher_turns_complete": turns_total == int(expected["teacher_turns_total"])
+        and turns_by_bucket == dict(expected["teacher_turns_by_bucket"]),
+        "1_n_records_ok": not n_issues,
         # Echo follows the T-070 protocol: the key is absent and the value is fixed to True.
         "1_assume_thinking": all(assume[a]["not_true"] == 0 for a in T085_ARMS_ORDER)
         and assume["A7"]["missing"] == 0
@@ -384,6 +422,7 @@ async def run_pregpu_gate(
         "3_protocol_block_only_registered": sorted(protocol_hits) == want_protocol,
         "3_multi_close_only_registered": sorted(multi_hits) == want_multi
         and total_faults["multi_close_nonfinal"] == 0,
+        "3_rule_turn_lengths_as_registered": rule_turn_chars == sorted(tuple(x) for x in expected["rule_turn_chars"]),
         "3_affected_dialogues_as_registered": {a: len(affected[a]) for a in T085_ARMS_ORDER}
         == dict(expected["affected_dialogues"]),
         "3_no_other_private_block": total_faults["memory_block_in_visible"] == 0
@@ -403,6 +442,7 @@ async def run_pregpu_gate(
         "n_dialogues": n_dlg,
         "teacher_turns": {**turns, "total": turns_total},
         "assume_thinking": assume,
+        "n_record_issues": n_issues,
         "planned_attempts": attempts,
         "max_prompt_plus_800": max_total,
         "over_length": over_length,
@@ -483,6 +523,7 @@ def print_gate_receipt(gate: Mapping[str, Any]) -> None:
         f"nonfinal_seen={sum(tt[a]['nonfinal_seen'] for a in T085_ARMS_ORDER)}"
     )
     print(f"gate_assume_thinking: {json.dumps(gate['assume_thinking'])}")
+    print(f"gate_n_record_issues: {';'.join(gate['n_record_issues']) or 'none'}")
     print(
         f"gate_max_prompt_plus_800: T={gate['max_prompt_plus_800']['T']} B={gate['max_prompt_plus_800']['B']} "
         f"over_limit={sum(gate['over_length'].values())}"

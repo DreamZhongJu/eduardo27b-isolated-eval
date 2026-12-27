@@ -7,6 +7,12 @@ T085_TERM_WAIT="${T085_TERM_WAIT:-20}"
 T085_KILL_WAIT="${T085_KILL_WAIT:-15}"
 T085_GPU_WAIT="${T085_GPU_WAIT:-60}"
 
+# Every release line also goes to a file: after Ctrl-C a "| tee" is usually already gone.
+t085_say() {
+  echo "$*" 2>/dev/null || true
+  if [[ -n "${T085_RELEASE_RECEIPT:-}" ]]; then echo "$*" >> "${T085_RELEASE_RECEIPT}" || true; fi
+}
+
 t085_members() {  # live (non-zombie) pids whose process group or session is $1, or $1 itself
   ps -eo pid=,pgid=,sid=,stat= | awk -v g="$1" '($1 == g || $2 == g || $3 == g) && $4 !~ /^Z/ {print $1}'
 }
@@ -39,14 +45,15 @@ t085_wait_gone() {
 
 # t085_release_all <command that exits 0 when all 8 GPUs are free>
 t085_release_all() {
-  trap '' INT TERM HUP  # a second Ctrl-C must not interrupt the release
+  # A second Ctrl-C must not interrupt the release, and neither may printing to a closed pipe.
+  trap '' INT TERM HUP PIPE
   local left t0 gpus_ok=False procs_ok=True
   if (( ${#T085_PGIDS[@]} == 0 )); then
-    echo "release: no server was started"
+    t085_say "release: no server was started"
     return 0
   fi
-  echo "release: stopping ${#T085_PGIDS[@]} process groups"
   t085_signal_all TERM
+  t085_say "release: stopping ${#T085_PGIDS[@]} process groups"
   if ! t085_wait_gone "${T085_TERM_WAIT}"; then
     t085_signal_all KILL
     t085_wait_gone "${T085_KILL_WAIT}" || true
@@ -59,7 +66,7 @@ t085_release_all() {
     (( SECONDS - t0 >= T085_GPU_WAIT )) && break
     sleep 2
   done
-  echo "release_processes_left: ${left}"
-  echo "release_8_gpus_free: ${gpus_ok}"
+  t085_say "release_processes_left: ${left}"
+  t085_say "release_8_gpus_free: ${gpus_ok}"
   [[ "${procs_ok}" == True && "${gpus_ok}" == True ]]
 }
