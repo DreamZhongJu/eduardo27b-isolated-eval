@@ -1714,5 +1714,145 @@ class TestT074KitV8Qwen4AndDownstreamPlumbing(unittest.TestCase):
                     sys.modules[k] = old
 
 
+_STUB_PY = '''#!%(py)s
+"""Stand-in interpreter: vLLM /health servers, serving_proxy and trainer_entry."""
+import http.server, json, os, sys, threading
+a = sys.argv[1:]
+j = " ".join(a)
+def port(flag):
+    return int(a[a.index(flag) + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self, *x):
+        pass
+def serve(ports):
+    ss = [http.server.HTTPServer(("127.0.0.1", p), H) for p in ports]
+    for s in ss[1:]:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    ss[0].serve_forever()
+rec = os.environ["T074_STUB_REC"]
+if "--help" in a:
+    print(os.environ.get("T074_STUB_HELP", "--language-model-only"))
+elif "serving_proxy.py" in j:
+    serve([port("--student-port"), port("--judge-port")])
+elif "api_server" in j:
+    with open(rec + "." + str(port("--port")), "w") as f:
+        json.dump({"argv": a, "env": dict(os.environ)}, f)
+    serve([port("--port")])
+elif "trainer_entry" in j:
+    with open(rec, "w") as f:
+        json.dump({"argv": a, "env": dict(os.environ), "raytmp_exists": os.path.isdir(a[a.index("--raytmp") + 1])}, f)
+    rc = int(os.environ.get("T074_STUB_RC", "0"))
+    if rc:
+        print("Traceback (most recent call last):\\nRuntimeError: stub trainer failure")
+    sys.exit(rc)
+else:
+    sys.exit(97)
+'''
+
+
+class TestStage1LauncherEndToEnd(unittest.TestCase):
+    """Drives the real ``stage1_smoke.main`` with stub services and a stub trainer."""
+
+    def test_ray_tmp_fits_unix_socket_limit_for_pro5000_base(self) -> None:
+        from training.t074_grpo27b import stage1_smoke as s1
+
+        old = str(tcfg.RUN_DIR / "smoke" / "smoke_v8_20261228_010000" / "raytmp")
+        self.assertGreater(len(old + s1._RAY_SOCK_SUFFIX), 107)
+        with tempfile.TemporaryDirectory(prefix="t") as td:
+            deep = Path(td) / ("d" * 40) / ("e" * 40)
+            deep.mkdir(parents=True)
+            got = s1.make_ray_tmp(deep)
+            self.assertTrue(got.is_dir())
+            self.assertLessEqual(len(str(got) + s1._RAY_SOCK_SUFFIX), 107)
+            got.rmdir()
+            with self.assertRaises(RuntimeError):
+                s1.make_ray_tmp(deep, max_socket_bytes=10)
+
+    def _run(self, *, rc: int = 0, help_text: str = "--language-model-only") -> tuple:
+        import contextlib
+        import io
+        import os
+        import sys
+        from unittest import mock
+        from training.t074_grpo27b import stage1_smoke as s1
+
+        td = tempfile.TemporaryDirectory(prefix="t")
+        self.addCleanup(td.cleanup)
+        base = Path(td.name)
+        stub = _STUB_PY % {"py": sys.executable}
+        for rel in ("envs/pro5000-fast/bin/python", "envs/vllm-qwen4/bin/python"):
+            f = base / rel
+            f.parent.mkdir(parents=True)
+            f.write_text(stub, encoding="utf-8")
+            f.chmod(0o755)
+        rec = base / "rec.json"
+        env = {"T074_STUB_REC": str(rec), "T074_STUB_RC": str(rc), "T074_STUB_HELP": help_text,
+               "HTTP_PROXY": "http://127.0.0.1:9"}
+        idle = (True, "ALL_8_GPUS_IDLE", {"mem_by_gpu": {i: 0 for i in range(8)}, "compute_apps": []})
+        buf = io.StringIO()
+        real_pick = s1.pick_free_ports
+        import signal
+        old_sig = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(sys, "executable", str(base / "envs/pro5000-fast/bin/python")), \
+                    mock.patch.object(s1, "SMOKE_CKPT_ROOT", base / "ckpt"), \
+                    mock.patch.object(s1, "check_gpus_idle", lambda **k: idle), \
+                    mock.patch.object(s1, "pick_free_ports", lambda pref: real_pick([0] * len(pref))), \
+                    mock.patch.object(s1, "preflight_smoke_inputs", lambda **k: {"disk": {}}), \
+                    mock.patch.object(s1.ps, "load_jsonl_ids", lambda *a, **k: ["x"]), \
+                    mock.patch.object(s1.ps, "filter_parquet_by_ordered_ids", lambda *a, **k: None), \
+                    contextlib.redirect_stdout(buf):
+                got = s1.main(["--base", str(base), "--run-dir", str(base / "run"), "--steps", "3"])
+        finally:
+            for s, h in old_sig.items():
+                signal.signal(s, h)
+        return got, buf.getvalue(), rec, base
+
+    def test_launcher_success_path_passes_short_ray_tmp_and_precedent_env(self) -> None:
+        import json
+        from training.t074_grpo27b import stage1_smoke as s1
+
+        got, out, rec, base = self._run()
+        self.assertEqual(got, 0, out)
+        self.assertIn("status: T074_SMOKE_DONE", out)
+        r = json.loads(rec.read_text())
+        raytmp = r["argv"][r["argv"].index("--raytmp") + 1]
+        self.assertLessEqual(len(raytmp + s1._RAY_SOCK_SUFFIX), 107)
+        self.assertTrue(r["raytmp_exists"])
+        self.assertFalse(Path(raytmp).exists())
+        env = r["env"]
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1,2,3")
+        for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+            self.assertEqual(env[k], "1")
+        self.assertNotIn("HTTP_PROXY", env)
+        self.assertIn("127.0.0.1", env["NO_PROXY"])
+        self.assertTrue(env["PATH"].startswith(str(base / "envs/pro5000-fast/bin")))
+        svc = [json.loads(p.read_text()) for p in sorted(base.glob("rec.json.*"))]
+        self.assertEqual(sorted(x["env"]["CUDA_VISIBLE_DEVICES"] for x in svc), ["4,5", "6", "7"])
+        judge = next(x for x in svc if x["env"]["CUDA_VISIBLE_DEVICES"] == "4,5")
+        self.assertIn("--language-model-only", judge["argv"])
+        self.assertEqual(judge["env"]["VLLM_USE_FLASHINFER_SAMPLER"], "0")
+
+    def test_launcher_failure_path_reports_and_keeps_ray_logs(self) -> None:
+        got, out, rec, base = self._run(rc=5)
+        self.assertEqual(got, 5, out)
+        self.assertIn("status: T074_SMOKE_FAILED", out)
+        self.assertIn("===FAILURE_SUMMARY_BEGIN===", out)
+        self.assertIn("RuntimeError: stub trainer failure", out)
+        kept = [x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("ray_tmp_kept: ")]
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(Path(kept[0]).is_dir())
+
+    def test_launcher_refuses_to_start_without_language_model_only(self) -> None:
+        got, out, rec, base = self._run(help_text="usage: api_server")
+        self.assertEqual(got, 1)
+        self.assertIn("--language-model-only not found", out)
+        self.assertFalse(rec.exists())
+        self.assertEqual(list(base.glob("rec.json.*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 import urllib.request
@@ -51,6 +52,58 @@ ESTIMATED_SHM_PEAK_GIB = float(tcfg.T074_HYPERPARAMS["estimated_shm_peak_gib"])
 SHM_SAFETY_MARGIN_GIB = float(tcfg.T074_HYPERPARAMS["shm_safety_margin_gib"])
 MIN_SHM_FREE_GIB = float(tcfg.T074_HYPERPARAMS["min_shm_free_gib"])
 MIN_DATA_FREE_GIB = float(tcfg.T074_HYPERPARAMS["min_data_free_gib"])
+SMOKE_CKPT_ROOT = Path("/dev/shm/zhujie_a_group/t074_smoke_ckpt")
+QWEN4_REQUIRED_HELP_FLAG = "--language-model-only"
+_RAY_SOCK_SUFFIX = "/session_2099-12-31_23-59-59_999999_4194304/sockets/plasma_store"
+
+
+def make_ray_tmp(base: Path, max_socket_bytes: int = 107) -> Path:
+    """Create a short Ray temp dir (ported from ``a_group_pro5000/stage2_pilot.py``).
+
+    Ray puts AF_UNIX sockets under ``_temp_dir``; Linux rejects socket paths over
+    107 bytes, so ``<run_dir>/raytmp`` (164 bytes on Pro 5000) can never start Ray.
+    """
+    tag = "r" + secrets.token_hex(2)
+    seen: set[Path] = set()
+    candidates = [
+        p
+        for p in [base, *base.parents, Path("/tmp"), Path(tempfile.gettempdir())]
+        if str(p) != "/" and not (p in seen or seen.add(p))
+    ]
+    for parent in candidates:
+        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+            continue
+        raytmp = parent / tag
+        if len((str(raytmp) + _RAY_SOCK_SUFFIX).encode("utf-8")) <= max_socket_bytes:
+            raytmp.mkdir(mode=0o700, exist_ok=False)
+            return raytmp
+    raise RuntimeError(f"No usable Ray temp dir within {max_socket_bytes}-byte UNIX socket limit: base={base}")
+
+
+def build_precedent_base_env(environ: Mapping[str, str], py_exe: Path) -> dict[str, str]:
+    """Offline/no-proxy/PATH settings from ``stage2_pilot.base_subprocess_env`` (T-061 live runs)."""
+    env = {
+        k: v for k, v in environ.items()
+        if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    }
+    env.update(
+        {
+            "USER": environ.get("USER") or "root",
+            "HF_HUB_OFFLINE": "1",
+            "HF_DATASETS_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "VLLM_NO_USAGE_STATS": "1",
+            "VLLM_LOGGING_LEVEL": "INFO",
+            "WANDB_MODE": "disabled",
+            "RAY_USAGE_STATS_ENABLED": "0",
+            "RAY_DEDUP_LOGS": "0",
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "no_proxy": "127.0.0.1,localhost,::1",
+            "PATH": f"{py_exe.parent}{os.pathsep}{environ.get('PATH', '/usr/bin:/bin')}",
+        }
+    )
+    return env
 
 
 def pick_free_ports(preferred: Sequence[int]) -> list[int]:
@@ -161,6 +214,28 @@ def build_qwen4_vllm_cmd(
     if "--language-model-only" in help_text:
         cmd.append("--language-model-only")
     return cmd
+
+
+def probe_qwen4_help(qwen4_py: Path, *, timeout_s: float = 300.0) -> str:
+    """Return ``vllm-qwen4`` API-server help; raise if ``--language-model-only`` is absent.
+
+    Same invocation as T-061/T-081 (judge GPUs stay visible; ``--help`` allocates nothing).
+    Launching without the flag is exactly the v7 failure, so it must never be skipped silently.
+    """
+    proc = subprocess.run(
+        [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
+        env=build_qwen4_vllm_env(os.environ, qwen4_py),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=timeout_s,
+        check=False,
+    )
+    out = proc.stdout or ""
+    if QWEN4_REQUIRED_HELP_FLAG not in out:
+        tail = " | ".join(_sanitize_error_line(x) for x in out.splitlines()[-6:] if x.strip())
+        raise RuntimeError(f"{QWEN4_REQUIRED_HELP_FLAG} not found in vllm-qwen4 --help (rc={proc.returncode}): {tail}")
+    return out
 
 
 def build_proxy_cmd(
@@ -517,7 +592,7 @@ def _wait_health(
     raise TimeoutError(f"Service health check timed out after {timeout_s}s: {url}")
 
 
-def _terminate_pg(pid: int, grace_s: float = 15.0) -> None:
+def _terminate_pg(pid: int, grace_s: float = 15.0, *, proc: Optional[subprocess.Popen] = None) -> None:
     try:
         pgid = os.getpgid(pid)
     except OSError:
@@ -529,6 +604,8 @@ def _terminate_pg(pid: int, grace_s: float = 15.0) -> None:
             return
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
+            if proc is not None:
+                proc.poll()  # reap: an unreaped zombie leader keeps killpg(pgid, 0) succeeding
             try:
                 os.killpg(pgid, 0)
             except OSError:
@@ -661,11 +738,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help_text=help_text,
     )
     eduardo_cfg_dir = base / "source" / "EduardoRL" / "eduardo" / "configs"
-    ckpt_dir = Path("/dev/shm/zhujie_a_group/t074_smoke_ckpt") / run_dir.name
-    raytmp = run_dir / "raytmp"
+    ckpt_dir = SMOKE_CKPT_ROOT / run_dir.name
 
     if args.check_only:
         run_dir.mkdir(parents=True, exist_ok=True)
+        qwen4_flag_probe = "skipped_no_vllm_qwen4_env"
+        if qwen4_py != py_exe:
+            probe_qwen4_help(qwen4_py)
+            qwen4_flag_probe = "ok"
+        raytmp = make_ray_tmp(base)
+        ray_socket_bytes = len((str(raytmp) + _RAY_SOCK_SUFFIX).encode("utf-8"))
         for k, v in (
             ("USER", os.environ.get("USER", "preflight")),
             ("SERVING_API_KEY", "EMPTY"),
@@ -676,18 +758,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ("JUDGE_API_BASE", plan["judge_api_base"]),
         ):
             os.environ.setdefault(k, v)
-        res = te.run_trainer(
-            eduardo_config_dir=eduardo_cfg_dir,
-            work_dir=run_dir,
-            ckpt_dir=ckpt_dir,
-            raytmp=raytmp,
-            train_parquet=tcfg.T061_POOL_TRAIN_PARQUET,
-            val_parquet=tcfg.DEV100_VAL_PARQUET,
-            total_steps=args.steps,
-            save_freq=args.steps,
-            test_freq=1000,
-            check_only=True,
-        )
+        try:
+            res = te.run_trainer(
+                eduardo_config_dir=eduardo_cfg_dir,
+                work_dir=run_dir,
+                ckpt_dir=ckpt_dir,
+                raytmp=raytmp,
+                train_parquet=tcfg.T061_POOL_TRAIN_PARQUET,
+                val_parquet=tcfg.DEV100_VAL_PARQUET,
+                total_steps=args.steps,
+                save_freq=args.steps,
+                test_freq=1000,
+                check_only=True,
+            )
+        finally:
+            shutil.rmtree(raytmp, ignore_errors=True)
         print(f"status: {res['status']}")
         print(f"rc: {res['rc']}")
         print("calls: 0")
@@ -697,6 +782,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"trainer_cuda_visible_devices: {plan['trainer_cuda_visible_devices']}")
         print(f"service_gpus: {','.join(s['name'] + '=' + s['cuda_visible_devices'] for s in plan['services'])}")
         print(f"lora_hooks_wired: {res['lora_hooks_wired']}")
+        print(f"qwen4_flag_probe: {qwen4_flag_probe}")
+        print(f"ray_socket_path_bytes: {ray_socket_bytes} (limit 107)")
         return int(res["rc"])
 
     # 1. Strict 8-GPU idle guard (never waits, never kills other processes)
@@ -715,14 +802,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if qwen4_py.is_file():
         try:
-            qwen4_probe_env = build_qwen4_vllm_env(os.environ, qwen4_py, cuda_visible_devices="")
-            help_text = subprocess.check_output(
-                [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
-                env=qwen4_probe_env,
-                text=True,
-                stderr=subprocess.STDOUT,
-                timeout=60,
-            )
+            help_text = probe_qwen4_help(qwen4_py)
         except Exception as exc:
             print(
                 format_failure_summary(
@@ -752,7 +832,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ps.filter_parquet_by_ordered_ids(tcfg.T061_POOL_TRAIN_PARQUET, smoke_ids, smoke_parquet)
 
     token = os.environ.get("SERVING_API_KEY") or secrets.token_urlsafe(32)
-    base_env = dict(os.environ)
+    base_env = build_precedent_base_env(os.environ, py_exe)
     base_env.update(
         {
             "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
@@ -772,10 +852,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def _cleanup() -> None:
         nonlocal trainer_proc
         if trainer_proc is not None:
-            _terminate_pg(trainer_proc.pid)
+            _terminate_pg(trainer_proc.pid, proc=trainer_proc)
             trainer_proc = None
         for _, p in reversed(procs):
-            _terminate_pg(p.pid)
+            _terminate_pg(p.pid, proc=p)
         procs.clear()
 
     def _on_signal(_sig: int, _frame: Any) -> None:
@@ -785,6 +865,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     rc = 1
+    raytmp: Optional[Path] = None
     failure_msg = ""
     failed_logs: list[tuple[str, str]] = []
     svc_log_map = {svc["name"]: svc["log"] for svc in plan["services"]}
@@ -823,6 +904,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # 5. Launch trainer explicitly pinned to CUDA_VISIBLE_DEVICES=0,1,2,3
         trainer_env = dict(base_env)
         trainer_env["CUDA_VISIBLE_DEVICES"] = plan["trainer_cuda_visible_devices"]
+        raytmp = make_ray_tmp(base)
         trainer_cmd = [
             str(py_exe), "-B", "-m", "training.t074_grpo27b.trainer_entry",
             "--eduardo-config-dir", str(eduardo_cfg_dir),
@@ -866,6 +948,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     finally:
         _cleanup()
 
+    if raytmp is not None:
+        if rc == 0:
+            shutil.rmtree(raytmp, ignore_errors=True)
+        else:
+            print(f"ray_tmp_kept: {raytmp}")  # Ray worker logs, needed to diagnose a failed run
     after_ok, after_reason, after_details = check_gpus_idle()
     try:
         sr.main(["--work-dir", str(run_dir), "--steps", str(args.steps)])
