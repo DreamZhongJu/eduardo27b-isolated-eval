@@ -541,6 +541,7 @@ def replay_b2m_prefix_at_turn(
     expected_weight_sha256: Optional[str] = None,
     expected_template_sha256: Optional[str] = None,
     require_unique_history_source: bool = False,
+    is_selection_channel: bool = False,
 ) -> dict[str, Any]:
     """Prefix-only replay up to BEFORE sending teacher turn `target_teacher_turn` (1-based).
 
@@ -581,8 +582,9 @@ def replay_b2m_prefix_at_turn(
     hp = str(cb.get("history_policy") or "")
     if hp and not (hp.startswith("keep|") and "parse=1" in hp and "inject=1" in hp and "think=1" in hp):
         return {**base_meta, "eligible": False, "reason": "history_policy_mismatch"}
-    if int(prefix_safe_record.get("template_fallback_count") or 0) > 0:
-        return {**base_meta, "eligible": False, "reason": "template_fallback"}
+    if not is_selection_channel:
+        if int(prefix_safe_record.get("template_fallback_count") or 0) > 0:
+            return {**base_meta, "eligible": False, "reason": "template_fallback"}
 
     # 2. Turn 1 cannot have <cs_bsp_memory> injection in B2M
     if t <= 1:
@@ -592,13 +594,24 @@ def replay_b2m_prefix_at_turn(
     if t > max_teacher_turns:
         return {**base_meta, "eligible": False, "reason": "over_turn_budget"}
 
-    # 4. Extract ONLY prefix messages strictly before teacher turn `t`
-    full_transcript = _extract_transcript_from_record(prefix_safe_record)
+    # 4. Extract ONLY prefix messages strictly before teacher turn `t` (truncate-first)
     needed_prefix_len = 2 * t - 1  # user_1, asst_1, user_2, ..., asst_{t-1}, user_t
-    if len(full_transcript) < needed_prefix_len:
+    raw_seq = prefix_safe_record.get("transcript")
+    if raw_seq is None:
+        raw_seq = prefix_safe_record.get("messages")
+    prefix_messages: list[dict[str, str]] = []
+    if raw_seq is not None:
+        seq_len = len(raw_seq)
+        seq_idx = 0
+        while seq_idx < seq_len and len(prefix_messages) < needed_prefix_len:
+            m = raw_seq[seq_idx]
+            seq_idx += 1
+            role = str(m.get("role") or "")
+            if role == "system":
+                continue
+            prefix_messages.append({"role": role, "content": str(m.get("content") or "")})
+    if len(prefix_messages) < needed_prefix_len:
         return {**base_meta, "eligible": False, "reason": "next_turn_not_reached"}
-
-    prefix_messages = copy.deepcopy(full_transcript[:needed_prefix_len])
 
     # Verify strict alternating user/assistant/user/.../user structure
     for idx, msg in enumerate(prefix_messages):
@@ -726,8 +739,14 @@ def replay_b2m_prefix_at_turn(
         }
 
     # 8. Render exact B2M system prompt and full prompt for Turn `t`
+    # Inbox #6 item 4: require non-empty problem_text in v2 and verify teacher_sys_O contains it
+    if require_unique_history_source:
+        if not str(problem_text or "").strip():
+            return {**base_meta, "eligible": False, "reason": "missing_problem_text"}
     mem_block = str(mem_status["memory_block"])
     teacher_sys_O = render_t078_system_prompt(spec, problem_text, cs_bsp_memory_block=mem_block)
+    if require_unique_history_source and str(problem_text).strip() not in teacher_sys_O:
+        return {**base_meta, "eligible": False, "reason": "teacher_prompt_missing_problem_text"}
     try:
         rendered_prompt_O = render_teacher_prompt(
             tokenizer,

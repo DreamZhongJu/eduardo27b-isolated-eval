@@ -44,8 +44,11 @@ from .config import (
     compute_frozen_sampling_seed,
     compute_rollout_rank_key,
     compute_start_turn,
+    T083GuardError,
+    assert_nonempty_problem_text,
     compute_v2_draw_seeds,
     project_prefix_safe_record,
+    project_record_up_to_turn,
 )
 from .replay_and_diag import (
     _extract_transcript_from_record,
@@ -591,8 +594,7 @@ def inventory_b2m_coverage_v2(
         transcript = _extract_transcript_from_record(rec)
         assume_thinking = bool(rec.get("assume_thinking", spec.assume_thinking))
         memory = create_empty_t078_memory()
-        safe_rec = project_prefix_safe_record(rec)
-        ptext = problem_text_by_id.get(pid, "")
+        ptext = str(problem_text_by_id.get(pid, "") or "").strip()
 
         t_idx = 0
         for msg in transcript:
@@ -612,14 +614,16 @@ def inventory_b2m_coverage_v2(
                 st_info = parse_strict_state_diag(memory.get("state"))
                 turn2plus_state_diag_status[st_info["status"]] += 1
 
+                trunc_rec = project_record_up_to_turn(rec, target_teacher_turn=t_num)
                 rep = replay_b2m_prefix_at_turn(
-                    prefix_safe_record=safe_rec,
+                    prefix_safe_record=trunc_rec,
                     problem_text=ptext,
                     target_teacher_turn=t_num,
                     spec=spec,
                     tokenizer=tokenizer,
                     expected_t078_run_version=expected_t078_run_version,
                     require_unique_history_source=True,
+                    is_selection_channel=True,
                 )
                 if rep["eligible"]:
                     turn2plus_v1_eligible_count += 1
@@ -650,11 +654,16 @@ def inventory_b2m_coverage_v2(
                 output_no_tag_turns += 1
             t_idx += 1
 
+    missing_problem_text_ids = sorted(
+        pid for pid in problems_seen if not str(problem_text_by_id.get(pid, "") or "").strip()
+    )
+
     return {
         "inventory_version": T083_V2_RUN_VERSION,
         "baseline_t078_commit": T083_BASELINE_T078_COMMIT,
         "non_b2m_records_ignored": int(non_b2m_count),
         "duplicate_slots_detected": duplicate_slots,
+        "missing_problem_text_ids": missing_problem_text_ids,
         "denominators": {
             "problems_scanned": len(problems_seen),
             "dialogues_scanned": len(b2m_records),
@@ -716,19 +725,18 @@ def select_locked_prefixes_v2(
     """
     max_teacher_turns = int(spec.max_user_turns) + 1
 
-    by_problem: dict[str, dict[int, dict[str, Any]]] = {}
+    by_problem: dict[str, dict[int, Mapping[str, Any]]] = {}
     duplicate_slots: list[str] = []
     for raw in raw_records:
-        safe = project_prefix_safe_record(raw)
-        if str(safe.get("arm_id") or "") != T083_BASELINE_T078_ARM_ID:
+        if str(raw.get("arm_id") or "") != T083_BASELINE_T078_ARM_ID:
             continue
-        pid = str(safe.get("problem_id") or safe.get("source_id") or "")
-        ridx = int(safe.get("rollout_idx", 0))
+        pid = str(raw.get("problem_id") or raw.get("source_id") or "")
+        ridx = int(raw.get("rollout_idx", 0))
         p_map = by_problem.setdefault(pid, {})
         if ridx in p_map:
             duplicate_slots.append(f"{pid}::r{ridx}")
             continue
-        p_map[ridx] = safe
+        p_map[ridx] = raw
 
     sorted_pids = sorted(by_problem.keys())
     if len(sorted_pids) > int(max_prefixes):
@@ -776,7 +784,8 @@ def select_locked_prefixes_v2(
             {"rollout_idx": int(ridx), "rank_hash": compute_rollout_rank_key(pid, ridx)}
             for ridx in ranked_rollouts
         ]
-        ptext = problem_text_by_id.get(pid, "")
+        # Inbox #6 item 4: hard stop if problem text is missing or empty!
+        ptext = assert_nonempty_problem_text(pid, problem_text_by_id)
 
         chosen_rep: Optional[dict[str, Any]] = None
         chosen_ridx: Optional[int] = None
@@ -784,8 +793,11 @@ def select_locked_prefixes_v2(
 
         for t in range(start_turn, max_teacher_turns + 1):
             for ridx in ranked_rollouts:
+                # Inbox #6 item 6: truncate-first up to current student message,
+                # NEVER reading post-fork turns or whole-dialogue template_fallback_count.
+                trunc_rec = project_record_up_to_turn(rollout_map[ridx], target_teacher_turn=t)
                 rep = replay_b2m_prefix_at_turn(
-                    prefix_safe_record=rollout_map[ridx],
+                    prefix_safe_record=trunc_rec,
                     problem_text=ptext,
                     target_teacher_turn=t,
                     spec=spec,
@@ -794,6 +806,7 @@ def select_locked_prefixes_v2(
                     expected_weight_sha256=expected_weight_sha256,
                     expected_template_sha256=expected_template_sha256,
                     require_unique_history_source=True,
+                    is_selection_channel=True,
                 )
                 if rep["eligible"]:
                     chosen_rep = rep
@@ -895,6 +908,10 @@ def select_locked_prefixes_v2(
             "rendered_prompt_O_sha256": str(chosen_rep["rendered_prompt_O_sha256"]),
             "reconstruction_provenance": str(chosen_rep["reconstruction_provenance"]),
         }
+        if ptext not in str(chosen_rep.get("teacher_sys_O") or ""):
+            raise T083GuardError(
+                f"HARD STOP: Stored teacher_sys_O does not contain problem_text for problem_id={pid!r}"
+            )
         selected_entries.append(entry)
         selected_payloads[anon_id] = chosen_rep
 

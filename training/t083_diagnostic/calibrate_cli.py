@@ -1,7 +1,9 @@
 """CPU-only CLI to score the owner's 60 blind labels against auto Qwen4 action labels (7-class Macro-F1).
 
-If unrounded Macro-F1 < 0.70, automatically outputs `只作描述` (`descriptive_only`)
-and updates the Stage 2 public summary JSON without exposing any dialogue text.
+Rework 1 (Inbox #6 item 3 & #7 item 2):
+  - Reports present-class Macro-F1 (decided primary, >= 0.70 gate) + fixed-7 zero_div0 reference.
+  - Reports `calc_check` ("计算复核") & `concept_clarify` ("概念澄清") F1 and human counts + 60-item point-estimate note.
+  - Per owner decision (Inbox #7), no per-class threshold toggle: states "这两类只报数，不设门槛".
 """
 from __future__ import annotations
 
@@ -71,6 +73,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     rc = 0 if cal.get("ok") else 2
+    kc = cal.get("key_classes_summary") or {}
+    calc_kc = kc.get("calc_check") or {}
+    conc_kc = kc.get("concept_clarify") or {}
+
     print(f"status: {cal.get('status')}")
     print(f"rc: {rc}")
     print("calls: 0")
@@ -78,6 +84,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"n_scored: {cal.get('n_scored', 0)}")
     print(f"macro_f1: {cal.get('macro_f1')}")
     print(f"macro_f1_fixed7_zero_div0: {cal.get('macro_f1_fixed7_zero_div0')}")
+    if kc:
+        print(f"calc_check_human_n: {calc_kc.get('human_count')}")
+        print(f"calc_check_f1: {calc_kc.get('f1')}")
+        print(f"concept_clarify_human_n: {conc_kc.get('human_count')}")
+        print(f"concept_clarify_f1: {conc_kc.get('f1')}")
+        print(f"key_classes_gate_policy: {kc.get('gate_policy')}")
+        print(f"key_classes_gate_note: {kc.get('gate_note_zh')}")
+        print(f"point_estimate_note: {kc.get('point_estimate_note_zh')}")
     print(f"verdict_zh: {cal.get('verdict_zh')}")
     return rc
 

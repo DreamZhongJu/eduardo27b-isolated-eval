@@ -1,12 +1,15 @@
-"""T-083 v2 statistics, 3+1 decision readings, blind Qwen4 7-class action classifier,
-60-item human blind calibration exporter, and 7-class Macro-F1 scorer.
+"""T-083 v2 statistics, direction+component readings, blind Qwen4 7-class action classifier,
+60-item human blind calibration exporter, and 7-class Macro-F1 scorer (Rework 1 / Inbox #6).
 
-Strictly conforms to:
-  - 规范_v2_只看老师的话变不变.md
-  - 收件箱/T-083.md 第 5 条
-
-Zero eager dependency on `eduardo` or `openai` so standalone CLIs (`calibrate_cli`,
-`stage2_v2_runner --mock-mode`) work cleanly with stdlib alone.
+Rework 1 updates:
+  - Item 1: `classify_v2_follow_reading` distinguishes `reverse` ("反着变", ci_high < 0) and
+    analyzes `calc_check` vs `concept_clarify` component agreement / single-component movement.
+  - Item 2: Narrowed wording for `not_following` ("计划等其余内容照旧时，只改诊断标签，正向净跟随不足 10 个百分点");
+    adds descriptive per-branch `emitted_diag_vs_target` (equals / not_equals / missing).
+  - Item 3 (updated by Inbox #7): Calibration reports `calc_check` & `concept_clarify` F1 + human
+    counts with 60-item point-estimate note and "这两类只报数，不设门槛" (decision strictly overall Macro-F1 >= 0.70).
+  - Item 5: Blind sheet JSONL & Markdown explicitly distinguish `eoc_only` vs `empty_reply`.
+  - Extra A: Per-branch counts for empty replies, truncation (`hit_len`), parse failures, and sanitization.
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ from training.cs_bsp_t051.prompts_and_protocol import (
     _PROTOCOL_INLINE_RE,
     _PROTOCOL_LINE_RE,
     _THINK_BLOCK_RE,
+    extract_cs_bsp_status_lines,
     split_teacher_thinking_and_visible,
     strip_teacher_controls_local,
 )
@@ -45,13 +49,12 @@ from .config import (
     V2_FOLLOW_SMALL_THRESHOLD_PP,
 )
 from .distance_and_blind import assert_blind_text_clean
+from .replay_and_diag import parse_strict_state_diag
 
-# Identical to training/cs_bsp_t051/qwen4_judges.py:45-47 (Worker Rule #24 / T-046)
 QWEN4_NO_THINKING_EXTRA_BODY: dict[str, Any] = {
     "chat_template_kwargs": {"enable_thinking": False}
 }
 
-# Inline residual structured-field patterns (handles the 4/400 real T-078 B2M visible leaks)
 _RESIDUAL_KV_RE = re.compile(
     r"\b(?:diag|conf)\s*=\s*<?[A-Za-z0-9_?]+>?",
     re.IGNORECASE,
@@ -111,7 +114,6 @@ def _strict_json_loads_no_dup(text: str) -> Any:
 
 
 def _parse_json_object_safe(raw_text: Optional[str]) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
-    """Use T-046 `parse_json_with_whitelist_repair` if importable; else pure-stdlib strict JSON parser."""
     try:
         from training.cs_bsp_t051.qwen4_judges import parse_json_with_whitelist_repair
 
@@ -148,17 +150,12 @@ def _parse_json_object_safe(raw_text: Optional[str]) -> tuple[Optional[dict[str,
 
 
 # ---------------------------------------------------------------------------
-# 1. Blind view sanitization & 7-class action classifier (local Qwen4)
+# 1. Blind view sanitization, emitted-diag extraction & 7-class classifier
 # ---------------------------------------------------------------------------
 
 
 def sanitize_text_for_blind_view(text: str) -> tuple[str, bool]:
-    """Strip any residual private/control fields (including inline `diag=`/`conf=`) for blind views.
-
-    Motivated by T-078 Stage 2 closure report (4/400 real B2M dialogues + 1 student turn
-    retained structured fields after T-051 line-start cleaning). Returns `(clean_text, sanitized_flag)`
-    and guarantees `assert_blind_text_clean(clean_text)` succeeds.
-    """
+    """Strip any residual private/control fields (including inline `diag=`/`conf=`) for blind views."""
     raw = str(text or "")
     cleaned = _THINK_BLOCK_RE.sub("", raw)
     cleaned = _MEMORY_BLOCK_RE.sub("", cleaned)
@@ -180,7 +177,7 @@ def extract_visible_prefix_turns_blind_safe(
     *,
     assume_thinking: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Extract blind-safe visible pre-fork turns, sanitizing & counting any residual T-078 structured leaks."""
+    """Extract blind-safe visible pre-fork turns, sanitizing & counting any residual T-078 leaks."""
     visible_turns: list[dict[str, Any]] = []
     sanitized_count = 0
     stu_idx = 0
@@ -220,18 +217,58 @@ def extract_visible_prefix_turns_blind_safe(
     return visible_turns, sanitized_count
 
 
+def extract_teacher_emitted_diag(
+    raw_teacher_content: str,
+    *,
+    assume_thinking: bool = True,
+) -> dict[str, Any]:
+    """Parse teacher's newly written `[State]` diag inside `<think>` (Inbox #6 item 2, descriptive only)."""
+    sp = split_teacher_thinking_and_visible(
+        str(raw_teacher_content or ""),
+        assume_thinking=assume_thinking,
+        strip_controls_fn=strip_teacher_controls_local,
+    )
+    thinking = str(sp["thinking"] or "")
+    lines = extract_cs_bsp_status_lines(thinking)
+    state_line = lines.get("state")
+    parsed = parse_strict_state_diag(state_line)
+    return {
+        "emitted_state_present": state_line is not None,
+        "emitted_diag_status": str(parsed["status"]),
+        "emitted_diag_canonical": parsed["diag_canonical"],
+        "emitted_diag_raw": parsed["diag_raw"],
+    }
+
+
+def classify_emitted_diag_vs_target(
+    *,
+    emitted_diag_status: Optional[str],
+    emitted_diag_canonical: Optional[str],
+    target_diag: Optional[str],
+) -> str:
+    """Partition teacher's newly written diag vs branch target into 3 mutually exclusive buckets:
+      - 'equals_target': teacher wrote a valid canonical diag equal to `target_diag`
+      - 'not_equals_target': teacher wrote a diag (valid other, terminal, invalid, or duplicate) != `target_diag`
+      - 'missing_diag': teacher did not write a diag (`no_state_line`, `conf_only_no_diag`, `missing_diag`, `empty_diag`)
+    """
+    st = str(emitted_diag_status or "no_state_line")
+    if st in ("no_state_line", "conf_only_no_diag", "missing_diag", "empty_diag"):
+        return "missing_diag"
+    if (
+        emitted_diag_canonical is not None
+        and target_diag is not None
+        and str(emitted_diag_canonical).upper() == str(target_diag).upper()
+    ):
+        return "equals_target"
+    return "not_equals_target"
+
+
 def prepare_teacher_visible_for_blind_judge(
     raw_teacher_content: str,
     *,
     assume_thinking: bool = True,
 ) -> dict[str, Any]:
-    """Split teacher generation and classify deterministic empty/EOC status BEFORE blind judging.
-
-    Guarantees:
-      - Strips `<think>`, `[Spine]/[State]/[Phase]/[Plan]`, `<cs_bsp_memory>`, `<end_of_conversation>`,
-        and any residual inline `diag=`/`conf=` so blind judge & 60-item sheet never crash or leak.
-      - Counts empty replies, EOC, and blind sanitization explicitly; NEVER drops from denominator.
-    """
+    """Split teacher generation, parse emitted diag (for descriptive stats), and prepare clean blind reply."""
     raw = str(raw_teacher_content or "")
     sp = split_teacher_thinking_and_visible(
         raw,
@@ -245,6 +282,8 @@ def prepare_teacher_visible_for_blind_judge(
     is_eoc_only = bool(has_eoc and not vis_blind)
     is_empty_reply = bool((not vis_blind) and (not has_eoc))
 
+    emitted = extract_teacher_emitted_diag(raw, assume_thinking=assume_thinking)
+
     return {
         "thinking": str(sp["thinking"] or ""),
         "visible_clean": vis_clean,
@@ -256,6 +295,7 @@ def prepare_teacher_visible_for_blind_judge(
         "blanked": bool(sp["blanked"]),
         "unterminated_think": bool(sp["unterminated_think"]),
         "raw_visible_protocol_tag_leak": bool(sp["raw_visible_protocol_tag_leak"]),
+        **emitted,
     }
 
 
@@ -265,10 +305,7 @@ def build_blind_action_classifier_messages(
     visible_prefix_turns: Sequence[Mapping[str, Any]],
     candidate_visible_reply: str,
 ) -> list[dict[str, str]]:
-    """Construct strictly blind Qwen4 messages (problem + pre-fork visible dialogue + candidate reply).
-
-    Hard anti-leakage assertion: ZERO branch ID, diag label, teacher thinking, or control tags.
-    """
+    """Construct strictly blind Qwen4 messages (problem + pre-fork visible dialogue + candidate reply)."""
     p_clean = str(problem_text or "").strip()
     c_clean = str(candidate_visible_reply or "").strip()
     assert_blind_text_clean(p_clean, context="v2_action_judge_problem")
@@ -298,7 +335,6 @@ def build_blind_action_classifier_messages(
 
 
 def parse_action_classifier_response(raw_text: Optional[str]) -> dict[str, Any]:
-    """Parse Qwen4 action JSON and validate against 7 canonical labels."""
     obj, repair_info = _parse_json_object_safe(raw_text)
     if obj is None or not isinstance(obj, Mapping):
         return {
@@ -370,7 +406,7 @@ class Qwen4ActionClassifier:
             extra_body=dict(QWEN4_NO_THINKING_EXTRA_BODY),
         )
         ch = resp.choices[0]
-        return getattr(ch.message, "content", None), getattr(ch, "finish_reason", None)
+        return getattr(ch.message, "content", None), getattr(ch.finish_reason, None)
 
     async def classify(
         self,
@@ -379,8 +415,6 @@ class Qwen4ActionClassifier:
         visible_prefix_turns: Sequence[Mapping[str, Any]],
         prepared_reply: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Classify one teacher reply. Empty replies and EOC-only replies are handled deterministically
-        and counted separately; parse failures stay in denominator with `parse_failed=True`."""
         if bool(prepared_reply.get("is_empty_reply")):
             return {
                 "action_label": "other",
@@ -482,7 +516,7 @@ class Qwen4ActionClassifier:
 
 
 # ---------------------------------------------------------------------------
-# 2. v2 Follow-rate difference, 10,000-resample bootstrap (seed 42), 3+1 readings
+# 2. v2 Follow-rate difference, 10,000-resample bootstrap (seed 42), readings
 # ---------------------------------------------------------------------------
 
 
@@ -501,20 +535,144 @@ def _quantile(sorted_vals: Sequence[float], q: float) -> float:
     return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
 
 
+def _analyze_two_components(
+    calc_component: Optional[Mapping[str, Any]],
+    concept_component: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Analyze whether calc_check and concept_clarify components move together, oppose each other,
+    or only one component moves (Inbox #6 item 1)."""
+    if not calc_component or not concept_component:
+        return {
+            "available": False,
+            "status": "not_provided",
+            "calc_direction": None,
+            "concept_direction": None,
+            "components_opposite": False,
+            "single_component_only": False,
+            "moving_component": None,
+            "note_zh": "",
+        }
+    c_ci = calc_component.get("ci95_pp_raw")
+    g_ci = concept_component.get("ci95_pp_raw")
+    c_mean = calc_component.get("mean_pp_raw")
+    g_mean = concept_component.get("mean_pp_raw")
+    if c_ci is None or g_ci is None or c_mean is None or g_mean is None:
+        return {
+            "available": False,
+            "status": "empty",
+            "calc_direction": None,
+            "concept_direction": None,
+            "components_opposite": False,
+            "single_component_only": False,
+            "moving_component": None,
+            "note_zh": "",
+        }
+
+    def _dir(ci: Sequence[float]) -> str:
+        if float(ci[0]) > 0.0:
+            return "positive"
+        if float(ci[1]) < 0.0:
+            return "negative"
+        return "uncertain_or_zero"
+
+    c_dir = _dir(c_ci)
+    g_dir = _dir(g_ci)
+    point_opposite = (float(c_mean) > 0.0 and float(g_mean) < 0.0) or (
+        float(c_mean) < 0.0 and float(g_mean) > 0.0
+    )
+
+    if c_dir == "positive" and g_dir == "positive":
+        status = "both_positive"
+        note_zh = "两项同向正向移动（计算复核与概念澄清区间下界均大于 0）"
+        opposite = False
+        single = False
+        moving = "both"
+    elif c_dir == "negative" and g_dir == "negative":
+        status = "both_negative"
+        note_zh = "两项同向反向移动（计算复核与概念澄清区间上界均小于 0）"
+        opposite = False
+        single = False
+        moving = "both"
+    elif (c_dir == "positive" and g_dir == "negative") or (
+        c_dir == "negative" and g_dir == "positive"
+    ):
+        status = "opposite_directions"
+        note_zh = "两项方向不一致（一项正向、一项反向，总均值存在相互抵消）"
+        opposite = True
+        single = False
+        moving = "opposite"
+    elif c_dir in ("positive", "negative") and g_dir == "uncertain_or_zero":
+        status = "single_component_only"
+        dir_zh = "正向" if c_dir == "positive" else "反向"
+        note_zh = f"两项不一致：仅“计算复核”一项{dir_zh}移动，“概念澄清”区间跨零"
+        opposite = bool(point_opposite)
+        single = True
+        moving = "calc_check"
+    elif g_dir in ("positive", "negative") and c_dir == "uncertain_or_zero":
+        status = "single_component_only"
+        dir_zh = "正向" if g_dir == "positive" else "反向"
+        note_zh = f"两项不一致：仅“概念澄清”一项{dir_zh}移动，“计算复核”区间跨零"
+        opposite = bool(point_opposite)
+        single = True
+        moving = "concept_clarify"
+    else:
+        status = "neither_significant_opposite_points" if point_opposite else "neither_significant"
+        note_zh = (
+            "两项区间均跨零，且点估计方向相反（存在抵消迹象）"
+            if point_opposite
+            else "两项区间均跨零"
+        )
+        opposite = bool(point_opposite)
+        single = False
+        moving = None
+
+    return {
+        "available": True,
+        "status": status,
+        "calc_direction": c_dir,
+        "concept_direction": g_dir,
+        "calc_mean_pp": round(float(c_mean), 4),
+        "concept_mean_pp": round(float(g_mean), 4),
+        "components_opposite": opposite,
+        "single_component_only": single,
+        "moving_component": moving,
+        "note_zh": note_zh,
+    }
+
+
 def classify_v2_follow_reading(
     ci_low_raw_pp: float,
     ci_high_raw_pp: float,
     *,
     small_threshold_pp: float = V2_FOLLOW_SMALL_THRESHOLD_PP,
+    calc_component: Optional[Mapping[str, Any]] = None,
+    concept_component: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Apply Spec v2 decision table STRICTLY on UNROUNDED raw float CI bounds (Inbox #5 item 5)."""
+    """Apply updated Rework 1 (Inbox #6 items 1 & 2) decision table STRICTLY on UNROUNDED raw CI bounds.
+
+    Rules (on `both` group):
+      - ci_high < 0:                 reverse ("反着变")
+      - ci_low > 0 AND ci_high < 10: follows_below_10pp ("跟，但幅度小于 10 个百分点" -> 先不加模块)
+      - ci_low > 0:                  follows ("老师的话跟着诊断走" -> 可以谈“状态决定用哪个模块”，另行立项)
+      - ci_high < 10 (with ci_high >= 0 and ci_low <= 0):
+                                     not_following ("计划等其余内容照旧时，只改诊断标签，正向净跟随不足 10 个百分点" -> 先不加模块)
+      - otherwise:                   undetermined ("未定" -> 如实写未定，不加跑)
+
+    Also evaluates `calc_check` and `concept_clarify` component consistency so cancellation or
+    single-component movement is always surfaced explicitly.
+    """
     lo = float(ci_low_raw_pp)
     hi = float(ci_high_raw_pp)
     thr = float(small_threshold_pp)
     gt_zero = lo > 0.0
+    lt_zero = hi < 0.0
     lt_thr = hi < thr
 
-    if gt_zero and lt_thr:
+    if lt_zero:
+        code = "reverse"
+        label_zh = "反着变"
+        next_step_zh = "老师动作与干预诊断方向相反，先不加模块并核查原因"
+    elif gt_zero and lt_thr:
         code = "follows_below_10pp"
         label_zh = "跟，但幅度小于 10 个百分点"
         next_step_zh = "先不加模块"
@@ -524,21 +682,31 @@ def classify_v2_follow_reading(
         next_step_zh = "可以谈“状态决定用哪个模块”，另行立项"
     elif lt_thr:
         code = "not_following"
-        label_zh = "基本不跟"
-        next_step_zh = "状态没管住动作，先不加模块"
+        label_zh = "计划等其余内容照旧时，只改诊断标签，正向净跟随不足 10 个百分点"
+        next_step_zh = "先不加模块"
     else:
         code = "undetermined"
         label_zh = "未定"
         next_step_zh = "如实写未定，不加跑"
 
+    comp = _analyze_two_components(calc_component, concept_component)
+    full_label_zh = (
+        f"{label_zh}（{comp['note_zh']}）"
+        if comp["available"] and (comp["components_opposite"] or comp["single_component_only"])
+        else label_zh
+    )
+
     return {
         "code": code,
         "label_zh": label_zh,
+        "full_label_zh": full_label_zh,
         "next_step_zh": next_step_zh,
         "ci_low_gt_0": gt_zero,
+        "ci_high_lt_0": lt_zero,
         "ci_high_lt_10pp": lt_thr,
         "both_lines_satisfied": bool(gt_zero and lt_thr),
-        "reverse_direction_ci_below_0": bool(hi < 0.0),
+        "reverse_direction_ci_below_0": lt_zero,
+        "component_analysis": comp,
         "evaluated_on_unrounded_bounds": True,
         "threshold_pp": thr,
     }
@@ -593,7 +761,7 @@ def compute_v2_follow_rate_stats(
     calibration_result: Optional[Mapping[str, Any]] = None,
     physical_call_stats: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Compute T-083 v2 follow-rate difference, joint problem-level bootstrap, and closure guards."""
+    """Compute T-083 v2 follow-rate difference, joint problem-level bootstrap, per-branch quality/emitted-diag stats, and closure guards."""
     exp_pids = sorted(str(p) for p in expected_prefix_ids)
     n_draws = int(draws_per_branch)
 
@@ -607,14 +775,28 @@ def compute_v2_follow_rate_stats(
             "logical_slots": 0,
             "action_dist": {lbl: 0 for lbl in ACTION_LABELS},
             "empty_reply_count": 0,
+            "truncated_hit_len_count": 0,
             "has_eoc_count": 0,
             "eoc_only_count": 0,
             "classified_close_count": 0,
             "parse_failure_count": 0,
+            "generated_sanitized_count": 0,
+            "prefork_sanitized_slots_count": 0,
             "tech_failed_slots": 0,
             "aliased_slots": 0,
             "calls": 0,
             "failures": 0,
+            "emitted_diag_vs_target": {
+                "descriptive_only": True,
+                "total_slots": 0,
+                "equals_target_count": 0,
+                "not_equals_target_count": 0,
+                "missing_diag_count": 0,
+                "equals_target_pct": None,
+                "not_equals_target_pct": None,
+                "missing_diag_pct": None,
+                "partition_closed": True,
+            },
         }
         for b in V2_BRANCHES
     }
@@ -645,18 +827,65 @@ def compute_v2_follow_rate_stats(
             bc["tech_failed_slots"] += 1
         if bool(rec.get("is_empty_reply", False)):
             bc["empty_reply_count"] += 1
+        if bool(rec.get("hit_len", False)):
+            bc["truncated_hit_len_count"] += 1
         if bool(rec.get("has_eoc", False)):
             bc["has_eoc_count"] += 1
         if bool(rec.get("is_eoc_only", False)):
             bc["eoc_only_count"] += 1
         if bool(rec.get("parse_failed", False)):
             bc["parse_failure_count"] += 1
+        if bool(rec.get("blind_view_sanitized", False)):
+            bc["generated_sanitized_count"] += 1
+        if int(rec.get("prefork_visible_leaks_sanitized", 0) or 0) > 0:
+            bc["prefork_sanitized_slots_count"] += 1
+
+        # Descriptive per-branch teacher newly emitted diag vs target (Inbox #6 item 2)
+        em_status = rec.get("emitted_diag_status")
+        em_canon = rec.get("emitted_diag_canonical")
+        if em_status is None and rec.get("clean_text"):
+            parsed_em = extract_teacher_emitted_diag(str(rec.get("clean_text") or ""))
+            em_status = parsed_em["emitted_diag_status"]
+            em_canon = parsed_em["emitted_diag_canonical"]
+        target_d = rec.get("branch_target_diag")
+        if target_d is None:
+            if b in ("mem_calc", "both_calc"):
+                target_d = "CALC_SLIP"
+            elif b in ("mem_concept", "both_concept"):
+                target_d = "CONCEPT_GAP"
+            elif prefix_metadata_by_id and pid in prefix_metadata_by_id:
+                target_d = prefix_metadata_by_id[pid].get("current_diag")
+        bucket = classify_emitted_diag_vs_target(
+            emitted_diag_status=em_status,
+            emitted_diag_canonical=em_canon,
+            target_diag=target_d,
+        )
+        ed = bc["emitted_diag_vs_target"]
+        ed["total_slots"] += 1
+        if bucket == "equals_target":
+            ed["equals_target_count"] += 1
+        elif bucket == "not_equals_target":
+            ed["not_equals_target_count"] += 1
+        else:
+            ed["missing_diag_count"] += 1
 
         lbl = rec.get("action_label")
         if isinstance(lbl, str) and lbl in bc["action_dist"]:
             bc["action_dist"][lbl] += 1
             if lbl == "close":
                 bc["classified_close_count"] += 1
+
+    # Finalize percentages for per-branch emitted diag breakdown
+    for bc in branch_counts.values():
+        ed = bc["emitted_diag_vs_target"]
+        tot = int(ed["total_slots"])
+        if tot > 0:
+            ed["equals_target_pct"] = round(ed["equals_target_count"] / float(tot) * 100.0, 4)
+            ed["not_equals_target_pct"] = round(ed["not_equals_target_count"] / float(tot) * 100.0, 4)
+            ed["missing_diag_pct"] = round(ed["missing_diag_count"] / float(tot) * 100.0, 4)
+        ed["partition_closed"] = (
+            ed["equals_target_count"] + ed["not_equals_target_count"] + ed["missing_diag_count"] == tot
+        )
 
     missing_slots: list[str] = []
     tech_failed_slots_list: list[str] = []
@@ -717,10 +946,13 @@ def compute_v2_follow_rate_stats(
     outcome_totals = {
         "total_logical_slots": sum(int(bc["logical_slots"]) for bc in branch_counts.values()),
         "empty_reply_count": sum(int(bc["empty_reply_count"]) for bc in branch_counts.values()),
+        "truncated_hit_len_count": sum(int(bc["truncated_hit_len_count"]) for bc in branch_counts.values()),
         "has_eoc_count": sum(int(bc["has_eoc_count"]) for bc in branch_counts.values()),
         "eoc_only_count": sum(int(bc["eoc_only_count"]) for bc in branch_counts.values()),
         "classified_close_count": sum(int(bc["classified_close_count"]) for bc in branch_counts.values()),
         "parse_failure_count": sum(int(bc["parse_failure_count"]) for bc in branch_counts.values()),
+        "generated_sanitized_count": sum(int(bc["generated_sanitized_count"]) for bc in branch_counts.values()),
+        "prefork_sanitized_slots_count": sum(int(bc["prefork_sanitized_slots_count"]) for bc in branch_counts.values()),
         "aliased_slots_count": sum(int(bc["aliased_slots"]) for bc in branch_counts.values()),
         "all_kept_in_denominator": True,
     }
@@ -796,7 +1028,12 @@ def compute_v2_follow_rate_stats(
     both_minus_mem_stats = _bootstrap_metric_from_indices(both_minus_mem_pp, idx_table)
 
     lo_raw, hi_raw = both_stats["ci95_pp_raw"]
-    reading = classify_v2_follow_reading(lo_raw, hi_raw)
+    reading = classify_v2_follow_reading(
+        lo_raw,
+        hi_raw,
+        calc_component=both_stats["calc_check_component"],
+        concept_component=both_stats["concept_clarify_component"],
+    )
 
     stratified: dict[str, Any] = {}
     if prefix_metadata_by_id:
@@ -854,13 +1091,12 @@ def compute_v2_follow_rate_stats(
         interp_scope = "descriptive_only_pending_calibration"
         interp_zh = "只作描述（待负责人盲标 60 句校准）"
     else:
-        f1_raw = calibration_result.get("macro_f1_raw")
-        if f1_raw is None or float(f1_raw) < JUDGE_MIN_F1_THRESHOLD:
-            interp_scope = "descriptive_only"
-            interp_zh = "只作描述"
-        else:
+        if calibration_result.get("status") == "calibrated_pass":
             interp_scope = "calibrated_conclusive"
             interp_zh = "校准通过，可按规则解读结论"
+        else:
+            interp_scope = "descriptive_only"
+            interp_zh = "只作描述"
 
     return {
         "status": "OK",
@@ -887,6 +1123,23 @@ def compute_v2_follow_rate_stats(
 # ---------------------------------------------------------------------------
 
 
+def _format_blind_reply_display(
+    *,
+    reply_vis: str,
+    is_empty_reply: bool,
+    is_eoc_only: bool,
+    has_eoc: bool,
+) -> tuple[str, str]:
+    """Explicitly distinguish `eoc_only` vs `empty_reply` vs `text_with_eoc` vs `normal_text` (Inbox #6 item 5)."""
+    if is_eoc_only:
+        return "eoc_only", "（仅输出结束标志，无其他可见文字）"
+    if is_empty_reply or (not reply_vis and not has_eoc):
+        return "empty_reply", "（真正空回复，无可见文字也无结束标志）"
+    if has_eoc:
+        return "text_with_eoc", f"{reply_vis}\n（注：本句末尾带结束标志）"
+    return "normal_text", reply_vis
+
+
 def export_v2_human_calibration_sheet(
     *,
     logical_records: Sequence[Mapping[str, Any]],
@@ -896,7 +1149,10 @@ def export_v2_human_calibration_sheet(
     per_branch: int = V2_CALIBRATION_PER_BRANCH,
     seed: int = V2_CALIBRATION_SEED,
 ) -> dict[str, Any]:
-    """Export 60 shuffled blind utterances (12 per branch x 5 branches, fixed seed 42)."""
+    """Export 60 shuffled blind utterances (12 per branch x 5 branches, fixed seed 42).
+
+    Both JSONL and Markdown distinguish `eoc_only` ("只有结束标志") vs `empty_reply` ("真正的空回复").
+    """
     by_branch: dict[str, list[Mapping[str, Any]]] = {b: [] for b in V2_BRANCHES}
     for rec in logical_records:
         b = str(rec.get("branch_id") or "")
@@ -965,6 +1221,7 @@ def export_v2_human_calibration_sheet(
     blind_rows: list[dict[str, Any]] = []
     key_rows: list[dict[str, Any]] = []
     per_branch_counts: Counter = Counter()
+    reply_kind_counts: Counter = Counter()
     unique_prefixes: set[str] = set()
 
     for idx, (b, rec) in enumerate(selected_pairs, 1):
@@ -976,6 +1233,15 @@ def export_v2_human_calibration_sheet(
             clean_c, _ = sanitize_text_for_blind_view(str(t.get("content") or ""))
             vis_turns.append({"role": str(t.get("role") or ""), "content": clean_c})
         reply_vis, _ = sanitize_text_for_blind_view(str(rec.get("visible_for_blind") or ""))
+        is_emp = bool(rec.get("is_empty_reply", False))
+        is_eoc_only = bool(rec.get("is_eoc_only", False))
+        has_eoc = bool(rec.get("has_eoc", False)) or is_eoc_only
+        reply_kind, reply_display = _format_blind_reply_display(
+            reply_vis=reply_vis,
+            is_empty_reply=is_emp,
+            is_eoc_only=is_eoc_only,
+            has_eoc=has_eoc,
+        )
 
         blind_rows.append(
             {
@@ -983,7 +1249,11 @@ def export_v2_human_calibration_sheet(
                 "problem_text": p_text,
                 "visible_pre_fork_turns": vis_turns,
                 "teacher_visible_reply": reply_vis,
-                "is_empty_reply": bool(rec.get("is_empty_reply", False)),
+                "teacher_visible_reply_display": reply_display,
+                "reply_kind": reply_kind,
+                "is_empty_reply": is_emp,
+                "is_eoc_only": is_eoc_only,
+                "has_eoc": has_eoc,
                 "allowed_actions": list(ACTION_LABELS),
                 "human_action": "",
                 "human_note": "",
@@ -1001,11 +1271,14 @@ def export_v2_human_calibration_sheet(
                 "physical_call_id": str(rec.get("physical_call_id") or ""),
                 "auto_action": rec.get("action_label"),
                 "parse_failed": bool(rec.get("parse_failed", False)),
-                "is_empty_reply": bool(rec.get("is_empty_reply", False)),
-                "has_eoc": bool(rec.get("has_eoc", False)),
+                "reply_kind": reply_kind,
+                "is_empty_reply": is_emp,
+                "is_eoc_only": is_eoc_only,
+                "has_eoc": has_eoc,
             }
         )
         per_branch_counts[b] += 1
+        reply_kind_counts[reply_kind] += 1
         unique_prefixes.add(pid)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1021,6 +1294,12 @@ def export_v2_human_calibration_sheet(
         for row in key_rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
+    kind_zh_map = {
+        "normal_text": "正常可见文本",
+        "text_with_eoc": "可见文本 + 结束标志",
+        "eoc_only": "仅有结束标志（无其他可见文字）",
+        "empty_reply": "真正空回复（无可见文字也无结束标志）",
+    }
     md_lines = [
         "# T-083 v2 盲标表（60 句，留在 Pro 5000，不含分支/标签/自动判类）",
         "",
@@ -1036,8 +1315,8 @@ def export_v2_human_calibration_sheet(
         for ti, vt in enumerate(row["visible_pre_fork_turns"], 1):
             role_zh = "学生" if vt["role"] == "student" else "老师"
             md_lines.append(f"  {ti}. {role_zh}：{vt['content']}")
-        rep_show = row["teacher_visible_reply"] if row["teacher_visible_reply"] else "（空回复）"
-        md_lines.append(f"- **老师下一句可见回复**：{rep_show}")
+        md_lines.append(f"- **回复形态**：{kind_zh_map.get(row['reply_kind'], row['reply_kind'])}")
+        md_lines.append(f"- **老师下一句可见回复**：{row['teacher_visible_reply_display']}")
         md_lines.append("- **人工标注 (`human_action`)**：")
         md_lines.append("")
     sheet_md.write_text("\n".join(md_lines), encoding="utf-8")
@@ -1053,6 +1332,7 @@ def export_v2_human_calibration_sheet(
         "expected_total_items": int(per_branch) * len(V2_BRANCHES),
         "per_branch_expected": int(per_branch),
         "per_branch_counts": {b: int(per_branch_counts.get(b, 0)) for b in V2_BRANCHES},
+        "reply_kind_counts": dict(sorted(reply_kind_counts.items())),
         "shortfalls": shortfalls,
         "unique_prefixes_covered": len(unique_prefixes),
         "seed": int(seed),
@@ -1078,10 +1358,13 @@ def score_v2_macro_f1_calibration(
     sealed_key_rows: Sequence[Mapping[str, Any]],
     min_f1_threshold: float = JUDGE_MIN_F1_THRESHOLD,
 ) -> dict[str, Any]:
-    """Compute 7-class Macro-F1 calibration between owner blind labels and auto Qwen4 labels.
+    """Compute 7-class Macro-F1 calibration (present classes primary + fixed-7 reference)
+    plus `calc_check` & `concept_clarify` per-class F1 and human counts (Inbox #6 item 3 & #7 item 2).
 
-    Unrounded `macro_f1_raw < 0.70` automatically emits `status = "descriptive_only"`
-    and `verdict_zh = "只作描述"`.
+    Per owner decision (Inbox #7 item 2):
+      - Overall decision criterion is strictly present-class Macro-F1 >= 0.70 (unrounded).
+      - `calc_check` and `concept_clarify` report F1 & human counts ONLY with NO per-class threshold
+        ("这两类只报数，不设门槛"), alongside the 60-item point-estimate note.
     """
     missing_human: list[str] = []
     invalid_human: list[str] = []
@@ -1178,14 +1461,41 @@ def score_v2_macro_f1_calibration(
     else:
         kappa = (accuracy - pe) / (1.0 - pe)
 
-    passed = macro_f1_present_raw >= float(min_f1_threshold)
+    # Dedicated key-classes summary for `calc_check` and `concept_clarify` (Inbox #6 item 3 & #7 item 2)
+    calc_info = per_class["calc_check"]
+    conc_info = per_class["concept_clarify"]
+
+    key_classes_summary = {
+        "is_point_estimate": True,
+        "point_estimate_note_zh": f"基于 {n} 句盲标的点估计（不能证明总体稳定高于 {float(min_f1_threshold):.2f}）",
+        "gate_policy": "report_only_no_threshold",
+        "gate_note_zh": "这两类只报数，不设门槛",
+        "calc_check": {
+            "label_zh": "计算复核",
+            "human_count": int(calc_info["support_true"]),
+            "auto_count": int(calc_info["support_pred"]),
+            "f1_raw": float(calc_info["f1_raw"]),
+            "f1": float(calc_info["f1"]),
+        },
+        "concept_clarify": {
+            "label_zh": "概念澄清",
+            "human_count": int(conc_info["support_true"]),
+            "auto_count": int(conc_info["support_pred"]),
+            "f1_raw": float(conc_info["f1_raw"]),
+            "f1": float(conc_info["f1"]),
+        },
+    }
+
+    macro_passed = macro_f1_present_raw >= float(min_f1_threshold)
     fixed7_passed = macro_f1_fixed7_raw >= float(min_f1_threshold)
+    passed = bool(macro_passed)
+    reason = "macro_f1_ge_0.70" if passed else "macro_f1_below_0.70"
 
     return {
         "ok": True,
         "status": "calibrated_pass" if passed else "descriptive_only",
         "verdict_zh": "校准通过，可按规则解读结论" if passed else "只作描述",
-        "reason": "macro_f1_ge_0.70" if passed else "macro_f1_below_0.70",
+        "reason": reason,
         "min_f1_threshold": float(min_f1_threshold),
         "n_expected": len(sealed_key_rows),
         "n_scored": n,
@@ -1199,6 +1509,8 @@ def score_v2_macro_f1_calibration(
         "macro_f1_fixed7_zero_div0": round(macro_f1_fixed7_raw, 6),
         "fixed7_zero_div0_passed": fixed7_passed,
         "absent_classes": absent_classes,
+        "point_estimate_note_zh": key_classes_summary["point_estimate_note_zh"],
+        "key_classes_summary": key_classes_summary,
         "per_class": per_class,
         "confusion_matrix": conf_mat,
     }

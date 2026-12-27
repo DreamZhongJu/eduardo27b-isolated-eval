@@ -681,3 +681,105 @@ def export_locked_config_summary_v2() -> dict[str, Any]:
         "qwen4_dir": T083_V2_DEFAULT_QWEN4_DIR,
     }
     return base
+
+
+# Selection-only fields when projecting up to turn t (Item 6: excludes whole-dialogue template_fallback_count
+# and full-dialogue conversation_digest; truncates transcript BEFORE converting messages).
+ALLOWED_SELECTION_PREFIX_META_FIELDS: frozenset[str] = frozenset(
+    {
+        "arm_id",
+        "display_code",
+        "model_key",
+        "source_id",
+        "problem_id",
+        "rollout_idx",
+        "assume_thinking",
+        "cache_binding",
+    }
+)
+
+ALLOWED_SELECTION_CACHE_BINDING_KEYS: frozenset[str] = frozenset(
+    {
+        "run_version",
+        "arm_id",
+        "problem_id",
+        "rollout_idx",
+        "model_key",
+        "served_model_name",
+        "weight_sha256",
+        "template_sha256",
+        "prompt_sha256",
+        "history_policy",
+    }
+)
+
+
+def assert_nonempty_problem_text(
+    problem_id: str,
+    problem_text_by_id: Mapping[str, str],
+) -> str:
+    """Hard guard (Inbox #6 item 4): stop immediately if problem text is missing or empty."""
+    pid = str(problem_id)
+    if pid not in problem_text_by_id:
+        raise T083GuardError(f"HARD STOP: Missing problem_text for problem_id={pid!r}")
+    text = str(problem_text_by_id[pid] or "").strip()
+    if not text:
+        raise T083GuardError(f"HARD STOP: Empty problem_text for problem_id={pid!r}")
+    return text
+
+
+def project_record_up_to_turn(
+    raw_record: Mapping[str, Any],
+    *,
+    target_teacher_turn: int,
+) -> dict[str, Any]:
+    """Truncate-first prefix-only projection up to BEFORE sending teacher turn `target_teacher_turn`.
+
+    Strictly implements Inbox #6 item 6:
+      - Reads ONLY `needed = 2 * target_teacher_turn - 1` non-system messages (up to the current
+        student utterance), NEVER reading or converting any message at or after index `needed`.
+      - Excludes posttest/outcome fields, full-dialogue `conversation_digest`, and whole-dialogue
+        `template_fallback_count` (which belongs strictly to the global audit channel).
+    """
+    t = int(target_teacher_turn)
+    needed = max(0, 2 * t - 1)
+    out: dict[str, Any] = {}
+
+    for k in ALLOWED_SELECTION_PREFIX_META_FIELDS:
+        if k not in raw_record:
+            continue
+        if k == "cache_binding":
+            cb = raw_record.get("cache_binding")
+            if isinstance(cb, Mapping):
+                out["cache_binding"] = {
+                    ck: cb[ck]
+                    for ck in ALLOWED_SELECTION_CACHE_BINDING_KEYS
+                    if ck in cb
+                }
+            else:
+                out["cache_binding"] = {}
+        else:
+            out[k] = raw_record[k]
+
+    # Truncate FIRST before copying/converting messages — NEVER touch elements past `needed`
+    raw_seq = raw_record.get("transcript")
+    if raw_seq is None:
+        raw_seq = raw_record.get("messages")
+    truncated: list[dict[str, str]] = []
+    if raw_seq is not None and needed > 0:
+        seq_len = len(raw_seq)
+        idx = 0
+        while idx < seq_len and len(truncated) < needed:
+            m = raw_seq[idx]
+            idx += 1
+            if not isinstance(m, Mapping):
+                continue
+            role = str(m.get("role") or "")
+            if role == "system":
+                continue
+            truncated.append({"role": role, "content": str(m.get("content") or "")})
+
+    out["transcript"] = truncated
+    out["messages"] = truncated
+    out["_prefix_truncated_to_turn"] = t
+    return out

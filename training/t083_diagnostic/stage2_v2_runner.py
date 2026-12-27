@@ -43,6 +43,8 @@ from .config import (
     V2_DRAWS_PER_BRANCH,
     V2_MIN_LOCKED_PREFIXES,
     V2_PILOT_PROBLEMS,
+    T083GuardError,
+    assert_nonempty_problem_text,
     get_locked_b2m_spec,
     preflight_check_files_no_hash,
 )
@@ -234,19 +236,25 @@ async def _execute_stage2_batch(
     logical_plan: list[dict[str, Any]] = []
     visible_turns_by_prefix: dict[str, list[dict[str, Any]]] = {}
     problem_text_by_prefix: dict[str, str] = {}
+    prefork_sanitized_by_prefix: dict[str, int] = {}
     prefork_visible_leaks_sanitized = 0
 
     for entry in manifest_entries:
         aid = str(entry["anon_prefix_id"])
         pid = str(entry["problem_id"])
         pl = payload_by_prefix[aid]
-        ptext = problem_texts.get(pid, "")
+        ptext = assert_nonempty_problem_text(pid, problem_texts)
+        if ptext not in str(pl.get("teacher_sys_O") or ""):
+            raise T083GuardError(
+                f"HARD STOP: Stored teacher_sys_O missing problem_text for problem_id={pid!r} ({aid})"
+            )
         problem_text_by_prefix[aid] = ptext
         assume_thinking = bool(pl.get("resolved_assume_thinking", spec.assume_thinking))
         vis_turns, n_san = extract_visible_prefix_turns_blind_safe(
             pl["prefix_messages"], assume_thinking=assume_thinking
         )
         prefork_visible_leaks_sanitized += n_san
+        prefork_sanitized_by_prefix[aid] = n_san
         visible_turns_by_prefix[aid] = vis_turns
 
         replay_payload = {
@@ -294,6 +302,7 @@ async def _execute_stage2_batch(
                         "rollout_idx": int(entry["rollout_idx"]),
                         "fork_turn": int(entry["fork_turn"]),
                         "branch_id": b,
+                        "branch_target_diag": str(b_info["target_diag"]),
                         "draw_idx": d_idx,
                         "seed": seed_val,
                         "alias_of": alias_of,
@@ -466,8 +475,12 @@ async def _execute_stage2_batch(
                     }
                     if capture_prompt_trace:
                         rec["prompt_trace_sha256"] = hashlib.sha256(task["prompt"].encode("utf-8")).hexdigest()
-                        rec["prompt_trace_matches_replayed"] = (
+                        rec["submitted_prompt_matches_local_render"] = (
                             rec["prompt_trace_sha256"] == task["rendered_prompt_sha256"]
+                        )
+                        rec["submitted_prompt_trace_note"] = (
+                            "Verified submitted prompt string before HTTP call matches local replayed render; "
+                            "vLLM /v1/completions does not echo raw prompt back."
                         )
                     async with write_lock:
                         teacher_results[task["physical_call_id"]] = rec
@@ -657,6 +670,8 @@ async def _execute_stage2_batch(
             "judge_model": judge_model_name,
             "visible_for_blind": prep["visible_for_blind"],
             "blind_view_sanitized": bool(prep["blind_view_sanitized"]),
+            "emitted_diag_status": prep.get("emitted_diag_status"),
+            "emitted_diag_canonical": prep.get("emitted_diag_canonical"),
             "raw_visible_protocol_tag_leak": prep["raw_visible_protocol_tag_leak"],
             "unterminated_think": prep["unterminated_think"],
             **j_res,
@@ -714,6 +729,7 @@ async def _execute_stage2_batch(
                 "rollout_idx": lp["rollout_idx"],
                 "fork_turn": lp["fork_turn"],
                 "branch_id": lp["branch_id"],
+                "branch_target_diag": lp["branch_target_diag"],
                 "draw_idx": lp["draw_idx"],
                 "seed": lp["seed"],
                 "alias_of": lp["alias_of"],
@@ -721,8 +737,12 @@ async def _execute_stage2_batch(
                 "call_cache_key_sha256": lp["call_cache_key_sha256"],
                 "served_model_name": (t_rec or {}).get("served_model_name"),
                 "clean_text": (t_rec or {}).get("clean_text", ""),
+                "hit_len": bool((t_rec or {}).get("hit_len", False)),
                 "visible_for_blind": (j_rec or {}).get("visible_for_blind", ""),
                 "blind_view_sanitized": bool((j_rec or {}).get("blind_view_sanitized", False)),
+                "prefork_visible_leaks_sanitized": int(prefork_sanitized_by_prefix.get(lp["anon_prefix_id"], 0)),
+                "emitted_diag_status": (j_rec or {}).get("emitted_diag_status"),
+                "emitted_diag_canonical": (j_rec or {}).get("emitted_diag_canonical"),
                 "action_label": (j_rec or {}).get("action_label"),
                 "outcome_category": (j_rec or {}).get("outcome_category"),
                 "is_empty_reply": bool((j_rec or {}).get("is_empty_reply", False)),
@@ -732,7 +752,7 @@ async def _execute_stage2_batch(
                 "tech_failed": bool(t_failed or j_failed),
                 "calls": rec_calls,
                 "failures": rec_fails,
-                "prompt_trace_matches_replayed": (t_rec or {}).get("prompt_trace_matches_replayed"),
+                "submitted_prompt_matches_local_render": (t_rec or {}).get("submitted_prompt_matches_local_render"),
             }
         )
 
@@ -803,10 +823,10 @@ def verify_stage2_pilot_receipt(
     trace_mismatches = [
         f"{r.get('anon_prefix_id')}::{r.get('branch_id')}"
         for r in recs
-        if r.get("alias_of") is None and r.get("prompt_trace_matches_replayed") is not True
+        if r.get("alias_of") is None and r.get("submitted_prompt_matches_local_render") is not True
     ]
     if trace_mismatches:
-        issues.append(f"prompt_trace_mismatch_count:{len(trace_mismatches)}")
+        issues.append(f"submitted_prompt_local_render_mismatch_count:{len(trace_mismatches)}")
 
     by_slot = {(r["anon_prefix_id"], r["branch_id"], r["draw_idx"]): r for r in recs}
     alias_mismatches = 0
@@ -830,6 +850,10 @@ def verify_stage2_pilot_receipt(
         "outcome_totals": stats["outcome_totals"],
         "prefork_visible_leaks_sanitized": int(pilot_result.get("prefork_visible_leaks_sanitized", 0)),
         "generated_visible_leaks_sanitized": int(pilot_result.get("generated_visible_leaks_sanitized", 0)),
+        "submitted_prompt_trace_note": (
+            "Checked local pre-send prompt string matches local replayed render; "
+            "vLLM /v1/completions does not echo prompt back."
+        ),
         "seed_probe": pilot_result.get("seed_probe"),
         "wall_seconds": pilot_result.get("wall_seconds"),
     }
@@ -879,6 +903,16 @@ async def run_stage2_v2_pipeline(
         }
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    lock_status = manifest.get("lock_status")
+    if lock_status is not None and str(lock_status) != "OK":
+        return {
+            "status": "MANIFEST_NOT_OK_STOP",
+            "rc": 2,
+            "calls": 0,
+            "failures": 1,
+            "pilot_status": "NOT_RUN",
+            "issues": [f"manifest_lock_status={lock_status!r}!=OK"],
+        }
     selected_entries: list[dict[str, Any]] = list(manifest.get("selected_prefixes") or [])
     if len(selected_entries) < int(min_prefixes):
         return {
@@ -906,6 +940,36 @@ async def run_stage2_v2_pipeline(
     spec = get_locked_b2m_spec()
     tokenizer, tok_src = _load_tokenizer(None if mock_mode else tokenizer_dir)
     problem_texts = _load_problem_texts(problems_file)
+    missing_pt_pids: list[str] = []
+    missing_in_sys_pids: list[str] = []
+    for e in selected_entries:
+        pid = str(e["problem_id"])
+        aid = str(e["anon_prefix_id"])
+        pt = str(problem_texts.get(pid, "") or "").strip()
+        if not pt:
+            missing_pt_pids.append(pid)
+        else:
+            pl_sys = str((payload_by_prefix.get(aid) or {}).get("teacher_sys_O") or "")
+            if pt not in pl_sys:
+                missing_in_sys_pids.append(pid)
+    if missing_pt_pids:
+        return {
+            "status": "MISSING_PROBLEM_TEXT_STOP",
+            "rc": 2,
+            "calls": 0,
+            "failures": len(missing_pt_pids),
+            "pilot_status": "NOT_RUN",
+            "issues": [f"missing_problem_text:{len(missing_pt_pids)}"],
+        }
+    if missing_in_sys_pids:
+        return {
+            "status": "TEACHER_PROMPT_MISSING_PROBLEM_STOP",
+            "rc": 2,
+            "calls": 0,
+            "failures": len(missing_in_sys_pids),
+            "pilot_status": "NOT_RUN",
+            "issues": [f"teacher_prompt_missing_problem_text:{len(missing_in_sys_pids)}"],
+        }
     weight_ref = str(T078_QWEN36_LOCK_SPEC["revision"])
     template_ref = str(T078_QWEN36_LOCK_SPEC["chat_template_sha256"])
     t078_src_ver = str(manifest.get("baseline_t078_commit") or "314bdda")

@@ -153,6 +153,30 @@ def run_readonly_inventory_and_lock(
         inv_path = output_dir / "t083_v2_inventory_summary.json"
         inv_path.write_text(json.dumps(inv, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+        if inv.get("missing_problem_text_ids"):
+            hard_issues.append(
+                f"missing_problem_text:{len(inv['missing_problem_text_ids'])}"
+            )
+            return {
+                "status": "MISSING_PROBLEM_TEXT_STOP",
+                "rc": 2,
+                "calls": 0,
+                "failures": len(inv["missing_problem_text_ids"]),
+                "protocol": "v2",
+                "tokenizer_source": tok_source,
+                "problems_scanned": int(inv["denominators"]["problems_scanned"]),
+                "dialogues_scanned": int(inv["denominators"]["dialogues_scanned"]),
+                "turn2plus_eligible_prefixes": int(inv["denominators"]["turn2plus_eligible_prefixes"]),
+                "prefixes_selected": 0,
+                "v2_logical_slots": 0,
+                "v2_distinct_teacher_calls": 0,
+                "v2_merged_calls_saved": 0,
+                "min_prefixes_gate": "FAIL",
+                "manifest_sha256": "",
+                "hard_issues": hard_issues,
+                "missing_problem_text_ids": inv["missing_problem_text_ids"],
+                "inventory_summary_path": str(inv_path),
+            }
         if inv["replay_consistency_audit"]["dialogues_failed"] > 0:
             hard_issues.append(
                 f"replay_audit_failed:{inv['replay_consistency_audit']['dialogues_failed']}"
@@ -185,6 +209,16 @@ def run_readonly_inventory_and_lock(
             v2_merged_saved = int(manifest["summary"]["total_merged_calls_saved"])
             min_gate_passed = bool(manifest["summary"]["min_prefixes_gate_passed"])
 
+            if not min_gate_passed:
+                hard_issues.append(
+                    f"insufficient_locked_prefixes:{prefixes_selected}<{int(min_prefixes)}"
+                )
+            lock_status = (
+                "OK"
+                if not hard_issues
+                else ("INSUFFICIENT_PREFIXES_STOP" if (not min_gate_passed and len(hard_issues) == 1) else "AUDIT_STOP")
+            )
+            manifest["lock_status"] = lock_status
             manifest_path = output_dir / "t083_v2_locked_manifest.json"
             manifest_path.write_text(
                 json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
@@ -221,10 +255,7 @@ def run_readonly_inventory_and_lock(
             except OSError:
                 pass
 
-            if not min_gate_passed:
-                hard_issues.append(
-                    f"insufficient_locked_prefixes:{prefixes_selected}<{int(min_prefixes)}"
-                )
+
 
         if not hard_issues:
             status = "OK"

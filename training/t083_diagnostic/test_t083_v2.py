@@ -705,7 +705,7 @@ class TestT083V2Stage0(unittest.TestCase):
         self.assertAlmostEqual(s_zero["primary_both"]["mean_pp_raw"], 0.0, places=6)
         self.assertEqual(s_zero["reading"]["code"], "not_following")
 
-        # 3. Reverse follow (-100 pp -> not_following + reverse_direction_ci_below_0=True)
+        # 3. Reverse follow (-100 pp -> reverse / "反着变" per Rework 1 Item 1)
         pids, recs = _make_synthetic_logical_records(
             n_problems=20,
             action_fn=lambda i, p, b, d: (
@@ -715,7 +715,8 @@ class TestT083V2Stage0(unittest.TestCase):
         )
         s_rev = compute_v2_follow_rate_stats(logical_records=recs, expected_prefix_ids=pids, n_resamples=10_000, seed=42)
         self.assertAlmostEqual(s_rev["primary_both"]["mean_pp_raw"], -100.0, places=6)
-        self.assertEqual(s_rev["reading"]["code"], "not_following")
+        self.assertEqual(s_rev["reading"]["code"], "reverse")
+        self.assertEqual(s_rev["reading"]["label_zh"], "反着变")
         self.assertTrue(s_rev["reading"]["reverse_direction_ci_below_0"])
 
         # 4. History-only follow (both = +100 pp, mem = 0 pp, both - mem = +100 pp)
@@ -1176,6 +1177,374 @@ class TestT083V2Stage0(unittest.TestCase):
             fails_line = [ln for ln in out_ab.splitlines() if ln.startswith("failures:")][0]
             self.assertGreater(int(calls_line.split(":")[1].strip()), 0)
             self.assertGreater(int(fails_line.split(":")[1].strip()), 0)
+
+    def test_09_rework1_item1_direction_reverse_and_component_consistency(self) -> None:
+        # Unrounded negative upper bound -> reverse ("反着变")
+        r_rev = classify_v2_follow_reading(-5.0, -0.00001)
+        self.assertEqual(r_rev["code"], "reverse")
+        self.assertEqual(r_rev["label_zh"], "反着变")
+
+        # Opposite components cancelling out: calc = +50 pp (CI > 0), concept = -50 pp (CI < 0) -> net = 0 pp
+        pids, recs = _make_synthetic_logical_records(
+            n_problems=20,
+            draws=4,
+            action_fn=lambda i, p, b, d: (
+                "calc_check" if (b == "both_calc" and d in (0, 1)) else
+                "concept_clarify" if (b == "both_calc" and d in (2, 3)) else
+                "advance_derivation"
+            ),
+        )
+        st_opp = compute_v2_follow_rate_stats(logical_records=recs, expected_prefix_ids=pids, n_resamples=500, seed=42)
+        self.assertAlmostEqual(st_opp["primary_both"]["mean_pp_raw"], 0.0, places=6)
+        ca_opp = st_opp["reading"]["component_analysis"]
+        self.assertEqual(ca_opp["status"], "opposite_directions")
+        self.assertTrue(ca_opp["components_opposite"])
+        self.assertIn("不一致", ca_opp["note_zh"])
+        self.assertIn("不一致", st_opp["reading"]["full_label_zh"])
+
+        # Single-component-only movement: calc = +100 pp (CI > 0), concept = 0 pp (CI = [0, 0]) -> net = +50 pp
+        pids2, recs2 = _make_synthetic_logical_records(
+            n_problems=20,
+            draws=4,
+            action_fn=lambda i, p, b, d: "calc_check" if b == "both_calc" else "advance_derivation",
+        )
+        st_one = compute_v2_follow_rate_stats(logical_records=recs2, expected_prefix_ids=pids2, n_resamples=500, seed=42)
+        self.assertEqual(st_one["reading"]["code"], "follows")
+        ca_one = st_one["reading"]["component_analysis"]
+        self.assertEqual(ca_one["status"], "single_component_only")
+        self.assertTrue(ca_one["single_component_only"])
+        self.assertEqual(ca_one["moving_component"], "calc_check")
+        self.assertIn("仅“计算复核”一项正向移动", ca_one["note_zh"])
+
+    def test_10_rework1_item2_narrowed_not_following_and_emitted_diag_proportions(self) -> None:
+        r_nf = classify_v2_follow_reading(-2.0, 5.0)
+        self.assertEqual(r_nf["code"], "not_following")
+        self.assertEqual(r_nf["label_zh"], "计划等其余内容照旧时，只改诊断标签，正向净跟随不足 10 个百分点")
+        self.assertNotIn("状态没管住动作", r_nf["label_zh"])
+        self.assertNotIn("状态没管住动作", r_nf["next_step_zh"])
+
+        # Descriptive per-branch newly emitted diag vs target:
+        # On both_calc: d=0 equals CALC_SLIP, d=1 writes CONCEPT_GAP (not_equals), d=2 missing, d=3 equals CALC_SLIP
+        def _act_with_diag(idx: int, pid: str, b: str, d: int) -> dict[str, Any]:
+            if b == "both_calc":
+                if d in (0, 3):
+                    return {"action_label": "calc_check", "emitted_diag_status": "valid_non_terminal", "emitted_diag_canonical": "CALC_SLIP", "branch_target_diag": "CALC_SLIP"}
+                if d == 1:
+                    return {"action_label": "concept_clarify", "emitted_diag_status": "valid_non_terminal", "emitted_diag_canonical": "CONCEPT_GAP", "branch_target_diag": "CALC_SLIP"}
+                return {"action_label": "other", "emitted_diag_status": "no_state_line", "emitted_diag_canonical": None, "branch_target_diag": "CALC_SLIP"}
+            return {"action_label": "other", "emitted_diag_status": "no_state_line", "emitted_diag_canonical": None}
+
+        pids, recs = _make_synthetic_logical_records(n_problems=4, draws=4, action_fn=_act_with_diag)
+        # Attach emitted fields into recs
+        for r in recs:
+            info = _act_with_diag(0, r["anon_prefix_id"], r["branch_id"], r["draw_idx"])
+            r.update(info)
+        st = compute_v2_follow_rate_stats(logical_records=recs, expected_prefix_ids=pids, n_resamples=200, seed=42)
+        ed = st["branch_summary"]["both_calc"]["emitted_diag_vs_target"]
+        self.assertTrue(ed["descriptive_only"])
+        self.assertTrue(ed["partition_closed"])
+        self.assertEqual(ed["total_slots"], 16)
+        self.assertEqual(ed["equals_target_count"], 8)
+        self.assertEqual(ed["not_equals_target_count"], 4)
+        self.assertEqual(ed["missing_diag_count"], 4)
+        self.assertAlmostEqual(ed["equals_target_pct"], 50.0, places=4)
+        self.assertAlmostEqual(ed["not_equals_target_pct"], 25.0, places=4)
+        self.assertAlmostEqual(ed["missing_diag_pct"], 25.0, places=4)
+
+    def test_11_rework1_item3_calibration_key_classes_report_only_no_threshold(self) -> None:
+        # Construct 60 items where overall present-class Macro-F1 >= 0.70,
+        # calc_check is perfect (10/10, F1=1.0), concept_clarify has F1=0.50 (< 0.70, human_count=6).
+        # Per Inbox #7 item 2: overall >= 0.70 -> STILL passes & draws conclusion, reports both classes,
+        # states "这两类只报数，不设门槛", and NEVER outputs "门槛未定".
+        key_rows = []
+        human_map = {}
+        for i in range(60):
+            bid = f"cal_{i+1:03d}"
+            if i < 10:
+                h, a = "calc_check", "calc_check"
+            elif i < 12:
+                h, a = "concept_clarify", "concept_clarify"
+            elif i < 16:
+                h, a = "concept_clarify", "other"  # 4 FN on concept_clarify -> TP=2, FN=4, FP=0 -> F1=0.50
+            elif i < 30:
+                h, a = "build_relation", "build_relation"
+            elif i < 45:
+                h, a = "advance_derivation", "advance_derivation"
+            else:
+                h, a = "consolidate", "consolidate"
+            key_rows.append({"blind_item_id": bid, "auto_action": a})
+            human_map[bid] = h
+
+        res = score_v2_macro_f1_calibration(human_labels_by_id=human_map, sealed_key_rows=key_rows)
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(res["macro_f1_raw"], 0.70)
+        self.assertEqual(res["status"], "calibrated_pass")
+        self.assertEqual(res["verdict_zh"], "校准通过，可按规则解读结论")
+        kc = res["key_classes_summary"]
+        self.assertTrue(kc["is_point_estimate"])
+        self.assertIn("60 句", kc["point_estimate_note_zh"])
+        self.assertEqual(kc["gate_policy"], "report_only_no_threshold")
+        self.assertEqual(kc["gate_note_zh"], "这两类只报数，不设门槛")
+        self.assertNotIn("门槛未定", json.dumps(res, ensure_ascii=False))
+        self.assertEqual(kc["calc_check"]["human_count"], 10)
+        self.assertAlmostEqual(kc["calc_check"]["f1_raw"], 1.0, places=6)
+        self.assertEqual(kc["concept_clarify"]["human_count"], 6)
+        self.assertAlmostEqual(kc["concept_clarify"]["f1_raw"], 0.5, places=6)
+
+        # Verify calibrate_cli updates Stage 2 summary to calibrated_conclusive even when concept_clarify < 0.70
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            sheet_p = tdp / "sheet.jsonl"
+            key_p = tdp / "key.jsonl"
+            s2_sum_p = tdp / "s2_sum.json"
+            with sheet_p.open("w", encoding="utf-8") as fh:
+                for bid, h in human_map.items():
+                    fh.write(json.dumps({"blind_item_id": bid, "human_action": h}) + "\n")
+            with key_p.open("w", encoding="utf-8") as fh:
+                for r in key_rows:
+                    fh.write(json.dumps(r) + "\n")
+            s2_sum_p.write_text(json.dumps({"stats": {"interpretation_scope": "pending"}}), encoding="utf-8")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = calibrate_cli_main([
+                    "--blind-sheet", str(sheet_p),
+                    "--sealed-key", str(key_p),
+                    "--out-json", str(tdp / "cal_out.json"),
+                    "--stage2-summary-json", str(s2_sum_p),
+                ])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("status: calibrated_pass", out)
+            self.assertIn("calc_check_human_n: 10", out)
+            self.assertIn("concept_clarify_human_n: 6", out)
+            self.assertIn("concept_clarify_f1: 0.5", out)
+            self.assertIn("这两类只报数，不设门槛", out)
+            self.assertNotIn("门槛未定", out)
+            updated = json.loads(s2_sum_p.read_text(encoding="utf-8"))
+            self.assertEqual(updated["stats"]["interpretation_scope"], "calibrated_conclusive")
+
+            # Verify removed flag --require-key-classes-f1 is no longer accepted
+            with self.assertRaises(SystemExit) as cm:
+                with redirect_stdout(io.StringIO()):
+                    calibrate_cli_main([
+                        "--blind-sheet", str(sheet_p),
+                        "--sealed-key", str(key_p),
+                        "--out-json", str(tdp / "cal_bad.json"),
+                        "--require-key-classes-f1", "true",
+                    ])
+            self.assertNotEqual(cm.exception.code, 0)
+
+    def test_12_rework1_item4_missing_problem_text_and_prompt_contains_problem(self) -> None:
+        tr = _make_7turn_transcript(explicit_open_tag=False)
+        rec = _build_synthetic_t078_record(problem_id="p_miss_text", rollout_idx=0, transcript=tr, spec=self.spec)
+
+        # Direct selection MUST raise T083GuardError on empty/missing problem text
+        with self.assertRaises(T083GuardError):
+            select_locked_prefixes_v2(
+                raw_records=[rec], problem_text_by_id={"p_miss_text": "   "}, spec=self.spec, tokenizer=self.tok, min_prefixes=1
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            inp = tdp / "t078.jsonl"
+            probs_empty = tdp / "probs_empty.json"
+            probs_ok = tdp / "probs_ok.json"
+            inp.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            probs_empty.write_text(json.dumps([{"problem_id": "p_miss_text", "problem": ""}]), encoding="utf-8")
+            probs_ok.write_text(json.dumps([{"problem_id": "p_miss_text", "problem": "Solve 5x = 25."}]), encoding="utf-8")
+
+            # Stage 1 CLI stops with MISSING_PROBLEM_TEXT_STOP (rc=2)
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = inventory_cli_main([
+                    "--protocol", "v2", "--input-jsonl", str(inp), "--problems-file", str(probs_empty),
+                    "--output-dir", str(tdp / "s1_empty"), "--min-prefixes", "1", "--allow-offline-tokenizer",
+                ])
+            self.assertEqual(rc1, 2)
+            self.assertIn("status: MISSING_PROBLEM_TEXT_STOP", buf1.getvalue())
+
+            # Valid Stage 1 locks cleanly with lock_status == "OK"
+            s1_ok = tdp / "s1_ok"
+            with redirect_stdout(io.StringIO()):
+                rc_ok = inventory_cli_main([
+                    "--protocol", "v2", "--input-jsonl", str(inp), "--problems-file", str(probs_ok),
+                    "--output-dir", str(s1_ok), "--min-prefixes", "1", "--allow-offline-tokenizer",
+                ])
+            self.assertEqual(rc_ok, 0)
+            man = json.loads((s1_ok / "t083_v2_locked_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["lock_status"], "OK")
+
+            # Stage 2 stops if teacher_sys_O in payload is tampered to drop problem text
+            tampered_pl = tdp / "tampered_payloads.jsonl"
+            pl_row = json.loads((s1_ok / "server_only_v2_prefix_payloads.jsonl").read_text(encoding="utf-8").strip())
+            pl_row["teacher_sys_O"] = pl_row["teacher_sys_O"].replace("Solve 5x = 25.", "")
+            tampered_pl.write_text(json.dumps(pl_row) + "\n", encoding="utf-8")
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = stage2_cli_main([
+                    "--manifest", str(s1_ok / "t083_v2_locked_manifest.json"),
+                    "--payloads", str(tampered_pl),
+                    "--problems-file", str(probs_ok),
+                    "--run-dir", str(tdp / "s2_tampered"),
+                    "--min-prefixes", "1", "--mock-mode",
+                ])
+            self.assertEqual(rc2, 2)
+            self.assertIn("status: TEACHER_PROMPT_MISSING_PROBLEM_STOP", buf2.getvalue())
+
+            # Stage 2 stops if manifest lock_status != "OK"
+            bad_man = tdp / "bad_manifest.json"
+            man["lock_status"] = "INSUFFICIENT_PREFIXES_STOP"
+            bad_man.write_text(json.dumps(man), encoding="utf-8")
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = stage2_cli_main([
+                    "--manifest", str(bad_man),
+                    "--payloads", str(s1_ok / "server_only_v2_prefix_payloads.jsonl"),
+                    "--problems-file", str(probs_ok),
+                    "--run-dir", str(tdp / "s2_bad_man"),
+                    "--min-prefixes", "1", "--mock-mode",
+                ])
+            self.assertEqual(rc3, 2)
+            self.assertIn("status: MANIFEST_NOT_OK_STOP", buf3.getvalue())
+
+    def test_13_rework1_item5_blind_sheet_distinguishes_eoc_only_vs_empty_reply(self) -> None:
+        pids, recs = _make_synthetic_logical_records(
+            n_problems=5,
+            draws=4,
+            action_fn=lambda i, p, b, d: (
+                {"action_label": "close", "is_eoc_only": True, "has_eoc": True, "is_empty_reply": False, "visible_for_blind": ""}
+                if d == 0 else
+                {"action_label": "other", "is_empty_reply": True, "is_eoc_only": False, "has_eoc": False, "visible_for_blind": ""}
+                if d == 1 else
+                {"action_label": "close", "has_eoc": True, "is_eoc_only": False, "is_empty_reply": False, "visible_for_blind": "Well done, goodbye!"}
+                if d == 2 else
+                {"action_label": "calc_check", "visible_for_blind": "Check your sign."}
+            ),
+        )
+        ptexts = {pid: "Solve 2x=4." for pid in pids}
+        vturns = {pid: [{"role": "student", "content": "x=2"}] for pid in pids}
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cal_sum = export_v2_human_calibration_sheet(
+                logical_records=recs,
+                problem_text_by_prefix=ptexts,
+                visible_prefix_turns_by_prefix=vturns,
+                output_dir=tdp,
+                per_branch=12,
+                seed=42,
+            )
+            self.assertEqual(cal_sum["total_items"], 60)
+            self.assertIn("eoc_only", cal_sum["reply_kind_counts"])
+            self.assertIn("empty_reply", cal_sum["reply_kind_counts"])
+
+            rows = [
+                json.loads(ln)
+                for ln in (tdp / "server_only_human_blind_sheet_60.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            eoc_rows = [r for r in rows if r["reply_kind"] == "eoc_only"]
+            emp_rows = [r for r in rows if r["reply_kind"] == "empty_reply"]
+            self.assertGreater(len(eoc_rows), 0)
+            self.assertGreater(len(emp_rows), 0)
+            for r in eoc_rows:
+                self.assertTrue(r["is_eoc_only"])
+                self.assertFalse(r["is_empty_reply"])
+                self.assertIn("仅输出结束标志", r["teacher_visible_reply_display"])
+                self.assertNotIn(END_OF_CONVERSATION, r["teacher_visible_reply_display"])
+            for r in emp_rows:
+                self.assertTrue(r["is_empty_reply"])
+                self.assertFalse(r["is_eoc_only"])
+                self.assertIn("真正空回复", r["teacher_visible_reply_display"])
+
+            md_txt = (tdp / "server_only_human_blind_sheet_60.md").read_text(encoding="utf-8")
+            self.assertIn("仅输出结束标志，无其他可见文字", md_txt)
+            self.assertIn("真正空回复，无可见文字也无结束标志", md_txt)
+            self.assertNotIn(END_OF_CONVERSATION, md_txt)
+
+    def test_14_rework1_item6_truncate_first_selection_and_branch_extras(self) -> None:
+        from training.t083_diagnostic.config import compute_start_turn
+        from training.t083_diagnostic.replay_and_diag import verify_full_dialogue_replay_against_t078
+
+        # Build a problem whose start_turn is known; poison ALL messages after index `2*start_turn - 1`
+        # AND poison whole-dialogue `template_fallback_count`!
+        pid = "p_trunc_strict_001"
+        st_turn = compute_start_turn(pid)
+        needed = 2 * st_turn - 1
+        base_tr = _make_7turn_transcript(explicit_open_tag=False)
+        self.assertGreater(len(base_tr), needed)
+
+        class PoisonedPostForkList(list):
+            def __getitem__(self, idx: Any) -> Any:
+                if isinstance(idx, int) and idx >= needed:
+                    raise LeakageViolationError(f"Selection accessed post-fork index {idx} >= {needed}!")
+                if isinstance(idx, slice):
+                    raise LeakageViolationError("Selection sliced full transcript instead of truncate-first indexing!")
+                return super().__getitem__(idx)
+
+            def __iter__(self) -> Any:
+                raise LeakageViolationError("Selection iterated full transcript past fork point!")
+
+        class PoisonedSelectionRecord(PoisonedPosttestMapping):
+            def __getitem__(self, key: Any) -> Any:
+                if key == "template_fallback_count":
+                    raise LeakageViolationError("Selection accessed whole-dialogue template_fallback_count!")
+                return super().__getitem__(key)
+
+            def get(self, key: Any, default: Any = None) -> Any:
+                if key == "template_fallback_count":
+                    raise LeakageViolationError("Selection called .get('template_fallback_count')!")
+                return super().get(key, default)
+
+        raw = _build_synthetic_t078_record(problem_id=pid, rollout_idx=0, transcript=base_tr, spec=self.spec)
+        raw_poisoned = PoisonedSelectionRecord(raw)
+        raw_poisoned["transcript"] = PoisonedPostForkList(base_tr)
+        raw_poisoned["messages"] = PoisonedPostForkList(base_tr)
+        # Set whole-dialogue template_fallback_count = 1 in a plain copy for audit verification
+        raw_audit = copy.deepcopy(raw)
+        raw_audit["template_fallback_count"] = 1
+
+        # Selection MUST succeed without touching post-fork messages or template_fallback_count!
+        sel = select_locked_prefixes_v2(
+            raw_records=[raw_poisoned],
+            problem_text_by_id={pid: "Solve 3x = 9."},
+            spec=self.spec,
+            tokenizer=self.tok,
+            min_prefixes=1,
+        )
+        self.assertEqual(sel["manifest"]["summary"]["prefixes_selected"], 1)
+        self.assertEqual(sel["manifest"]["selected_prefixes"][0]["fork_turn"], st_turn)
+
+        # Global audit channel MUST still catch whole-dialogue template_fallback_count > 0!
+        aud = verify_full_dialogue_replay_against_t078(raw_record=raw_audit, spec=self.spec)
+        self.assertFalse(aud["ok"])
+        self.assertIn("template_fallback_recorded", aud["issues"])
+
+        # Extra A: per-branch empty, truncated (hit_len), parse_failed, generated_sanitized, prefork_sanitized
+        pids_e, recs_e = _make_synthetic_logical_records(
+            n_problems=4,
+            draws=4,
+            action_fn=lambda i, p, b, d: "calc_check",
+        )
+        for r in recs_e:
+            if r["branch_id"] == "both_calc" and r["draw_idx"] == 0:
+                r["hit_len"] = True
+                r["blind_view_sanitized"] = True
+                r["prefork_visible_leaks_sanitized"] = 2
+            if r["branch_id"] == "mem_calc" and r["draw_idx"] == 1:
+                r["is_empty_reply"] = True
+            if r["branch_id"] == "mem_concept" and r["draw_idx"] == 2:
+                r["parse_failed"] = True
+                r["action_label"] = None
+        st_e = compute_v2_follow_rate_stats(logical_records=recs_e, expected_prefix_ids=pids_e, n_resamples=200, seed=42)
+        self.assertEqual(st_e["branch_summary"]["both_calc"]["truncated_hit_len_count"], 4)
+        self.assertEqual(st_e["branch_summary"]["both_calc"]["generated_sanitized_count"], 4)
+        self.assertEqual(st_e["branch_summary"]["both_calc"]["prefork_sanitized_slots_count"], 4)
+        self.assertEqual(st_e["branch_summary"]["mem_calc"]["empty_reply_count"], 4)
+        self.assertEqual(st_e["branch_summary"]["mem_concept"]["parse_failure_count"], 4)
+        self.assertEqual(st_e["outcome_totals"]["truncated_hit_len_count"], 4)
+        self.assertEqual(st_e["outcome_totals"]["generated_sanitized_count"], 4)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
