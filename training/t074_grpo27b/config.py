@@ -255,7 +255,7 @@ def build_t074_overrides(
     conv_dir: Path,
     total_steps: int,
     save_freq: int = 1000,
-    test_freq: int = 1000,
+    test_freq: int = -1,  # veRL validates on the last step whenever test_freq > 0
     val_before_train: bool = False,
     model_path: Path = SFT_MERGED_DIR,
     layout: Mapping[str, Any] = LAYOUT_27B_DEDICATED,
@@ -346,6 +346,9 @@ def build_t074_overrides(
         f"actor_rollout_ref.actor.optim.lr={hp['lr']}",
         f"actor_rollout_ref.actor.optim.betas={betas}",
         f"actor_rollout_ref.actor.optim.override_optimizer_config.eps={hp['adam_eps']}",
+        # veRL defaults the actor to fp32 (~25.5 GiB/GPU), which leaves too little free memory for vLLM.
+        # bf16 applies to the frozen base; PEFT keeps the trainable LoRA weights in fp32 (as in T-053).
+        f"actor_rollout_ref.actor.fsdp_config.model_dtype={hp['dtype']}",
         f"actor_rollout_ref.actor.fsdp_config.param_offload={str(bool(hp['param_offload'])).lower()}",
         f"actor_rollout_ref.actor.fsdp_config.optimizer_offload={str(bool(hp['optimizer_offload'])).lower()}",
         f"actor_rollout_ref.actor.checkpoint.save_contents=[{','.join(hp['checkpoint_save_contents'])}]",
@@ -493,6 +496,13 @@ def verify_resolved_config(cfg: Any, *, check_verl_registry: bool = False) -> di
     model_use_shm = _get(cfg, "actor_rollout_ref.model.use_shm", False)
     if model_use_shm is True or str(model_use_shm).lower() == "true":
         raise ValueError(f"Resolved actor_rollout_ref.model.use_shm must be False, got {model_use_shm!r}")
+
+    model_dtype = str(_get(cfg, "actor_rollout_ref.actor.fsdp_config.model_dtype"))
+    if model_dtype not in ("bfloat16", "bf16"):
+        raise ValueError(f"Resolved actor fsdp_config.model_dtype must be bf16, got {model_dtype!r}")
+    test_freq = int(_get(cfg, "trainer.test_freq"))
+    if test_freq > 0:
+        raise ValueError(f"Resolved trainer.test_freq must be <= 0 (no Dev-100 validation), got {test_freq}")
 
     raw_obj_store = _get(cfg, "ray_kwargs.ray_init.object_store_memory")
     if raw_obj_store is None:

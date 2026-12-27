@@ -111,6 +111,14 @@ def extract_rollout_sync_metrics(
         v = metrics.get(key)
         if v is None:
             return None
+        if hasattr(v, "aggregate"):
+            v = v.aggregate()
+        elif not isinstance(v, (int, float)) and hasattr(v, "__len__"):
+            # Before veRL's reduce_metrics each value is a per-rank list; reduce it the same way.
+            vals = [float(x) for x in v]
+            if not vals:
+                return None
+            v = max(vals) if "max" in key else min(vals) if "min" in key else sum(vals) / len(vals)
         f = float(v)
         return f if math.isfinite(f) else None
 
@@ -849,7 +857,7 @@ def run_trainer(
     val_parquet: Path,
     total_steps: int,
     save_freq: int = 1000,
-    test_freq: int = 1000,
+    test_freq: int = -1,
     model_path: Path = tcfg.SFT_MERGED_DIR,
     check_only: bool = False,
 ) -> dict[str, Any]:
@@ -956,7 +964,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--val-parquet", type=Path, required=True)
     ap.add_argument("--total-steps", type=int, default=3)
     ap.add_argument("--save-freq", type=int, default=1000)
-    ap.add_argument("--test-freq", type=int, default=1000)
+    ap.add_argument("--test-freq", type=int, default=-1)
     ap.add_argument("--model-path", type=Path, default=tcfg.SFT_MERGED_DIR)
     ap.add_argument("--check-only", action="store_true")
     args = ap.parse_args(argv)

@@ -1741,11 +1741,18 @@ elif "api_server" in j:
         json.dump({"argv": a, "env": dict(os.environ)}, f)
     serve([port("--port")])
 elif "trainer_entry" in j:
+    n = int(os.environ.get("T074_STUB_STEPS", "3"))
+    with open(os.path.join(a[a.index("--work-dir") + 1], "t074_step_audit.jsonl"), "w") as f:
+        for i in range(n):
+            f.write(json.dumps({"event": "step_update_audit", "step": i + 1}) + "\\n")
+    import subprocess
+    subprocess.Popen(["sleep", "300"])
     with open(rec, "w") as f:
         json.dump({"argv": a, "env": dict(os.environ), "raytmp_exists": os.path.isdir(a[a.index("--raytmp") + 1])}, f)
     rc = int(os.environ.get("T074_STUB_RC", "0"))
     if rc:
-        print("Traceback (most recent call last):\\nRuntimeError: stub trainer failure")
+        print("Problem: SECRET_TEXT_1")
+        print("Traceback (most recent call last):\\nRuntimeError: stub trainer failure\\n[{'role': 'user', 'content': 'SECRET_TEXT_2'}]\\nValueError: Problem: SECRET_TEXT_3\\nSECRET_TEXT_4")
     sys.exit(rc)
 else:
     sys.exit(97)
@@ -1770,7 +1777,7 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 s1.make_ray_tmp(deep, max_socket_bytes=10)
 
-    def _run(self, *, rc: int = 0, help_text: str = "--language-model-only") -> tuple:
+    def _run(self, *, rc: int = 0, help_text: str = "--language-model-only", steps_written: int = 3) -> tuple:
         import contextlib
         import io
         import os
@@ -1789,6 +1796,7 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
             f.chmod(0o755)
         rec = base / "rec.json"
         env = {"T074_STUB_REC": str(rec), "T074_STUB_RC": str(rc), "T074_STUB_HELP": help_text,
+               "T074_STUB_STEPS": str(steps_written),
                "HTTP_PROXY": "http://127.0.0.1:9"}
         idle = (True, "ALL_8_GPUS_IDLE", {"mem_by_gpu": {i: 0 for i in range(8)}, "compute_apps": []})
         buf = io.StringIO()
@@ -1842,9 +1850,58 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
         self.assertIn("status: T074_SMOKE_FAILED", out)
         self.assertIn("===FAILURE_SUMMARY_BEGIN===", out)
         self.assertIn("RuntimeError: stub trainer failure", out)
+        self.assertNotIn("SECRET_TEXT", out)
         kept = [x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("ray_tmp_kept: ")]
         self.assertEqual(len(kept), 1)
         self.assertTrue(Path(kept[0]).is_dir())
+
+    def test_exit_zero_with_missing_steps_is_reported_as_failure(self) -> None:
+        got, out, rec, base = self._run(steps_written=0)
+        self.assertEqual(got, 6, out)
+        self.assertIn("incomplete_steps: 0/3", out)
+        self.assertIn("status: T074_SMOKE_FAILED", out)
+
+    def test_children_outliving_trainer_are_terminated(self) -> None:
+        import os
+        import subprocess
+        from training.t074_grpo27b import stage1_smoke as s1
+
+        p = subprocess.Popen(["sh", "-c", "sleep 300 & exit 0"], start_new_session=True)
+        p.wait()
+        os.killpg(p.pid, 0)  # orphan still alive in the group
+        s1._terminate_pg(p.pid, proc=p)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(p.pid, 0)
+
+    def test_per_rank_metric_lists_are_reduced_like_verl(self) -> None:
+        m = te.extract_rollout_sync_metrics({
+            "actor/kl_loss": [0.0, 0.01, 0.02, 0.03],
+            "actor/pg_clipfrac": [0.5, 0.5],
+            "training/rollout_probs_diff_mean": [0.1, 0.3],
+            "training/rollout_probs_diff_max": [0.2, 0.9],
+        })
+        self.assertAlmostEqual(m["actor_kl_loss"], 0.015)
+        self.assertAlmostEqual(m["actor_pg_clipfrac"], 0.5)
+        self.assertAlmostEqual(m["rollout_probs_diff_mean"], 0.2)
+        self.assertAlmostEqual(m["rollout_probs_diff_max"], 0.9)
+        self.assertIsNone(te.extract_rollout_sync_metrics({"actor/kl_loss": []})["actor_kl_loss"])
+
+    def test_overrides_pin_bf16_base_and_disable_validation(self) -> None:
+        p = Path("/x")
+        ovs = tcfg.build_t074_overrides(
+            work_dir=p, ckpt_dir=p, raytmp=p, train_parquet=p, val_parquet=p,
+            interaction_config=p, agent_loop_config=p, conv_dir=p, total_steps=3, save_freq=3)
+        self.assertIn("actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16", ovs)
+        self.assertIn("trainer.test_freq=-1", ovs)
+        nested = TestT074ConfigAndEntrypoint()._parse_overrides_to_nested(ovs)
+        tcfg.verify_resolved_config(nested, check_verl_registry=False)
+        nested["actor_rollout_ref"]["actor"]["fsdp_config"]["model_dtype"] = "fp32"
+        with self.assertRaises(ValueError):
+            tcfg.verify_resolved_config(nested, check_verl_registry=False)
+        nested["actor_rollout_ref"]["actor"]["fsdp_config"]["model_dtype"] = "bfloat16"
+        nested["trainer"]["test_freq"] = 1000
+        with self.assertRaises(ValueError):
+            tcfg.verify_resolved_config(nested, check_verl_registry=False)
 
     def test_launcher_refuses_to_start_without_language_model_only(self) -> None:
         got, out, rec, base = self._run(help_text="usage: api_server")

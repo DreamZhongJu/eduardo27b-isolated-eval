@@ -593,10 +593,9 @@ def _wait_health(
 
 
 def _terminate_pg(pid: int, grace_s: float = 15.0, *, proc: Optional[subprocess.Popen] = None) -> None:
-    try:
-        pgid = os.getpgid(pid)
-    except OSError:
-        return
+    # Services and trainer start with start_new_session=True, so pgid == pid. Using it directly
+    # also reaches children that outlive an already-exited leader (vLLM workers, Ray daemons).
+    pgid = pid
     for sig, wait in ((signal.SIGTERM, grace_s), (signal.SIGKILL, 3.0)):
         try:
             os.killpg(pgid, sig)
@@ -613,6 +612,16 @@ def _terminate_pg(pid: int, grace_s: float = 15.0, *, proc: Optional[subprocess.
             time.sleep(0.25)
 
 
+def count_completed_steps(run_dir: Path) -> int:
+    """Number of ``step_update_audit`` rows, i.e. optimizer steps that really finished."""
+    p = run_dir / "t074_step_audit.jsonl"
+    if not p.is_file():
+        return 0
+    rows = (json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip())
+    return sum(1 for r in rows if r.get("event") == "step_update_audit")
+
+
+_TRACE_STRUCT_RE = re.compile(r'(File "[^"]+", line \d+|^={3}|^-{3}|During handling of|direct cause of)')
 _ERROR_START_RE = re.compile(
     r"(Traceback \(most recent call last\):|\bERROR\b|RuntimeError:|CUDA error|ValueError:|"
     r"TypeError:|AssertionError:|OutOfMemoryError|FileNotFoundError:|ModuleNotFoundError:|"
@@ -628,12 +637,20 @@ _SENSITIVE_PROSE_RE = re.compile(
     r'([\'"]messages[\'"]\s*:|[\'"]raw_prompt[\'"]\s*:|[\'"]problem[\'"]\s*:|'
     r'[\'"]ground_truth[\'"]\s*:|[\'"]transfer_problem[\'"]\s*:|'
     r'[\'"]student_response[\'"]\s*:|[\'"]teacher_turn[\'"]\s*:|'
-    r'<think>|\\boxed\{)'
+    r'<think>|\\boxed\{|[\'"](role|content|prompt|answer|solution|question|text)[\'"]\s*:|'
+    r'\b(problem|question|solution|answer|student|teacher)\s*:)',
+    re.IGNORECASE,
 )
 
 
-def _sanitize_error_line(line: str, *, max_chars: int = 240) -> str:
+def _sanitize_error_line(line: str, *, max_chars: int = 240, prev: Optional[str] = None, own: bool = False) -> str:
+    """Redact a log line. ``prev`` marks source lines after ``File "..."``; ``own`` is launcher-made text."""
     clean = line.rstrip("\r\n")
+    is_source_line = prev is not None and re.search(r'File "[^"]+", line \d+', prev) is not None
+    if clean.strip() and not own and not is_source_line and not (
+        _TRACE_STRUCT_RE.search(clean) or _ERROR_START_RE.search(clean) or _ROOT_CAUSE_RE.search(clean)
+    ):
+        return "[non-error line omitted]"  # allow-list: free text may hold problem or dialogue content
     if _SENSITIVE_PROSE_RE.search(clean):
         return "[REDACTED_DIALOGUE_OR_PROBLEM_LINE]"
     if len(clean) > max_chars:
@@ -666,12 +683,12 @@ def extract_earliest_error_snippet(
     if first_idx is None:
         start = max(0, len(raw_lines) - max_head_lines)
         for i in range(start, len(raw_lines)):
-            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i])}")
+            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)}")
         return out
 
     end_head = min(len(raw_lines), first_idx + max_head_lines)
     for i in range(first_idx, end_head):
-        out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i])}")
+        out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)}")
         seen_idx.add(i)
 
     root_hits: list[int] = []
@@ -683,7 +700,7 @@ def extract_earliest_error_snippet(
     if root_hits:
         out.append("--- earliest_root_cause_lines ---")
         for i in root_hits:
-            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i])}")
+            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)}")
     return out
 
 
@@ -696,7 +713,7 @@ def format_failure_summary(
     """Format sanitized failure summary block for launcher stdout & progress checker."""
     lines = [
         "===FAILURE_SUMMARY_BEGIN===",
-        f"failure_reason: {_sanitize_error_line(error_message)}",
+        f"failure_reason: {_sanitize_error_line(error_message, own=True)}",
     ]
     for label, log_name in failed_logs:
         lines.append(f"--- failed_service: {label} ({log_name}) ---")
@@ -768,7 +785,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 val_parquet=tcfg.DEV100_VAL_PARQUET,
                 total_steps=args.steps,
                 save_freq=args.steps,
-                test_freq=1000,
+                test_freq=-1,
                 check_only=True,
             )
         finally:
@@ -915,7 +932,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--val-parquet", str(tcfg.DEV100_VAL_PARQUET),
             "--total-steps", str(args.steps),
             "--save-freq", str(args.steps),
-            "--test-freq", "1000",
+            "--test-freq", "-1",
         ]
         with (run_dir / "trainer.log").open("ab") as tfh:
             trainer_proc = subprocess.Popen(
@@ -928,7 +945,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 start_new_session=True,
             )
             rc = trainer_proc.wait()
+            _terminate_pg(trainer_proc.pid, proc=trainer_proc)
             trainer_proc = None
+        steps_done = count_completed_steps(run_dir)
+        if rc == 0 and steps_done != args.steps:
+            rc = 6
+            print(f"incomplete_steps: {steps_done}/{args.steps}")
         if rc != 0:
             failure_msg = f"trainer_entry exited with rc={rc}"
             failed_logs.append(("trainer", "trainer.log"))
@@ -954,6 +976,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"ray_tmp_kept: {raytmp}")  # Ray worker logs, needed to diagnose a failed run
     after_ok, after_reason, after_details = check_gpus_idle()
+    release_deadline = time.monotonic() + 60.0  # driver memory release lags process exit
+    while not after_ok and time.monotonic() < release_deadline:
+        time.sleep(3.0)
+        after_ok, after_reason, after_details = check_gpus_idle()
     try:
         sr.main(["--work-dir", str(run_dir), "--steps", str(args.steps)])
     except Exception as exc:
