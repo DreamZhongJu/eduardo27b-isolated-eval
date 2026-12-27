@@ -358,6 +358,17 @@ class TestFrozenManifest(unittest.TestCase):
             prior.write_text(json.dumps({"pool": {**original, "smoke_size": 25}}))
             with self.assertRaisesRegex(ValueError, "prior report conflict"):
                 check()
+            shard = next(iter(pc.SHARD_BYTES))
+            for negative in ({"pool": {"pool_ids_exists": False}},
+                             {"sft": {"shards_ok": False}},
+                             {"sft": {"merged_exists": False}},
+                             {"sft": {"shard_checks": {shard: {"exists": False}}}}):
+                prior.write_text(json.dumps(negative))
+                with self.assertRaisesRegex(ValueError, "prior report conflict"):
+                    check()
+            for partial in ({}, {"pool": {}}, {"sft": {"shard_checks": {shard: {}}}}):
+                prior.write_text(json.dumps(partial))
+                self.assertEqual(check()[0]["prior_report"], "present")
             (root / "sft/model-extra.safetensors").touch()
             self.assertFalse(pc.check_shards(root / "sft")[1])
             (root / "sft/model-extra.safetensors").unlink()
@@ -2094,7 +2105,30 @@ c.QWEN4_JUDGE_DIR = base / "qwen4"
 def forbidden(*a, **k):
     (base / "digest_called").touch()
     raise AssertionError("forbidden digest call")
-hashlib.md5 = hashlib.sha256 = forbidden
+hashlib.md5 = hashlib.sha256 = hashlib.new = forbidden
+def protect_inputs(event, args):
+    if event == "subprocess.Popen":
+        cmd = args[1]
+        if "--help" not in cmd and any(str(arg).endswith(("api_server", "serving_proxy.py", "trainer_entry"))
+                                       for arg in cmd):
+            with (base / "service_starts").open("a") as f:
+                f.write("started\n")
+    if event == "open":
+        name, _, flags = args
+        if isinstance(name, (str, bytes)):
+            path = Path(os.fsdecode(name)).absolute()
+            if path.suffix == ".safetensors" or (
+                path.parent == base / "manifests" and
+                flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+            ):
+                (base / "forbidden_io").touch()
+                raise AssertionError("weight read or manifest write")
+    elif event in ("os.remove", "os.rename", "os.link", "os.symlink", "os.truncate"):
+        for name in args[:2]:
+            if isinstance(name, (str, bytes)) and Path(os.fsdecode(name)).absolute().parent == base / "manifests":
+                (base / "forbidden_io").touch()
+                raise AssertionError("manifest mutation")
+sys.addaudithook(protect_inputs)
 from training.t074_grpo27b import stage1_smoke as s
 (base / "probe_active").touch()
 if "-m" in sys.argv:
@@ -2208,6 +2242,100 @@ class TestPublicSmokeOutput(unittest.TestCase):
                 self.assertNotIn("synthetic_", out)
                 self.assertFalse((self.base / "rec").exists())
         self.assertFalse((self.base / "digest_called").exists())
+
+    def check_historical_evidence(self, case, conflict=None):
+        import json
+        import subprocess
+        self.real_inputs()
+        self.env.update(T074_STUB_RC="0", T074_MARK="PRIOR_PRIVATE")
+        manifest = self.base / "manifests"
+        pool = json.loads((manifest / "manifest_summary.json").read_text())
+        pool.update(pool_1389_ok=True, pool_ids_exists=True)
+        checks = {name: {"exists": True, "matched": True, "bytes": size,
+                         "sha256": tcfg.EXPECTED_SFT_SHARD_SHA256[name]}
+                  for name, size in pc.SHARD_BYTES.items()}
+        first, second = checks.values()
+        sft = {"shards_ok": True, "merged_exists": True, "shard_checks": checks}
+        report = {"sft": sft, "pool": pool, "note": "PRIOR_PRIVATE score: 0.6473"}
+        if case == "sha256":
+            first["sha256"] = second["sha256"]
+        elif case == "bytes":
+            first["bytes"] -= 1
+        elif case == "matched":
+            first["matched"] = False
+        elif case == "pool_1389_ok":
+            pool["pool_1389_ok"] = False
+        elif case == "partial":
+            first.pop("matched")
+            first.pop("bytes")
+            second.pop("sha256")
+            second["matched"] = "skipped"
+            del report["pool"]
+        else:
+            self.assertIn(case, ("complete", "absent"))
+        if case != "absent":
+            history = self.base / "preflight/preflight_cpu_report.json"
+            history.parent.mkdir()
+            history.write_text(json.dumps(report))
+
+        expected = int(conflict is not None)
+        cpu = subprocess.run(["bash", str(Path(__file__).with_name("run_preflight.sh"))],
+                             cwd=self.base, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(cpu.returncode, expected, cpu.stdout)
+        self.assertEqual(cpu.stderr, "")
+        check = self.invoke("--check-only", "--run-dir", str(self.run_dir), rc=expected)
+        self.assertFalse((self.base / "service_starts").exists())
+        launch = self.invoke("--run-dir", str(self.run_dir), rc=expected)
+        self.log.write_text(launch)
+        progress = self.invoke("--progress")
+        for text in (cpu.stdout, check, launch, progress):
+            self.assertNotIn("PRIOR_PRIVATE", text)
+            self.assertNotIn("0.6473", text)
+            self.assertNotIn(str(self.base), text)
+            self.assertNotIn("synthetic_", text)
+            self.assertIn(f"rc: {expected}", text.splitlines())
+            if conflict:
+                self.assertIn(conflict, text)
+                self.assertNotIn("T074_SMOKE_DONE", text)
+        self.assertTrue((self.base / "probe_active").exists())
+        self.assertFalse((self.base / "digest_called").exists())
+        self.assertFalse((self.base / "forbidden_io").exists())
+        starts = self.base / "service_starts"
+        if conflict:
+            self.assertFalse(starts.exists())
+            self.assertFalse((self.base / "rec").exists())
+            self.assertIn("PREFLIGHT_NEEDS_ATTENTION", cpu.stdout)
+            for text in (check, launch, progress):
+                self.assertIn("failure_stage: inputs", text)
+                self.assertIn("T074_SMOKE_FAILED", text)
+        else:
+            self.assertEqual(len(starts.read_text().splitlines()), 5)
+            self.assertIn("PREFLIGHT_OK", cpu.stdout)
+            self.assertIn("CHECK_ONLY_OK", check)
+            self.assertIn("T074_SMOKE_DONE", launch)
+            self.assertIn("T074_SMOKE_DONE", progress)
+
+    def test_history_consistent(self):
+        self.check_historical_evidence("complete")
+
+    def test_history_optional_report_absent(self):
+        self.check_historical_evidence("absent")
+
+    def test_history_partial_and_skipped_matches(self):
+        self.check_historical_evidence("partial")
+
+    def test_history_wrong_shard_digest(self):
+        self.check_historical_evidence("sha256", "recorded checksum conflict")
+
+    def test_history_wrong_shard_size(self):
+        self.check_historical_evidence("bytes", "SFT shard count or size conflict")
+
+    def test_history_negative_pool_flag(self):
+        self.check_historical_evidence("pool_1389_ok", "prior report conflict")
+
+    def test_history_negative_shard_match(self):
+        self.check_historical_evidence("matched", "prior report conflict")
+
 
     def service_run(self, *, judge_exit=None, trainer_exit=0):
         import pyarrow.parquet as pq

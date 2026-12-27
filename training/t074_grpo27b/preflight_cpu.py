@@ -55,6 +55,29 @@ def check_shards(root: Path) -> tuple[dict[str, Any], bool]:
     return files, found == set(files) and all(row["size_ok"] for row in files.values())
 
 
+def _check_prior_shards(sft: dict[str, Any]) -> None:
+    """Cross-check only recorded Stage 0 evidence. check_shards verifies live file sizes."""
+    conflict = "SFT prior report conflict"
+    if not isinstance(sft, dict) or any(
+        sft.get(key, True) is not True for key in ("merged_exists", "shards_ok")
+    ):
+        raise ValueError(conflict)
+    checks = sft.get("shard_checks", {})
+    if not isinstance(checks, dict):
+        raise ValueError(conflict)
+    for name, row in checks.items():
+        if name not in SHARD_BYTES or not isinstance(row, dict):
+            raise ValueError(conflict)
+        # Stage 0 --skip-large-hash recorded "skipped" without a digest.
+        matched = row.get("matched", True)
+        if row.get("exists", True) is not True or (matched is not True and matched != "skipped"):
+            raise ValueError(conflict)
+        if "bytes" in row and (type(row["bytes"]) is not int or row["bytes"] != SHARD_BYTES[name]):
+            raise ValueError("SFT prior report conflict: SFT shard count or size conflict")
+        if "sha256" in row and row["sha256"] != tcfg.EXPECTED_SFT_SHARD_SHA256[name]:
+            raise ValueError("SFT prior report conflict: recorded checksum conflict")
+
+
 def frozen_manifest(manifest_dir: Path, pool_ids_path: Path) -> tuple[dict[str, Any], list[str]]:
     """Verify historical records separately from semantic ID and order checks."""
     paths = {name: manifest_dir / name for name in (
@@ -91,12 +114,18 @@ def frozen_manifest(manifest_dir: Path, pool_ids_path: Path) -> tuple[dict[str, 
     previous = {}
     if prior.exists():
         report = json.loads(prior.read_text(encoding="utf-8"), object_pairs_hook=ps.unique_fields)
-        previous = report["pool"]
-        if not isinstance(previous, dict):
+        if not isinstance(report, dict):
+            raise ValueError("prior report conflict")
+        _check_prior_shards(report.get("sft", {}))
+        previous = report.get("pool", {})
+        if not isinstance(previous, dict) or any(
+            previous.get(key, True) is not True for key in ("pool_1389_ok", "pool_ids_exists")
+        ):
             raise ValueError("smoke_24 prior report conflict")
+        current = {**split, **summary}
         for key in (*split, "pool_sorted_sha256", "train_sorted_sha256", "smoke_sorted_sha256",
                     "train_order_sha256", "smoke_order_sha256"):
-            if key in previous and previous[key] != summary.get(key, split.get(key)):
+            if key in previous and key in current and previous[key] != current[key]:
                 raise ValueError("smoke_24 prior report conflict")
 
     # The original summary did not record lengths. Enforce any lengths that
@@ -305,16 +334,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if prior.is_file():
             previous = json.loads(prior.read_text(encoding="utf-8")).get("sft", {})
             sft["recorded_chat_template_sha256"] = previous.get("chat_template_sha256") or "not_recorded"
-            for group in ("shard_checks", "adapter_checks"):
-                for name, record in previous.get(group, {}).items():
-                    now = sft[group][name]
-                    if record.get("bytes", now["bytes"]) != now["bytes"] or (
-                        "sha256" in record and record["sha256"] != now["recorded_sha256"]
-                    ):
-                        raise ValueError("SFT prior report conflict")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # Shard history was already checked by the shared frozen_manifest path.
+            for name, record in previous.get("adapter_checks", {}).items():
+                now = sft["adapter_checks"][name]
+                if record.get("bytes", now["bytes"]) != now["bytes"] or (
+                    "sha256" in record and record["sha256"] != now["recorded_sha256"]
+                ):
+                    raise ValueError("SFT prior report conflict")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        from training.t074_grpo27b.smoke_output import exception_reason
         print("status: PREFLIGHT_NEEDS_ATTENTION\nrc: 1\ncalls: 0\nfailures: 1")
         print("frozen_manifest: missing_record_or_conflict")
+        print("preflight_reason: " + exception_reason(exc))
         return 1
 
     student_ok = tcfg.STUDENT_MODEL_DIR.is_dir()
