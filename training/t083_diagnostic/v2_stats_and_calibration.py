@@ -406,7 +406,7 @@ class Qwen4ActionClassifier:
             extra_body=dict(QWEN4_NO_THINKING_EXTRA_BODY),
         )
         ch = resp.choices[0]
-        return getattr(ch.message, "content", None), getattr(ch.finish_reason, None)
+        return getattr(ch.message, "content", None), getattr(ch, "finish_reason", None)
 
     async def classify(
         self,

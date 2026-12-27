@@ -904,7 +904,7 @@ async def run_stage2_v2_pipeline(
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     lock_status = manifest.get("lock_status")
-    if lock_status is not None and str(lock_status) != "OK":
+    if str(lock_status or "") != "OK":
         return {
             "status": "MANIFEST_NOT_OK_STOP",
             "rc": 2,

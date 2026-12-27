@@ -1546,5 +1546,258 @@ class TestT083V2Stage0(unittest.TestCase):
         self.assertEqual(st_e["outcome_totals"]["truncated_hit_len_count"], 4)
         self.assertEqual(st_e["outcome_totals"]["generated_sanitized_count"], 4)
 
+
+    def test_15_rework2_real_client_paths_judge_teacher_and_seed_probe(self) -> None:
+        """Exercise real client paths (NO llm_caller / NO mock_teacher_fn / NO mock_judge_fn):
+        verifies Qwen4ActionClassifier._invoke (including getattr(ch, 'finish_reason', None) even
+        when finish_reason attribute is absent) AND stage2_v2_runner teacher + seed_probe + judge calls."""
+        from training.t083_diagnostic.stage2_v2_runner import _execute_stage2_batch
+
+        judge_calls_seen: list[dict[str, Any]] = []
+        teacher_calls_seen: list[dict[str, Any]] = []
+
+        class _FakeMsg:
+            def __init__(self, content: str) -> None:
+                self.content = content
+
+        class _FakeChatChoice:
+            def __init__(self, content: str, include_finish_reason: bool = True) -> None:
+                self.message = _FakeMsg(content)
+                if include_finish_reason:
+                    self.finish_reason = "stop"
+
+        class _FakeChatResp:
+            def __init__(self, content: str, include_finish_reason: bool = True) -> None:
+                self.choices = [_FakeChatChoice(content, include_finish_reason=include_finish_reason)]
+
+        class _FakeChatCompletions:
+            async def create(self, **kwargs: Any) -> Any:
+                judge_calls_seen.append(kwargs)
+                # Alternate omitting finish_reason attribute to prove getattr(ch, "finish_reason", None) works!
+                inc_fin = (len(judge_calls_seen) % 2 == 1)
+                u = str(kwargs["messages"][-1]["content"]).lower()
+                cand = u.split("### candidate next tutor reply", 1)[-1]
+                lbl = "calc_check" if "arithmetic" in cand else "concept_clarify" if "concept" in cand else "advance_derivation"
+                return _FakeChatResp(json.dumps({"action": lbl}), include_finish_reason=inc_fin)
+
+        class _FakeJudgeClient:
+            def __init__(self) -> None:
+                self.chat = types.SimpleNamespace(completions=_FakeChatCompletions())
+
+            async def close(self) -> None:
+                return None
+
+        class _FakeUsage:
+            def __init__(self, pt: int, ct: int) -> None:
+                self.prompt_tokens = pt
+                self.completion_tokens = ct
+
+        class _FakeCompChoice:
+            def __init__(self, text: str) -> None:
+                self.text = text
+                self.finish_reason = "stop"
+
+        class _FakeCompResp:
+            def __init__(self, model: str, text: str, pt: int, ct: int) -> None:
+                self.model = model
+                self.choices = [_FakeCompChoice(text)]
+                self.usage = _FakeUsage(pt, ct)
+
+        class _FakeTeacherCompletions:
+            async def create(self, **kwargs: Any) -> Any:
+                teacher_calls_seen.append(kwargs)
+                prompt = str(kwargs["prompt"])
+                mem_seg = prompt.split("<cs_bsp_memory>", 1)[1].split("</cs_bsp_memory>", 1)[0]
+                if "diag=CALC_SLIP" in mem_seg:
+                    vis = "Please recheck your arithmetic sign."
+                    diag = "CALC_SLIP"
+                elif "diag=CONCEPT_GAP" in mem_seg:
+                    vis = "Let us clarify this concept definition."
+                    diag = "CONCEPT_GAP"
+                else:
+                    vis = "Let us derive the next algebraic step."
+                    diag = "NO_ATTEMPT"
+                text = (
+                    "[Spine] 1) eq -> 2) ans\n"
+                    f"[State] turn=4/10 | step=1/2 | diag={diag} | conf=VERIFIED\n"
+                    "[Phase] PHASE_1_ALIGN\n"
+                    "[Plan] guide\n"
+                    f"</think>\n{vis}"
+                )
+                return _FakeCompResp(str(kwargs["model"]), text, max(1, len(prompt) // 4), max(1, len(text) // 4))
+
+        class _FakeTeacherClient:
+            def __init__(self) -> None:
+                self.completions = _FakeTeacherCompletions()
+
+            async def close(self) -> None:
+                return None
+
+        # 1. Direct Qwen4ActionClassifier._invoke test (no llm_caller!)
+        fake_j = _FakeJudgeClient()
+        clf = Qwen4ActionClassifier(client=fake_j, model="qwen4-35b-a3b")
+        prep = prepare_teacher_visible_for_blind_judge("think\n</think>\nPlease recheck your arithmetic.")
+        r1 = asyncio.run(clf.classify(problem_text="Solve 2x=4.", visible_prefix_turns=[], prepared_reply=prep))
+        r2 = asyncio.run(clf.classify(problem_text="Solve 2x=4.", visible_prefix_turns=[], prepared_reply=prep))
+        self.assertEqual(r1["action_label"], "calc_check")
+        self.assertEqual(r2["action_label"], "calc_check")
+        self.assertFalse(r1["tech_failed"])
+        self.assertFalse(r2["tech_failed"])
+        self.assertEqual(judge_calls_seen[0]["extra_body"], {"chat_template_kwargs": {"enable_thinking": False}})
+
+        # 2. Full _execute_stage2_batch real client path (mock_teacher_fn=None, mock_judge_fn=None, run_seed_probe=True)
+        tr = _make_7turn_transcript(explicit_open_tag=False)
+        rec = _build_synthetic_t078_record(problem_id="p_realcli", rollout_idx=0, transcript=tr, spec=self.spec)
+        sel = select_locked_prefixes_v2(
+            raw_records=[rec],
+            problem_text_by_id={"p_realcli": "Solve 4x = 12."},
+            spec=self.spec,
+            tokenizer=self.tok,
+            min_prefixes=1,
+            draws_per_branch=2,
+        )
+        entry = sel["manifest"]["selected_prefixes"][0]
+        aid = entry["anon_prefix_id"]
+        pl = sel["selected_payloads"][aid]
+
+        fake_t = _FakeTeacherClient()
+        teacher_calls_seen.clear()
+        judge_calls_seen.clear()
+        with tempfile.TemporaryDirectory() as td:
+            res = asyncio.run(
+                _execute_stage2_batch(
+                    stage_name="stage2_v2_pilot",
+                    stage_dir=Path(td),
+                    manifest_entries=[entry],
+                    payload_by_prefix={aid: pl},
+                    problem_texts={"p_realcli": "Solve 4x = 12."},
+                    spec=self.spec,
+                    tokenizer=self.tok,
+                    teacher_clients=[fake_t],
+                    judge_client=fake_j,
+                    tutor_model_name="tutor-qwen36-27b",
+                    judge_model_name="qwen4-35b-a3b",
+                    weight_lock_ref="w" * 64,
+                    template_lock_ref="t" * 64,
+                    t078_source_version="314bdda",
+                    draws_per_branch=2,
+                    teacher_concurrency=4,
+                    judge_concurrency=4,
+                    capture_prompt_trace=True,
+                    mock_teacher_fn=None,
+                    mock_judge_fn=None,
+                    run_seed_probe=True,
+                )
+            )
+        self.assertEqual(res["status"], "OK")
+        self.assertFalse(res["aborted"])
+        self.assertEqual(res["physical_call_stats"]["total_failures"], 0)
+        # Teacher called for all physical tasks + 1 seed_probe call!
+        self.assertEqual(len(teacher_calls_seen), res["physical_teacher_planned"] + 1)
+        self.assertTrue(res["seed_probe"]["same_prompt_same_seed_exact_match"])
+        self.assertEqual(len(judge_calls_seen), res["physical_teacher_planned"])
+        self.assertTrue(all(c["extra_body"]["skip_special_tokens"] is False for c in teacher_calls_seen))
+        self.assertTrue(all(c["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}} for c in judge_calls_seen))
+
+    def test_16_rework2_missing_lock_status_rejected_and_v4_reads_v3_manifest(self) -> None:
+        """Inbox #8 乙 items 3 & 4:
+        1) Stage 2 rejects manifest with missing/None/empty `lock_status` (`MANIFEST_NOT_OK_STOP`, rc=2).
+        2) Current code (kit v4) directly reads a synthetic Stage 1 manifest & payloads produced by frozen kit v3."""
+        import os
+        import subprocess
+        import zipfile
+
+        repo_root = Path(__file__).resolve().parents[2]
+        v3_zip = Path(__file__).resolve().parent / "t083-diagnostic-kit-v3.zip"
+        if (repo_root / ".git").exists():
+            self.assertTrue(v3_zip.is_file(), f"Missing frozen kit v3 in git repo: {v3_zip}")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            if v3_zip.is_file():
+                v3_code = tdp / "v3_code"
+                with zipfile.ZipFile(v3_zip, "r") as zf:
+                    zf.extractall(v3_code)
+            else:
+                # Standalone unzipped kit-v4 preflight on Pro 5000 (kit zips exclude older zips)
+                v3_code = repo_root
+
+            inp = tdp / "t078_6.jsonl"
+            probs = tdp / "probs_6.json"
+            s1_v3 = tdp / "stage1_from_v3"
+            prob_list = []
+            with inp.open("w", encoding="utf-8") as fh:
+                for i in range(6):
+                    pid = f"v3compat_{i:02d}"
+                    prob_list.append({"problem_id": pid, "problem": f"Solve 2x + {i} = 10."})
+                    tr = _make_7turn_transcript(explicit_open_tag=(i % 2 == 0))
+                    rec = _build_synthetic_t078_record(problem_id=pid, rollout_idx=0, transcript=tr, spec=self.spec)
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            probs.write_text(json.dumps(prob_list, ensure_ascii=False), encoding="utf-8")
+
+            # Run Stage 1 using FROZEN kit v3 code in a clean subprocess!
+            proc = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "training.t083_diagnostic.inventory_cli",
+                    "--protocol", "v2",
+                    "--input-jsonl", str(inp),
+                    "--problems-file", str(probs),
+                    "--output-dir", str(s1_v3),
+                    "--expected-t078-run-version", "t078_state_prompt_v1",
+                    "--min-prefixes", "5",
+                    "--allow-offline-tokenizer",
+                ],
+                env={**os.environ, "PYTHONPATH": str(v3_code)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"v3 Stage 1 failed: {proc.stdout}\n{proc.stderr}")
+            v3_man_path = s1_v3 / "t083_v2_locked_manifest.json"
+            v3_pl_path = s1_v3 / "server_only_v2_prefix_payloads.jsonl"
+
+            # 1) Feed v3-generated manifest directly into current v4 Stage 2 -> MUST succeed!
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = stage2_cli_main([
+                    "--manifest", str(v3_man_path),
+                    "--payloads", str(v3_pl_path),
+                    "--problems-file", str(probs),
+                    "--run-dir", str(tdp / "s2_from_v3"),
+                    "--mode", "pilot_then_full",
+                    "--min-prefixes", "5",
+                    "--calibration-per-branch", "2",
+                    "--bootstrap-resamples", "100",
+                    "--mock-mode",
+                ])
+            self.assertEqual(rc_ok, 0, buf_ok.getvalue())
+            self.assertIn("status: OK", buf_ok.getvalue())
+            self.assertIn("pilot_status: PILOT_PASS", buf_ok.getvalue())
+
+            # 2) Strip / null / empty `lock_status` -> v4 Stage 2 MUST reject (rc=2, MANIFEST_NOT_OK_STOP)!
+            for tag, mutator in (
+                ("missing", lambda d: d.pop("lock_status", None)),
+                ("none", lambda d: d.__setitem__("lock_status", None)),
+                ("empty", lambda d: d.__setitem__("lock_status", "")),
+            ):
+                man_bad = json.loads(v3_man_path.read_text(encoding="utf-8"))
+                mutator(man_bad)
+                man_bad_path = tdp / f"manifest_bad_{tag}.json"
+                man_bad_path.write_text(json.dumps(man_bad), encoding="utf-8")
+
+                buf_no = io.StringIO()
+                with redirect_stdout(buf_no):
+                    rc_no = stage2_cli_main([
+                        "--manifest", str(man_bad_path),
+                        "--payloads", str(v3_pl_path),
+                        "--problems-file", str(probs),
+                        "--run-dir", str(tdp / f"s2_bad_{tag}"),
+                        "--min-prefixes", "5",
+                        "--mock-mode",
+                    ])
+                self.assertEqual(rc_no, 2, f"Expected rc=2 for lock_status={tag}")
+                self.assertIn("status: MANIFEST_NOT_OK_STOP", buf_no.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
