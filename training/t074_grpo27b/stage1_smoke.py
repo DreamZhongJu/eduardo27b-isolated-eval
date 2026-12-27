@@ -148,19 +148,16 @@ def build_qwen4_vllm_cmd(
         "--host", "127.0.0.1",
         "--port", str(port),
         "--dtype", "bfloat16",
-        "--gpu-memory-utilization", str(gpu_mem_util),
+        "--gpu-memory-utilization", f"{float(gpu_mem_util):.2f}",
         "--max-model-len", "32768",
         "--max-num-seqs", "256",
         "--tensor-parallel-size", "2",
         "--trust-remote-code",
         "--enable-prefix-caching",
+        "--reasoning-parser", "qwen4",
+        "--moe-backend", "triton",
+        "--disable-flashinfer-autotune",
     ]
-    if "--reasoning-parser" in help_text and "qwen4" in help_text:
-        cmd += ["--reasoning-parser", "qwen4"]
-    if "--moe-backend" in help_text:
-        cmd += ["--moe-backend", "triton"]
-    if "--disable-flashinfer-autotune" in help_text:
-        cmd.append("--disable-flashinfer-autotune")
     if "--language-model-only" in help_text:
         cmd.append("--language-model-only")
     return cmd
@@ -551,8 +548,9 @@ _ROOT_CAUSE_RE = re.compile(
     r"Failed to start|Address already in use)"
 )
 _SENSITIVE_PROSE_RE = re.compile(
-    r'("messages"\s*:|"raw_prompt"\s*:|"problem"\s*:|"ground_truth"\s*:|'
-    r'"transfer_problem"\s*:|"student_response"\s*:|"teacher_turn"\s*:|'
+    r'([\'"]messages[\'"]\s*:|[\'"]raw_prompt[\'"]\s*:|[\'"]problem[\'"]\s*:|'
+    r'[\'"]ground_truth[\'"]\s*:|[\'"]transfer_problem[\'"]\s*:|'
+    r'[\'"]student_response[\'"]\s*:|[\'"]teacher_turn[\'"]\s*:|'
     r'<think>|\\boxed\{)'
 )
 
@@ -655,16 +653,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ports = pick_free_ports([18961, 18962, 18971, 18972, 18981])
     help_text = ""
-    if not args.check_only and qwen4_py.is_file():
-        qwen4_probe_env = build_qwen4_vllm_env(os.environ, qwen4_py, cuda_visible_devices="")
-        help_text = subprocess.check_output(
-            [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
-            env=qwen4_probe_env,
-            text=True,
-            stderr=subprocess.STDOUT,
-            timeout=60,
-        )
-
     plan = build_service_plan(
         py_exe=py_exe,
         qwen4_py=qwen4_py,
@@ -725,6 +713,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # 2. Verify clean run_dir, 24-problem manifest, weights, and disk/quota
     pre = preflight_smoke_inputs(run_dir=run_dir)
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if qwen4_py.is_file():
+        try:
+            qwen4_probe_env = build_qwen4_vllm_env(os.environ, qwen4_py, cuda_visible_devices="")
+            help_text = subprocess.check_output(
+                [str(qwen4_py), "-B", "-m", "vllm.entrypoints.openai.api_server", "--help"],
+                env=qwen4_probe_env,
+                text=True,
+                stderr=subprocess.STDOUT,
+                timeout=60,
+            )
+        except Exception as exc:
+            print(
+                format_failure_summary(
+                    run_dir=run_dir,
+                    error_message=f"qwen4_py --help probe failed: {type(exc).__name__}: {exc}",
+                    failed_logs=[],
+                ),
+                flush=True,
+            )
+            return 1
+        plan = build_service_plan(
+            py_exe=py_exe,
+            qwen4_py=qwen4_py,
+            work_dir=run_dir,
+            ports=ports,
+            help_text=help_text,
+        )
     ckpt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     (run_dir / "smoke_preflight_receipt.json").write_text(
         json.dumps({"gpu_before": gpu_details, "preflight": pre, "ports": plan["ports"]}, indent=2, sort_keys=True) + "\n",

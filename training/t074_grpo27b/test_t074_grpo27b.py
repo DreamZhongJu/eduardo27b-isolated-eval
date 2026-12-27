@@ -1446,7 +1446,7 @@ class TestT074KitV8Qwen4AndDownstreamPlumbing(unittest.TestCase):
         self.assertIn("--trust-remote-code", cmd)
         self.assertIn("--enable-prefix-caching", cmd)
         self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], "2")
-        self.assertEqual(cmd[cmd.index("--gpu-memory-utilization") + 1], "0.9")
+        self.assertEqual(cmd[cmd.index("--gpu-memory-utilization") + 1], "0.90")
 
         base_env = {
             "LD_LIBRARY_PATH": "/data/users/zhujie/bzhang/a_group_pro5000/envs/pro5000-fast/lib",
@@ -1587,6 +1587,131 @@ class TestT074KitV8Qwen4AndDownstreamPlumbing(unittest.TestCase):
                 migrated["custom_reward_function"]["reward_kwargs"]["max_thinking_tokens_per_turn"],
                 0,
             )
+
+    def test_qwen4_core_t081_flags_are_unconditional_and_single_quote_prose_redacted(self) -> None:
+        qwen4_py = Path("/data/users/zhujie/bzhang/a_group_pro5000/envs/vllm-qwen4/bin/python")
+        # Even with empty help_text, T-081's core flags stay unconditional; only --language-model-only depends on help_text
+        cmd_empty = s1.build_qwen4_vllm_cmd(qwen4_py, port=18981, help_text="")
+        self.assertIn("--reasoning-parser", cmd_empty)
+        self.assertEqual(cmd_empty[cmd_empty.index("--reasoning-parser") + 1], "qwen4")
+        self.assertIn("--moe-backend", cmd_empty)
+        self.assertEqual(cmd_empty[cmd_empty.index("--moe-backend") + 1], "triton")
+        self.assertIn("--disable-flashinfer-autotune", cmd_empty)
+        self.assertNotIn("--language-model-only", cmd_empty)
+
+        # Python repr() single-quoted sensitive dict lines must also be redacted
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "trainer.log"
+            log.write_text(
+                "Traceback (most recent call last):\n"
+                "{'problem': 'Solve 2x=6', 'messages': [{'role': 'user', 'content': 'hidden'}]}\n"
+                "RuntimeError: synthetic_boom\n",
+                encoding="utf-8",
+            )
+            summary = s1.format_failure_summary(
+                run_dir=Path(td),
+                error_message="trainer failed",
+                failed_logs=[("trainer", "trainer.log")],
+            )
+            self.assertIn("synthetic_boom", summary)
+            self.assertNotIn("Solve 2x=6", summary)
+            self.assertNotIn("hidden", summary)
+
+    def test_agent_loop_registry_survives_consecutive_instantiations_without_locals_corruption(self) -> None:
+        import sys
+        import types
+        import training.t074_grpo27b.agent_loop_t074 as al_mod
+
+        fake_registry: dict[str, dict[str, str]] = {
+            "t074_agent": {"_target_": "training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop"},
+            "eduardo_agent": {"_target_": "training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop"},
+        }
+
+        def _verl_register(agent_name: str):
+            def _dec(subclass: type) -> type:
+                fqdn = f"{subclass.__module__}.{subclass.__qualname__}"
+                fake_registry[agent_name] = {"_target_": fqdn}
+                return subclass
+            return _dec
+
+        fake_verl = types.ModuleType("verl")
+        fake_verl_exp = types.ModuleType("verl.experimental")
+        fake_verl_al_pkg = types.ModuleType("verl.experimental.agent_loop")
+        fake_verl_al_mod = types.ModuleType("verl.experimental.agent_loop.agent_loop")
+        fake_verl_al_mod._agent_loop_registry = fake_registry
+        fake_verl_al_mod.register = _verl_register
+        fake_verl_al_pkg.agent_loop = fake_verl_al_mod
+        fake_verl_exp.agent_loop = fake_verl_al_pkg
+        fake_verl.experimental = fake_verl_exp
+
+        fake_edu = types.ModuleType("eduardo")
+        fake_edu_al = types.ModuleType("eduardo.eduardo_agent_loop")
+
+        @_verl_register("eduardo_agent")
+        class _StubEduardoAgentLoop:
+            def __init__(self, *args, **kwargs):
+                self.config = kwargs["trainer_config"]
+                self.max_tokens_per_turn = 150
+                self.max_thinking_tokens_per_turn = 512
+
+            async def run(self, *args, **kwargs):
+                return types.SimpleNamespace(extra_fields={})
+
+        fake_edu_al.EduardoAgentLoop = _StubEduardoAgentLoop
+        fake_edu.eduardo_agent_loop = fake_edu_al
+
+        mod_keys = (
+            "verl",
+            "verl.experimental",
+            "verl.experimental.agent_loop",
+            "verl.experimental.agent_loop.agent_loop",
+            "eduardo",
+            "eduardo.eduardo_agent_loop",
+        )
+        old_mods = {k: sys.modules.get(k) for k in mod_keys}
+        old_cache = al_mod._CACHED_T074_AGENT_LOOP_CLS
+        try:
+            sys.modules["verl"] = fake_verl
+            sys.modules["verl.experimental"] = fake_verl_exp
+            sys.modules["verl.experimental.agent_loop"] = fake_verl_al_pkg
+            sys.modules["verl.experimental.agent_loop.agent_loop"] = fake_verl_al_mod
+            sys.modules["eduardo"] = fake_edu
+            sys.modules["eduardo.eduardo_agent_loop"] = fake_edu_al
+            al_mod._CACHED_T074_AGENT_LOOP_CLS = None
+
+            fake_registry["eduardo_agent"] = {
+                "_target_": "training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop"
+            }
+            cfg = {"reward": {"custom_reward_function": {"reward_kwargs": {"per_turn_max_tokens": 4192}}}}
+            # Simulate 2 consecutive Hydra instantiations via registry target for BOTH names
+            for step_idx in range(2):
+                for name in ("eduardo_agent", "t074_agent"):
+                    target = fake_registry[name]["_target_"]
+                    self.assertEqual(
+                        target,
+                        "training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop",
+                        f"registry corrupted before iter={step_idx} for {name}: {target}",
+                    )
+                    self.assertNotIn("<locals>", target)
+                    # Simulate eduardo module import overwriting registry on first call
+                    if step_idx == 0 and name == "eduardo_agent":
+                        _verl_register("eduardo_agent")(_StubEduardoAgentLoop)
+                    inst = al_mod.create_t074_agent_loop(trainer_config=cfg, name=name)
+                    self.assertEqual(inst.__class__.__name__, "T074AgentLoop")
+                    self.assertEqual(inst.max_tokens_per_turn, 4192)
+                    self.assertEqual(inst.max_thinking_tokens_per_turn, 0)
+                    for k in ("t074_agent", "eduardo_agent"):
+                        self.assertEqual(
+                            fake_registry[k]["_target_"],
+                            "training.t074_grpo27b.agent_loop_t074.create_t074_agent_loop",
+                        )
+        finally:
+            al_mod._CACHED_T074_AGENT_LOOP_CLS = old_cache
+            for k, old in old_mods.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
 
 
 if __name__ == "__main__":
