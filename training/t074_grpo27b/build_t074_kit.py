@@ -1,8 +1,7 @@
-"""Build the code-only T-074 Stage 0/1 release kit zip + .sha256 (kit v8)."""
+"""Build the code-only T-074 Stage 0/1 release kit zip with size and file count (kit v8)."""
 from __future__ import annotations
 
 import argparse
-import hashlib
 from pathlib import Path
 from typing import Optional, Sequence
 import zipfile
@@ -21,6 +20,7 @@ FILES = (
     "training/t074_grpo27b/preflight_cpu.py",
     "training/t074_grpo27b/smoke_report.py",
     "training/t074_grpo27b/stage1_smoke.py",
+    "training/t074_grpo27b/smoke_output.py",
     "training/t074_grpo27b/run_preflight.sh",
     "training/t074_grpo27b/run_stage1_smoke.sh",
     "training/t074_grpo27b/test_t074_grpo27b.py",
@@ -58,12 +58,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for rel in rels:
             zf.write(root / rel, rel)
 
-    digest = hashlib.sha256(zp.read_bytes()).hexdigest()
-    (here / f"{args.kit}.sha256").write_text(f"{digest}  {args.kit}\n", encoding="utf-8")
     print(f"kit={zp}")
     print(f"files={len(rels)}")
     print(f"bytes={zp.stat().st_size}")
-    print(f"sha256={digest}")
     return 0
 
 

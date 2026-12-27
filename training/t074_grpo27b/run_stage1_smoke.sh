@@ -3,7 +3,10 @@
 # Starts Student (GPU 6,7) + Proxy + Qwen4 Judge (GPU 4,5), waits for /health,
 # pins trainer to CUDA_VISIBLE_DEVICES=0,1,2,3, cleans up all services on exit.
 # Only run after dual-review sign-off and explicit GPU handoff.
+# Keep interpreter startup, shell errors and native writes off the public channel.
+exec 3>&1 >/dev/null 2>&1
 set -euo pipefail
+trap 'printf "status: T074_SMOKE_FAILED\nrc: 1\ncalls: 0\nfailures: 1\nfailure_stage: bootstrap\n" >&3' ERR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -20,4 +23,16 @@ export TMPDIR="${BASE}/tmp" HF_HOME="${BASE}/hf_cache" TRITON_CACHE_DIR="${BASE}
 export TORCHINDUCTOR_CACHE_DIR="${BASE}/torchinductor_cache" VLLM_CACHE_ROOT="${BASE}/vllm_cache"
 export XDG_CACHE_HOME="${BASE}/xdg_cache"
 
-exec "${PY_EXE}" -B -m training.t074_grpo27b.stage1_smoke --base "${BASE}" "$@"
+test -x "${PY_EXE}"
+exec "${PY_EXE}" -B -c '
+import os
+os.set_inheritable(3, False)
+with os.fdopen(3, "w") as output:
+    try:
+        from training.t074_grpo27b.stage1_smoke import main
+        rc = main(output=output)
+    except BaseException:
+        output.write("status: T074_SMOKE_FAILED\nrc: 1\ncalls: 0\nfailures: 1\nfailure_stage: bootstrap\n")
+        rc = 1
+raise SystemExit(rc)
+' --base "${BASE}" "$@"

@@ -1617,7 +1617,8 @@ class TestT074KitV8Qwen4AndDownstreamPlumbing(unittest.TestCase):
                 error_message="trainer failed",
                 failed_logs=[("trainer", "trainer.log")],
             )
-            self.assertIn("synthetic_boom", summary)
+            self.assertIn("RuntimeError", summary)
+            self.assertNotIn("synthetic_boom", summary)
             self.assertNotIn("Solve 2x=6", summary)
             self.assertNotIn("hidden", summary)
 
@@ -1853,17 +1854,21 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
         self.assertEqual(got, 5, out)
         self.assertIn("status: T074_SMOKE_FAILED", out)
         self.assertIn("===FAILURE_SUMMARY_BEGIN===", out)
-        self.assertIn("RuntimeError: stub trainer failure", out)
+        self.assertIn("RuntimeError", out)
+        self.assertNotIn("stub trainer failure", out)
         self.assertNotIn("SECRET_TEXT", out)
-        kept = [x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("ray_tmp_kept: ")]
-        self.assertEqual(len(kept), 1)
-        self.assertTrue(Path(kept[0]).is_dir())
+        self.assertIn("ray_tmp_kept: True", out)
+        self.assertNotIn(str(base), out)
+        import json
+        argv = json.loads(rec.read_text())["argv"]
+        self.assertTrue(Path(argv[argv.index("--raytmp") + 1]).is_dir())
 
     def test_exit_zero_with_missing_steps_is_reported_as_failure(self) -> None:
         got, out, rec, base = self._run(steps_written=0)
         self.assertEqual(got, 6, out)
         self.assertIn("incomplete_steps: 0/3", out)
-        self.assertIn("trainer exited 0 but only 0/3 steps completed", out)
+        self.assertIn("failure_reason: incomplete steps", out)
+        self.assertIn("failed_service: trainer rc=0", out)
         self.assertIn("status: T074_SMOKE_FAILED", out)
 
     def test_children_outliving_trainer_are_terminated(self) -> None:
@@ -1921,7 +1926,9 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
         lib = '  File "/env/verl/utils/fsdp_utils.py", line 546, in apply_fsdp2'
         prose = '  File "/env/json/decoder.py", line 355, in raw_decode'
         err = "TypeError: 'set' object is not subscriptable"
-        self.assertIn(err, s1._render_log_line([lib, "    x[0]", err], 2))
+        rendered = s1._render_log_line([lib, "    x[0]", err], 2)
+        self.assertIn("TypeError", rendered)
+        self.assertNotIn(err, rendered)
         for rows in ([prose, "    raise", "JSONDecodeError: bad SECRET"], ["ValueError: bad SECRET"],
                      ["(W pid=1) ERROR 12-27 grader ValueError: bad SECRET"]):
             got = s1._render_log_line(rows, len(rows) - 1)
@@ -1958,6 +1965,206 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
         self.assertIn("--language-model-only not found", out)
         self.assertFalse(rec.exists())
         self.assertEqual(list(base.glob("rec.json.*")), [])
+
+
+
+# Run the shipped shell and its exact Python bootstrap. Only hardware, real data,
+# trainer and endpoints are substituted, and only inside a temporary CPU fixture.
+_FIXTURE_PY = r'''#!%(py)s
+import os, sys
+from pathlib import Path
+from training.t074_grpo27b import stage1_smoke as s
+base = Path(os.environ["PRO5000_BASE"])
+sys.executable = str(base / "envs/pro5000-fast/bin/python")
+s.SMOKE_CKPT_ROOT = base / "ckpt"
+s.check_gpus_idle = lambda: (True, "ALL_8_GPUS_IDLE", {})
+real_pick = s.pick_free_ports
+s.pick_free_ports = lambda prefs: real_pick([0] * len(prefs))
+s.preflight_smoke_inputs = lambda **k: {}
+s.ps.load_jsonl_ids = lambda *a: ["x"]
+s.ps.filter_parquet_by_ordered_ids = lambda *a: None
+s.verify_fsdp_wrap_classes = lambda: "ok"
+marker = os.environ["T074_MARK"]
+def config_failure(**kw):
+    os.write(1, marker.encode())
+    os.write(2, marker.encode())
+    raise ValueError("Resolved fsdp_config.wrap_policy must list " + marker)
+s.te.run_trainer = config_failure
+def bad_report(*a):
+    import subprocess
+    subprocess.run(["sh", "-c", 'echo "$T074_MARK"; echo "$T074_MARK" >&2'])
+    raise type(marker + "Error", (RuntimeError,), {})(marker)
+s.sr.main = bad_report
+if os.environ.get("T074_BAD_GPU"):
+    s.check_gpus_idle = lambda: (False, "gpu_mem_parse_error: " + marker, {"mem_by_gpu": {marker: marker}})
+if os.environ.get("T074_BAD_INPUT"):
+    s.preflight_smoke_inputs = config_failure
+code = sys.argv[sys.argv.index("-c")+1]
+sys.argv = ["-c"] + sys.argv[sys.argv.index("-c")+2:]
+exec(code)
+'''
+
+
+class TestPublicSmokeOutput(unittest.TestCase):
+    def setUp(self):
+        import os
+        import sys
+        td = tempfile.TemporaryDirectory(prefix="t")
+        self.addCleanup(td.cleanup)
+        self.base = base = Path(td.name)
+        root = base / "runs/t074_grpo27b_v1/smoke"
+        root.mkdir(parents=True)
+        self.run_dir = root / "smoke_v8_20261228_010000"
+        self.log = root / (self.run_dir.name + "_launcher.log")
+        self.lock = root / ".smoke_v8_launched.lock"
+        self.lock.write_text(f"PID=1\nSTART=ignored\nRUN_DIR={self.run_dir}\nLOG={self.log}\n")
+        stub = _STUB_PY.replace('if rc:\n        print("Problem:', '''if rc and "T074_LOG" in os.environ:
+        print(os.environ["T074_LOG"], file=sys.stderr)
+        sys.exit(rc)
+    if rc:
+        print("Problem:''')
+        for rel, source in (("fixture", _FIXTURE_PY), ("envs/pro5000-fast/bin/python", stub),
+                            ("envs/vllm-qwen4/bin/python", stub)):
+            p = base / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(source % {"py": sys.executable})
+            p.chmod(0o700)
+        self.env = dict(PATH=os.environ["PATH"], PRO5000_BASE=str(base), PRO5000_PY=str(base / "fixture"),
+                        T074_STUB_REC=str(base / "rec"), T074_STUB_RC="5", T074_MARK="DEFAULT_PRIVATE")
+
+    def invoke(self, *args, rc=0):
+        import subprocess
+        import sys
+        env = self.env.copy()
+        if "--progress" in args:
+            env["PRO5000_PY"] = sys.executable
+        run = subprocess.run(["bash", str(Path(__file__).with_name("run_stage1_smoke.sh")), *args],
+                             cwd=self.base, env=env, capture_output=True, text=True, timeout=55)
+        self.assertEqual(run.returncode, rc, run.stdout)
+        self.assertNotIn(env["T074_MARK"], run.stdout)
+        self.assertNotIn(str(self.base), run.stdout)
+        self.assertEqual(run.stderr, "")
+        return run.stdout
+
+    def check_failure(self, marker, body, *diagnostics):
+        self.env.update(T074_MARK=marker, T074_LOG=body.replace("@", marker))
+        out = self.invoke("--run-dir", str(self.run_dir), rc=5)
+        self.assertIn(marker, (self.run_dir / "trainer.log").read_text())
+        self.assertIn("smoke_report_error: unknown exception", out)
+        # Poison the public log, lock and private transcript independently of the renderer.
+        self.log.write_text(out + f"status: {marker}\n===FAILURE_SUMMARY_BEGIN===\n{marker}\n"
+                            f"gpus_after_reason: {marker}\nscore: 0.77391\n===FAILURE_SUMMARY_END===\n")
+        with self.lock.open("a") as lock:
+            lock.write(f"echo {marker}; touch {self.base}/sourced\n")
+        td = self.run_dir / "transcripts"
+        td.mkdir()
+        (td / "t074_lessons.jsonl").write_text(
+            '{"posttest_trials":[["student_failed","grader_failed"]],"score":0.77391,"answer":"' + marker + '"}\n')
+        progress = self.invoke("--progress")
+        self.assertFalse((self.base / "sourced").exists())
+        for expected in ("steps_done: 3/3", "lessons_done: 1/96", "student_failed: 1", "grader_failed: 1"):
+            self.assertIn(expected, progress)
+        for result in (out, progress):
+            for expected in ("status: T074_SMOKE_FAILED", "rc: 5", "failed_service: trainer rc=5",
+                             "===FAILURE_SUMMARY_END===", *diagnostics):
+                self.assertIn(expected, result)
+            self.assertNotIn("0.77391", result)
+            self.assertNotIn("score:", result)
+
+    def test_stale_frame_then_independent_value_error(self):
+        self.check_failure("STALE_PRIVATE", 'Traceback (most recent call last):\n  File "/x/fit.py", line 2\n'
+                           '    train()\nRuntimeError: done\n\nINFO reset\nValueError: @', "RuntimeError", "ValueError")
+
+    def test_error_without_exception(self):
+        self.check_failure("GRADER_PRIVATE", "ERROR grader failed on @", "grader failed")
+
+    def test_route_a_integer_conversion(self):
+        self.check_failure("ROUTE_PRIVATE", '  File "/training/routeA_reward/hybrid_grader.py", line 7\n'
+                           "    int('@')\nValueError: invalid literal for int() with base 10: '@'",
+                           "routeA_reward", "ValueError", "invalid integer")
+
+    def test_reward_integer_conversion(self):
+        self.check_failure("REWARD_PRIVATE", '  File "/training/t074_grpo27b/reward_t074.py", line 9\n'
+                           "    int('@')\nValueError: invalid literal for int() with base 10: '@'",
+                           "reward_t074", "ValueError", "invalid integer")
+
+    def test_unknown_types_frames_source_and_technical_keywords(self):
+        self.check_failure("TECH_PRIVATE", '  File "/@/fsdp_utils.py", line 5, in @\n    @()\n'
+                           "@Error: CUDA error: @\nERROR NCCL @\nRuntimeError: cudaErrorUnsupportedPtxVersion @",
+                           "fsdp_utils", "CUDA error", "NCCL", "cudaErrorUnsupportedPtxVersion")
+
+    def test_judge_probe_config_and_exception_fallback(self):
+        self.env.update(T074_MARK="PROBE_PRIVATE", T074_STUB_HELP="ERROR PROBE_PRIVATE")
+        out = self.invoke("--check-only", "--run-dir", str(self.run_dir), rc=1)
+        self.assertIn("failure_stage: judge_probe", out)
+        self.assertIn("--language-model-only not found", out)
+        self.env.update(T074_MARK="CONFIG_PRIVATE", T074_STUB_HELP="--language-model-only")
+        out = self.invoke("--check-only", "--run-dir", str(self.run_dir), rc=1)
+        self.assertIn("failure_stage: configuration", out)
+        self.assertIn("fsdp_config.wrap_policy", out)
+        self.env.update(T074_MARK="INPUT_PRIVATE", T074_BAD_INPUT="1")
+        self.assertIn("failure_stage: inputs", self.invoke("--run-dir", str(self.run_dir), rc=1))
+        self.assertIn("failure_stage: arguments", self.invoke("--INPUT_PRIVATE", rc=2))
+
+    def test_gpu_query_failure_and_bootstrap_fallback(self):
+        self.env.update(T074_MARK="GPU_PRIVATE", T074_BAD_GPU="1")
+        out = self.invoke("--run-dir", str(self.run_dir), rc=3)
+        self.assertIn("gpu_mem_parse_error", out)
+        self.assertIn("GPU_BUSY_ABORT", out)
+        self.env["PRO5000_PY"] = str(self.base / "GPU_PRIVATE")
+        self.assertIn("failure_stage: bootstrap", self.invoke("--check-only", rc=1))
+
+    def test_actual_judge_exit_and_cli_diagnostics(self):
+        self.env.update(T074_MARK="JUDGE_PRIVATE")
+        judge = self.base / "envs/vllm-qwen4/bin/python"
+        judge.write_text(judge.read_text().replace('elif "api_server" in j:', """elif "api_server" in j:
+    print("api_server.py: error: unrecognized arguments: --moe-backend JUDGE_PRIVATE", file=sys.stderr)
+    sys.exit(2)"""))
+        out = self.invoke("--run-dir", str(self.run_dir), rc=1)
+        self.log.write_text(out)
+        for result in (out, self.invoke("--progress")):
+            for tag in ("failure_stage: health", "failed_service: qwen4_judge rc=2", "unrecognized arguments",
+                        "--moe-backend", "rc: 1"):
+                self.assertIn(tag, result)
+
+    def test_progress_absent_running_success_and_whitelist(self):
+        self.lock.unlink()
+        self.assertIn("NOT_LAUNCHED", self.invoke("--progress"))
+        self.run_dir.mkdir()
+        self.lock.write_text(f"RUN_DIR={self.run_dir}\n")
+        self.log.write_text("DEFAULT_PRIVATE\n")
+        self.assertIn("NO_FINAL_FLAGS_YET", self.invoke("--progress"))
+        self.log.write_text("status: T074_SMOKE_DONE\nrc: 0\nscore: 0.99938\ndiag_lift_pp: 0.99938\n"
+                            "lora_ckpt_save_method: DEFAULT_PRIVATE\n"
+                            "lora_ckpt_reload_exact_match: True\ngpus_after_reason: ALL_8_GPUS_IDLE\n")
+        result = self.invoke("--progress")
+        self.assertIn("status: T074_SMOKE_DONE", result)
+        self.assertIn("lora_ckpt_reload_exact_match: True", result)
+        self.assertNotIn("0.99938", result)
+
+    def test_progress_rejects_bad_lock_and_handles_broken_json_and_log(self):
+        self.env["T074_MARK"] = "BROKEN_PRIVATE"
+        self.run_dir.mkdir()
+        (self.run_dir / "t074_step_audit.jsonl").write_text('{"BROKEN_PRIVATE":')
+        self.log.write_text("status: T074_SMOKE_FAILED\nrc: 1\nfailed_service: trainer rc=1\n"
+                            "failure_reason: BROKEN_PRIVATE\nfailed_service: BROKEN_PRIVATE rc=1\n")
+        (self.run_dir / "trainer.log").mkdir()
+        out = self.invoke("--progress")
+        self.assertIn("steps_done: unavailable", out)
+        self.assertIn("log unavailable", out)
+        self.lock.write_text("RUN_DIR=../../BROKEN_PRIVATE\n")
+        self.assertIn("PROGRESS_UNAVAILABLE", self.invoke("--progress", rc=1))
+
+    def test_judge_cli_and_multiple_services(self):
+        self.run_dir.mkdir()
+        (self.run_dir / "qwen4_judge.log").write_text(
+            "api_server.py: error: unrecognized arguments: --moe-backend DEFAULT_PRIVATE\n")
+        (self.run_dir / "student_1.log").write_text("RuntimeError: out of memory DEFAULT_PRIVATE\n")
+        self.log.write_text("status: T074_SMOKE_FAILED\nrc: 1\nfailure_stage: health\n"
+                            "failed_service: qwen4_judge rc=2\nfailed_service: student_1 rc=9\n")
+        out = self.invoke("--progress")
+        for tag in ("unrecognized arguments", "--moe-backend", "out of memory", "qwen4_judge rc=2", "student_1 rc=9"):
+            self.assertIn(tag, out)
 
 
 if __name__ == "__main__":

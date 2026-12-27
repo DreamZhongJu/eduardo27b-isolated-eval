@@ -24,6 +24,7 @@ Supports ``--check-only`` (0 GPU) for dry-run verification.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,10 @@ import urllib.request
 from training.t074_grpo27b import config as tcfg
 from training.t074_grpo27b import pool_sampler as ps
 from training.t074_grpo27b import smoke_report as sr
+from training.t074_grpo27b import smoke_output as public
+from training.t074_grpo27b.smoke_output import (
+    _render_log_line, extract_earliest_error_snippet, format_failure_summary,
+)
 from training.t074_grpo27b import trainer_entry as te
 
 PRO5000_DIR = Path(__file__).resolve().parents[1] / "a_group_pro5000"
@@ -233,8 +238,9 @@ def probe_qwen4_help(qwen4_py: Path, *, timeout_s: float = 300.0) -> str:
     )
     out = proc.stdout or ""
     if QWEN4_REQUIRED_HELP_FLAG not in out:
-        tail = " | ".join(_sanitize_error_line(x) for x in out.splitlines()[-6:] if x.strip())
-        raise RuntimeError(f"{QWEN4_REQUIRED_HELP_FLAG} not found in vllm-qwen4 --help (rc={proc.returncode}): {tail}")
+        hints = [public.diagnostic(line) for line in out.splitlines()[-12:]]
+        raise RuntimeError(f"{QWEN4_REQUIRED_HELP_FLAG} not found in vllm-qwen4 --help: "
+                           + " | ".join(dict.fromkeys(h for h in hints if h)))
     return out
 
 
@@ -636,149 +642,52 @@ def count_completed_steps(run_dir: Path) -> int:
     return sum(1 for r in rows if r.get("event") == "step_update_audit")
 
 
-_TRACE_STRUCT_RE = re.compile(r'(File "[^"]+", line \d+|^={3}|^-{3}|During handling of|direct cause of)')
-_ERROR_START_RE = re.compile(
-    r"(Traceback \(most recent call last\):|\bERROR\b|RuntimeError:|CUDA error|ValueError:|"
-    r"TypeError:|AssertionError:|OutOfMemoryError|FileNotFoundError:|ModuleNotFoundError:|"
-    r"ImportError:|GateTimeoutError:|Exception:|\bOOM\b)"
-)
-_ROOT_CAUSE_RE = re.compile(
-    r"(RuntimeError:|CUDA error|cudaError\w+|ValueError:|TypeError:|AssertionError:|"
-    r"OutOfMemoryError|FileNotFoundError:|ModuleNotFoundError:|ImportError:|"
-    r"GateTimeoutError:|KeyError:|AttributeError:|EngineDeadError|Worker failed with error|"
-    r"Failed to start|Address already in use)"
-)
-_TECH_ERROR_RE = re.compile(
-    r"(CUDA|cudaError|out of memory|OutOfMemory|Address already in use|EngineDeadError|NCCL|No space left|quota)",
-    re.IGNORECASE,
-)
-# Libraries and modules that parse problem/dialogue text and may quote it in exception messages.
-_PROSE_FRAME_RE = re.compile(r"(/eduardo/|/json/|math_verify|latex2sympy|/openai/|/httpx/|/pydantic|/ast\.py|/re/|sympy)")
-_EXC_TYPE_RE = re.compile(r"^(.*?\b\w*(?:Error|Exception|Interrupt)\b(?:\(\w+\))?):\s*\S")
-_FRAME_RE = re.compile(r'File "([^"]+)", line \d+')
+class _State:
+    stage = "arguments"
 
 
-def _withhold_exception_message(raw_lines: Sequence[str], i: int) -> Optional[str]:
-    """Keep only the exception type when its origin is unknown or handles problem/dialogue text."""
-    m = _EXC_TYPE_RE.search(raw_lines[i])
-    if m is None or _TECH_ERROR_RE.search(raw_lines[i]) or _FRAME_RE.search(raw_lines[i]):
-        return None
-    if i and _FRAME_RE.search(raw_lines[i - 1]):
-        return None  # source line inside a traceback
-    frame = next((f.group(1) for j in range(i - 1, max(-1, i - 60), -1) if (f := _FRAME_RE.search(raw_lines[j]))), None)
-    if frame is not None and not _PROSE_FRAME_RE.search(frame):
-        return None
-    return f"{_sanitize_error_line(m.group(1), own=True)}: [message withheld; see server log]"
+def main(argv: Optional[Sequence[str]] = None, *, output=None) -> int:
+    """Separate the public receipt from argparse, libraries and smoke_report output."""
+    state = _State()
+    stream = sys.stdout if output is None else output
+
+    def emit(value: str) -> None:
+        print(value, file=stream, flush=True)
+
+    with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+        try:
+            return _launch(argv, emit, state)
+        except BaseException as exc:
+            rc = 130 if isinstance(exc, KeyboardInterrupt) else 1
+            if isinstance(exc, SystemExit) and type(exc.code) is int and 0 <= exc.code <= 255:
+                rc = exc.code
+            if rc == 0:
+                emit("usage: T074 smoke [--check-only | --progress] [--run-dir DIR] [--steps 2|3]")
+                return 0
+            status = "PROGRESS_UNAVAILABLE" if state.stage == "progress" else "T074_SMOKE_FAILED"
+            public.receipt(emit, status, rc)
+            emit(format_failure_summary(run_dir=Path("."), stage=state.stage,
+                                        error_message=public.exception_reason(exc), failed_logs=[]))
+            return rc
 
 
-def _render_log_line(raw_lines: Sequence[str], i: int) -> str:
-    body = _withhold_exception_message(raw_lines, i)
-    if body is None:
-        body = _sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)
-    return f"L{i + 1}: {body}"
-
-
-_SENSITIVE_PROSE_RE = re.compile(
-    r'([\'"]messages[\'"]\s*:|[\'"]raw_prompt[\'"]\s*:|[\'"]problem[\'"]\s*:|'
-    r'[\'"]ground_truth[\'"]\s*:|[\'"]transfer_problem[\'"]\s*:|'
-    r'[\'"]student_response[\'"]\s*:|[\'"]teacher_turn[\'"]\s*:|'
-    r'<think>|\\boxed\{|[\'"](role|content|prompt|answer|solution|question|text)[\'"]\s*:|'
-    r'\b(problem|question|solution|answer|student|teacher)\s*:)',
-    re.IGNORECASE,
-)
-
-
-def _sanitize_error_line(line: str, *, max_chars: int = 240, prev: Optional[str] = None, own: bool = False) -> str:
-    """Redact a log line. ``prev`` marks source lines after ``File "..."``; ``own`` is launcher-made text."""
-    clean = line.rstrip("\r\n")
-    is_source_line = prev is not None and re.search(r'File "[^"]+", line \d+', prev) is not None
-    if clean.strip() and not own and not is_source_line and not (
-        _TRACE_STRUCT_RE.search(clean) or _ERROR_START_RE.search(clean) or _ROOT_CAUSE_RE.search(clean)
-    ):
-        return "[non-error line omitted]"  # allow-list: free text may hold problem or dialogue content
-    if _SENSITIVE_PROSE_RE.search(clean):
-        return "[REDACTED_DIALOGUE_OR_PROBLEM_LINE]"
-    if len(clean) > max_chars:
-        return clean[: max_chars - 14] + "...[truncated]"
-    return clean
-
-
-def extract_earliest_error_snippet(
-    log_path: Path,
-    *,
-    max_head_lines: int = 15,
-    max_root_lines: int = 10,
-) -> list[str]:
-    """Extract earliest failure block + root-cause error lines without problem/dialogue text."""
-    p = Path(log_path)
-    if not p.is_file():
-        return [f"(log missing: {p.name})"]
-    raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    if not raw_lines:
-        return [f"(log empty: {p.name})"]
-
-    first_idx: Optional[int] = None
-    for idx, line in enumerate(raw_lines):
-        if _ERROR_START_RE.search(line):
-            first_idx = idx
-            break
-
-    out: list[str] = []
-    seen_idx: set[int] = set()
-    if first_idx is None:
-        start = max(0, len(raw_lines) - max_head_lines)
-        for i in range(start, len(raw_lines)):
-            out.append(_render_log_line(raw_lines, i))
-        return out
-
-    end_head = min(len(raw_lines), first_idx + max_head_lines)
-    for i in range(first_idx, end_head):
-        out.append(_render_log_line(raw_lines, i))
-        seen_idx.add(i)
-
-    root_hits: list[int] = []
-    for i in range(first_idx, len(raw_lines)):
-        if i not in seen_idx and _ROOT_CAUSE_RE.search(raw_lines[i]):
-            root_hits.append(i)
-            if len(root_hits) >= max_root_lines:
-                break
-    if root_hits:
-        out.append("--- earliest_root_cause_lines ---")
-        for i in root_hits:
-            out.append(_render_log_line(raw_lines, i))
-    return out
-
-
-def format_failure_summary(
-    *,
-    run_dir: Path,
-    error_message: str,
-    failed_logs: Sequence[tuple[str, str]],
-) -> str:
-    """Format sanitized failure summary block for launcher stdout & progress checker."""
-    lines = [
-        "===FAILURE_SUMMARY_BEGIN===",
-        f"failure_reason: {_sanitize_error_line(error_message, own=True)}",
-    ]
-    for label, log_name in failed_logs:
-        lines.append(f"--- failed_service: {label} ({log_name}) ---")
-        for snippet_line in extract_earliest_error_snippet(run_dir / log_name):
-            lines.append(snippet_line)
-    lines.append("===FAILURE_SUMMARY_END===")
-    return "\n".join(lines)
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher (kit v8)")
+def _launch(argv, emit, state) -> int:
+    ap = argparse.ArgumentParser(description="T-074 Stage 1 smoke 8-GPU launcher (kit v8)", allow_abbrev=False)
     ap.add_argument("--base", type=Path, default=tcfg.BASE)
     ap.add_argument("--run-dir", type=Path, default=None)
     ap.add_argument("--steps", type=int, default=int(tcfg.T074_HYPERPARAMS["stage1_v2_gate_steps"]))
-    ap.add_argument("--check-only", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check-only", action="store_true")
+    mode.add_argument("--progress", action="store_true")
     args = ap.parse_args(argv)
 
+    if args.progress:
+        state.stage = "progress"
+        return public.progress(args.base, args.run_dir, emit)
     if args.steps not in (2, 3):
         raise ValueError(f"Stage 1 smoke steps must be 2 or 3, got {args.steps}")
 
+    state.stage = "plan"
     base = Path(args.base).resolve()
     py_exe = Path(sys.executable)
     qwen4_py = base / "envs" / "vllm-qwen4" / "bin" / "python"
@@ -805,10 +714,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.check_only:
         run_dir.mkdir(parents=True, exist_ok=True)
         qwen4_flag_probe = "skipped_no_vllm_qwen4_env"
+        state.stage = "judge_probe"
         if qwen4_py != py_exe:
             probe_qwen4_help(qwen4_py)
             qwen4_flag_probe = "ok"
-        fsdp_wrap_classes = verify_fsdp_wrap_classes()
+        state.stage = "fsdp_wrap"
+        verify_fsdp_wrap_classes()
+        state.stage = "ray_tmp"
         raytmp = make_ray_tmp(base)
         ray_socket_bytes = len((str(raytmp) + _RAY_SOCK_SUFFIX).encode("utf-8"))
         for k, v in (
@@ -822,6 +734,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ):
             os.environ.setdefault(k, v)
         try:
+            state.stage = "configuration"
             res = te.run_trainer(
                 eduardo_config_dir=eduardo_cfg_dir,
                 work_dir=run_dir,
@@ -836,47 +749,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         finally:
             shutil.rmtree(raytmp, ignore_errors=True)
-        print(f"status: {res['status']}")
-        print(f"rc: {res['rc']}")
-        print("calls: 0")
-        print("failures: 0")
-        print(f"smoke_steps: {args.steps}")
-        print(f"ports: {plan['ports']}")
-        print(f"trainer_cuda_visible_devices: {plan['trainer_cuda_visible_devices']}")
-        print(f"service_gpus: {','.join(s['name'] + '=' + s['cuda_visible_devices'] for s in plan['services'])}")
-        print(f"lora_hooks_wired: {res['lora_hooks_wired']}")
-        print(f"qwen4_flag_probe: {qwen4_flag_probe}")
-        print(f"fsdp_wrap_classes: {fsdp_wrap_classes}")
-        print(f"ray_socket_path_bytes: {ray_socket_bytes} (limit 107)")
-        return int(res["rc"])
+        rc = int(res["rc"])
+        if rc:
+            rc = rc if 0 < rc <= 255 else 1
+            public.receipt(emit, "T074_SMOKE_FAILED", rc)
+            emit(format_failure_summary(run_dir=run_dir, stage=state.stage,
+                                        error_message="configuration", failed_logs=[]))
+            return rc
+        public.receipt(emit, "CHECK_ONLY_OK", 0)
+        emit(f"smoke_steps: {args.steps}")
+        emit(f"lora_hooks_wired: {res['lora_hooks_wired'] is True}")
+        emit(f"qwen4_flag_probe: {qwen4_flag_probe}")
+        emit("fsdp_wrap_classes: ok")
+        emit(f"ray_socket_path_bytes: {ray_socket_bytes} (limit 107)")
+        return 0
 
     # 1. Strict 8-GPU idle guard (never waits, never kills other processes)
+    state.stage = "gpu_guard"
     idle_ok, idle_reason, gpu_details = check_gpus_idle()
     if not idle_ok:
-        print("status: GPU_BUSY_ABORT")
-        print("rc: 3")
-        print("calls: 0")
-        print("failures: 0")
-        print(f"gpu_guard_reason: {idle_reason}")
-        print(f"gpus_before: {gpu_details['mem_by_gpu']}")
+        reason = idle_reason.partition(":")[0]
+        if reason not in public.GPU_REASONS:
+            reason = "message withheld"
+        public.receipt(emit, "GPU_BUSY_ABORT", 3)
+        emit(f"gpu_guard_reason: {reason}")
+        emit(format_failure_summary(run_dir=run_dir, stage=state.stage, error_message=reason, failed_logs=[]))
         return 3
 
     # 2. Verify clean run_dir, 24-problem manifest, weights, and disk/quota
+    state.stage = "inputs"
     pre = preflight_smoke_inputs(run_dir=run_dir)
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if qwen4_py.is_file():
-        try:
-            help_text = probe_qwen4_help(qwen4_py)
-        except Exception as exc:
-            print(
-                format_failure_summary(
-                    run_dir=run_dir,
-                    error_message=f"qwen4_py --help probe failed: {type(exc).__name__}: {exc}",
-                    failed_logs=[],
-                ),
-                flush=True,
-            )
-            return 1
+        state.stage = "judge_probe"
+        help_text = probe_qwen4_help(qwen4_py)
         plan = build_service_plan(
             py_exe=py_exe,
             qwen4_py=qwen4_py,
@@ -884,6 +790,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ports=ports,
             help_text=help_text,
         )
+    state.stage = "manifest"
     ckpt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     (run_dir / "smoke_preflight_receipt.json").write_text(
         json.dumps({"gpu_before": gpu_details, "preflight": pre, "ports": plan["ports"]}, indent=2, sort_keys=True) + "\n",
@@ -932,10 +839,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     raytmp: Optional[Path] = None
     failure_msg = ""
     failed_logs: list[tuple[str, str]] = []
-    svc_log_map = {svc["name"]: svc["log"] for svc in plan["services"]}
+    service_rc = {}
+    current = None
+    state.stage = "service_start"
     try:
         # 3. Launch backends (student_0, student_1, qwen4_judge) + serving_proxy
         for svc in plan["services"]:
+            current = svc["name"]
             if svc.get("env_mode") == "qwen4_isolated":
                 svc_env = build_qwen4_vllm_env(
                     base_env,
@@ -960,15 +870,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 fh.close()
             procs.append((svc["name"], p))
 
+        state.stage = "health"
         # 4. Wait for health checks (backends first, then both proxy frontends)
         for svc in plan["services"]:
+            current = svc["name"]
             for url in svc["health_urls"]:
                 _wait_health(url, timeout_s=600.0, procs=procs)
 
         # 5. Launch trainer explicitly pinned to CUDA_VISIBLE_DEVICES=0,1,2,3
         trainer_env = dict(base_env)
         trainer_env["CUDA_VISIBLE_DEVICES"] = plan["trainer_cuda_visible_devices"]
+        current = None
+        state.stage = "ray_tmp"
         raytmp = make_ray_tmp(base)
+        current = state.stage = "trainer"
         trainer_cmd = [
             str(py_exe), "-B", "-m", "training.t074_grpo27b.trainer_entry",
             "--eduardo-config-dir", str(eduardo_cfg_dir),
@@ -994,66 +909,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rc = trainer_proc.wait()
             _terminate_pg(trainer_proc.pid, proc=trainer_proc)
             trainer_proc = None
-        steps_done = count_completed_steps(run_dir)
-        if rc == 0 and steps_done != args.steps:
-            rc = 6
-            print(f"incomplete_steps: {steps_done}/{args.steps}")
         if rc != 0:
-            failure_msg = (
-                f"trainer exited 0 but only {steps_done}/{args.steps} steps completed"
-                if rc == 6 and steps_done != args.steps
-                else f"trainer_entry exited with rc={rc}"
-            )
-            failed_logs.append(("trainer", "trainer.log"))
-            for name, p in procs:
-                if p.poll() is not None and p.returncode != 0:
-                    failed_logs.append((name, svc_log_map[name]))
-    except Exception as exc:
-        rc = 1
-        failure_msg = f"{type(exc).__name__}: {exc}"
-        for name, p in procs:
-            if p.poll() is not None and p.returncode != 0:
-                failed_logs.append((name, svc_log_map[name]))
-        if not failed_logs:
-            for svc in plan["services"]:
-                if (run_dir / svc["log"]).is_file():
-                    failed_logs.append((svc["name"], svc["log"]))
+            failure_msg = "trainer exited"
+            service_rc["trainer"] = rc
+        else:
+            state.stage = "step_audit"
+            steps_done = count_completed_steps(run_dir)
+            if steps_done != args.steps:
+                rc = 6
+                emit(f"incomplete_steps: {steps_done}/{args.steps}")
+                failure_msg = "incomplete steps"
+                service_rc["trainer"] = 0
+    except BaseException as exc:
+        rc = 143 if isinstance(exc, SystemExit) and exc.code == 143 else 1
+        failure_msg = public.exception_reason(exc)
     finally:
-        _cleanup()
+        try:
+            if rc != 0:
+                for name, proc in procs:
+                    if proc.poll() is not None and proc.returncode != 0:
+                        service_rc[name] = proc.returncode
+                if current and (not service_rc or current == "trainer" or state.stage == "service_start"):
+                    service_rc.setdefault(current, None)
+                failed_logs = [(name, public.SERVICES[name]) for name in service_rc if name in public.SERVICES]
+        finally:
+            previous_stage, state.stage = state.stage, "cleanup"
+            _cleanup()
+            state.stage = previous_stage
 
     if raytmp is not None:
         if rc == 0:
             shutil.rmtree(raytmp, ignore_errors=True)
         else:
-            print(f"ray_tmp_kept: {raytmp}")  # Ray worker logs, needed to diagnose a failed run
-    after_ok, after_reason, after_details = check_gpus_idle()
-    release_deadline = time.monotonic() + 60.0  # driver memory release lags process exit
-    while not after_ok and time.monotonic() < release_deadline:
-        time.sleep(3.0)
-        after_ok, after_reason, after_details = check_gpus_idle()
+            emit("ray_tmp_kept: True")
+    try:
+        after_ok, after_reason, _ = check_gpus_idle()
+        release_deadline = time.monotonic() + 60.0
+        while not after_ok and time.monotonic() < release_deadline:
+            time.sleep(3.0)
+            after_ok, after_reason, _ = check_gpus_idle()
+        reason = after_reason.partition(":")[0]
+        emit(f"gpus_after_ok: {after_ok is True}")
+        emit("gpus_after_reason: " + (reason if reason in public.GPU_REASONS else "message withheld"))
+    except Exception:
+        emit("gpus_after_ok: False")
     try:
         sr.main(["--work-dir", str(run_dir), "--steps", str(args.steps)])
-    except Exception as exc:
-        print(f"smoke_report_error: {type(exc).__name__}: {exc}")
-    print(f"run_dir: {run_dir}")
-    print(f"status: {'T074_SMOKE_DONE' if rc == 0 else 'T074_SMOKE_FAILED'}")
-    print(f"rc: {rc}")
-    print("calls: 0")
-    print(f"failures: {0 if rc == 0 else 1}")
-    print(f"gpus_after_ok: {after_ok}")
-    print(f"gpus_after_reason: {after_reason}")
-    print(f"gpus_after: {after_details['mem_by_gpu']}")
+        public.checkpoint_flags(run_dir, emit)
+    except (Exception, SystemExit) as exc:
+        emit("smoke_report_error: " + public.exception_reason(exc))
+    public.receipt(emit, "T074_SMOKE_DONE" if rc == 0 else "T074_SMOKE_FAILED", rc)
     if rc != 0:
-        print(
-            format_failure_summary(
-                run_dir=run_dir,
-                error_message=failure_msg or f"non-zero rc={rc}",
-                failed_logs=failed_logs,
-            ),
-            flush=True,
-        )
+        emit(format_failure_summary(run_dir=run_dir, error_message=failure_msg,
+                                    stage=state.stage, failed_logs=failed_logs, service_rc=service_rc))
     return int(rc)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with os.fdopen(os.dup(1), "w") as output, open(os.devnull, "w") as quiet:
+        os.dup2(quiet.fileno(), 1)
+        os.dup2(quiet.fileno(), 2)
+        raise SystemExit(main(output=output))
