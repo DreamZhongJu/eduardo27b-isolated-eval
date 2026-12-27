@@ -40,7 +40,9 @@ from training.t085_attribution.config import (
     T085_SOURCE_ARM_ID,
     TECH_FAIL_ABORT_THRESHOLD,
     assert_no_forbidden_t085_path,
+    DEFAULT_AUTHOR_LOOKUP_JSON,
     estimate_t085_stage1_hours,
+    load_dev100_problems_no_hash,
     verify_weight_dir_no_hash,
 )
 from training.t085_attribution.posttest import (
@@ -851,12 +853,8 @@ async def _run_async(args: argparse.Namespace) -> int:
         return 0
 
     from openai import AsyncOpenAI
-    from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
     from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
-    from training.cs_bsp_t052.eval_dev100_4b import (
-        _seed_t051_author_lookup_cache,
-        attach_t051_pretest_strict,
-    )
+    from training.cs_bsp_t052.eval_dev100_4b import attach_t051_pretest_strict
     from training.t049_test_sw.pretest import load_pretest_ckpt
 
     base_path = Path(args.base)
@@ -889,9 +887,12 @@ async def _run_async(args: argparse.Namespace) -> int:
         raise AssertionError(f"Expected 278 pretest keys, got {len(pretest_map)}")
 
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _seed_t051_author_lookup_cache(base_path, run_dir)
-    ds = load_t051_dev100_dataset(
-        base=base_path, run_dir=run_dir, val_parquet=val_parquet, verify_sha256=False
+    ds = load_dev100_problems_no_hash(
+        val_parquet=val_parquet,
+        base_dir=base_path,
+        author_lookup_path=Path(args.author_lookup_path),
+        num_problems=100,
+        seed=42,
     )
     all_problems, _ = attach_t051_pretest_strict(ds["problems"], pretest_map)
     prob_by_id = {str(p["source_id"]): p for p in all_problems}
@@ -948,6 +949,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--t070-echo-jsonl", default=DEFAULT_T070_ECHO_JSONL)
     parser.add_argument("--pretest-path", default=DEFAULT_PRETEST_CKPT)
     parser.add_argument("--val-parquet", default=DEFAULT_DEV100_VAL_PARQUET)
+    parser.add_argument("--author-lookup-path", default=DEFAULT_AUTHOR_LOOKUP_JSON)
     parser.add_argument("--student-api-bases", default="")
     parser.add_argument("--student-model-name", default="student-8b")
     parser.add_argument("--qwen4-api-base", default="")

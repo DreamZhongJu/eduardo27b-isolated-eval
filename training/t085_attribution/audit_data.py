@@ -38,6 +38,7 @@ from training.t085_attribution.config import (
     T085_SOURCE_ARM_ID,
     assert_no_forbidden_t085_path,
     estimate_t085_stage1_hours,
+    load_dev100_problems_no_hash,
     verify_weight_dir_no_hash,
 )
 from training.t085_attribution.posttest import (
@@ -77,6 +78,7 @@ def _load_pretest_ckpt_stdlib(ckpt_path: Path) -> dict[tuple[str, str], dict[str
 
 def _audit_dev100_and_pretest(
     *,
+    base_dir: Path,
     val_parquet: Path,
     pretest_path: Path,
     author_lookup_path: Path,
@@ -84,34 +86,25 @@ def _audit_dev100_and_pretest(
 ) -> dict[str, Any]:
     """Read-only check of Dev-100 problems (100), self-built (178), author (100), and pretest (278)."""
     issues: list[str] = []
+    author_lookup_used = ""
     if synthetic_problems_json is not None and synthetic_problems_json.is_file():
         problems = json.loads(synthetic_problems_json.read_text(encoding="utf-8"))
         val_bytes = int(synthetic_problems_json.stat().st_size)
         author_lookup_count = sum(1 for p in problems if p.get("author_variant") is not None)
     else:
-        from training.routeA_reward.stage2_dev_sim import load_val_problems
-
         if not val_parquet.is_file():
             return {"ok": False, "issues": [f"missing val_parquet: {val_parquet}"]}
-        val_bytes = int(val_parquet.stat().st_size)
-        val_rows, _ = load_val_problems(val_parquet, num_problems=100, seed=42, verify_sha256=False)
-        author_lookup = _read_json_safe(author_lookup_path) or {}
-        author_lookup_count = len(author_lookup)
-        problems = []
-        for row in val_rows:
-            sid = str(row["source_id"])
-            a_entry = author_lookup.get(sid)
-            problems.append(
-                {
-                    "source_id": sid,
-                    "selfbuilt_variants": [
-                        {"variant_id": str(v["variant_id"])} for v in (row.get("variants") or [])
-                    ],
-                    "author_variant": (
-                        {"variant_id": f"author_{sid}"} if isinstance(a_entry, Mapping) else None
-                    ),
-                }
-            )
+        loaded = load_dev100_problems_no_hash(
+            val_parquet=val_parquet,
+            base_dir=base_dir,
+            author_lookup_path=author_lookup_path,
+            num_problems=100,
+            seed=42,
+        )
+        problems = loaded["problems"]
+        val_bytes = int(loaded["val_bytes"])
+        author_lookup_count = int(loaded["author_lookup_count"])
+        author_lookup_used = str(loaded["author_lookup_path"])
 
     source_ids = [str(p["source_id"]) for p in problems]
     n_probs = len(source_ids)
@@ -167,6 +160,7 @@ def _audit_dev100_and_pretest(
         "val_bytes": val_bytes,
         "pretest_bytes": pretest_bytes,
         "author_lookup_count": author_lookup_count,
+        "author_lookup_path": author_lookup_used,
         "n_problems": n_probs,
         "n_selfbuilt_items": n_sb,
         "n_author_items": n_auth,
@@ -512,6 +506,13 @@ def _check_runtime_env_and_weights(
             }
         except Exception:
             pass
+    try:
+        import subprocess
+        q = subprocess.run(["quota", "-s"], capture_output=True, text=True, timeout=5)
+        if q.returncode in (0, 1) and q.stdout.strip():
+            disk["quota_s"] = [ln.strip() for ln in q.stdout.strip().splitlines()[:6]]
+    except Exception:
+        pass
 
     return {
         "packages": pkgs,
@@ -551,6 +552,7 @@ def run_stage0_audit(
         assert_no_forbidden_t085_path(p)
 
     dev_audit = _audit_dev100_and_pretest(
+        base_dir=base_dir,
         val_parquet=val_parquet,
         pretest_path=pretest_path,
         author_lookup_path=author_lookup_path,

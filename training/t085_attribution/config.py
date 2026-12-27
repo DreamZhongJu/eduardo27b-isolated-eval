@@ -267,3 +267,118 @@ def estimate_t085_stage1_hours(
         out["smoke_scaled_full_hours"] = round(est_sec / 3600.0, 2)
         out["smoke_scaled_full_with_15pct_buffer_hours"] = round((est_sec * 1.15) / 3600.0, 2)
     return out
+
+
+def resolve_author_lookup_readonly(
+    *,
+    base_dir: Path,
+    preferred_path: Optional[Path] = None,
+) -> tuple[Optional[Path], dict[str, Any]]:
+    """Find and read Dev-100 author_transfer_lookup.json strictly read-only (no copies, no hashes)."""
+    candidates: list[Path] = []
+    if preferred_path is not None:
+        candidates.append(preferred_path)
+    candidates.extend(
+        [
+            base_dir / "runs" / "t051_cs_bsp_dev100_v1" / "author_transfer_lookup.json",
+            base_dir / "runs" / "t045_ladder_dev46" / "author_transfer_lookup.json",
+            base_dir / "runs" / "t038_stage3_full_20261203_233618" / "author_transfer_lookup.json",
+            base_dir / "runs" / "t042_probe_c_dev100" / "author_transfer_lookup.json",
+        ]
+    )
+    for cand in candidates:
+        assert_no_forbidden_t085_path(cand)
+        if cand.is_file():
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and len(data) >= 95:
+                return cand, data
+    return None, {}
+
+
+def _map_gen_tier_3band(g_tier: str) -> str:
+    low = str(g_tier or "").strip().lower()
+    if low in ("easy", "nearby", "near"):
+        return "easy"
+    if low in ("moderate", "medium", "mid"):
+        return "moderate"
+    return "hard"
+
+
+def load_dev100_problems_no_hash(
+    *,
+    val_parquet: Path,
+    base_dir: Path,
+    author_lookup_path: Optional[Path] = None,
+    num_problems: int = 100,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Load Dev-100 problems + self-built + author variants with ZERO hash computation."""
+    import random
+    import pandas as pd
+
+    assert_no_forbidden_t085_path(val_parquet)
+    if not val_parquet.is_file():
+        raise FileNotFoundError(f"Missing Dev-100 val.parquet: {val_parquet}")
+
+    df = pd.read_parquet(val_parquet)
+    rows: list[dict[str, Any]] = []
+    for idx in range(len(df)):
+        ei_raw = df.iloc[idx]["extra_info"]
+        ei = dict(ei_raw) if isinstance(ei_raw, dict) else json.loads(str(ei_raw))
+        raw_vars = ei.get("variants")
+        variants = json.loads(raw_vars) if isinstance(raw_vars, str) else list(raw_vars or [])
+        sb_vars: list[dict[str, Any]] = []
+        for v in variants:
+            vc = dict(v)
+            g_tier = str(vc.get("generation_tier") or vc.get("tier") or "nearby")
+            sb_vars.append(
+                {
+                    "variant_id": str(vc["variant_id"]),
+                    "problem": str(vc["problem"]),
+                    "answer": str(vc["answer"]),
+                    "generation_tier": g_tier,
+                    "gen_tier_3band": _map_gen_tier_3band(g_tier),
+                    "tier": g_tier,
+                }
+            )
+        rows.append(
+            {
+                "row_idx": int(idx),
+                "source_id": str(ei.get("source_id") or idx),
+                "problem": str(ei["problem"]),
+                "answer": str(ei["answer"]),
+                "selfbuilt_variants": sb_vars,
+            }
+        )
+
+    if num_problems <= 0 or num_problems >= len(rows):
+        selected = rows
+    else:
+        rng = random.Random(seed)
+        selected = rng.sample(rows, num_problems)
+
+    lookup_used, author_lookup = resolve_author_lookup_readonly(
+        base_dir=base_dir, preferred_path=author_lookup_path
+    )
+    problems: list[dict[str, Any]] = []
+    for row in selected:
+        sid = row["source_id"]
+        a_entry = author_lookup.get(sid)
+        author_var = None
+        if isinstance(a_entry, Mapping) and str(a_entry.get("transfer_problem") or "").strip():
+            author_var = {
+                "variant_id": "author_transfer",
+                "tier": "author",
+                "problem": str(a_entry["transfer_problem"]),
+                "answer": str(a_entry["transfer_answer"]),
+            }
+        problems.append({**row, "author_variant": author_var})
+
+    return {
+        "problems": problems,
+        "val_bytes": int(val_parquet.stat().st_size),
+        "total_val_rows": len(rows),
+        "author_lookup_path": str(lookup_used) if lookup_used is not None else "",
+        "author_lookup_count": len(author_lookup),
+        "hash_computed": False,
+    }
