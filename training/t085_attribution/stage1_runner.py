@@ -868,7 +868,6 @@ async def _run_async(args: argparse.Namespace) -> int:
             concurrency=int(args.concurrency),
             retry_failed_only=bool(args.retry_failed_only),
             n_boot=int(args.n_boot),
-            tokenizer=student_tokenizer,
         )
         _print_machine_receipt(summary)
         return 0
@@ -985,6 +984,7 @@ async def _run_async(args: argparse.Namespace) -> int:
             concurrency=int(args.concurrency),
             retry_failed_only=bool(args.retry_failed_only),
             n_boot=int(args.n_boot),
+            tokenizer=student_tokenizer,
         )
         _print_machine_receipt(summary)
         return 0
