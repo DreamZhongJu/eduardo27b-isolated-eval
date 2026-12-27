@@ -1,11 +1,10 @@
 """Configuration, redline path guards, no-hash weight verification, and GPU budget for T-085.
 
 Follows:
-  - T-085 Card v1 & Inbox #1 (2026-12-27)
+  - T-085 Card v1, Audit Report (2026-12-27), & Inbox #1/#2
   - Worker Rules #9 (bf16), #10 (math-verify==0.8.0, latex2sympy2-extended==1.10.2),
     #13 (machine-readable summary), #24 (local Qwen4, Agnes=0), #25 (no realpath /dev/shm assert),
-    and 12-26 No-Hash Rule (never compute md5/sha256; check existence, counts, byte sizes,
-    and read recorded checksums only).
+    and 12-26 No-Hash Rule (never compute md5/sha256).
 """
 from __future__ import annotations
 
@@ -27,7 +26,7 @@ from training.t070_csbsp_supplement.arm_configs import (
 )
 from training.t070_csbsp_supplement.gpu_budget import MEASURED_BENCHMARKS
 
-# Exact match to training/routeA_reward/stage2_dev_sim.py lines 83-84 (verified on Pro 5000 at runtime)
+# Exact match to training/routeA_reward/stage2_dev_sim.py lines 83-84
 LOCKED_STUDENT_FINAL_TEMP: float = 0.6
 LOCKED_STUDENT_FINAL_MAX_TOKENS: int = 800
 
@@ -41,12 +40,27 @@ T085_SOURCE_ARM_ID: dict[str, str] = {
 T085_NEW_MODES_ORDER: tuple[str, ...] = ("T", "B")  # T MUST complete before B
 T085_ALL_MODES: tuple[str, ...] = ("N", "T", "B")
 
-# Locked T-085 Card v1 protocol constants (DO NOT alter criteria or +5pp line)
+# Locked T-085 thresholds (Card Section 4 "现行读法", locked 2026-12-27 per Inbox #4)
 ECHO_NET_UPPER_THRESHOLD: float = 0.05  # +5 percentage points (raw score scale [0, 1])
+PLACEHOLDER_EMPTY_GATE_THRESHOLD: float = 0.01  # > 1% empty after removing "(hidden)" in any arm's T
+BORDERLINE_MARGIN_PP: float = 0.02  # C1/C2 CI bound < 2 percentage points from threshold -> mark "临界"
+BORDERLINE_C3_MARGIN_PP: float = 0.0075  # C3 CI bound < 0.75 percentage points from 0 -> mark "临界"
 BOOTSTRAP_DRAWS: int = 10_000
 BOOTSTRAP_SEED: int = 42
 BOOTSTRAP_ALPHA: float = 0.05
 TECH_FAIL_ABORT_THRESHOLD: float = 0.01
+
+MAX_FILL_PASSES: int = 2  # extra passes over still-missing slots before stopping ahead of mode B
+
+# Registered teacher turns (补审二). Positions are (arm, bucket, dialogue_idx, teacher_turn_idx).
+# Problem ids stay on the server (locked_registry.json), never in this public repo.
+EXPECTED_TEACHER_TURNS_TOTAL: int = 8037
+EXPECTED_PROTOCOL_BLOCK_TURNS: tuple[tuple[str, str, int, int], ...] = (("A7", "nonfinal_seen", 1, 4),)
+EXPECTED_MULTI_CLOSE_TURNS: tuple[tuple[str, str, int, int], ...] = (
+    ("Eduardo", "final_unseen", 0, 7),
+    ("Eduardo", "final_unseen", 0, 10),
+)
+EXPECTED_AFFECTED_DIALOGUES: dict[str, int] = {"A7": 8, "Eduardo": 2, "Echo": 0}
 
 EXPECTED_DEV100_PROBLEMS: int = 100
 EXPECTED_DIALOGUES_PER_PROBLEM: int = 4

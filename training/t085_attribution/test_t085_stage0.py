@@ -68,6 +68,13 @@ def _make_records(
                             "tech_failed": False,
                             "calls": 48,
                             "failures": 0,
+                            "response_stats": {
+                                "n_responses": 48,
+                                "contains_hidden_count": 0,
+                                "empty_after_strip_placeholder_count": 0,
+                                "no_boxed_count": 0,
+                                "total_response_chars": 4800,
+                            },
                             "token_stats": {
                                 "teacher_turns": 2,
                                 "student_turns": 3,
@@ -306,7 +313,7 @@ class TestT085StatsAndCriteria(unittest.TestCase):
         st_pass = compute_t085_attribution_stats(recs_pass, n_boot=500, seed=42)
         self.assertTrue(st_pass["criteria"]["criterion_1"]["passed"])
         self.assertTrue(st_pass["criteria"]["criterion_2"]["passed"])
-        self.assertEqual(st_pass["criteria"]["criterion_3"]["verdict"], "student_contributed")
+        self.assertEqual(st_pass["criteria"]["criterion_3"]["verdict"], "a7_higher_net")
 
         base_fail = dict(base_pass)
         base_fail[("Echo", "N")] = [0.45004] * n_p
@@ -314,7 +321,7 @@ class TestT085StatsAndCriteria(unittest.TestCase):
         st_fail = compute_t085_attribution_stats(recs_fail, n_boot=500, seed=42)
         self.assertFalse(st_fail["criteria"]["criterion_1"]["passed"])
         self.assertFalse(st_fail["criteria"]["criterion_1"]["selfbuilt_echo_net_ci_high_lt_threshold"])
-        self.assertEqual(st_fail["criteria"]["overall_verdict"], "STOP_RULER_FAILED")
+        self.assertEqual(st_fail["criteria"]["overall_verdict"], "STOP_CRITERION1_FAILED")
 
         base_eq = dict(base_pass)
         base_eq[("Echo", "N")] = [0.05] * n_p
@@ -364,7 +371,7 @@ class TestT085StatsAndCriteria(unittest.TestCase):
         )
         self.assertTrue(st_neg["criteria"]["criterion_1"]["passed"])
         self.assertTrue(st_neg["criteria"]["criterion_2"]["passed"])
-        self.assertEqual(st_neg["criteria"]["criterion_3"]["verdict"], "inferior_student_contribution")
+        self.assertEqual(st_neg["criteria"]["criterion_3"]["verdict"], "eduardo_higher_net")
 
     def test_validation_missing_duplicate_mismatched_and_tech_failed(self) -> None:
         n_p = 6

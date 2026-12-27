@@ -39,6 +39,7 @@ EXTRA_FILES: tuple[str, ...] = (
     "training/t085_attribution/run_preflight_1200_cpu.sh",
     "training/t085_attribution/run_subclassify_1200_cpu.sh",
     "training/t085_attribution/run_stage1.sh",
+    "training/t085_attribution/lib_release.sh",
 )
 
 
@@ -50,6 +51,8 @@ def _collect(root: Path) -> list[str]:
             raise FileNotFoundError(f"Missing code dir: {base}")
         for p in sorted(base.rglob("*")):
             if not p.is_file() or "__pycache__" in p.parts:
+                continue
+            if "selfcheck" in p.parts:  # cu04-only synthetic end-to-end harness, never shipped
                 continue
             if p.suffix not in CODE_SUFFIXES:
                 continue

@@ -6,8 +6,9 @@ set -euo pipefail
 #   - 1 x Qwen4-35B-A3B TP=2 (GPUs 0-1, vllm-qwen4, bf16, max-model-len 32768)
 #   - 6 x Meta-Llama-3.1-8B-Instruct TP=1 (GPUs 2-7, pro5000-fast, bf16, max-model-len 12288)
 # Flow:
-#   1. Preflight (packages, eduardo._OMITTED_TEACHER_TURN, no-hash weight check, unit tests, 8 free GPUs)
-#   2. Launch vLLM servers (setsid) with trap cleanup EXIT that releases all 8 GPUs
+#   1. Preflight, CPU only: packages, eduardo._OMITTED_TEACHER_TURN, no-hash weight check, unit tests,
+#      then the 1,200-dialogue gate (pregpu_gate.py). Any failure stops here with 0 GPUs used.
+#   2. Check 8 free GPUs, launch vLLM servers (setsid); lib_release.sh frees all 8 GPUs on any exit
 #   3. Run 3-problem smoke (3 arms x 1 dlg x T & B = 18 slots) -> auto-verify -> Full 106,752 (T first, then B)
 
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
@@ -42,30 +43,43 @@ export HF_HOME="${BASE}/cache/hf"
 export TRANSFORMERS_CACHE="${BASE}/cache/hf"
 export XDG_CACHE_HOME="${BASE}/cache/xdg"
 export VLLM_CACHE_ROOT="${BASE}/cache/vllm"
+export TRITON_CACHE_DIR="${BASE}/cache/triton"
+export TORCHINDUCTOR_CACHE_DIR="${BASE}/cache/inductor"
 export TMPDIR="${BASE}/cache/tmp"
-mkdir -p "${RUN_DIR}/logs" "${TMPDIR}"
+mkdir -p "${RUN_DIR}/logs"
+for d in "${TMPDIR}" "${HF_HOME}" "${XDG_CACHE_HOME}" "${VLLM_CACHE_ROOT}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"; do
+  if [[ -L "${d}" && ! -e "${d}" ]]; then echo "ERROR: dangling cache symlink ${d}"; exit 2; fi
+  mkdir -p "${d}"
+  probe="$(mktemp "${d}/.t085_write_test.XXXXXX")" || { echo "ERROR: cache dir not writable: ${d}"; exit 2; }
+  rm -f "${probe}"
+done
 chmod 700 "${RUN_DIR}"
 
-PIDS=()
+# shellcheck source=lib_release.sh
+source "${CODE_ROOT}/training/t085_attribution/lib_release.sh"
+
+check_8_gpus() {
+  "${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}"
+}
+
 cleanup() {
-  echo "[t085_stage1] cleanup: stopping vLLM servers..."
-  for pid in "${PIDS[@]:-}"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
-    fi
-  done
-  sleep 5
-  for pid in "${PIDS[@]:-}"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
-    fi
-  done
-  sleep 3
-  echo -n "gpus_after_release: "
-  nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | tr '\n' '|' | sed 's/|$//'
-  echo ""
+  local rc=$?
+  trap '' INT TERM HUP
+  set +e
+  if ! t085_release_all check_8_gpus; then
+    echo "ERROR: release incomplete, check the GPUs by hand"
+    (( rc == 0 )) && rc=90
+  fi
+  if (( rc != 0 && ${#T085_PGIDS[@]} > 0 )); then
+    "${PY_EXE}" -B "${CODE_ROOT}/training/t085_attribution/log_first_error.py" "${RUN_DIR}/logs"
+  fi
+  echo "stage1_exit_code: ${rc}"
+  exit "${rc}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 pick_ports() {
   "${PY_EXE}" -B - "$1" <<'PY'
@@ -88,8 +102,7 @@ wait_url() {
   local t0; t0=$(date +%s)
   while true; do
     if ! kill -0 "${pid}" 2>/dev/null; then
-      echo "ERROR: vLLM server ${name} (pid=${pid}) exited prematurely!" >&2
-      tail -n 30 "${RUN_DIR}/logs/vllm_${name}.log" >&2 || true
+      echo "ERROR: vLLM server ${name} (pid=${pid}) exited prematurely! First error is printed below." >&2
       return 1
     fi
     if "${PY_EXE}" -B -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5).read()" "${url}" >/dev/null 2>&1; then
@@ -126,10 +139,16 @@ print("student_weight_check:", json.dumps(verify_weight_dir_no_hash(Path("${STUD
 print("qwen4_weight_check:", json.dumps(verify_weight_dir_no_hash(Path("${QWEN4_DIR}"), label="qwen4_judge", expected_shard_count=RECORDED_QWEN4_SHARD_COUNT, expected_total_shard_bytes=RECORDED_QWEN4_TOTAL_SHARD_BYTES), sort_keys=True))
 PY
 
-CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t085_attribution.test_t085_stage0
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest \
+  training.t085_attribution.test_t085_stage0 \
+  training.t085_attribution.test_t085_v6
+
+# 1b. 1,200-dialogue gate: locks the registry of cleaned turns before any score exists
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t085_attribution.stage1_runner \
+  --mode pregpu-gate --base "${BASE}" --run-dir "${RUN_DIR}"
 
 # 2. Check 8 free GPUs (< 500 MiB & no compute processes; handles GPU 6 sensor quirk)
-FREE_LINE="$("${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}")"
+FREE_LINE="$(check_8_gpus)"
 echo "${FREE_LINE}"
 IFS=',' read -r -a G <<< "${FREE_LINE#free_gpus: }"
 if [[ "${#G[@]}" -lt 8 ]]; then
@@ -140,19 +159,18 @@ fi
 # 3. Launch 1 x Qwen4 TP2 (GPUs 0-1) + 6 x Student 8B (GPUs 2-7)
 read -r P_4 P_S0 P_S1 P_S2 P_S3 P_S4 P_S5 <<< "$(pick_ports 7)"
 
-EXTRA_Q4=()
-if "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
-  EXTRA_Q4+=("--language-model-only")
-fi
+# --language-model-only is always passed. Without it the judge dies while profiling the image encoder
+# (T-074 kit v7, cudaErrorUnsupportedPtxVersion), and probing "--help | grep -q" under pipefail can
+# miss a flag that is there.
 setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" VLLM_USE_FLASHINFER_SAMPLER=0 \
   LD_LIBRARY_PATH="${QWEN4_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
   "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server \
   --model "${QWEN4_DIR}" --served-model-name qwen4-35b-a3b --host 127.0.0.1 --port "${P_4}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
   --tensor-parallel-size 2 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen4 \
-  --moe-backend triton --disable-flashinfer-autotune "${EXTRA_Q4[@]}" \
+  --moe-backend triton --disable-flashinfer-autotune --language-model-only \
   > "${RUN_DIR}/logs/vllm_qwen4.log" 2>&1 < /dev/null &
-PID_4=$!; PIDS+=("${PID_4}")
+PID_4=$!; T085_PGIDS+=("${PID_4}")
 
 SPORTS=("${P_S0}" "${P_S1}" "${P_S2}" "${P_S3}" "${P_S4}" "${P_S5}")
 SPIDS=()
@@ -162,7 +180,7 @@ for i in 0 1 2 3 4 5; do
     --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 12288 --max-num-seqs 256 \
     --tensor-parallel-size 1 --enable-chunked-prefill --enable-prefix-caching \
     > "${RUN_DIR}/logs/vllm_student${i}.log" 2>&1 < /dev/null &
-  SPIDS+=("$!"); PIDS+=("$!")
+  SPIDS+=("$!"); T085_PGIDS+=("$!")
 done
 
 wait_url "http://127.0.0.1:${P_4}/v1/models" 900 "${PID_4}" qwen4
@@ -172,7 +190,8 @@ done
 
 STU_BASES="http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1,http://127.0.0.1:${P_S2}/v1,http://127.0.0.1:${P_S3}/v1,http://127.0.0.1:${P_S4}/v1,http://127.0.0.1:${P_S5}/v1"
 
-"${PY_EXE}" -B -m training.t085_attribution.stage1_runner \
+# In its own session and waited for, so Ctrl-C or TERM is handled at once instead of after it ends.
+setsid "${PY_EXE}" -B -m training.t085_attribution.stage1_runner \
   --mode "${MODE}" \
   --base "${BASE}" \
   --run-dir "${RUN_DIR}" \
@@ -181,6 +200,8 @@ STU_BASES="http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1,http://127.0.
   --qwen4-api-base "http://127.0.0.1:${P_4}/v1" \
   --qwen4-model-name "qwen4-35b-a3b" \
   --concurrency "${CONCURRENCY}" \
-  --retry-failed-only
+  --retry-failed-only < /dev/null &
+RUNNER_PID=$!; T085_PGIDS+=("${RUNNER_PID}")
+wait "${RUNNER_PID}"
 
 echo "[t085_stage1] end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

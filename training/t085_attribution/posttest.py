@@ -1,9 +1,21 @@
 """T-085 Posttest prompt builders (N parity, T teacher-only, B both-visible) & async evaluator.
 
 Reuses T-070 / T-052 / T-051 posttest batching, rate-limiting, grading, and scoring without
-modifying any existing files. Top-level imports are stdlib-safe so cu04 CPU tests run without
-vLLM/openai, while live Pro 5000 mode strictly delegates to ``training.cs_bsp_t052.batch_n_clients``
-and ``eduardo.metrics.correctness`` with zero silent fallback.
+modifying any existing files.
+
+v6 updates (Audit Section 3 Item 3 & ITS总览 handoff):
+  - Teacher visible text goes through ONE function, ``clean_teacher_turn``. It equals kit v5 for every
+    turn except the ones hit by the two rules fixed in the second supplemental review (补审二第一节):
+      * multiple ``</think>`` on the final teacher turn the student never saw -> keep only the text
+        after the last ``</think>`` (possibly the empty string; the turn position is kept);
+      * a paired ``<cs_bsp_protocol>`` block whose text would survive v5 -> drop the whole block.
+    ``pregpu_gate.py`` checks that ONLY the registered turns hit these rules before any GPU is used.
+  - Records 4 per-item response telemetry counts in ``evaluate_student_variants_batched_mode``
+    and aggregates them in ``evaluate_dialogue_posttest_t085``:
+      1. ``contains_hidden_count`` (contains ``"(hidden)"``)
+      2. ``empty_after_strip_placeholder_count`` (empty after removing ``"(hidden)"`` & whitespace)
+      3. ``no_boxed_count`` (missing ``\\boxed{``)
+      4. ``mean_response_chars`` (plus ``total_response_chars`` & ``n_responses``)
 """
 from __future__ import annotations
 
@@ -14,6 +26,7 @@ import re
 from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t051.prompts_and_protocol import (
+    _THINK_BLOCK_RE,
     END_OF_CONVERSATION,
     FORBIDDEN_VISIBLE_PRIVATE_TOKENS,
     assert_messages_no_private_tags,
@@ -40,6 +53,13 @@ EXTRA_FORBIDDEN_POSTTEST_TOKENS: tuple[str, ...] = (
 )
 
 _TOKEN_WORD_RE = re.compile(r"\S+")
+_PAIRED_PROTOCOL_BLOCK_RE = re.compile(r"<cs_bsp_protocol>.*?</cs_bsp_protocol>", re.DOTALL)
+
+# Outcomes of the 补审二 cleaning rules for one teacher turn
+RULE_MULTI_CLOSE_FINAL: str = "multi_close_final"  # keep text after the last </think>
+RULE_MULTI_CLOSE_NONFINAL: str = "multi_close_nonfinal"  # not allowed: v5 text kept, gate must stop
+RULE_PROTOCOL_BLOCK_DROPPED: str = "protocol_block_dropped"  # block text would survive v5
+RULE_PROTOCOL_BLOCK_V5: str = "protocol_block_v5"  # v5 already leaves 0 characters of the block
 _PROMPTS_CACHE: Optional[dict[str, str]] = None
 
 
@@ -89,23 +109,74 @@ def _sanitize_visible_text_local(text: str) -> str:
     return s.strip()
 
 
+def _clean_teacher_text_v5(raw: str) -> str:
+    """Kit v5 cleaning, unchanged."""
+    vis = str(split_teacher_thinking_and_visible(raw, assume_thinking=True)["visible_clean"])
+    return _sanitize_visible_text_local(vis)
+
+
+def _non_ws_len(text: str) -> int:
+    return len("".join(str(text or "").split()))
+
+
+def clean_teacher_turn(raw: str, *, is_final_unseen: bool) -> dict[str, Any]:
+    """Visible teacher text for T/B plus which 补审二 rule (if any) touched this turn."""
+    rules: list[str] = []
+    source = str(raw or "")
+    rest = _THINK_BLOCK_RE.sub("", source)
+    n_close = rest.count("</think>")
+    if n_close >= 2:
+        if is_final_unseen:
+            rules.append(RULE_MULTI_CLOSE_FINAL)
+            # The leading </think> is required, otherwise v5 treats tag-free text as pure thinking.
+            source = "</think>" + rest.rsplit("</think>", 1)[1]
+        else:
+            rules.append(RULE_MULTI_CLOSE_NONFINAL)
+
+    visible = strip_teacher_controls_local(source, assume_thinking=True)
+    blocks = _PAIRED_PROTOCOL_BLOCK_RE.findall(visible)
+    block_residual_chars = 0
+    if blocks:
+        block_residual_chars = sum(_non_ws_len(_clean_teacher_text_v5("</think>" + b)) for b in blocks)
+        if block_residual_chars > 0:
+            rules.append(RULE_PROTOCOL_BLOCK_DROPPED)
+            source = "</think>" + _PAIRED_PROTOCOL_BLOCK_RE.sub("", visible)
+        else:
+            rules.append(RULE_PROTOCOL_BLOCK_V5)
+
+    return {
+        "text": _clean_teacher_text_v5(source),
+        "rules": rules,
+        "n_close_think_unpaired": n_close,
+        "n_protocol_blocks": len(blocks),
+        "protocol_block_residual_chars_v5": block_residual_chars,
+    }
+
+
+def final_unseen_flags(non_system_messages: Sequence[Mapping[str, Any]]) -> list[bool]:
+    """True where a message is a teacher turn with no later student turn (student never saw it)."""
+    flags: list[bool] = []
+    later_student = False
+    for msg in reversed(non_system_messages):
+        role = str(msg.get("role", ""))
+        flags.append(role in ("assistant", "teacher") and not later_student)
+        if role in ("user", "student"):
+            later_student = True
+    flags.reverse()
+    return flags
+
+
 def sanitize_dialogue_for_posttest(
     dialogue_messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, str]]:
-    """Produce strictly sanitized visible dialogue messages (system skipped, no thinking/protocol/EoC).
-
-    Exact parity with ``training.cs_bsp_t052.batch_n_clients.to_visible_judge_messages`` plus
-    explicit stripping/assertion of ``<cs_bsp_protocol>`` and ``<end_of_conversation>``.
-    """
+    """Produce strictly sanitized visible dialogue messages (system skipped, no thinking/protocol/EoC)."""
     cleaned: list[dict[str, str]] = []
-    for msg in dialogue_messages:
+    non_system = [m for m in dialogue_messages if str(m.get("role", "")) != "system"]
+    for msg, is_final_unseen in zip(non_system, final_unseen_flags(non_system)):
         role = str(msg.get("role", ""))
-        if role == "system":
-            continue
         raw = str(msg.get("content", ""))
         if role in ("assistant", "teacher"):
-            vis = str(split_teacher_thinking_and_visible(raw, assume_thinking=True)["visible_clean"])
-            vis = _sanitize_visible_text_local(vis)
+            vis = str(clean_teacher_turn(raw, is_final_unseen=is_final_unseen)["text"])
             out_role = "assistant"
         else:
             vis = _sanitize_visible_text_local(raw)
@@ -117,6 +188,56 @@ def sanitize_dialogue_for_posttest(
         cleaned.append({"role": out_role, "content": vis})
     assert_messages_no_private_tags(cleaned, context="t085_sanitized_dialogue")
     return cleaned
+
+
+def compute_response_stats(responses: Sequence[str]) -> dict[str, Any]:
+    """Compute Audit Section 3 Item 3 response telemetry over a sequence of student responses.
+
+    Four required metrics:
+      1. ``contains_hidden_count``: responses containing ``"(hidden)"``
+      2. ``empty_after_strip_placeholder_count``: responses empty after removing ``"(hidden)"`` & whitespace
+      3. ``no_boxed_count``: responses without ``\\boxed{``
+      4. ``mean_response_chars`` (with ``total_response_chars`` and ``n_responses`` for exact aggregation)
+    """
+    n_resp = len(responses)
+    contains_hidden = 0
+    empty_after_strip = 0
+    no_boxed = 0
+    total_chars = 0
+    for resp in responses:
+        s = str(resp or "")
+        total_chars += len(s)
+        if OMITTED_TURN_PLACEHOLDER in s:
+            contains_hidden += 1
+        if not s.replace(OMITTED_TURN_PLACEHOLDER, "").strip():
+            empty_after_strip += 1
+        if "\\boxed{" not in s:
+            no_boxed += 1
+    return {
+        "n_responses": n_resp,
+        "contains_hidden_count": contains_hidden,
+        "empty_after_strip_placeholder_count": empty_after_strip,
+        "no_boxed_count": no_boxed,
+        "total_response_chars": total_chars,
+        "mean_response_chars": (total_chars / n_resp) if n_resp > 0 else 0.0,
+    }
+
+
+def merge_response_stats(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Exact weighted merge of multiple ``compute_response_stats`` dicts."""
+    n_resp = sum(int(x.get("n_responses", 0) or 0) for x in items)
+    c_hid = sum(int(x.get("contains_hidden_count", 0) or 0) for x in items)
+    c_emp = sum(int(x.get("empty_after_strip_placeholder_count", 0) or 0) for x in items)
+    c_nobox = sum(int(x.get("no_boxed_count", 0) or 0) for x in items)
+    tot_ch = sum(int(x.get("total_response_chars", 0) or 0) for x in items)
+    return {
+        "n_responses": n_resp,
+        "contains_hidden_count": c_hid,
+        "empty_after_strip_placeholder_count": c_emp,
+        "no_boxed_count": c_nobox,
+        "total_response_chars": tot_ch,
+        "mean_response_chars": (tot_ch / n_resp) if n_resp > 0 else 0.0,
+    }
 
 
 def _build_posttest_messages_core(
@@ -571,6 +692,7 @@ async def evaluate_student_variants_batched_mode(
             if is_ok:
                 n_correct += 1
 
+        resp_stats = compute_response_stats(res["responses"])
         n_scored = len(res["responses"])
         post_rate = (n_correct / n_scored) if n_scored > 0 else 0.0
         p_pre = v.get("p_pre")
@@ -588,6 +710,7 @@ async def evaluate_student_variants_batched_mode(
             "student_failed": int(res["failed_attempts"]),
             "grader_calls": grader_calls,
             "grader_failures": grader_failures,
+            "response_stats": resp_stats,
         }
 
     per_var = list(
@@ -596,6 +719,7 @@ async def evaluate_student_variants_batched_mode(
     deltas = [x["delta_transfer"] for x in per_var if x["delta_transfer"] is not None]
     mean_delta = (sum(deltas) / len(deltas)) if deltas else None
     mean_post = (sum(x["post_rate"] for x in per_var) / len(per_var)) if per_var else 0.0
+    agg_resp_stats = merge_response_stats([x["response_stats"] for x in per_var])
     return {
         "variants": per_var,
         "mean_post_rate": mean_post,
@@ -604,6 +728,7 @@ async def evaluate_student_variants_batched_mode(
         "student_failed": sum(x["student_failed"] for x in per_var),
         "grader_calls": sum(x["grader_calls"] for x in per_var),
         "grader_failures": sum(x["grader_failures"] for x in per_var),
+        "response_stats": agg_resp_stats,
     }
 
 
@@ -674,6 +799,11 @@ async def evaluate_dialogue_posttest_t085(
     post_auth = res_all[1] if len(res_all) > 1 else None
     scores = _scorer(prob, post_sb, post_auth)
 
+    resp_parts = [post_sb["response_stats"]]
+    if post_auth is not None:
+        resp_parts.append(post_auth["response_stats"])
+    dialogue_resp_stats = merge_response_stats(resp_parts)
+
     student_attempts = int(post_sb["student_attempts"]) + (
         int(post_auth["student_attempts"]) if post_auth is not None else 0
     )
@@ -700,6 +830,7 @@ async def evaluate_dialogue_posttest_t085(
         "failures": failures,
         "tech_failed": bool(failures > 0),
         "token_stats": tok_stats,
+        "response_stats": dialogue_resp_stats,
         "selfbuilt_variants_results": post_sb["variants"],
         "author_variant_result": post_auth["variants"][0] if post_auth is not None else None,
         **scores,

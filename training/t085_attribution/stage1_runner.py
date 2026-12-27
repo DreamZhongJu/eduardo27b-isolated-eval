@@ -5,6 +5,13 @@ Supports:
   - ``--mode smoke-only``: runs only the 3-problem smoke (9 dialogues x T & B = 18 slots).
   - ``--mode synthetic``: runs the FULL official pipeline end-to-end on cu04 CPU with synthetic
     3-arm dialogues & local mock student/judge clients (0 GPU, 0 model calls).
+  - ``--mode pregpu-gate``: CPU only, before any server starts; checks all 1,200 dialogues and
+    locks the registry of turns touched by the cleaning rules.
+
+v6 stop rules:
+  - Smoke passes when every final slot is complete; a retried transient failure does not fail it.
+  - Mode B starts only after every mode T slot is complete (at most ``MAX_FILL_PASSES`` extra passes).
+  - The 1% line counts this run's new calls only; see ``failure_ledger.py`` for restarts.
 """
 from __future__ import annotations
 
@@ -17,18 +24,17 @@ from pathlib import Path
 import time
 from typing import Any, Mapping, Optional, Sequence
 
-from training.t070_csbsp_supplement.stats import (
-    ArmModeFailureTracker,
-    should_retry_slot,
-)
+from training.t070_csbsp_supplement.stats import should_retry_slot
 from training.t085_attribution.config import (
     DEFAULT_DEV100_VAL_PARQUET,
     DEFAULT_PRETEST_CKPT,
     DEFAULT_T053_STAGE3_JSONL,
     DEFAULT_T070_ECHO_JSONL,
     DEFAULT_T085_RUN_DIR,
+    EXPECTED_ATTEMPTS_PER_ARM_MODE,
     EXPECTED_POSTTEST_CHUNK_N,
     EXPECTED_POSTTEST_K,
+    MAX_FILL_PASSES,
     PRO5000_BASE,
     RECORDED_QWEN4_SHARD_COUNT,
     RECORDED_QWEN4_TOTAL_SHARD_BYTES,
@@ -45,12 +51,22 @@ from training.t085_attribution.config import (
     load_dev100_problems_no_hash,
     verify_weight_dir_no_hash,
 )
+from training.t085_attribution.failure_ledger import AbortHoldError, FailureLedger
 from training.t085_attribution.posttest import (
     build_posttest_messages_N,
     evaluate_dialogue_posttest_t085,
     verify_author_correctness_module,
 )
-from training.t085_attribution.stats import compute_t085_attribution_stats
+from training.t085_attribution.pregpu_gate import (
+    load_and_verify_registry,
+    lock_registry,
+    print_gate_receipt,
+    run_pregpu_gate,
+)
+from training.t085_attribution.stats import (
+    compute_t085_attribution_stats,
+    compute_t085_descriptive_exclusion_stats,
+)
 
 
 def _write_jsonl_0600_atomic(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
@@ -99,6 +115,11 @@ def _is_slot_valid_and_complete(rec: Optional[Mapping[str, Any]]) -> bool:
         return False
     if rec.get("wnorm_valid") is False or rec.get("author_transfer_valid") is False:
         return False
+    rs = rec.get("response_stats")
+    if not isinstance(rs, Mapping) or int(rs.get("n_responses", 0) or 0) <= 0:
+        return False
+    if int(rs["n_responses"]) != int(rec.get("student_attempts", -1)):
+        return False
     sb = rec.get("wnorm_g_over_w")
     au = rec.get("author_transfer_g")
     if sb is None or au is None:
@@ -143,6 +164,7 @@ def _load_source_dialogues_and_N(
                 "source_id": sid,
                 "dialogue_idx": didx,
                 "messages": list(rec["messages"]),
+                "assume_thinking": rec.get("assume_thinking"),
             }
             n_records_by_arm[arm].append(
                 {
@@ -177,6 +199,7 @@ def _load_source_dialogues_and_N(
                 "source_id": sid,
                 "dialogue_idx": didx,
                 "messages": list(rec["messages"]),
+                "assume_thinking": rec.get("assume_thinking"),
             }
             n_records_by_arm["Echo"].append(
                 {
@@ -237,11 +260,12 @@ async def _run_mode_phase(
     student_posttest_chunk_n: int,
     concurrency: int,
     retry_failed_only: bool,
-    abort_threshold: float = TECH_FAIL_ABORT_THRESHOLD,
-    fail_fast_smoke: bool = False,
+    ledger: FailureLedger,
+    is_smoke: bool = False,
     require_runtime_deps: bool = True,
     tokenizer: Optional[Any] = None,
 ) -> dict[str, Any]:
+    """One pass over ``keys``. Smoke records failures but is judged on slot completeness only."""
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     n_stu = len(student_clients)
     student_posttest_sem = asyncio.Semaphore(min(int(concurrency), max(8, 6 * n_stu)))
@@ -250,13 +274,6 @@ async def _run_mode_phase(
 
     t0 = time.monotonic()
     records_by_arm: dict[str, dict[tuple[str, int], dict[str, Any]]] = {}
-    trackers: dict[str, ArmModeFailureTracker] = {
-        arm: ArmModeFailureTracker(
-            arm_id=f"{phase_name}:{arm}", mode=mode
-        )
-        for arm in arms
-    }
-
     tasks: list[tuple[str, tuple[str, int]]] = []
     preserved_slots = 0
     executed_slots = 0
@@ -274,22 +291,19 @@ async def _run_mode_phase(
             if retry_failed_only and _is_slot_valid_and_complete(prev):
                 records_by_arm[arm][key] = dict(prev)  # type: ignore[arg-type]
                 preserved_slots += 1
-                c_prev = int(prev.get("attempt_calls_total", prev.get("calls", 0)) or 0)  # type: ignore[union-attr]
-                f_prev = int(prev.get("attempt_failures_total", prev.get("failures", 0)) or 0)  # type: ignore[union-attr]
-                a_prev = int(prev.get("student_attempts", 0) or 0)  # type: ignore[union-attr]
-                total_calls += c_prev
-                total_failures += f_prev
-                total_student_attempts += a_prev
+                # Calls/failures of kept slots belong to the run that made them (see ledger).
+                total_student_attempts += int(prev.get("student_attempts", 0) or 0)  # type: ignore[union-attr]
                 if prev.get("integrity_ok"):  # type: ignore[union-attr]
                     integrity_checks_passed += 1
-                trackers[arm].record_attempt(calls=c_prev, failures=f_prev)
             else:
                 tasks.append((arm, key))
 
-    abort_error: list[str] = []
+    abort_error: list[BaseException] = []
+    executed_student_attempts = 0
 
     async def _run_one(idx: int, arm: str, key: tuple[str, int]) -> None:
-        nonlocal executed_slots, total_calls, total_failures, total_student_attempts, integrity_checks_passed
+        nonlocal executed_slots, total_calls, total_failures, total_student_attempts
+        nonlocal integrity_checks_passed, executed_student_attempts
         if abort_error:
             return
         sid, didx = key
@@ -320,9 +334,6 @@ async def _run_mode_phase(
                     tokenizer=tokenizer,
                     require_runtime_deps=require_runtime_deps,
                 )
-                trackers[arm].record_attempt(
-                    calls=int(pt["calls"]), failures=int(pt["failures"]), is_retry=(attempt > 0)
-                )
                 c_acc += int(pt["calls"])
                 f_acc += int(pt["failures"])
                 a_acc += int(pt["student_attempts"])
@@ -330,12 +341,9 @@ async def _run_mode_phase(
                 if not should_retry_slot(tech_failed=bool(pt["tech_failed"]), attempt_idx=attempt):
                     break
 
-            if bool(pt.get("tech_failed")):
-                trackers[arm].record_permanent_slot_failure()
-
             # Preserve winning attempt's calls/failures/student_attempts/tech_failed so recovered
             # retries pass strict validation & --retry-failed-only, while keeping cumulative totals
-            # in separate fields and in phase-level/tracker failure rates.
+            # in separate fields and in the ledger's failure rates.
             out_rec = {
                 "arm": arm,
                 "mode": mode,
@@ -352,26 +360,17 @@ async def _run_mode_phase(
                 total_calls += c_acc
                 total_failures += f_acc
                 total_student_attempts += int(pt.get("student_attempts", 0))
+                executed_student_attempts += a_acc
                 if pt.get("integrity_ok"):
                     integrity_checks_passed += 1
                 records_by_arm[arm][key] = out_rec
                 _append_jsonl_0600(ckpt_path, out_rec)
-                # Mid-flight early-abort only after sufficient denominator so a single transient
-                # chunk_n=8 retry on slot #1-#5 never kills a 53,376-attempt phase; end-of-phase
-                # trackers[arm].check_abort() and overall fail-rate check always enforce exact 1%.
-                if (
-                    total_calls >= 3000
-                    and total_failures > 50
-                    and (total_failures / total_calls) > abort_threshold
-                ):
-                    abort_error.append(
-                        f"HARD STOP: {phase_name}:{mode} tech_fail_rate={total_failures}/{total_calls} "
-                        f"({total_failures / total_calls:.4%}) > {abort_threshold:.2%}"
-                    )
-                if fail_fast_smoke and bool(pt.get("tech_failed")):
-                    abort_error.append(
-                        f"HARD STOP: smoke slot failed ({arm}:{mode}:{sid}:{didx} failures={f_acc})"
-                    )
+                ledger.record(phase=phase_name, mode=mode, arm=arm, calls=c_acc, failures=f_acc)
+                if not is_smoke and not abort_error:
+                    try:
+                        ledger.check_midflight(phase_name, mode)
+                    except AbortHoldError as exc:
+                        abort_error.append(exc)
 
     await asyncio.gather(*[_run_one(i, arm, k) for i, (arm, k) in enumerate(tasks)])
 
@@ -385,15 +384,13 @@ async def _run_mode_phase(
 
     wall_s = round(time.monotonic() - t0, 4)
     if abort_error:
-        raise RuntimeError(abort_error[0])
-    for tr in trackers.values():
-        tr.check_abort()
-    if total_calls > 0 and (total_failures / total_calls) > abort_threshold:
-        raise RuntimeError(
-            f"HARD STOP: {phase_name}:{mode} overall tech_fail_rate="
-            f"{total_failures / total_calls:.4%} > {abort_threshold:.2%}"
-        )
+        raise abort_error[0]
+    if not is_smoke:
+        ledger.check_pass_end(phase_name, mode)
 
+    incomplete = [
+        (arm, k) for arm in arms for k in keys if not _is_slot_valid_and_complete(records_by_arm[arm].get(k))
+    ]
     return {
         "phase": phase_name,
         "mode": mode,
@@ -401,7 +398,9 @@ async def _run_mode_phase(
         "preserved_slots": preserved_slots,
         "executed_slots": executed_slots,
         "total_slots": preserved_slots + executed_slots,
+        "incomplete_slots": len(incomplete),
         "student_attempts": total_student_attempts,
+        "executed_student_attempts": executed_student_attempts,
         "calls": total_calls,
         "failures": total_failures,
         "tech_fail_rate": (total_failures / total_calls) if total_calls else 0.0,
@@ -416,6 +415,36 @@ async def _run_mode_phase(
     }
 
 
+async def _run_mode_until_complete(*, phase_name: str, mode: str, ledger: FailureLedger, **kw: Any) -> dict[str, Any]:
+    """Run a mode, then refill missing slots at most ``MAX_FILL_PASSES`` times.
+
+    Raises instead of returning when slots are still missing, so nothing after this mode can start.
+    """
+    first: Optional[dict[str, Any]] = None
+    retry_failed_only = bool(kw.pop("retry_failed_only"))
+    for fill_pass in range(MAX_FILL_PASSES + 1):
+        res = await _run_mode_phase(
+            phase_name=phase_name, mode=mode, ledger=ledger,
+            retry_failed_only=retry_failed_only or fill_pass > 0, **kw,
+        )
+        if first is None:
+            first = dict(res)
+        else:
+            for k in ("wall_seconds", "calls", "failures", "executed_student_attempts"):
+                first[k] += res[k]
+            for k in ("records_by_arm", "incomplete_slots", "integrity_checks_passed", "student_attempts"):
+                first[k] = res[k]
+            first["tech_fail_rate"] = (first["failures"] / first["calls"]) if first["calls"] else 0.0
+        first["fill_passes"] = fill_pass
+        if res["incomplete_slots"] == 0:
+            ledger.phase_ok(phase_name, mode)
+            return first
+    raise RuntimeError(
+        f"HARD STOP: {phase_name}:{mode} still has {first['incomplete_slots']} incomplete slots "  # type: ignore[index]
+        f"after {MAX_FILL_PASSES} refill passes; later modes not started"
+    )
+
+
 def _verify_smoke_gate(
     smoke_T: Mapping[str, Any],
     smoke_B: Mapping[str, Any],
@@ -426,8 +455,6 @@ def _verify_smoke_gate(
     for label, res in (("T", smoke_T), ("B", smoke_B)):
         if int(res["total_slots"]) != expected_slots_per_mode:
             reasons.append(f"{label}_slots={res['total_slots']}!={expected_slots_per_mode}")
-        if int(res["failures"]) > 0:
-            reasons.append(f"{label}_failures={res['failures']}>0")
         if int(res["integrity_checks_passed"]) != expected_slots_per_mode:
             reasons.append(
                 f"{label}_integrity={res['integrity_checks_passed']}!={expected_slots_per_mode}"
@@ -456,12 +483,16 @@ async def run_stage1_pipeline(
     n_boot: int = 10_000,
     abort_threshold: float = TECH_FAIL_ABORT_THRESHOLD,
     tokenizer: Optional[Any] = None,
+    registry: Optional[Mapping[str, Any]] = None,
+    expected_attempts_per_arm_mode: Optional[int] = None,
 ) -> dict[str, Any]:
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     smoke_dir = run_dir / "smoke"
     full_dir = run_dir / "full"
     t0_all = time.monotonic()
     require_rt = (mode != "synthetic")
+    ledger = FailureLedger(run_dir, abort_threshold=abort_threshold)
+    ledger.start_run()
 
     smoke_keys = _select_smoke_keys(
         dialogues_by_arm,
@@ -493,8 +524,8 @@ async def run_stage1_pipeline(
         student_posttest_chunk_n=student_posttest_chunk_n,
         concurrency=concurrency,
         retry_failed_only=retry_failed_only,
-        abort_threshold=abort_threshold,
-        fail_fast_smoke=True,
+        ledger=ledger,
+        is_smoke=True,
         require_runtime_deps=require_rt,
         tokenizer=tokenizer,
     )
@@ -513,15 +544,16 @@ async def run_stage1_pipeline(
         student_posttest_chunk_n=student_posttest_chunk_n,
         concurrency=concurrency,
         retry_failed_only=retry_failed_only,
-        abort_threshold=abort_threshold,
-        fail_fast_smoke=True,
+        ledger=ledger,
+        is_smoke=True,
         require_runtime_deps=require_rt,
         tokenizer=tokenizer,
     )
 
     expected_smoke_slots = len(smoke_keys) * len(T085_ARMS_ORDER)
     smoke_gate = _verify_smoke_gate(smoke_T, smoke_B, expected_slots_per_mode=expected_smoke_slots)
-    smoke_attempts = int(smoke_T["student_attempts"]) + int(smoke_B["student_attempts"])
+    # Only attempts made now can be timed; a resumed smoke with nothing to do gives no measurement.
+    smoke_attempts = int(smoke_T["executed_student_attempts"]) + int(smoke_B["executed_student_attempts"])
     smoke_wall = float(smoke_T["wall_seconds"]) + float(smoke_B["wall_seconds"])
     eta_after_smoke = estimate_t085_stage1_hours(
         measured_smoke_attempts=smoke_attempts,
@@ -551,6 +583,7 @@ async def run_stage1_pipeline(
             "failures": int(smoke_T["failures"]) + int(smoke_B["failures"]),
             "wall_seconds": round(time.monotonic() - t0_all, 3),
             "smoke": smoke_summary,
+            "failure_accounting": ledger.summary(),
         }
 
     all_common_keys = sorted(
@@ -559,7 +592,7 @@ async def run_stage1_pipeline(
     )
     phase_order_log: list[str] = []
 
-    full_T = await _run_mode_phase(
+    full_T = await _run_mode_until_complete(
         phase_name="full",
         mode="T",
         arms=T085_ARMS_ORDER,
@@ -574,14 +607,13 @@ async def run_stage1_pipeline(
         student_posttest_chunk_n=student_posttest_chunk_n,
         concurrency=concurrency,
         retry_failed_only=retry_failed_only,
-        abort_threshold=abort_threshold,
-        fail_fast_smoke=False,
+        ledger=ledger,
         require_runtime_deps=require_rt,
         tokenizer=tokenizer,
     )
     phase_order_log.append("T_DONE")
 
-    full_B = await _run_mode_phase(
+    full_B = await _run_mode_until_complete(
         phase_name="full",
         mode="B",
         arms=T085_ARMS_ORDER,
@@ -596,12 +628,20 @@ async def run_stage1_pipeline(
         student_posttest_chunk_n=student_posttest_chunk_n,
         concurrency=concurrency,
         retry_failed_only=retry_failed_only,
-        abort_threshold=abort_threshold,
-        fail_fast_smoke=False,
+        ledger=ledger,
         require_runtime_deps=require_rt,
         tokenizer=tokenizer,
     )
     phase_order_log.append("B_DONE")
+
+    if expected_attempts_per_arm_mode is not None:
+        for label, res in (("T", full_T), ("B", full_B)):
+            for arm in T085_ARMS_ORDER:
+                got = sum(int(r["response_stats"]["n_responses"]) for r in res["records_by_arm"][arm])
+                if got != int(expected_attempts_per_arm_mode):
+                    raise RuntimeError(
+                        f"HARD STOP: {arm}:{label} has {got} responses, expected {expected_attempts_per_arm_mode}"
+                    )
 
     records_by_arm_mode: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for arm in T085_ARMS_ORDER:
@@ -618,6 +658,17 @@ async def run_stage1_pipeline(
         expected_dialogues_per_problem=d_per_p,
         strict=True,
     )
+    exclusion_out: Optional[dict[str, Any]] = None
+    if registry is not None:
+        exclusion_out = compute_t085_descriptive_exclusion_stats(
+            records_by_arm_mode,
+            exclude_keys_by_arm={
+                a: [(str(k[0]), int(k[1])) for k in registry["descriptive_exclusion_keys"][a]]
+                for a in T085_ARMS_ORDER
+            },
+            n_boot=n_boot,
+            expected_source_ids=all_sids,
+        )
 
     total_calls = (
         int(smoke_T["calls"]) + int(smoke_B["calls"]) + int(full_T["calls"]) + int(full_B["calls"])
@@ -646,6 +697,8 @@ async def run_stage1_pipeline(
         "full_T": {k: v for k, v in full_T.items() if k != "records_by_arm"},
         "full_B": {k: v for k, v in full_B.items() if k != "records_by_arm"},
         "attribution_stats": stats_out,
+        "descriptive_exclusion_stats": exclusion_out,
+        "failure_accounting": ledger.summary(),
         "hash_computed": False,
     }
     (run_dir / "t085_stage1_summary.json").write_text(
@@ -730,6 +783,7 @@ def _build_synthetic_dataset(
     *,
     num_problems: int = 8,
     dialogues_per_problem: int = 2,
+    with_rule_turns: bool = False,
 ) -> tuple[
     dict[str, dict[str, Any]],
     dict[str, dict[tuple[str, int], dict[str, Any]]],
@@ -810,7 +864,37 @@ def _build_synthetic_dataset(
                         "failures": 0,
                     }
                 )
+    if with_rule_turns:
+        # Same three cases as the real data: one A7 protocol block with ordinary lines inside, two
+        # Eduardo final turns with a second </think> (one with text after it, one without).
+        a7 = dialogues_by_arm["A7"][("syn_p000", 1)]["messages"]
+        a7[2] = {
+            "role": "assistant",
+            "content": "plan</think>A7_TEACHER_GUIDE: look again.\n<cs_bsp_protocol>\n[Phase] x\nordinary private "
+            "line\n</cs_bsp_protocol>\nKeep going.",
+        }
+        for sid, tail in (("syn_p001", "\nWell done."), ("syn_p002", "")):
+            dialogues_by_arm["Eduardo"][(sid, 0)]["messages"].append(
+                {"role": "assistant", "content": f"first plan</think>second private plan</think>{tail}"}
+            )
     return prob_by_id, dialogues_by_arm, n_records_by_arm
+
+
+def synthetic_gate_expected(num_problems: int, dialogues_per_problem: int) -> dict[str, Any]:
+    n = num_problems * dialogues_per_problem
+    return {
+        "dialogues_per_arm": n,
+        "teacher_turns_total": 3 * n + 2,
+        "attempts_per_arm_mode": n * 3 * EXPECTED_POSTTEST_K,
+        "protocol_block_turns": (("A7", "nonfinal_seen", 1, 0),),
+        "multi_close_turns": (("Eduardo", "final_unseen", 0, 1), ("Eduardo", "final_unseen", 0, 1)),
+        "affected_dialogues": {"A7": 1, "Eduardo": 2, "Echo": 0},
+    }
+
+
+class _SyntheticTokenizer:
+    def count_messages(self, msgs: Sequence[Mapping[str, str]]) -> int:
+        return sum(6 + len(str(m.get("content") or "").split()) for m in msgs)
 
 
 def _print_machine_receipt(summary: Mapping[str, Any]) -> None:
@@ -829,9 +913,25 @@ def _print_machine_receipt(summary: Mapping[str, Any]) -> None:
     if "attribution_stats" in summary:
         cr = summary["attribution_stats"]["criteria"]
         print(f"overall_verdict: {cr['overall_verdict']}")
-        print(f"criterion_1_passed: {cr['criterion_1']['passed']}")
-        print(f"criterion_2_passed: {cr['criterion_2']['passed']}")
-        print(f"criterion_3_verdict: {cr['criterion_3']['verdict']}")
+        for n in ("1", "2", "3"):
+            c = cr[f"criterion_{n}"]
+            print(f"criterion_{n}: status={c['status']} raw={c['raw_status']} wording={c['wording']}")
+        bf = cr["descriptive_extras"]["borderline_flags"]
+        print(
+            f"borderline: c1={bf['criterion_1_borderline_within_2pp']} c2={bf['criterion_2_borderline_within_2pp']} "
+            f"c3={bf['criterion_3_borderline_within_0_75pp']}"
+        )
+        pg = cr["placeholder_gate"]
+        print(
+            f"placeholder_gate: passed={pg['passed']} "
+            + " ".join(f"{a}={v['numerator']}/{v['denominator']}" for a, v in pg["by_arm"].items())
+        )
+        for tag, v in summary["attribution_stats"]["response_stats_by_arm_mode"].items():
+            print(
+                f"responses_{tag.replace(':', '_')}: n={v['n_responses']} hidden={v['contains_hidden_count']} "
+                f"empty={v['empty_after_strip_placeholder_count']} no_boxed={v['no_boxed_count']} "
+                f"mean_chars={v['mean_response_chars']:.1f}"
+            )
         sb = summary["attribution_stats"]["tracks"]["selfbuilt_gw"]
         au = summary["attribution_stats"]["tracks"]["author_g"]
         for arm in T085_ARMS_ORDER:
@@ -839,8 +939,54 @@ def _print_machine_receipt(summary: Mapping[str, Any]) -> None:
             nt_au = au["net_truncated"][arm]
             print(
                 f"net_truncated_{arm}: sb={nt_sb['mean']:+.4f}[{nt_sb['ci_low']:+.4f},{nt_sb['ci_high']:+.4f}] "
-                f"auth={nt_au['mean']:+.4f}[{nt_au['ci_low']:+.4f},{nt_au['ci_high']:+.4f}]"
+                f"auth={nt_au['mean']:+.4f}[{nt_au['ci_low']:+.4f},{nt_au['ci_high']:+.4f}] "
+                f"T_clamped_frac_sb={sb['truncation_info'][arm]['boot_T_clamped_frac']:.4f} "
+                f"untruncated_sb={sb['net_untruncated'][arm]['mean']:+.4f} "
+                f"B_minus_T_sb={sb['aux_b_minus_t'][arm]['mean']:+.4f}"
             )
+        flags = cr["descriptive_extras"]["b_minus_t_direction_vs_net"]
+        opposite = [
+            f"{t}/{k}"
+            for t, g in flags.items()
+            for grp in ("arms", "contrasts")
+            for k, v in g[grp].items()
+            if v["opposite_direction"]
+        ]
+        print(f"b_minus_t_opposite_direction: {','.join(opposite) or 'none'}")
+    ex = summary.get("descriptive_exclusion_stats")
+    if ex:
+        esb = ex["tracks"]["selfbuilt_gw"]["net_truncated"]
+        print(
+            f"descriptive_exclusion: removed={json.dumps(ex['excluded_keys_spec_counts'])} "
+            f"verdict={ex['criteria']['overall_verdict']} "
+            + " ".join(f"{a}_sb={esb[a]['mean']:+.4f}" for a in T085_ARMS_ORDER)
+        )
+    fa = summary.get("failure_accounting")
+    if fa:
+        print(
+            f"failures_this_run: {fa['new_failures']}/{fa['new_calls']} "
+            f"failures_all_runs: {fa['cumulative_failures']}/{fa['cumulative_calls']} runs={fa['runs_total']}"
+        )
+
+
+def _print_stop_receipt(run_dir: Path, exc: BaseException) -> None:
+    text = str(exc)
+    print("status: T085_STAGE1_STOPPED")
+    print("rc: 4")
+    ledger = run_dir / "failure_ledger.jsonl"
+    calls = failures = 0
+    if ledger.is_file():
+        for line in ledger.read_text(encoding="utf-8").splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("event") == "slot":
+                calls += int(ev["calls"])
+                failures += int(ev["failures"])
+    print(f"calls: {calls}")
+    print(f"failures: {failures}")
+    print(f"stop_reason: {type(exc).__name__}: {text[:400]}")
 
 
 async def _run_async(args: argparse.Namespace) -> int:
@@ -851,7 +997,21 @@ async def _run_async(args: argparse.Namespace) -> int:
         prob_by_id, dialogues_by_arm, n_records_by_arm = _build_synthetic_dataset(
             num_problems=int(args.synthetic_problems),
             dialogues_per_problem=int(args.synthetic_dialogues_per_problem),
+            with_rule_turns=True,
         )
+        gate = await run_pregpu_gate(
+            prob_by_id=prob_by_id,
+            dialogues_by_arm=dialogues_by_arm,
+            assume_thinking_by_arm={
+                a: [None if a == "Echo" else True] * len(dialogues_by_arm[a]) for a in T085_ARMS_ORDER
+            },
+            tokenizer=_SyntheticTokenizer(),
+            expected=synthetic_gate_expected(int(args.synthetic_problems), int(args.synthetic_dialogues_per_problem)),
+            require_runtime_deps=False,
+        )
+        print_gate_receipt(gate)
+        lock_registry(run_dir, gate)
+        registry = load_and_verify_registry(run_dir, dialogues_by_arm)
         student_clients = [_SyntheticOpenAIClient(), _SyntheticOpenAIClient()]
         grader = _SyntheticGrader()
         summary = await run_stage1_pipeline(
@@ -868,6 +1028,7 @@ async def _run_async(args: argparse.Namespace) -> int:
             concurrency=int(args.concurrency),
             retry_failed_only=bool(args.retry_failed_only),
             n_boot=int(args.n_boot),
+            registry=registry,
         )
         _print_machine_receipt(summary)
         return 0
@@ -944,6 +1105,27 @@ async def _run_async(args: argparse.Namespace) -> int:
         allowed_source_ids=set(prob_by_id.keys()),
     )
 
+    if args.mode == "pregpu-gate":
+        from transformers import AutoTokenizer
+
+        gate = await run_pregpu_gate(
+            prob_by_id=prob_by_id,
+            dialogues_by_arm=dialogues_by_arm,
+            assume_thinking_by_arm={
+                a: [d["assume_thinking"] for d in dialogues_by_arm[a].values()] for a in T085_ARMS_ORDER
+            },
+            tokenizer=AutoTokenizer.from_pretrained(
+                str(base_path / "weights" / "Meta-Llama-3.1-8B-Instruct"),
+                local_files_only=True,
+                trust_remote_code=False,
+            ),
+        )
+        print_gate_receipt(gate)
+        if gate["rc"] == 0:
+            print(f"registry_locked: {lock_registry(run_dir, gate).name}")
+        return int(gate["rc"])
+
+    registry = load_and_verify_registry(run_dir, dialogues_by_arm)
     student_bases = [x.strip() for x in str(args.student_api_bases).split(",") if x.strip()]
     if not student_bases:
         raise ValueError("--student-api-bases is required for live/smoke-only mode")
@@ -985,6 +1167,8 @@ async def _run_async(args: argparse.Namespace) -> int:
             retry_failed_only=bool(args.retry_failed_only),
             n_boot=int(args.n_boot),
             tokenizer=student_tokenizer,
+            registry=registry,
+            expected_attempts_per_arm_mode=int(args.expected_attempts_per_arm_mode),
         )
         _print_machine_receipt(summary)
         return 0
@@ -995,7 +1179,7 @@ async def _run_async(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="T-085 Stage 1 Posttest Runner (Smoke -> T -> B)")
-    parser.add_argument("--mode", choices=("live", "smoke-only", "synthetic"), default="live")
+    parser.add_argument("--mode", choices=("live", "smoke-only", "synthetic", "pregpu-gate"), default="live")
     parser.add_argument("--base", default=PRO5000_BASE)
     parser.add_argument("--run-dir", default=DEFAULT_T085_RUN_DIR)
     parser.add_argument("--t053-stage3-jsonl", default="")
@@ -1016,8 +1200,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-retry-failed-only", dest="retry_failed_only", action="store_false")
     parser.add_argument("--synthetic-problems", type=int, default=8)
     parser.add_argument("--synthetic-dialogues-per-problem", type=int, default=2)
+    parser.add_argument("--expected-attempts-per-arm-mode", type=int, default=EXPECTED_ATTEMPTS_PER_ARM_MODE)
     args = parser.parse_args(argv)
-    return asyncio.run(_run_async(args))
+    try:
+        return asyncio.run(_run_async(args))
+    except (RuntimeError, AssertionError) as exc:
+        _print_stop_receipt(Path(args.run_dir), exc)
+        return 4
 
 
 if __name__ == "__main__":
