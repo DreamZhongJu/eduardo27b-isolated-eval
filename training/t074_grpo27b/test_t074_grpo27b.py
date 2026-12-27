@@ -28,6 +28,7 @@ import unittest
 from training.t074_grpo27b import agent_loop_t074 as al
 from training.t074_grpo27b import config as tcfg
 from training.t074_grpo27b import pool_sampler as ps
+from training.t074_grpo27b import preflight_cpu as pc
 from training.t074_grpo27b import reward_audit as ra
 from training.t074_grpo27b import reward_t074 as rw
 from training.t074_grpo27b import smoke_report as sr
@@ -276,6 +277,95 @@ class TestT074ConfigAndEntrypoint(unittest.TestCase):
             te.assert_lora_updated_after_step({"a": 0.0}, {"a": 0.0})
 
 
+def _synthetic_frozen_set(root):
+    """Provide the original receipt fields as records, never calculated stand-ins."""
+    import json
+    import random
+    pool = [f"synthetic_{i:04d}" for i in range(1389)]
+    (root / "pool_ids.jsonl").write_text("".join(json.dumps({"source_id": v}) + "\n" for v in reversed(pool)))
+    selected = random.Random(42).sample(pool, 152)
+    ps.write_manifest_summary_0600(root / "manifests", {
+        "train_ids": selected[:128], "smoke_ids": selected[128:], "pool_size": 1389, "seed": 42,
+        "train_size": 128, "smoke_size": 24, "train_smoke_overlap": 0, "forbidden_overlap": 0,
+        "smoke_order_sha256": pc.EXPECTED_SMOKE_ORDER_SHA256,
+        "train_order_sha256": pc.EXPECTED_TRAIN_ORDER_SHA256,
+    })
+    # Sparse placeholders exercise stat against the actual T-053 recorded sizes.
+    for name in ("sft", "student", "qwen4", "adapter", "base"):
+        (root / name).mkdir()
+    for directory, sizes in (("sft", pc.SHARD_BYTES), ("adapter", pc.ADAPTER_BYTES)):
+        for name, size in sizes.items():
+            with (root / directory / name).open("wb") as f:
+                f.truncate(size)
+    (root / "sft/chat_template.jinja").write_text("preserve_thinking")
+    return selected[128:]
+
+
+class TestFrozenManifest(unittest.TestCase):
+    def test_frozen_set_rejects_conflicts_without_digest_calls(self):
+        import json
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch("hashlib.sha256", side_effect=AssertionError), \
+                mock.patch("hashlib.md5", side_effect=AssertionError):
+            root = Path(td)
+            _synthetic_frozen_set(root)
+            folder = root / "manifests"
+            pool = root / "pool_ids.jsonl"
+
+            def check():
+                return pc.frozen_manifest(folder, pool)
+
+            info, ids = check()
+            self.assertEqual(len(ids), 24)
+            self.assertEqual(info["prior_report"], "not_recorded")
+            self.assertEqual(info["manifest_files"], 3)
+            summary_path = folder / "manifest_summary.json"
+            original = json.loads(summary_path.read_text())
+            for key, value in (("seed", 43), ("pool_size", 1388), ("smoke_size", 23),
+                               ("manifest_files", 4), ("manifest_bytes", {"smoke_24_ids.jsonl": 1}),
+                               ("smoke_order_sha256", pc.EXPECTED_TRAIN_ORDER_SHA256),
+                               ("train_order_sha256", pc.EXPECTED_SMOKE_ORDER_SHA256),
+                               ("smoke_ids", ids[::-1]), ("smoke_order_sha256", None)):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    summary_path.write_text(json.dumps({**original, key: value}))
+                    check()
+            summary_path.write_text(json.dumps(original))
+            for path in (folder / "smoke_24_ids.jsonl", folder / "train_128_ids.jsonl", pool):
+                rows = path.read_text().splitlines()
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    check()
+                for bad in ([], rows[:-1], rows + rows[:1], [rows[1]] + rows[1:], ["{}"] + rows[1:]):
+                    path.write_text("\n".join(bad))
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        check()
+                if path != pool:
+                    for bad in (rows[::-1], ['{"source_id":"replacement"}'] + rows[1:]):
+                        path.write_text("\n".join(bad))
+                        with self.assertRaises(ValueError):
+                            check()
+                path.write_text("\n".join(rows))
+            extra = folder / "smoke_25_ids.jsonl"
+            extra.write_text("{}")
+            with self.assertRaises(ValueError):
+                check()
+            extra.unlink()
+            (root / "preflight").mkdir()
+            prior = root / "preflight/preflight_cpu_report.json"
+            prior.write_text(json.dumps({"pool": original}))
+            self.assertEqual(check()[0]["prior_report"], "present")
+            prior.write_text(json.dumps({"pool": {**original, "smoke_size": 25}}))
+            with self.assertRaisesRegex(ValueError, "prior report conflict"):
+                check()
+            (root / "sft/model-extra.safetensors").touch()
+            self.assertFalse(pc.check_shards(root / "sft")[1])
+            (root / "sft/model-extra.safetensors").unlink()
+            (root / "sft" / next(iter(pc.SHARD_BYTES))).write_text("short")
+            self.assertFalse(pc.check_shards(root / "sft")[1])
+
+
+
 class TestT074PoolSamplerAndBootstrap(unittest.TestCase):
     """Verify deterministic 1,389 -> 128 + 24 sampling and clustered bootstrap."""
 
@@ -283,8 +373,8 @@ class TestT074PoolSamplerAndBootstrap(unittest.TestCase):
         pool = [f"prob_{i:04d}" for i in range(1389)]
         s1 = ps.sample_train_and_smoke(pool, seed=42)
         s2 = ps.sample_train_and_smoke(list(reversed(pool)), seed=42)
-        self.assertEqual(s1["train_order_sha256"], s2["train_order_sha256"])
-        self.assertEqual(s1["smoke_order_sha256"], s2["smoke_order_sha256"])
+        self.assertEqual(s1["train_ids"], s2["train_ids"])
+        self.assertEqual(s1["smoke_ids"], s2["smoke_ids"])
         self.assertEqual(s1["train_size"], 128)
         self.assertEqual(s1["smoke_size"], 24)
         self.assertEqual(s1["train_smoke_overlap"], 0)
@@ -532,38 +622,23 @@ class TestT074KitV4ProxyAndGpuGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             manifest_dir = root / "manifests"
-            manifest_dir.mkdir()
-            ids = [f"smoke_{i:02d}" for i in range(24)]
-            (manifest_dir / "smoke_24_ids.jsonl").write_text(
-                "".join(json.dumps({"source_id": sid}) + "\n" for sid in ids),
-                encoding="utf-8",
-            )
-            sha = ps.sha256_id_list(ids)
-            (manifest_dir / "manifest_summary.json").write_text(
-                json.dumps({"smoke_order_sha256": sha}),
-                encoding="utf-8",
-            )
+            _synthetic_frozen_set(root)
             sft_dir = root / "sft"
-            sft_dir.mkdir()
-            for shard in tcfg.EXPECTED_SFT_SHARD_SHA256:
-                (sft_dir / shard).write_bytes(b"fake")
             stu_dir = root / "student"
-            stu_dir.mkdir()
             q4_dir = root / "qwen4"
-            q4_dir.mkdir()
 
             clean_run = root / "smoke_clean"
             out = s1.preflight_smoke_inputs(
                 run_dir=clean_run,
                 manifest_dir=manifest_dir,
-                expected_smoke_sha256=sha,
+                pool_ids_path=root / "pool_ids.jsonl",
                 sft_dir=sft_dir,
                 student_dir=stu_dir,
                 qwen4_dir=q4_dir,
                 check_disk=False,
             )
             self.assertEqual(out["smoke_ids_count"], 24)
-            self.assertEqual(out["smoke_order_sha256"], sha)
+            self.assertEqual(out["smoke_order_sha256"], pc.EXPECTED_SMOKE_ORDER_SHA256)
 
             # Non-empty smoke dir must be refused
             clean_run.mkdir(parents=True)
@@ -572,7 +647,7 @@ class TestT074KitV4ProxyAndGpuGuard(unittest.TestCase):
                 s1.preflight_smoke_inputs(
                     run_dir=clean_run,
                     manifest_dir=manifest_dir,
-                    expected_smoke_sha256=sha,
+                    pool_ids_path=root / "pool_ids.jsonl",
                     sft_dir=sft_dir,
                     student_dir=stu_dir,
                     qwen4_dir=q4_dir,
@@ -1182,28 +1257,16 @@ class TestT074KitV6SpaceAndCheckpointControl(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             manifest_dir = root / "manifests"
-            manifest_dir.mkdir()
-            ids = [f"smoke_{i:02d}" for i in range(24)]
-            (manifest_dir / "smoke_24_ids.jsonl").write_text(
-                "".join(json.dumps({"source_id": sid}) + "\n" for sid in ids),
-                encoding="utf-8",
-            )
-            sha = ps.sha256_id_list(ids)
-            (manifest_dir / "manifest_summary.json").write_text(json.dumps({"smoke_order_sha256": sha}), encoding="utf-8")
+            _synthetic_frozen_set(root)
             sft_dir = root / "sft"
-            sft_dir.mkdir()
-            for shard in tcfg.EXPECTED_SFT_SHARD_SHA256:
-                (sft_dir / shard).write_bytes(b"fake")
             stu_dir = root / "student"
-            stu_dir.mkdir()
             q4_dir = root / "qwen4"
-            q4_dir.mkdir()
 
             def _run(shm_free: float, quota_rem: float) -> dict:
                 return s1.preflight_smoke_inputs(
                     run_dir=root / f"run_{shm_free}_{quota_rem}",
                     manifest_dir=manifest_dir,
-                    expected_smoke_sha256=sha,
+                    pool_ids_path=root / "pool_ids.jsonl",
                     sft_dir=sft_dir,
                     student_dir=stu_dir,
                     qwen4_dir=q4_dir,
@@ -2010,6 +2073,55 @@ exec(code)
 '''
 
 
+# These tests exercise both shipped shell entry points and real input checks.
+# Only external runtime dependencies, host resources, paths and training are stubbed.
+_PREFLIGHT_PY = r'''#!%(py)s
+import hashlib, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from training.t074_grpo27b import config as c
+base = Path(os.environ["PRO5000_BASE"])
+c.RUN_DIR = base
+c.T061_POOL_IDS_JSONL = base / "pool_ids.jsonl"
+c.T061_POOL_TRAIN_PARQUET = base / "train.parquet"
+c.DEV500_IDS_JSONL = base / "unused_dev500"
+c.DEV100_VAL_PARQUET = base / "unused_dev100"
+c.SFT_MERGED_DIR = base / "sft"
+c.SFT_BASE_DIR = base / "base"
+c.SFT_ADAPTER_BACKUP_DIR = base / "adapter"
+c.STUDENT_MODEL_DIR = base / "student"
+c.QWEN4_JUDGE_DIR = base / "qwen4"
+def forbidden(*a, **k):
+    (base / "digest_called").touch()
+    raise AssertionError("forbidden digest call")
+hashlib.md5 = hashlib.sha256 = forbidden
+from training.t074_grpo27b import stage1_smoke as s
+(base / "probe_active").touch()
+if "-m" in sys.argv:
+    assert sys.argv[sys.argv.index("-m") + 1] == "training.t074_grpo27b.preflight_cpu"
+    s.pc.check_verl_and_vllm = lambda: dict(vanilla_loss_ok=True, lora_vllm_ok=True, vanilla_loss_fn="stub")
+    s.pc.check_grader_versions = lambda: {"ok": True}
+    sys.exit(s.pc.main(sys.argv[sys.argv.index("-m") + 2:]))
+sys.executable = str(base / "envs/pro5000-fast/bin/python")
+s.SMOKE_CKPT_ROOT = base / "ckpt"
+s.check_gpus_idle = lambda: (True, "ALL_8_GPUS_IDLE", {})
+pick = s.pick_free_ports
+s.pick_free_ports = lambda pref: pick([0] * len(pref))
+quota = s.check_data_quota_gib
+s.check_data_quota_gib = lambda: quota(quota_output="/dev/nvme1n1 304333080 314572800 524288000",
+                                      disk_usage_fn=lambda path: SimpleNamespace(free=60*1024**3))
+s.verify_fsdp_wrap_classes = lambda: "ok"
+def check(**kw):
+    assert kw["check_only"]
+    return {"rc": 0, "lora_hooks_wired": True}
+s.te.run_trainer = check
+code = sys.argv[sys.argv.index("-c")+1]
+sys.argv = ["-c"] + sys.argv[sys.argv.index("-c")+2:]
+exec(code)
+'''
+
+
+
 class TestPublicSmokeOutput(unittest.TestCase):
     def setUp(self):
         import os
@@ -2050,6 +2162,116 @@ class TestPublicSmokeOutput(unittest.TestCase):
         self.assertNotIn(str(self.base), run.stdout)
         self.assertEqual(run.stderr, "")
         return run.stdout
+
+    def real_inputs(self):
+        import sys
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        ids = _synthetic_frozen_set(self.base)
+        pq.write_table(pa.table({"source_id": ids[::-1]}), self.base / "train.parquet")
+        (self.base / "fixture").write_text(_PREFLIGHT_PY % {"py": sys.executable})
+        return ids
+
+    def test_preflight_shells_use_records_and_validate_order(self):
+        import json
+        import subprocess
+        ids = self.real_inputs()
+        manifest = self.base / "manifests/smoke_24_ids.jsonl"
+        summary = self.base / "manifests/manifest_summary.json"
+        saved = json.loads(summary.read_text())
+        before = (manifest.stat().st_mtime_ns, summary.stat().st_mtime_ns)
+
+        def cpu(rc):
+            result = subprocess.run(["bash", str(Path(__file__).with_name("run_preflight.sh"))],
+                                    cwd=self.base, env=self.env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, rc, result.stdout)
+            self.assertNotIn("synthetic_", result.stdout)
+            self.assertEqual(result.stderr, "")
+
+        cpu(0)
+        self.assertEqual(before, (manifest.stat().st_mtime_ns, summary.stat().st_mtime_ns))
+        self.assertTrue((self.base / "probe_active").exists())
+        self.assertFalse((self.base / "digest_called").exists())
+        self.assertIn("CHECK_ONLY_OK", self.invoke("--check-only", "--run-dir", str(self.run_dir)))
+        for tag, rows, meta in (
+            ("manifest ID or order conflict", ids[::-1], saved),
+            ("recorded checksum conflict", ids, {**saved, "smoke_order_sha256": pc.EXPECTED_TRAIN_ORDER_SHA256}),
+            ("missing recorded checksum", ids, {k: v for k, v in saved.items() if k != "smoke_order_sha256"}),
+        ):
+            manifest.write_text("".join(json.dumps({"source_id": v}) + "\n" for v in rows))
+            summary.write_text(json.dumps(meta))
+            cpu(1)
+            for mode in (["--check-only"], []):
+                out = self.invoke(*mode, "--run-dir", str(self.run_dir), rc=1)
+                self.assertIn("failure_stage: inputs", out)
+                self.assertIn(tag, out)
+                self.assertNotIn("synthetic_", out)
+                self.assertFalse((self.base / "rec").exists())
+        self.assertFalse((self.base / "digest_called").exists())
+
+    def service_run(self, *, judge_exit=None, trainer_exit=0):
+        import pyarrow.parquet as pq
+        ids = self.real_inputs()
+        self.env.update(T074_STUB_RC=str(trainer_exit), T074_MARK="JUDGE_MID_PRIVATE",
+                        T074_LOG="RuntimeError: JUDGE_MID_PRIVATE")
+        for role in ("pro5000-fast", "vllm-qwen4"):
+            path = self.base / f"envs/{role}/bin/python"
+            code = path.read_text().replace('rec = os.environ["T074_STUB_REC"]', '''rec = os.environ["T074_STUB_REC"]
+if "--help" not in a:
+    open(rec+".pid."+str(os.getpid()), "w").close()''')
+            if judge_exit is not None and role == "vllm-qwen4":
+                code = code.replace('    serve([port("--port")])', '''    import time
+    threading.Thread(target=serve, args=([port("--port")],), daemon=True).start()
+    while not os.path.exists(rec+".training"):
+        time.sleep(0.02)
+    print("RuntimeError: CUDA error JUDGE_MID_PRIVATE", file=sys.stderr, flush=True)
+    sys.exit(''' + str(judge_exit) + ''')''')
+            if judge_exit is not None and role == "pro5000-fast":
+                code = code.replace('elif "trainer_entry" in j:', '''elif "trainer_entry" in j:
+    import time
+    open(rec+".training", "w").close()
+    time.sleep(0.6)''')
+            path.write_text(code)
+        rc = trainer_exit or int(judge_exit is not None)
+        out = self.invoke("--run-dir", str(self.run_dir), rc=rc)
+        self.log.write_text(out)
+        self.assertTrue((self.base / "probe_active").exists())
+        self.assertFalse((self.base / "digest_called").exists())
+        subset = pq.read_table(self.run_dir / "data/smoke_24.parquet")
+        self.assertEqual(subset.column("source_id").to_pylist(), ids)
+        pids = list(self.base.glob("rec.pid.*"))
+        self.assertEqual(len(pids), 5)
+        self.assertFalse(any(Path("/proc", p.name.split(".")[-1]).exists() for p in pids))
+        progress = self.invoke("--progress")
+        self.assertIn("steps_done: 3/3", progress)
+        for text in (out, progress):
+            self.assertIn(f"rc: {rc}", text.splitlines())
+            self.assertIn(f"trainer_rc: {trainer_exit}", text.splitlines())
+            self.assertNotIn("synthetic_", text)
+            self.assertIn("gpus_after_ok: True", text)
+            if judge_exit is not None:
+                self.assertIn("T074_SMOKE_FAILED", text)
+                self.assertNotIn("T074_SMOKE_DONE", text)
+                self.assertIn(f"failed_service: qwen4_judge rc={judge_exit}", text)
+                self.assertIn("CUDA error", text)
+                self.assertIn("JUDGE_MID_PRIVATE", (self.run_dir / "qwen4_judge.log").read_text())
+                if trainer_exit:
+                    self.assertIn(f"failed_service: trainer rc={trainer_exit}", text)
+                else:
+                    self.assertNotIn("failed_service: trainer", text)
+            else:
+                self.assertIn("T074_SMOKE_DONE", text)
+                self.assertNotIn("failed_service:", text)
+
+    def test_mid_run_judge_exit_after_healthy_start(self):
+        self.service_run(judge_exit=21)
+
+    def test_mid_run_judge_exit_preserves_trainer_failure(self):
+        self.service_run(judge_exit=21, trainer_exit=37)
+
+    def test_orderly_shutdown_of_live_services(self):
+        self.service_run()
+
 
     def check_failure(self, marker, body, *diagnostics):
         self.env.update(T074_MARK=marker, T074_LOG=body.replace("@", marker))

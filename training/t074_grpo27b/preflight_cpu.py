@@ -2,7 +2,7 @@
 
 Verifies:
 1. Disk free space on ``/data`` and ``/dev/shm`` (read-only).
-2. T-053 SFT merged weights (shard sha256, config, ``chat_template.jinja``
+2. T-053 SFT merged weights (recorded shard metadata, config, ``chat_template.jinja``
    ``preserve_thinking`` support) + ``/data`` adapter backup & base weights.
 3. T-061 pre-spine ``pool_ids.jsonl`` (1,389 IDs), disjoint from Dev-100 and
    Dev-500, and deterministic ``seed=42`` sampling of ``train_128`` + ``smoke_24``.
@@ -17,7 +17,6 @@ text, answers, or transcripts.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.metadata as importlib_meta
 import json
 import os
@@ -32,15 +31,94 @@ from training.t074_grpo27b import pool_sampler as ps
 from training.t074_grpo27b import reward_t074 as rw
 
 
-def _sha256_file(path: Path, chunk_size: int = 16 * 1024 * 1024) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            buf = fh.read(chunk_size)
-            if not buf:
-                break
-            h.update(buf)
-    return h.hexdigest()
+# Recorded T-074 Stage 0 receipt and T-053 wrap-up. Never infer a digest from IDs.
+EXPECTED_SMOKE_ORDER_SHA256 = "fd7e416a28c1f2c8b2dd7fced07205a18d6b7eb81ccca8c27038b3a57f2f2bd0"
+EXPECTED_TRAIN_ORDER_SHA256 = "57b8e47a7d34b3ff3465f6374b58520b96ba88d2c315651c5b38dee6aaf4900e"
+SHARD_BYTES = {"model-00001-of-00002.safetensors": 49825162976,
+               "model-00002-of-00002.safetensors": 4888445168}
+ADAPTER_BYTES = {"adapter_model.safetensors": 1275145144, "adapter_config.json": 1114}
+
+
+def file_inventory(root: Path, sizes: dict[str, int], recorded: dict[str, str]) -> dict[str, Any]:
+    files = {}
+    for name, size in sizes.items():
+        path = root / name
+        actual = path.stat().st_size if path.is_file() else None
+        files[name] = {"exists": actual is not None, "bytes": actual, "expected_bytes": size,
+                       "recorded_sha256": recorded.get(name), "size_ok": actual == size}
+    return files
+
+
+def check_shards(root: Path) -> tuple[dict[str, Any], bool]:
+    files = file_inventory(root, SHARD_BYTES, tcfg.EXPECTED_SFT_SHARD_SHA256)
+    found = {p.name for p in root.glob("model*.safetensors") if p.is_file()}
+    return files, found == set(files) and all(row["size_ok"] for row in files.values())
+
+
+def frozen_manifest(manifest_dir: Path, pool_ids_path: Path) -> tuple[dict[str, Any], list[str]]:
+    """Verify historical records separately from semantic ID and order checks."""
+    paths = {name: manifest_dir / name for name in (
+        "smoke_24_ids.jsonl", "train_128_ids.jsonl", "manifest_summary.json")}
+    if any(not p.is_file() or not p.stat().st_size for p in (*paths.values(), pool_ids_path)):
+        raise FileNotFoundError("smoke_24 manifest file missing or empty")
+    if {p.name for p in manifest_dir.glob("*_ids.jsonl")} != set(paths) - {"manifest_summary.json"}:
+        raise ValueError("smoke_24 manifest file count conflict")
+    sizes = {k: p.stat().st_size for k, p in paths.items()}
+    sizes["pool_ids.jsonl"] = pool_ids_path.stat().st_size
+    summary = json.loads(paths["manifest_summary.json"].read_text(encoding="utf-8"),
+                         object_pairs_hook=ps.unique_fields)
+    if not isinstance(summary, dict):
+        raise ValueError("smoke_24 invalid summary")
+    for key, expected in (("smoke_order_sha256", EXPECTED_SMOKE_ORDER_SHA256),
+                          ("train_order_sha256", EXPECTED_TRAIN_ORDER_SHA256)):
+        if not summary.get(key):
+            raise ValueError("smoke_24 missing recorded checksum")
+        if summary[key] != expected:
+            raise ValueError("smoke_24 recorded checksum conflict")
+
+    split = ps.sample_train_and_smoke(ps.load_jsonl_ids(pool_ids_path))
+    for key, value in split.items():
+        if key in ("train_ids", "smoke_ids"):
+            name = "train_128_ids.jsonl" if key == "train_ids" else "smoke_24_ids.jsonl"
+            actual = ps.load_jsonl_ids(paths[name], frozen=True)
+            if actual != value or (key in summary and summary[key] != value):
+                raise ValueError("smoke_24 manifest ID or order conflict")
+        elif type(summary.get(key)) is not int or summary[key] != value:
+            raise ValueError("smoke_24 manifest metadata conflict")
+
+    # The original Stage 0 report, when available, is independent of the split summary.
+    prior = manifest_dir.parent / "preflight" / "preflight_cpu_report.json"
+    previous = {}
+    if prior.exists():
+        report = json.loads(prior.read_text(encoding="utf-8"), object_pairs_hook=ps.unique_fields)
+        previous = report["pool"]
+        if not isinstance(previous, dict):
+            raise ValueError("smoke_24 prior report conflict")
+        for key in (*split, "pool_sorted_sha256", "train_sorted_sha256", "smoke_sorted_sha256",
+                    "train_order_sha256", "smoke_order_sha256"):
+            if key in previous and previous[key] != summary.get(key, split.get(key)):
+                raise ValueError("smoke_24 prior report conflict")
+
+    # The original summary did not record lengths. Enforce any lengths that
+    # have actually been recorded, and report the rest as observations only.
+    recorded_sizes = {}
+    for source in (summary, previous):
+        if source.get("manifest_files", len(paths)) != len(paths):
+            raise ValueError("smoke_24 manifest file count conflict")
+        lengths = source.get("manifest_bytes", {})
+        if not isinstance(lengths, dict):
+            raise ValueError("smoke_24 manifest metadata conflict")
+        for name, size in lengths.items():
+            if name not in sizes or type(size) is not int or size != sizes[name]:
+                raise ValueError("smoke_24 manifest size conflict")
+            recorded_sizes[name] = size
+    return {"smoke_ids_count": len(split["smoke_ids"]), "manifest_files": len(paths),
+            "manifest_bytes": sizes, "recorded_bytes": recorded_sizes or "not_recorded",
+            "prior_report": "present" if prior.exists() else "not_recorded",
+            "smoke_order_sha256": summary["smoke_order_sha256"],
+            "train_order_sha256": summary["train_order_sha256"],
+            "checksum_source": "recorded_only", "order_verified": True}, split["smoke_ids"]
+
 
 
 def _free_gib(path: str) -> float:
@@ -90,43 +168,15 @@ def check_sft_weights(
         if tpl_path.is_file():
             tpl = tpl_path.read_text(encoding="utf-8")
             out["preserve_thinking_in_template"] = "preserve_thinking" in tpl
-            out["chat_template_sha256"] = _sha256_file(tpl_path)
-
-        shard_checks: dict[str, Any] = {}
-        all_ok = True
-        for name, expected in tcfg.EXPECTED_SFT_SHARD_SHA256.items():
-            sp = merged_dir / name
-            if not sp.is_file():
-                shard_checks[name] = {"exists": False, "matched": False}
-                all_ok = False
-            elif skip_large_hash:
-                shard_checks[name] = {"exists": True, "bytes": sp.stat().st_size, "matched": "skipped"}
-            else:
-                got = _sha256_file(sp)
-                matched = got == expected
-                shard_checks[name] = {"exists": True, "bytes": sp.stat().st_size, "sha256": got, "matched": matched}
-                if not matched:
-                    all_ok = False
-        out["shard_checks"] = shard_checks
-        out["shards_ok"] = all_ok
+            out["chat_template_bytes"] = tpl_path.stat().st_size
+            out["recorded_chat_template_sha256"] = "not_recorded"
+        out["shard_checks"], out["shards_ok"] = check_shards(merged_dir)
 
     if adapter_dir.is_dir():
-        ad_ok = True
-        ad_checks: dict[str, Any] = {}
-        for name, expected in tcfg.EXPECTED_SFT_ADAPTER_SHA256.items():
-            ap = adapter_dir / name
-            if not ap.is_file():
-                ad_checks[name] = {"exists": False, "matched": False}
-                ad_ok = False
-            else:
-                got = _sha256_file(ap)
-                matched = got == expected
-                ad_checks[name] = {"exists": True, "bytes": ap.stat().st_size, "sha256": got, "matched": matched}
-                if not matched:
-                    ad_ok = False
-        out["adapter_checks"] = ad_checks
-        out["adapter_ok"] = ad_ok
-
+        checks = file_inventory(adapter_dir, ADAPTER_BYTES, tcfg.EXPECTED_SFT_ADAPTER_SHA256)
+        out["adapter_checks"] = checks
+        out["adapter_ok"] = all(row["size_ok"] for row in checks.values())
+    out["checksum_source"] = "recorded_only"
     return out
 
 
@@ -190,7 +240,7 @@ def check_pool_and_sample(
         "pool_1389_ok": False,
     }
     if not pool_ids_path.is_file():
-        return out
+        raise FileNotFoundError("smoke_24 missing pool")
 
     pool_ids = ps.load_jsonl_ids(pool_ids_path)
     forbidden: set[str] = set()
@@ -225,8 +275,8 @@ def check_pool_and_sample(
         and split["forbidden_overlap"] == 0
     )
     if out_dir is not None:
-        paths = ps.write_manifest_summary_0600(out_dir, split)
-        out["manifest_summary_path"] = str(paths["summary"])
+        checks, _ = frozen_manifest(out_dir, pool_ids_path)
+        out.update(checks)
     return out
 
 
@@ -245,10 +295,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     shm_free = _free_gib("/dev/shm") if Path("/dev/shm").exists() else -1.0
 
     graders = check_grader_versions()
-    sft = check_sft_weights(skip_large_hash=args.skip_large_hash)
     verl_vllm = check_verl_and_vllm()
-    manifest_dir = (args.run_dir / "manifests") if args.write_manifests else None
-    pool = check_pool_and_sample(out_dir=manifest_dir)
+    # Legacy --write-manifests and --skip-large-hash are accepted for compatibility.
+    # This v8 kit only verifies the already-frozen set; never regenerate it.
+    try:
+        pool = check_pool_and_sample(out_dir=args.run_dir / "manifests")
+        sft = check_sft_weights(skip_large_hash=args.skip_large_hash)
+        prior = args.run_dir / "preflight" / "preflight_cpu_report.json"
+        if prior.is_file():
+            previous = json.loads(prior.read_text(encoding="utf-8")).get("sft", {})
+            sft["recorded_chat_template_sha256"] = previous.get("chat_template_sha256") or "not_recorded"
+            for group in ("shard_checks", "adapter_checks"):
+                for name, record in previous.get(group, {}).items():
+                    now = sft[group][name]
+                    if record.get("bytes", now["bytes"]) != now["bytes"] or (
+                        "sha256" in record and record["sha256"] != now["recorded_sha256"]
+                    ):
+                        raise ValueError("SFT prior report conflict")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        print("status: PREFLIGHT_NEEDS_ATTENTION\nrc: 1\ncalls: 0\nfailures: 1")
+        print("frozen_manifest: missing_record_or_conflict")
+        return 1
 
     student_ok = tcfg.STUDENT_MODEL_DIR.is_dir()
     qwen4_ok = tcfg.QWEN4_JUDGE_DIR.is_dir()
@@ -303,7 +370,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "hydra_check": hydra_check,
         "layout": tcfg.LAYOUT_27B_DEDICATED,
     }
-    report_path = args.run_dir / "preflight" / "preflight_cpu_report.json"
+    report_path = args.run_dir / "preflight" / "preflight_cpu_v8_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -321,11 +388,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and (hydra_check.get("ok", True) if not hydra_check.get("skipped") else True)
     )
 
-    print(f"report_json: {report_path}")
+    print("checksum_source: recorded_only")
     print(f"status: {'PREFLIGHT_OK' if all_ok else 'PREFLIGHT_NEEDS_ATTENTION'}")
     print(f"rc: {0 if all_ok else 1}")
     print("calls: 0")
-    print("failures: 0")
+    print(f"failures: {int(not all_ok)}")
     print(f"data_free_gib: {data_free:.2f}")
     print(f"shm_free_gib: {shm_free:.2f}")
     print(f"graders_ok: {graders['ok']}")

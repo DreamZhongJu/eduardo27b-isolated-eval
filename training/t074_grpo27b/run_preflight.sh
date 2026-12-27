@@ -13,4 +13,4 @@ export CUDA_VISIBLE_DEVICES=""
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export PYTHONPATH="${CODE_ROOT}:${BASE}/source/EduardoRL"
 
-exec nice -n 19 "${PY_EXE}" -B -m training.t074_grpo27b.preflight_cpu --base "${BASE}" --write-manifests "$@"
+exec nice -n 19 "${PY_EXE}" -B -m training.t074_grpo27b.preflight_cpu --base "${BASE}" "$@"

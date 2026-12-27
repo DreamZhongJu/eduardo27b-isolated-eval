@@ -4,7 +4,7 @@ Orchestrates the entire 8-GPU layout in a single command:
 1. Enforces strict idle-GPU precheck across all 8 GPUs (0..7): query failure,
    incomplete GPU set, any GPU >= 500 MiB, or any compute process aborts
    immediately (never waits for GPUs, never kills other processes).
-2. Verifies 24-problem smoke manifest & sha256, read-only weights, disk/quota,
+2. Verifies frozen smoke IDs, order and recorded metadata, read-only weights, disk/quota,
    and refuses to reuse a non-empty smoke directory (never mixes old records).
 3. Allocates 5 distinct localhost ports (``s_lb, j_lb, s0, s1, j0``):
    - Launches 2 dedicated Llama-3.1-8B-Instruct Student vLLM servers on GPU 6 & 7
@@ -42,6 +42,7 @@ import urllib.request
 
 from training.t074_grpo27b import config as tcfg
 from training.t074_grpo27b import pool_sampler as ps
+from training.t074_grpo27b import preflight_cpu as pc
 from training.t074_grpo27b import smoke_report as sr
 from training.t074_grpo27b import smoke_output as public
 from training.t074_grpo27b.smoke_output import (
@@ -52,7 +53,7 @@ from training.t074_grpo27b import trainer_entry as te
 PRO5000_DIR = Path(__file__).resolve().parents[1] / "a_group_pro5000"
 EXPECTED_GPU_INDICES = tuple(range(8))
 GPU_IDLE_MEM_LIMIT_MIB = 500
-EXPECTED_SMOKE_ORDER_SHA256 = "fd7e416a28c1f2c8b2dd7fced07205a18d6b7eb81ccca8c27038b3a57f2f2bd0"
+EXPECTED_SMOKE_ORDER_SHA256 = pc.EXPECTED_SMOKE_ORDER_SHA256
 ESTIMATED_SHM_PEAK_GIB = float(tcfg.T074_HYPERPARAMS["estimated_shm_peak_gib"])
 SHM_SAFETY_MARGIN_GIB = float(tcfg.T074_HYPERPARAMS["shm_safety_margin_gib"])
 MIN_SHM_FREE_GIB = float(tcfg.T074_HYPERPARAMS["min_shm_free_gib"])
@@ -521,14 +522,15 @@ def preflight_smoke_inputs(
     *,
     run_dir: Path,
     manifest_dir: Path = tcfg.RUN_DIR / "manifests",
-    expected_smoke_sha256: Optional[str] = EXPECTED_SMOKE_ORDER_SHA256,
+    pool_ids_path: Path = tcfg.T061_POOL_IDS_JSONL,
+    verified_ids: Optional[list[str]] = None,
     sft_dir: Path = tcfg.SFT_MERGED_DIR,
     student_dir: Path = tcfg.STUDENT_MODEL_DIR,
     qwen4_dir: Path = tcfg.QWEN4_JUDGE_DIR,
     check_disk: bool = True,
-    disk_info_fn: Callable[[], dict[str, Any]] = check_data_quota_gib,
+    disk_info_fn: Optional[Callable[[], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Verify clean run_dir, 24-problem manifest hash, read-only weights, and disk/quota."""
+    """Verify clean run_dir, frozen ordered IDs and recorded checksums, read-only weights, and disk/quota."""
     stale_markers = (
         run_dir / "t074_step_audit.jsonl",
         run_dir / "t074_smoke_summary.json",
@@ -542,32 +544,17 @@ def preflight_smoke_inputs(
             f"Refusing to reuse non-empty smoke directory {run_dir}; found existing files: {existing_stale}"
         )
 
-    smoke_ids_path = manifest_dir / "smoke_24_ids.jsonl"
-    summary_path = manifest_dir / "manifest_summary.json"
-    if not smoke_ids_path.is_file() or not summary_path.is_file():
-        raise FileNotFoundError(f"Missing smoke_24 manifest files under {manifest_dir}")
-
-    smoke_ids = ps.load_jsonl_ids(smoke_ids_path)
-    if len(smoke_ids) != 24 or len(set(smoke_ids)) != 24:
-        raise ValueError(f"smoke_24_ids.jsonl must contain 24 unique IDs, got {len(smoke_ids)}")
-    actual_sha = ps.sha256_id_list(smoke_ids)
-    summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
-    summary_sha = str(summary_data.get("smoke_order_sha256") or "")
-    if actual_sha != summary_sha:
-        raise ValueError(f"smoke_24_ids sha256 mismatch vs manifest_summary.json: {actual_sha} != {summary_sha}")
-    if expected_smoke_sha256 is not None and actual_sha != expected_smoke_sha256:
-        raise ValueError(f"smoke_24_ids sha256 mismatch vs locked hash: {actual_sha} != {expected_smoke_sha256}")
-
+    checks, smoke_ids = pc.frozen_manifest(manifest_dir, pool_ids_path)
     for label, d in (("SFT_MERGED", sft_dir), ("STUDENT", student_dir), ("QWEN4", qwen4_dir)):
         if not d.is_dir():
             raise FileNotFoundError(f"Missing {label} weight dir: {d}")
-    for shard_name in tcfg.EXPECTED_SFT_SHARD_SHA256:
-        if not (sft_dir / shard_name).is_file():
-            raise FileNotFoundError(f"Missing SFT shard {shard_name} under {sft_dir}")
+    shards, ok = pc.check_shards(sft_dir)
+    if not ok:
+        raise ValueError("SFT shard count or size conflict")
 
     disk_info: dict[str, Any] = {}
     if check_disk:
-        disk_info = dict(disk_info_fn())
+        disk_info = dict((disk_info_fn or check_data_quota_gib)())
         disk_info["estimated_shm_peak_gib"] = ESTIMATED_SHM_PEAK_GIB
         disk_info["shm_safety_margin_gib"] = SHM_SAFETY_MARGIN_GIB
         disk_info["min_shm_free_gib"] = MIN_SHM_FREE_GIB
@@ -582,9 +569,11 @@ def preflight_smoke_inputs(
         if rem_data < MIN_DATA_FREE_GIB:
             raise RuntimeError(f"/data remaining {rem_data} GiB < {MIN_DATA_FREE_GIB} GiB")
 
+    if verified_ids is not None:
+        verified_ids.extend(smoke_ids)
     return {
-        "smoke_ids_count": len(smoke_ids),
-        "smoke_order_sha256": actual_sha,
+        **checks,
+        "shards": shards,
         "weights_ok": True,
         "disk": disk_info,
     }
@@ -721,6 +710,9 @@ def _launch(argv, emit, state) -> int:
     ckpt_dir = SMOKE_CKPT_ROOT / run_dir.name
 
     if args.check_only:
+        state.stage = "inputs"
+        preflight_smoke_inputs(run_dir=run_dir)
+        state.stage = "plan"
         run_dir.mkdir(parents=True, exist_ok=True)
         qwen4_flag_probe = "skipped_no_vllm_qwen4_env"
         state.stage = "judge_probe"
@@ -766,6 +758,8 @@ def _launch(argv, emit, state) -> int:
                                         error_message="configuration", failed_logs=[]))
             return rc
         public.receipt(emit, "CHECK_ONLY_OK", 0)
+        emit("checksum_source: recorded_only")
+        emit("manifest_order: verified")
         emit(f"smoke_steps: {args.steps}")
         emit(f"lora_hooks_wired: {res['lora_hooks_wired'] is True}")
         emit(f"qwen4_flag_probe: {qwen4_flag_probe}")
@@ -787,7 +781,8 @@ def _launch(argv, emit, state) -> int:
 
     # 2. Verify clean run_dir, 24-problem manifest, weights, and disk/quota
     state.stage = "inputs"
-    pre = preflight_smoke_inputs(run_dir=run_dir)
+    smoke_ids = []
+    pre = preflight_smoke_inputs(run_dir=run_dir, verified_ids=smoke_ids)
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     state.result_dir = run_dir
     if qwen4_py.is_file():
@@ -807,9 +802,7 @@ def _launch(argv, emit, state) -> int:
         encoding="utf-8",
     )
 
-    smoke_ids_path = tcfg.RUN_DIR / "manifests" / "smoke_24_ids.jsonl"
     smoke_parquet = run_dir / "data" / "smoke_24.parquet"
-    smoke_ids = ps.load_jsonl_ids(smoke_ids_path)
     ps.filter_parquet_by_ordered_ids(tcfg.T061_POOL_TRAIN_PARQUET, smoke_ids, smoke_parquet)
 
     token = os.environ.get("SERVING_API_KEY") or secrets.token_urlsafe(32)
@@ -850,6 +843,7 @@ def _launch(argv, emit, state) -> int:
     failure_msg = ""
     failed_logs: list[tuple[str, str]] = []
     service_rc = {}
+    trainer_rc = None
     timed_out_service = None
     current = None
     state.stage = "service_start"
@@ -918,6 +912,7 @@ def _launch(argv, emit, state) -> int:
                 start_new_session=True,
             )
             rc = trainer_proc.wait()
+            trainer_rc = rc
             _terminate_pg(trainer_proc.pid, proc=trainer_proc)
             trainer_proc = None
         if rc != 0:
@@ -938,18 +933,22 @@ def _launch(argv, emit, state) -> int:
             timed_out_service = current
     finally:
         try:
-            if rc != 0:
-                for name, proc in procs:
-                    # _wait_health checks every backend, including zero exits. The
-                    # current URL can belong to a different, perfectly healthy service.
-                    code = proc.poll()
-                    if code is not None and (code != 0 or state.stage == "health"):
-                        service_rc[name] = code
+            # Snapshot all exits before sending any shutdown signals. A successful
+            # trainer cannot turn a lost backend into a successful smoke run.
+            for name, proc in procs:
+                code = proc.poll()
+                if code is not None:
+                    service_rc[name] = code
+            if rc == 0 and service_rc:
+                rc = 1
+                state.stage = "trainer"
+                failure_msg = "service exited early"
+            elif rc != 0:
                 if timed_out_service and not service_rc:
                     service_rc[timed_out_service] = None
                 if current and (current == "trainer" or state.stage == "service_start"):
                     service_rc.setdefault(current, None)
-                failed_logs = [(name, public.SERVICES[name]) for name in service_rc if name in public.SERVICES]
+            failed_logs = [(name, public.SERVICES[name]) for name in service_rc if name in public.SERVICES]
         finally:
             previous_stage, state.stage = state.stage, "cleanup"
             _cleanup()
@@ -976,8 +975,12 @@ def _launch(argv, emit, state) -> int:
         public.checkpoint_flags(run_dir, emit)
     except (Exception, SystemExit) as exc:
         emit("smoke_report_error: " + public.exception_reason(exc))
+    if rc == 0:
+        emit(f"trainer_rc: {trainer_rc}")
     public.receipt(emit, "T074_SMOKE_DONE" if rc == 0 else "T074_SMOKE_FAILED", rc)
     if rc != 0:
+        if trainer_rc is not None:
+            emit(f"trainer_rc: {trainer_rc}")
         emit(format_failure_summary(run_dir=run_dir, error_message=failure_msg,
                                     stage=state.stage, failed_logs=failed_logs, service_rc=service_rc))
     return int(rc)

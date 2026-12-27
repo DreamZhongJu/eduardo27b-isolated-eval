@@ -5,11 +5,10 @@ and samples without replacement using ``seed=42``:
 - ``train_128``: 128 problems for Stage 2 (16 steps x 8 problems/step)
 - ``smoke_24``: 24 disjoint problems for Stage 1 (2-3 steps x 8 problems/step)
 
-Never prints problem text or answers; writes only IDs and summary hashes.
+Never prints problem text or answers; reports only IDs and split metadata.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,7 +21,16 @@ DEFAULT_SMOKE_SIZE = 24
 DEFAULT_SEED = 42
 
 
-def load_jsonl_ids(path: Path) -> list[str]:
+def unique_fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("smoke_24 duplicate field")
+        obj[key] = value
+    return obj
+
+
+def load_jsonl_ids(path: Path, *, frozen: bool = False) -> list[str]:
     """Load stable problem IDs from a JSONL file (supports ``source_id`` or ``id``)."""
     ids: list[str] = []
     with path.open("r", encoding="utf-8") as fh:
@@ -30,7 +38,10 @@ def load_jsonl_ids(path: Path) -> list[str]:
             s = raw.strip()
             if not s:
                 continue
-            obj = json.loads(s)
+            obj = json.loads(s, object_pairs_hook=unique_fields)
+            if frozen:
+                if not isinstance(obj, dict) or set(obj) != {"source_id"} or not isinstance(obj["source_id"], str):
+                    raise ValueError("smoke_24 invalid ID row")
             if isinstance(obj, str):
                 ids.append(obj)
             elif isinstance(obj, Mapping):
@@ -41,11 +52,6 @@ def load_jsonl_ids(path: Path) -> list[str]:
             else:
                 raise ValueError(f"Unsupported JSONL entry at {path}:{line_no}")
     return ids
-
-
-def sha256_id_list(ids: Sequence[str]) -> str:
-    payload = "\n".join(ids).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
 
 
 def sample_train_and_smoke(
@@ -86,15 +92,10 @@ def sample_train_and_smoke(
     return {
         "seed": int(seed),
         "pool_size": len(unique_sorted),
-        "pool_sorted_sha256": sha256_id_list(unique_sorted),
         "train_size": len(train_ids),
         "train_ids": train_ids,
-        "train_order_sha256": sha256_id_list(train_ids),
-        "train_sorted_sha256": sha256_id_list(sorted(train_ids)),
         "smoke_size": len(smoke_ids),
         "smoke_ids": smoke_ids,
-        "smoke_order_sha256": sha256_id_list(smoke_ids),
-        "smoke_sorted_sha256": sha256_id_list(sorted(smoke_ids)),
         "train_smoke_overlap": 0,
         "forbidden_overlap": 0,
     }

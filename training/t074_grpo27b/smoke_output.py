@@ -40,6 +40,12 @@ HINTS = (
     ("profile_encoder_cache", "profile_encoder_cache"),
     ("quota 解析失败", "quota parse failed"), ("/data remaining", "data quota low"),
     ("/dev/shm free", "shared memory low"), ("refusing to reuse", "run directory not clean"),
+    ("missing recorded checksum", "missing recorded checksum"),
+    ("recorded checksum conflict", "recorded checksum conflict"),
+    ("manifest id or order conflict", "manifest ID or order conflict"),
+    ("manifest metadata conflict", "manifest metadata conflict"),
+    ("prior report conflict", "prior report conflict"),
+    ("sft shard count or size conflict", "SFT shard count or size conflict"),
     ("smoke_24", "smoke manifest"), ("missing sft", "SFT weights missing"),
     ("missing student", "student weights missing"), ("missing qwen4", "judge weights missing"),
     ("fsdp2 wrap classes missing", "FSDP2 wrap classes missing"),
@@ -318,14 +324,14 @@ def progress(base: Path, run_dir: Path | None, emit: Callable) -> int:
         key, sep, val = line.rstrip("\r\n").partition(": ")
         if not sep:
             continue
-        if key in (*_FLAGS, "rc", "failure_stage", "failure_reason", "calls", "failures",
+        if key in (*_FLAGS, "rc", "trainer_rc", "failure_stage", "failure_reason", "calls", "failures",
                    "incomplete_steps", "lora_ckpt_full_model_shards", "smoke_report_error"):
             if key in seen:
                 raise ValueError()
             seen.add(key)
         if key in _FLAGS and val in _FLAGS[key]:
             fields[key] = val
-        elif key == "rc" and re.fullmatch(r"-?[0-9]{1,3}", val) and -255 <= int(val) <= 255:
+        elif key in ("rc", "trainer_rc") and re.fullmatch(r"-?[0-9]{1,3}", val) and -255 <= int(val) <= 255:
             fields[key] = int(val)
         elif key == "incomplete_steps" and re.fullmatch(r"[0-3]/[23]", val):
             fields[key] = val
