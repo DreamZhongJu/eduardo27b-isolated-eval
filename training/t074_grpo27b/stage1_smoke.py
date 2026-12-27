@@ -850,6 +850,7 @@ def _launch(argv, emit, state) -> int:
     failure_msg = ""
     failed_logs: list[tuple[str, str]] = []
     service_rc = {}
+    timed_out_service = None
     current = None
     state.stage = "service_start"
     try:
@@ -933,6 +934,8 @@ def _launch(argv, emit, state) -> int:
     except BaseException as exc:
         rc = 143 if isinstance(exc, SystemExit) and exc.code == 143 else 1
         failure_msg = public.exception_reason(exc)
+        if state.stage == "health" and isinstance(exc, TimeoutError):
+            timed_out_service = current
     finally:
         try:
             if rc != 0:
@@ -942,6 +945,8 @@ def _launch(argv, emit, state) -> int:
                     code = proc.poll()
                     if code is not None and (code != 0 or state.stage == "health"):
                         service_rc[name] = code
+                if timed_out_service and not service_rc:
+                    service_rc[timed_out_service] = None
                 if current and (current == "trainer" or state.stage == "service_start"):
                     service_rc.setdefault(current, None)
                 failed_logs = [(name, public.SERVICES[name]) for name in service_rc if name in public.SERVICES]

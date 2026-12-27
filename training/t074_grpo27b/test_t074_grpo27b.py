@@ -2179,6 +2179,33 @@ class TestPublicSmokeOutput(unittest.TestCase):
             self.assertIn("PROGRESS_UNAVAILABLE", text)
             self.assertNotIn("T074_SMOKE_DONE", text)
 
+    def test_live_judge_health_timeout_keeps_service_and_ptx(self):
+        self.env.update(T074_MARK="TIMEOUT_PRIVATE")
+        fixture = self.base / "fixture"
+        fixture.write_text(fixture.read_text().replace(
+            "exec(code)", "wait = s._wait_health\n"
+            "s._wait_health = lambda url, *, timeout_s, procs: wait(url, timeout_s=1.6, procs=procs)\n"
+            "exec(code)"))
+        judge = self.base / "envs/vllm-qwen4/bin/python"
+        judge.write_text(judge.read_text().replace(
+            "self.send_response(200)",
+            'print("RuntimeError: cudaErrorUnsupportedPtxVersion TIMEOUT_PRIVATE score: 0.78651", '
+            'file=sys.stderr)\n        self.send_response(503)'))
+        out = self.invoke("--run-dir", str(self.run_dir), rc=1)
+        self.log.write_text(out)
+        private = (self.run_dir / "qwen4_judge.log").read_text()
+        self.assertGreaterEqual(private.count("TIMEOUT_PRIVATE"), 2)
+        for text in (out, self.invoke("--progress")):
+            self.assertIn("status: T074_SMOKE_FAILED", text)
+            self.assertIn("rc: 1", text.splitlines())
+            for tag in ("failure_stage: health", "TimeoutError", "health check timed out",
+                        "RuntimeError", "cudaErrorUnsupportedPtxVersion"):
+                self.assertIn(tag, text)
+            self.assertEqual([line for line in text.splitlines() if line.startswith("failed_service:")],
+                             ["failed_service: qwen4_judge rc=unknown"])
+            self.assertNotIn("0.78651", text)
+            self.assertNotIn("score:", text)
+
     def test_judge_zero_exit_during_student_health(self):
         self.env.update(T074_MARK="EARLY_PRIVATE")
         student = self.base / "envs/pro5000-fast/bin/python"
