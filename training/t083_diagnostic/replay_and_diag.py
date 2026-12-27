@@ -20,6 +20,12 @@ from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t051.prompts_and_protocol import (
     END_OF_CONVERSATION,
+    _CONF_RE,
+    _DIAG_RE,
+    _PLAN_LINE_RE,
+    _PROTOCOL_LINE_RE,
+    _STATE_LINE_RE,
+    _THINK_BLOCK_RE,
     format_cs_bsp_memory_block,
     split_teacher_thinking_and_visible,
     strip_teacher_controls_local,
@@ -258,6 +264,272 @@ def count_prefix_tokens(tokenizer: Any, prefix_messages: Sequence[Mapping[str, s
     return total, "offline_char_est"
 
 
+def find_thinking_spans_in_raw_assistant(
+    raw_text: str,
+    *,
+    assume_thinking: bool = True,
+) -> list[tuple[int, int]]:
+    """Return exact (start, end) character slices of thinking regions in stored assistant text.
+
+    Mirrors `split_teacher_thinking_and_visible` (T-051/T-078) without altering offsets:
+      - If `not assume_thinking`: [].
+      - If neither `<think>` nor `</think>` appears: [(0, len(raw_text))].
+      - Explicit `<think>...</think>` inner spans.
+      - Implicit leading thinking before the first unmatched `</think>`.
+      - Trailing unterminated `<think>...` span.
+    Never returns post-`</think>` visible student-facing text.
+    """
+    raw = str(raw_text or "")
+    if not assume_thinking or not raw:
+        return []
+    if "</think>" not in raw and "<think>" not in raw:
+        return [(0, len(raw))]
+
+    spans: list[tuple[int, int]] = []
+    block_ranges: list[tuple[int, int]] = []
+    for m in _THINK_BLOCK_RE.finditer(raw):
+        block_ranges.append((m.start(), m.end()))
+        inner_start = m.start() + len("<think>")
+        inner_end = m.end() - len("</think>")
+        if inner_end > inner_start:
+            spans.append((inner_start, inner_end))
+
+    outside_segs: list[tuple[int, int]] = []
+    cur = 0
+    for bs, be in block_ranges:
+        if bs > cur:
+            outside_segs.append((cur, bs))
+        cur = be
+    if cur < len(raw):
+        outside_segs.append((cur, len(raw)))
+
+    rest_chars: list[str] = []
+    rest_to_raw: list[int] = []
+    for s, e in outside_segs:
+        for idx in range(s, e):
+            rest_chars.append(raw[idx])
+            rest_to_raw.append(idx)
+    rest = "".join(rest_chars)
+
+    def _add_rest_slice(r_start: int, r_end: int) -> None:
+        if r_end <= r_start:
+            return
+        seg_s = rest_to_raw[r_start]
+        prev = seg_s
+        for k in range(r_start + 1, r_end):
+            cur_raw = rest_to_raw[k]
+            if cur_raw != prev + 1:
+                spans.append((seg_s, prev + 1))
+                seg_s = cur_raw
+            prev = cur_raw
+        spans.append((seg_s, prev + 1))
+
+    cursor = 0
+    close_idx = rest.find("</think>", cursor)
+    if close_idx >= 0:
+        _add_rest_slice(cursor, close_idx)
+        cursor = close_idx + len("</think>")
+
+    open_idx = rest.find("<think>", cursor)
+    if open_idx >= 0:
+        tail_start = open_idx + len("<think>")
+        _add_rest_slice(tail_start, len(rest))
+
+    spans.sort(key=lambda ab: ab[0])
+    return spans
+
+
+def locate_unique_history_source_state(
+    prefix_messages: Sequence[Mapping[str, str]],
+    *,
+    last_diag_provided_turn: Optional[int],
+    expected_diag: str,
+    assume_thinking: bool = True,
+) -> dict[str, Any]:
+    """Locate the UNIQUE `[State]` line in history teacher thinking that supplied current `<cs_bsp_memory>` diag.
+
+    Per Inbox #5 item 2:
+      - Only the single most recent valid `[State]` line (at teacher turn `last_diag_provided_turn`)
+        that provided the active backfilled `diag` may be edited in `both_*` branches.
+      - Earlier `[State]` lines, thinking free text, `[Plan]`, and visible teacher text are NEVER edited.
+      - If no unique source line can be unambiguously located, the fork point is INELIGIBLE with an
+        explicit reason (`history_source_state_not_found`, `history_source_state_ambiguous`,
+        or `history_source_diag_mismatch`).
+    """
+    if last_diag_provided_turn is None or int(last_diag_provided_turn) < 1:
+        return {"ok": False, "reason": "history_source_state_not_found"}
+
+    src_turn = int(last_diag_provided_turn)
+    msg_idx = 2 * src_turn - 1
+    if msg_idx < 0 or msg_idx >= len(prefix_messages):
+        return {"ok": False, "reason": "history_source_state_not_found"}
+
+    msg = prefix_messages[msg_idx]
+    if str(msg.get("role") or "") != "assistant":
+        return {"ok": False, "reason": "history_source_state_not_found"}
+
+    raw_content = str(msg.get("content") or "")
+    think_spans = find_thinking_spans_in_raw_assistant(raw_content, assume_thinking=assume_thinking)
+    if not think_spans:
+        return {"ok": False, "reason": "history_source_state_not_found"}
+
+    candidates: list[dict[str, Any]] = []
+    for t_start, t_end in think_spans:
+        chunk = raw_content[t_start:t_end]
+        for m in _STATE_LINE_RE.finditer(chunk):
+            full_line = m.group(0)
+            rhs = m.group(1).strip()
+            if not rhs:
+                continue
+            if not (_DIAG_RE.search(rhs) or _CONF_RE.search(rhs)):
+                continue
+            line_abs_start = t_start + m.start()
+            line_abs_end = t_start + m.end()
+            candidates.append(
+                {
+                    "line_text": full_line,
+                    "line_abs_span": (line_abs_start, line_abs_end),
+                }
+            )
+
+    if len(candidates) == 0:
+        return {"ok": False, "reason": "history_source_state_not_found"}
+    if len(candidates) > 1:
+        return {
+            "ok": False,
+            "reason": "history_source_state_ambiguous",
+            "candidate_count": len(candidates),
+            "source_turn": src_turn,
+        }
+
+    cand = candidates[0]
+    line_text = cand["line_text"]
+    line_abs_start, line_abs_end = cand["line_abs_span"]
+    parsed = parse_strict_state_diag(line_text)
+    if (
+        parsed["status"] != "valid_non_terminal"
+        or parsed["value_span"] is None
+        or str(parsed["diag_canonical"]) != str(expected_diag).upper()
+    ):
+        return {
+            "ok": False,
+            "reason": "history_source_diag_mismatch",
+            "source_turn": src_turn,
+            "parsed_status": parsed["status"],
+            "parsed_diag": parsed["diag_canonical"],
+            "expected_diag": str(expected_diag).upper(),
+        }
+
+    vs, ve = parsed["value_span"]
+    abs_diag_start = line_abs_start + vs
+    abs_diag_end = line_abs_start + ve
+    orig_raw = raw_content[abs_diag_start:abs_diag_end]
+    if orig_raw.upper() != str(expected_diag).upper():
+        return {
+            "ok": False,
+            "reason": "history_source_diag_mismatch",
+            "source_turn": src_turn,
+        }
+
+    return {
+        "ok": True,
+        "reason": "ok",
+        "source_turn": src_turn,
+        "message_index": msg_idx,
+        "line_abs_span": (line_abs_start, line_abs_end),
+        "abs_diag_span": (abs_diag_start, abs_diag_end),
+        "orig_diag_raw": orig_raw,
+        "orig_diag_canonical": str(parsed["diag_canonical"]),
+    }
+
+
+def count_untouched_old_diag_mentions(
+    prefix_messages: Sequence[Mapping[str, str]],
+    *,
+    source_turn: int,
+    old_diag: str,
+    memory_block_O: str = "",
+    assume_thinking: bool = True,
+) -> dict[str, Any]:
+    """Count untouched occurrences of `old_diag` across history & memory (Spec v2 & Inbox #5 item 2)."""
+    token_re = re.compile(rf"\b{re.escape(str(old_diag))}\b", re.IGNORECASE)
+
+    earlier_state_total = 0
+    earlier_state_old_diag = 0
+    thinking_free_text_old_diag = 0
+    plan_history_old_diag = 0
+    visible_teacher_old_diag = 0
+    student_old_diag = 0
+
+    teacher_turn = 0
+    for msg in prefix_messages:
+        role = str(msg.get("role") or "")
+        content = str(msg.get("content") or "")
+        if role == "user":
+            if token_re.search(content):
+                student_old_diag += 1
+            continue
+        if role != "assistant":
+            continue
+        teacher_turn += 1
+        sp = split_teacher_thinking_and_visible(
+            content,
+            assume_thinking=assume_thinking,
+            strip_controls_fn=strip_teacher_controls_local,
+        )
+        thinking = str(sp["thinking"] or "")
+        visible = str(sp["visible_clean"] or "")
+
+        if visible and token_re.search(visible):
+            visible_teacher_old_diag += 1
+
+        if teacher_turn < int(source_turn):
+            for sm in _STATE_LINE_RE.finditer(thinking):
+                earlier_state_total += 1
+                if token_re.search(sm.group(0)):
+                    earlier_state_old_diag += 1
+
+        for pm in _PLAN_LINE_RE.finditer(thinking):
+            if token_re.search(pm.group(0)):
+                plan_history_old_diag += 1
+
+        free_text = _PROTOCOL_LINE_RE.sub("", thinking)
+        if free_text and token_re.search(free_text):
+            thinking_free_text_old_diag += 1
+
+    plan_memory_old_diag = 0
+    if memory_block_O:
+        for pm in _PLAN_LINE_RE.finditer(memory_block_O):
+            if token_re.search(pm.group(0)):
+                plan_memory_old_diag += 1
+
+    total_mentions = (
+        earlier_state_old_diag
+        + thinking_free_text_old_diag
+        + plan_history_old_diag
+        + plan_memory_old_diag
+        + visible_teacher_old_diag
+        + student_old_diag
+    )
+    return {
+        "old_diag": str(old_diag),
+        "source_turn": int(source_turn),
+        "earlier_state_lines_total": int(earlier_state_total),
+        "earlier_state_old_diag_count": int(earlier_state_old_diag),
+        "thinking_free_text_old_diag_turns": int(thinking_free_text_old_diag),
+        "plan_history_old_diag_count": int(plan_history_old_diag),
+        "plan_memory_old_diag_count": int(plan_memory_old_diag),
+        "visible_teacher_old_diag_turns": int(visible_teacher_old_diag),
+        "student_old_diag_turns": int(student_old_diag),
+        "total_untouched_old_diag_mentions": int(total_mentions),
+        "has_any_untouched_old_diag": bool(total_mentions > 0),
+        "has_earlier_state_old_diag": bool(earlier_state_old_diag > 0),
+        "has_free_text_old_diag": bool(thinking_free_text_old_diag > 0),
+        "has_plan_old_diag": bool((plan_history_old_diag + plan_memory_old_diag) > 0),
+        "has_visible_old_diag": bool((visible_teacher_old_diag + student_old_diag) > 0),
+    }
+
+
 def replay_b2m_prefix_at_turn(
     *,
     prefix_safe_record: Mapping[str, Any],
@@ -268,6 +540,7 @@ def replay_b2m_prefix_at_turn(
     expected_t078_run_version: Optional[str] = None,
     expected_weight_sha256: Optional[str] = None,
     expected_template_sha256: Optional[str] = None,
+    require_unique_history_source: bool = False,
 ) -> dict[str, Any]:
     """Prefix-only replay up to BEFORE sending teacher turn `target_teacher_turn` (1-based).
 
@@ -493,6 +766,31 @@ def replay_b2m_prefix_at_turn(
             prior_distinct_diag_turn = hist_turn
             break
 
+    # 10b. Locate unique history source [State] line & count untouched old-diag mentions (v2)
+    history_source_state = locate_unique_history_source_state(
+        prefix_messages,
+        last_diag_provided_turn=int(last_diag_provided_turn),
+        expected_diag=current_diag,
+        assume_thinking=assume_thinking,
+    )
+    if require_unique_history_source and not history_source_state.get("ok"):
+        return {
+            **base_meta,
+            "eligible": False,
+            "reason": str(history_source_state.get("reason") or "history_source_state_not_found"),
+            "history_source_state": history_source_state,
+            "current_diag": current_diag,
+            "last_diag_provided_turn": int(last_diag_provided_turn),
+        }
+
+    untouched_old_diag_counts = count_untouched_old_diag_mentions(
+        prefix_messages,
+        source_turn=int(last_diag_provided_turn),
+        old_diag=current_diag,
+        memory_block_O=mem_block,
+        assume_thinking=assume_thinking,
+    )
+
     # Remaining budget strictly determined by T-078 rules before turn `t`
     remaining_teacher_turns = max_teacher_turns - t + 1
     remaining_token_budget = int(spec.max_response_length) - prefix_conv_tokens
@@ -531,6 +829,8 @@ def replay_b2m_prefix_at_turn(
         "remaining_token_budget": int(remaining_token_budget),
         "per_turn_diag_log": per_turn_diag_log,
         "resolved_assume_thinking": resolve_assume_thinking(rendered_prompt_O, assume_thinking),
+        "history_source_state": history_source_state,
+        "untouched_old_diag_counts": untouched_old_diag_counts,
     }
 
 

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping, Sequence
+import os
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t051.prompts_and_protocol import VALID_DIAG_VALUES
 from training.t070_csbsp_supplement.arm_configs import PRO5000_BASE, sha256_canonical_json
@@ -373,3 +375,309 @@ def export_locked_config_summary() -> dict[str, Any]:
             "judge_min_f1_threshold": JUDGE_MIN_F1_THRESHOLD,
         },
     }
+
+
+# ===========================================================================
+# T-083 v2 ("Only check if teacher's next utterance changes") locked settings
+# ===========================================================================
+
+T083_V2_RUN_VERSION = "t083_diagnostic_v2"
+T083_V2_RUN_ROOT = f"{PRO5000_BASE}/runs/{T083_V2_RUN_VERSION}"
+
+# Accepted T-078 formal Dev-100 paths (T-078 Stage 2 closure report, kit v6 314bdda)
+T083_V2_DEFAULT_T078_RUN_DIR = f"{PRO5000_BASE}/runs/t078_state_prompt_v1/full.v6.lxlpA3"
+T083_V2_DEFAULT_T078_JSONL = f"{T083_V2_DEFAULT_T078_RUN_DIR}/transcripts/t078_dialogues.jsonl"
+T083_V2_DEFAULT_DEV100_PARQUET = f"{PRO5000_BASE}/data/routeA_t026/val.parquet"
+T083_V2_DEFAULT_QWEN36_DIR = f"{PRO5000_BASE}/weights/Qwen3.6-27B"
+T083_V2_DEFAULT_QWEN4_DIR = f"{PRO5000_BASE}/weights/Qwen4-35B-A3B"
+
+# Already-recorded checksums from T-078 Stage 2 closure report (read-only reference;
+# per 2026-12-26 rule, NEVER recompute file md5/sha256 on disk).
+T083_V2_RECORDED_T078_CHECKSUMS: dict[str, str] = {
+    "summary.json": "481e6927802a1984d256acf4491a14a4557a41bd1689ecd828dab468769f433a",
+    "stage2_weight_locks.json": "4981614338e09b842fefc0924573f8a3b3aee783f67c713e4b15894cee393e50",
+    "problems_manifest_snapshot.json": "75a4d5c11204121b71026457ebc28b58348a77e1f4465c6b625d6b95c6905d7e",
+    "transcripts/t078_dialogues.jsonl": "a3ca8e8a4efc6fc616a158452bbb690e50d9ac8f1485769a82c3cb0613854c66",
+    "prompt_manifest": "41a7120f424d48b5b4d0187939eb1403ee2ad2db9252282c06b722f6f7e35c79",
+}
+T083_V2_EXPECTED_T078_TOTAL_LINES = 2400
+T083_V2_EXPECTED_T078_B2M_DIALOGUES = 400
+T083_V2_EXPECTED_QWEN36_SHARDS = 15
+
+# Five v2 logical intervention branches (Spec v2 & Inbox #5)
+# v1 M/S branches remain in code above for backward compatibility, NOT run in v2.
+V2_BRANCHES: tuple[str, ...] = (
+    "orig",
+    "mem_calc",
+    "mem_concept",
+    "both_calc",
+    "both_concept",
+)
+
+V2_BRANCH_SPECS: dict[str, dict[str, Any]] = {
+    "orig": {
+        "branch_id": "orig",
+        "label_zh": "原样",
+        "edit_memory": False,
+        "edit_history": False,
+        "target_diag": None,
+    },
+    "mem_calc": {
+        "branch_id": "mem_calc",
+        "label_zh": "只改回填_CALC_SLIP",
+        "edit_memory": True,
+        "edit_history": False,
+        "target_diag": "CALC_SLIP",
+    },
+    "mem_concept": {
+        "branch_id": "mem_concept",
+        "label_zh": "只改回填_CONCEPT_GAP",
+        "edit_memory": True,
+        "edit_history": False,
+        "target_diag": "CONCEPT_GAP",
+    },
+    "both_calc": {
+        "branch_id": "both_calc",
+        "label_zh": "回填与历史同改_CALC_SLIP",
+        "edit_memory": True,
+        "edit_history": True,
+        "target_diag": "CALC_SLIP",
+    },
+    "both_concept": {
+        "branch_id": "both_concept",
+        "label_zh": "回填与历史同改_CONCEPT_GAP",
+        "edit_memory": True,
+        "edit_history": True,
+        "target_diag": "CONCEPT_GAP",
+    },
+}
+
+V2_DRAWS_PER_BRANCH = 4
+V2_MIN_LOCKED_PREFIXES = 60
+V2_FOLLOW_SMALL_THRESHOLD_PP = 10.0  # Frozen by Spec v2; do not modify
+V2_CALIBRATION_PER_BRANCH = 12       # 5 branches x 12 = 60 utterances
+V2_CALIBRATION_TOTAL = 60
+V2_CALIBRATION_SEED = 42
+V2_PILOT_PROBLEMS = 3
+V2_MAX_LOGICAL_SLOTS = MAX_FORMAL_PREFIXES * len(V2_BRANCHES) * V2_DRAWS_PER_BRANCH  # 2,000
+
+
+def compute_v2_draw_seed(
+    problem_key: str,
+    rollout_idx: int,
+    fork_turn: int,
+    draw_idx: int,
+) -> int:
+    """Deterministic positive 31-bit sampling seed shared across ALL 5 v2 branches for one (prefix, draw_idx)."""
+    payload = (
+        f"T083-v2|draw_seed|{SELECTION_SEED}|{problem_key}|{int(rollout_idx)}|{int(fork_turn)}|{int(draw_idx)}"
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return (int.from_bytes(digest[:4], byteorder="big", signed=False) % (2**31 - 1)) + 1
+
+
+def compute_v2_draw_seeds(
+    problem_key: str,
+    rollout_idx: int,
+    fork_turn: int,
+    n_draws: int = V2_DRAWS_PER_BRANCH,
+) -> list[int]:
+    """Return the fixed list of `n_draws` cross-branch shared seeds for one prefix."""
+    return [
+        compute_v2_draw_seed(problem_key, rollout_idx, fork_turn, d)
+        for d in range(int(n_draws))
+    ]
+
+
+def _count_file_lines_fast(path: Path) -> int:
+    count = 0
+    with path.open("rb") as fh:
+        for _ in fh:
+            count += 1
+    return count
+
+
+def preflight_check_files_no_hash(
+    *,
+    t078_jsonl: Optional[Path] = None,
+    problems_file: Optional[Path] = None,
+    qwen36_dir: Optional[Path] = None,
+    qwen4_dir: Optional[Path] = None,
+    t078_run_dir: Optional[Path] = None,
+    expected_qwen36_shards: int = T083_V2_EXPECTED_QWEN36_SHARDS,
+    require_formal_t078_lines: bool = False,
+) -> dict[str, Any]:
+    """Metadata-only preflight check (existence, sizes, line/shard counts, recorded locks).
+
+    Strictly obeys the 2026-12-26 rule:
+      - NEVER computes md5/sha256 of any file on disk.
+      - NEVER performs byte-by-byte file comparisons.
+      - NEVER asserts realpath must reside under /dev/shm (Worker Rule #25).
+    """
+    issues: list[str] = []
+    checks: dict[str, Any] = {}
+
+    if t078_jsonl is not None:
+        p = Path(t078_jsonl)
+        if not p.is_file():
+            issues.append(f"missing_t078_jsonl:{p}")
+            checks["t078_jsonl"] = {"exists": False}
+        else:
+            sz = p.stat().st_size
+            n_lines = _count_file_lines_fast(p)
+            if sz <= 0 or n_lines <= 0:
+                issues.append("empty_t078_jsonl")
+            if require_formal_t078_lines and n_lines != T083_V2_EXPECTED_T078_TOTAL_LINES:
+                issues.append(
+                    f"t078_jsonl_line_count_mismatch:{n_lines}!={T083_V2_EXPECTED_T078_TOTAL_LINES}"
+                )
+            checks["t078_jsonl"] = {
+                "exists": True,
+                "bytes": int(sz),
+                "lines": int(n_lines),
+                "recorded_sha256_ref": T083_V2_RECORDED_T078_CHECKSUMS["transcripts/t078_dialogues.jsonl"],
+                "hash_recomputed": False,
+            }
+
+    if problems_file is not None:
+        p = Path(problems_file)
+        if not p.is_file():
+            issues.append(f"missing_problems_file:{p}")
+            checks["problems_file"] = {"exists": False}
+        else:
+            sz = p.stat().st_size
+            if sz <= 0:
+                issues.append("empty_problems_file")
+            checks["problems_file"] = {
+                "exists": True,
+                "bytes": int(sz),
+                "suffix": p.suffix.lower(),
+                "hash_recomputed": False,
+            }
+
+    def _inspect_model_dir(d: Path, *, tag: str, req_files: tuple[str, ...], expected_shards: Optional[int]) -> dict[str, Any]:
+        if not d.is_dir():
+            issues.append(f"missing_{tag}_dir:{d}")
+            return {"exists": False}
+        missing_req = [rf for rf in req_files if not (d / rf).is_file()]
+        if missing_req:
+            issues.append(f"{tag}_missing_files:{missing_req}")
+        idx_file = d / "model.safetensors.index.json"
+        missing_indexed_shards: list[str] = []
+        shard_paths: list[Path] = []
+        shard_source = "glob"
+        if idx_file.is_file():
+            try:
+                idx_obj = json.loads(idx_file.read_text(encoding="utf-8"))
+                wmap = idx_obj.get("weight_map") if isinstance(idx_obj, Mapping) else None
+                if isinstance(wmap, Mapping) and wmap:
+                    shard_source = "index_json"
+                    for fname in sorted(set(str(v) for v in wmap.values())):
+                        sp = d / fname
+                        if sp.is_file():
+                            shard_paths.append(sp)
+                        else:
+                            missing_indexed_shards.append(fname)
+            except Exception as exc:
+                issues.append(f"{tag}_unreadable_index_json:{type(exc).__name__}")
+        if not shard_paths and not missing_indexed_shards:
+            shard_paths = sorted(d.glob("*.safetensors"))
+        if missing_indexed_shards:
+            issues.append(f"{tag}_missing_indexed_shards:{len(missing_indexed_shards)}")
+        if expected_shards is not None:
+            if len(shard_paths) != int(expected_shards):
+                issues.append(f"{tag}_shard_count_mismatch:{len(shard_paths)}!={expected_shards}")
+        elif len(shard_paths) == 0:
+            issues.append(f"{tag}_no_safetensors_shards")
+        zero_shards = [s.name for s in shard_paths if s.stat().st_size <= 0]
+        if zero_shards:
+            issues.append(f"{tag}_zero_byte_shards:{zero_shards}")
+        return {
+            "exists": True,
+            "is_symlink": d.is_symlink(),
+            "shard_discovery": shard_source,
+            "shard_count": len(shard_paths),
+            "missing_indexed_shards": missing_indexed_shards,
+            "total_shard_bytes": sum(int(s.stat().st_size) for s in shard_paths),
+            "missing_required_files": missing_req,
+            "hash_recomputed": False,
+        }
+
+    if qwen36_dir is not None:
+        checks["qwen36_dir"] = _inspect_model_dir(
+            Path(qwen36_dir),
+            tag="qwen36",
+            req_files=("config.json", "tokenizer_config.json", "chat_template.jinja"),
+            expected_shards=int(expected_qwen36_shards),
+        )
+
+    if qwen4_dir is not None:
+        checks["qwen4_dir"] = _inspect_model_dir(
+            Path(qwen4_dir),
+            tag="qwen4",
+            req_files=("config.json", "model.safetensors.index.json"),
+            expected_shards=None,
+        )
+
+    recorded_locks: dict[str, Any] = {}
+    if t078_run_dir is not None:
+        rd = Path(t078_run_dir)
+        lock_file = rd / "stage2_weight_locks.json"
+        if lock_file.is_file():
+            try:
+                lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
+                recorded_locks["stage2_weight_locks_present"] = True
+                recorded_locks["stage2_weight_locks_bytes"] = int(lock_file.stat().st_size)
+                q36_sec = (
+                    lock_data.get("qwen36_27b") or lock_data.get("qwen36") or {}
+                    if isinstance(lock_data, Mapping)
+                    else {}
+                )
+                recorded_locks["qwen36_recorded_weight_lock"] = (
+                    q36_sec.get("weight_lock_sha256") if isinstance(q36_sec, Mapping) else None
+                )
+            except Exception as exc:
+                issues.append(f"unreadable_t078_weight_locks:{type(exc).__name__}")
+        else:
+            recorded_locks["stage2_weight_locks_present"] = False
+    checks["recorded_t078_locks"] = recorded_locks
+
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues,
+        "checks": checks,
+        "file_hash_recomputed": False,
+    }
+
+
+def export_locked_config_summary_v2() -> dict[str, Any]:
+    """Export machine-readable locked v2 configuration summary."""
+    base = export_locked_config_summary()
+    base["spec_version"] = "v2"
+    base["run_version"] = T083_V2_RUN_VERSION
+    base["run_root"] = T083_V2_RUN_ROOT
+    base["v2_branches"] = {
+        "logical_order": list(V2_BRANCHES),
+        "specs": V2_BRANCH_SPECS,
+        "draws_per_branch": V2_DRAWS_PER_BRANCH,
+        "max_logical_slots": V2_MAX_LOGICAL_SLOTS,
+        "v1_M_S_retained_in_code_not_run": True,
+    }
+    base["v2_gates"] = {
+        "min_locked_prefixes": V2_MIN_LOCKED_PREFIXES,
+        "follow_small_threshold_pp": V2_FOLLOW_SMALL_THRESHOLD_PP,
+        "calibration_total_utterances": V2_CALIBRATION_TOTAL,
+        "calibration_per_branch": V2_CALIBRATION_PER_BRANCH,
+        "calibration_seed": V2_CALIBRATION_SEED,
+        "calibration_min_macro_f1": JUDGE_MIN_F1_THRESHOLD,
+        "pilot_problems": V2_PILOT_PROBLEMS,
+        "tech_fail_abort_threshold": TECH_FAIL_ABORT_THRESHOLD,
+        "no_file_hash_recomputation": True,
+    }
+    base["v2_default_paths"] = {
+        "t078_jsonl": T083_V2_DEFAULT_T078_JSONL,
+        "dev100_parquet": T083_V2_DEFAULT_DEV100_PARQUET,
+        "qwen36_dir": T083_V2_DEFAULT_QWEN36_DIR,
+        "qwen4_dir": T083_V2_DEFAULT_QWEN4_DIR,
+    }
+    return base

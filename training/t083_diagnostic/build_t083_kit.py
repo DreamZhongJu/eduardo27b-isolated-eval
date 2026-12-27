@@ -1,8 +1,10 @@
-"""Build code-only T-083 release ZIP kit + .sha256 (zero data, zero logs, zero secrets)."""
+"""Build code-only T-083 release ZIP kit (zero data, zero logs, zero secrets).
+
+Per 2026-12-26 rule: reports file count and byte size without recomputing file sha256/md5.
+"""
 from __future__ import annotations
 
 import argparse
-import hashlib
 from pathlib import Path
 import zipfile
 
@@ -31,6 +33,7 @@ PROMPT_DIR = "evaluation/official/eduardo/configs/prompts"
 PROMPT_SUFFIXES: tuple[str, ...] = (".txt",)
 EXTRA_FILES: tuple[str, ...] = (
     "training/t083_diagnostic/run_stage1_inventory_pro5000.sh",
+    "training/t083_diagnostic/run_stage2_v2_pro5000.sh",
 )
 
 
@@ -61,26 +64,21 @@ def _collect(root: Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build T-083 code-only release kit zip", allow_abbrev=False)
-    parser.add_argument("--version", default="v1", help="Kit version suffix (e.g. v1)")
+    parser.add_argument("--version", default="v2", help="Kit version suffix (e.g. v2)")
     args = parser.parse_args()
 
     rels = _collect(REPO_ROOT)
     out_zip = HERE / f"t083-diagnostic-kit-{args.version}.zip"
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for rel in rels:
-            # Normalize ZipInfo timestamps for reproducible SHA-256 across rebuilds
-            zi = zipfile.ZipInfo(rel, date_time=(2026, 12, 22, 0, 0, 0))
+            zi = zipfile.ZipInfo(rel, date_time=(2026, 12, 27, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o755 << 16 if rel.endswith(".sh") else 0o644 << 16
             zf.writestr(zi, (REPO_ROOT / rel).read_bytes())
 
-    digest = hashlib.sha256(out_zip.read_bytes()).hexdigest()
-    sha_file = out_zip.with_suffix(".zip.sha256")
-    sha_file.write_text(f"{digest}  {out_zip.name}\n", encoding="utf-8")
     print(f"kit_zip: {out_zip.name}")
     print(f"kit_files: {len(rels)}")
     print(f"kit_bytes: {out_zip.stat().st_size}")
-    print(f"kit_sha256: {digest}")
     return 0
 
 

@@ -228,3 +228,94 @@ def build_stage0_budget_and_gaps() -> dict[str, Any]:
 
 if __name__ == "__main__":
     print(json.dumps(build_stage0_budget_and_gaps(), indent=2, ensure_ascii=False))
+
+
+# ===========================================================================
+# T-083 v2 Resource & Timing Estimate (derived from T-078 Stage 1 & 2 receipts)
+# ===========================================================================
+
+# Measured T-078 B2M baselines (from 组织/结果/T-078_阶段1.md & 组织/审核/T-078_阶段2结项汇报.md)
+T078_SMOKE_B2M_TEACHER_SEC_PER_EP = 140.24
+T078_SMOKE_B2M_TURNS_PER_EP = 25.0 / 3.0       # [7, 11, 7] -> 8.333 turns/ep
+T078_SMOKE_B2M_SEC_PER_TURN = T078_SMOKE_B2M_TEACHER_SEC_PER_EP / T078_SMOKE_B2M_TURNS_PER_EP  # 16.83s
+
+T078_FULL_B2M_TEACHER_SEC_PER_EP = 73.40
+T078_FULL_B2M_TURNS_PER_EP = 2502.0 / 400.0    # 6.255 turns/ep
+T078_FULL_B2M_SEC_PER_TURN = T078_FULL_B2M_TEACHER_SEC_PER_EP / T078_FULL_B2M_TURNS_PER_EP     # 11.73s
+T078_FULL_TEACHER_REPLICAS = 2                 # 2x Qwen3.6-27B TP=2
+T078_FULL_CONCURRENCY = 12
+
+
+def compute_v2_budget_and_timing(
+    *,
+    n_locked_prefixes: int = 100,
+    distinct_teacher_calls: int = 2000,
+    draws_per_branch: int = 4,
+    teacher_replicas: int = 3,
+    judge_replicas: int = 1,
+    teacher_concurrency: int = 18,
+) -> dict[str, Any]:
+    """Estimate T-083 v2 Stage 2 wall-clock & GPU-hours directly from T-078 receipts.
+
+    T-083 v2 cancels Stage 3/4 (NO student Llama-8B, NO homework posttest).
+    Recommended 8-GPU layout: 3x Qwen3.6-27B (TP=2 = 6 GPUs) + 1x Qwen4-35B-A3B (TP=2 = 2 GPUs).
+    Fallback 4-GPU layout:    1x Qwen3.6-27B (TP=2 = 2 GPUs) + 1x Qwen4-35B-A3B (TP=2 = 2 GPUs).
+    """
+    n_p = int(n_locked_prefixes)
+    logical_slots = n_p * 5 * int(draws_per_branch)
+    phys_calls = min(int(distinct_teacher_calls), logical_slots)
+    gpus_used = 2 * int(teacher_replicas) + 2 * int(judge_replicas)
+
+    # T-078 full B2M rate on 2 replicas @ concurrency=12: ~12 / 11.73 = 1.023 turns/s
+    # Scale proportionally by teacher_replicas / 2 (with 0.85 conservative factor for tail/cache miss)
+    full_tps_per_replica = (T078_FULL_CONCURRENCY / T078_FULL_B2M_SEC_PER_TURN) / T078_FULL_TEACHER_REPLICAS
+    smoke_tps_per_replica = (T078_FULL_CONCURRENCY / T078_SMOKE_B2M_SEC_PER_TURN) / T078_FULL_TEACHER_REPLICAS
+
+    central_tps = full_tps_per_replica * int(teacher_replicas) * 0.85
+    conservative_tps = smoke_tps_per_replica * int(teacher_replicas) * 0.85
+
+    teacher_central_min = (phys_calls / central_tps) / 60.0 if phys_calls > 0 else 0.0
+    teacher_conservative_min = (phys_calls / conservative_tps) / 60.0 if phys_calls > 0 else 0.0
+
+    # Qwen4 7-class action classification (enable_thinking=False, max_tokens=256): ~4-8 calls/s on 1x TP=2
+    judge_central_min = (phys_calls / 6.0) / 60.0 if phys_calls > 0 else 0.0
+    judge_conservative_min = (phys_calls / 3.0) / 60.0 if phys_calls > 0 else 0.0
+
+    # Startup + 3-problem pilot + auto-check + teardown
+    overhead_min = 7.0
+    pilot_only_min = 8.0
+
+    total_central_min = overhead_min + teacher_central_min + judge_central_min
+    total_conservative_min = overhead_min + 2.0 + teacher_conservative_min + judge_conservative_min
+
+    return {
+        "protocol_version": "v2",
+        "n_locked_prefixes": n_p,
+        "logical_slots": logical_slots,
+        "physical_teacher_calls": phys_calls,
+        "merged_calls_saved": logical_slots - phys_calls,
+        "gpus_used": gpus_used,
+        "layout": f"{teacher_replicas}x Qwen3.6-27B (TP=2) + {judge_replicas}x Qwen4-35B-A3B (TP=2)",
+        "student_model_needed": False,
+        "agnes_concurrency": 0,
+        "dtype": "bfloat16",
+        "teacher_concurrency": int(teacher_concurrency),
+        "t078_reference": {
+            "full_b2m_sec_per_ep": T078_FULL_B2M_TEACHER_SEC_PER_EP,
+            "full_b2m_sec_per_turn": round(T078_FULL_B2M_SEC_PER_TURN, 3),
+            "smoke_b2m_sec_per_ep": T078_SMOKE_B2M_TEACHER_SEC_PER_EP,
+            "smoke_b2m_sec_per_turn": round(T078_SMOKE_B2M_SEC_PER_TURN, 3),
+        },
+        "stage1_cpu_inventory_est_min": 2.0,
+        "stage2_pilot_3prob_est_min": round(pilot_only_min, 1),
+        "stage2_full_teacher_central_min": round(teacher_central_min, 1),
+        "stage2_full_teacher_conservative_min": round(teacher_conservative_min, 1),
+        "stage2_full_judge_central_min": round(judge_central_min, 1),
+        "stage2_full_judge_conservative_min": round(judge_conservative_min, 1),
+        "stage2_total_central_min": round(total_central_min, 1),
+        "stage2_total_conservative_min": round(total_conservative_min, 1),
+        "stage2_recommended_window_hours": round(max(1.0, (total_conservative_min * 1.4) / 60.0), 2),
+        "stage2_gpu_hours_central": round((total_central_min / 60.0) * gpus_used, 2),
+        "stage2_gpu_hours_conservative": round((total_conservative_min / 60.0) * gpus_used, 2),
+        "estimated_disk_mib": 30,
+    }

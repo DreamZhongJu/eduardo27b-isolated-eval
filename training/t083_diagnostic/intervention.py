@@ -19,6 +19,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from training.cs_bsp_t051.prompts_and_protocol import (
     END_OF_CONVERSATION,
+    extract_cs_bsp_status_lines,
     split_teacher_thinking_and_visible,
     strip_teacher_controls_local,
 )
@@ -41,11 +42,16 @@ from .config import (
     MASK_DIAG_PLACEHOLDER,
     NON_TERMINAL_DIAGS,
     T083_RUN_VERSION,
+    T083_V2_RUN_VERSION,
     T083GuardError,
+    V2_BRANCH_SPECS,
+    V2_BRANCHES,
     build_t083_branch_cache_key,
 )
 from .replay_and_diag import (
+    compute_prefix_history_sha256,
     count_prefix_tokens,
+    locate_unique_history_source_state,
     parse_strict_state_diag,
 )
 
@@ -537,3 +543,278 @@ class BranchContinuationState:
         if not iso["ok"]:
             raise T083GuardError(f"Private tag leak in posttest view: {iso['leaks']}")
         return out
+
+
+# ===========================================================================
+# T-083 v2: 5 branches (orig, mem_calc, mem_concept, both_calc, both_concept)
+# ===========================================================================
+
+
+def replace_history_source_diag_only(
+    prefix_messages: Sequence[Mapping[str, str]],
+    *,
+    history_source_state: Mapping[str, Any],
+    new_diag_value: str,
+    assume_thinking: bool = True,
+) -> dict[str, Any]:
+    """Replace ONLY the single `diag` value inside the unique history source `[State]` line.
+
+    Hard invariants (Inbox #5 item 2):
+      - Every other message in `prefix_messages` is completely untouched.
+      - Inside the target assistant message (`message_index = 2*source_turn - 1`),
+        ONLY `abs_diag_span` inside `<think>` is replaced; earlier `[State]`, free text,
+        `[Spine]`, `[Phase]`, `[Plan]`, and visible text stay verbatim.
+      - Re-splitting and re-parsing the edited assistant message confirms:
+          * `visible_clean` unchanged;
+          * `[Spine]`, `[Phase]`, `[Plan]` unchanged;
+          * `[State]` `diag` equals `new_diag_value`.
+    """
+    if new_diag_value not in NON_TERMINAL_DIAGS:
+        raise T083GuardError(f"Illegal v2 history diag value: {new_diag_value!r}")
+    if not history_source_state.get("ok"):
+        raise T083GuardError(
+            f"Cannot edit history without unique source [State] line: {history_source_state.get('reason')!r}"
+        )
+
+    msg_idx = int(history_source_state["message_index"])
+    abs_start, abs_end = history_source_state["abs_diag_span"]
+    if msg_idx < 0 or msg_idx >= len(prefix_messages):
+        raise T083GuardError(f"History source message_index out of range: {msg_idx}")
+
+    orig_msgs = [
+        {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+        for m in prefix_messages
+    ]
+    orig_content = orig_msgs[msg_idx]["content"]
+    orig_raw = orig_content[abs_start:abs_end]
+    if orig_raw.upper() != str(history_source_state["orig_diag_canonical"]).upper():
+        raise T083GuardError("History source span no longer matches expected original diag.")
+
+    new_content = orig_content[:abs_start] + new_diag_value + orig_content[abs_end:]
+    new_abs_end = abs_start + len(new_diag_value)
+
+    if (orig_content[:abs_start] + orig_content[abs_end:]) != (
+        new_content[:abs_start] + new_content[new_abs_end:]
+    ):
+        raise T083GuardError("History single-field edit altered characters outside target diag span!")
+
+    sp_orig = split_teacher_thinking_and_visible(
+        orig_content, assume_thinking=assume_thinking, strip_controls_fn=strip_teacher_controls_local
+    )
+    sp_new = split_teacher_thinking_and_visible(
+        new_content, assume_thinking=assume_thinking, strip_controls_fn=strip_teacher_controls_local
+    )
+    if sp_orig["visible_clean"] != sp_new["visible_clean"]:
+        raise T083GuardError("History edit unexpectedly modified visible teacher text!")
+
+    st_orig = extract_cs_bsp_status_lines(str(sp_orig["thinking"]))
+    st_new = extract_cs_bsp_status_lines(str(sp_new["thinking"]))
+    for fld in ("spine", "phase", "plan"):
+        if st_orig[fld] != st_new[fld]:
+            raise T083GuardError(f"History edit unexpectedly modified [{fld}] line!")
+    parsed_new = parse_strict_state_diag(st_new["state"])
+    if parsed_new["status"] != "valid_non_terminal" or parsed_new["diag_canonical"] != new_diag_value:
+        raise T083GuardError(
+            f"History edit failed to yield target diag {new_diag_value!r}: got {parsed_new!r}"
+        )
+
+    new_msgs = copy.deepcopy(orig_msgs)
+    new_msgs[msg_idx]["content"] = new_content
+    for i in range(len(orig_msgs)):
+        if i != msg_idx and new_msgs[i] != orig_msgs[i]:
+            raise T083GuardError(f"History edit unexpectedly modified turn index {i}!")
+
+    return {
+        "new_messages": new_msgs,
+        "message_index": msg_idx,
+        "source_turn": int(history_source_state["source_turn"]),
+        "original_diag_raw": orig_raw,
+        "new_diag_value": new_diag_value,
+        "abs_span_orig": (abs_start, abs_end),
+        "abs_span_new": (abs_start, new_abs_end),
+        "new_history_sha256": compute_prefix_history_sha256(new_msgs),
+    }
+
+
+def build_v2_five_branch_requests(
+    *,
+    replay_payload: Mapping[str, Any],
+    spec: T078ArmSpec,
+    tokenizer: Any,
+    draw_seeds: Sequence[int],
+    weight_sha256: str,
+    template_sha256: str,
+    t078_source_version: str,
+    run_version: str = T083_V2_RUN_VERSION,
+    stage: str = "stage2_v2_next_turn",
+) -> dict[str, Any]:
+    """Construct all 5 v2 branches (`orig`, `mem_calc`, `mem_concept`, `both_calc`, `both_concept`)
+    across `len(draw_seeds)` shared cross-branch draws, merging identical prompts into one physical call.
+    """
+    if not replay_payload.get("eligible"):
+        raise T083GuardError(
+            f"Refusing to build v2 branches for ineligible prefix (reason={replay_payload.get('reason')!r})."
+        )
+    if not draw_seeds:
+        raise T083GuardError("draw_seeds must be non-empty.")
+
+    problem_id = str(replay_payload["problem_id"])
+    rollout_idx = int(replay_payload["rollout_idx"])
+    fork_turn = int(replay_payload["fork_turn"])
+    prefix_messages = copy.deepcopy(replay_payload["prefix_messages"])
+    prefix_history_sha256 = str(replay_payload["prefix_history_sha256"])
+    teacher_sys_O = str(replay_payload["teacher_sys_O"])
+    current_diag = str(replay_payload["current_diag"])
+    remaining_teacher_turns = int(replay_payload["remaining_teacher_turns"])
+    remaining_token_budget = int(replay_payload["remaining_token_budget"])
+    assume_thinking = bool(replay_payload.get("resolved_assume_thinking", spec.assume_thinking))
+
+    hist_src = replay_payload.get("history_source_state")
+    if not isinstance(hist_src, Mapping) or not hist_src.get("ok"):
+        hist_src = locate_unique_history_source_state(
+            prefix_messages,
+            last_diag_provided_turn=int(replay_payload["last_diag_provided_turn"]),
+            expected_diag=current_diag,
+            assume_thinking=assume_thinking,
+        )
+    if not hist_src.get("ok"):
+        raise T083GuardError(
+            f"Prefix missing unique history source [State] line: {hist_src.get('reason')!r}"
+        )
+
+    o_check = replace_memory_diag_only(teacher_sys_O, current_diag)
+    rendered_O = render_teacher_prompt(
+        tokenizer,
+        teacher_sys_O,
+        prefix_messages,
+        enable_thinking=True,
+        preserve_thinking=True,
+    )
+    toks_O, _tok_src_O = _count_tokens_safe(tokenizer, rendered_O)
+
+    branches_out: dict[str, dict[str, Any]] = {}
+    prompt_to_canonical_branch: dict[str, str] = {}
+    distinct_branches: list[str] = []
+
+    for b in V2_BRANCHES:
+        bspec = V2_BRANCH_SPECS[b]
+        edit_mem = bool(bspec["edit_memory"])
+        edit_hist = bool(bspec["edit_history"])
+        target = current_diag if b == "orig" else str(bspec["target_diag"])
+
+        if b == "orig":
+            b_sys = teacher_sys_O
+            b_msgs = copy.deepcopy(prefix_messages)
+            b_rendered = rendered_O
+            b_hist_edit_info: Optional[dict[str, Any]] = None
+            rep_mem = o_check
+        else:
+            if target == current_diag:
+                b_sys = teacher_sys_O
+                b_msgs = copy.deepcopy(prefix_messages)
+                rep_mem = o_check
+                b_hist_edit_info = None
+            else:
+                rep_mem = replace_memory_diag_only(teacher_sys_O, target)
+                b_sys = rep_mem["new_system_prompt"]
+                if edit_hist:
+                    b_hist_edit_info = replace_history_source_diag_only(
+                        prefix_messages,
+                        history_source_state=hist_src,
+                        new_diag_value=target,
+                        assume_thinking=assume_thinking,
+                    )
+                    b_msgs = b_hist_edit_info["new_messages"]
+                else:
+                    b_msgs = copy.deepcopy(prefix_messages)
+                    b_hist_edit_info = None
+            b_rendered = render_teacher_prompt(
+                tokenizer,
+                b_sys,
+                b_msgs,
+                enable_thinking=True,
+                preserve_thinking=True,
+            )
+
+        b_rendered_sha = _sha256_str(b_rendered)
+        b_toks, b_tok_src = _count_tokens_safe(tokenizer, b_rendered)
+        if b_toks >= int(spec.vllm_max_model_len):
+            raise T083GuardError(
+                f"v2 branch {b} triggers extra context truncation: {b_toks} >= {spec.vllm_max_model_len}"
+            )
+
+        alias_of: Optional[str] = None
+        if b_rendered in prompt_to_canonical_branch:
+            alias_of = prompt_to_canonical_branch[b_rendered]
+        else:
+            prompt_to_canonical_branch[b_rendered] = b
+            distinct_branches.append(b)
+
+        draw_cache_keys: list[dict[str, Any]] = []
+        for d_idx, seed_val in enumerate(draw_seeds):
+            ck = build_t083_branch_cache_key(
+                run_version=run_version,
+                stage=stage,
+                t078_source_version=t078_source_version,
+                problem_id=problem_id,
+                rollout_idx=rollout_idx,
+                fork_turn=fork_turn,
+                prefix_history_sha256=prefix_history_sha256,
+                rendered_input_sha256=b_rendered_sha,
+                weight_sha256=weight_sha256,
+                template_sha256=template_sha256,
+                max_tokens_per_turn=int(spec.max_tokens_per_turn),
+                max_response_length=int(spec.max_response_length),
+                remaining_teacher_turns=remaining_teacher_turns,
+                remaining_token_budget=remaining_token_budget,
+                sampling_seed=int(seed_val),
+                temperature=float(spec.temperature),
+                top_p=float(spec.top_p),
+                extra_digest=f"draw_idx={d_idx}",
+            )
+            draw_cache_keys.append(ck)
+
+        branches_out[b] = {
+            "branch_id": b,
+            "label_zh": bspec["label_zh"],
+            "edit_memory": edit_mem,
+            "edit_history": edit_hist,
+            "target_diag": target,
+            "alias_of": alias_of,
+            "effective_change_vs_orig": (b_rendered != rendered_O),
+            "same_as_orig": (b_rendered == rendered_O),
+            "system_prompt": b_sys,
+            "messages": b_msgs,
+            "rendered_prompt": b_rendered,
+            "rendered_prompt_sha256": b_rendered_sha,
+            "prompt_tokens": int(b_toks),
+            "prompt_token_source": b_tok_src,
+            "delta_tokens_vs_orig": int(b_toks - toks_O),
+            "history_edited": bool(b_hist_edit_info is not None),
+            "history_source_turn": int(hist_src["source_turn"]),
+            "plan_conflict_flag": bool(
+                rep_mem["plan_mentions_original_diag"] and target != current_diag
+            ),
+            "draw_cache_keys": draw_cache_keys,
+        }
+
+    n_draws = len(draw_seeds)
+    logical_slots = len(V2_BRANCHES) * n_draws
+    physical_calls = len(distinct_branches) * n_draws
+
+    return {
+        "problem_id": problem_id,
+        "rollout_idx": rollout_idx,
+        "fork_turn": fork_turn,
+        "current_diag": current_diag,
+        "history_source_turn": int(hist_src["source_turn"]),
+        "draw_seeds": [int(s) for s in draw_seeds],
+        "n_draws": n_draws,
+        "distinct_branch_count": len(distinct_branches),
+        "distinct_branches": distinct_branches,
+        "logical_slots": logical_slots,
+        "physical_teacher_calls": physical_calls,
+        "merged_calls_saved": logical_slots - physical_calls,
+        "untouched_old_diag_counts": replay_payload.get("untouched_old_diag_counts"),
+        "branches": branches_out,
+    }
