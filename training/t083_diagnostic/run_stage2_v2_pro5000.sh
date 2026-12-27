@@ -67,27 +67,203 @@ mkdir -p "${RUN_DIR}/logs"
 chmod 700 "${RUN_DIR}"
 
 PIDS=()
+_CLEANUP_DONE=0
+_reap_zombie_leaders() {
+  local pid
+  for pid in "$@"; do
+    [[ -n "${pid}" ]] || continue
+    if ps -o stat= -p "${pid}" 2>/dev/null | grep -q '^Z'; then
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
+}
+_pgroup_live_pids() {
+  local pgid="$1"
+  [[ -n "${pgid}" ]] || return 1
+  local live=""
+  live="$(ps -eo pid=,pgid=,stat= 2>/dev/null | awk -v g="${pgid}" '$2 == g && $3 !~ /^Z/ {print $1}' | paste -sd, - 2>/dev/null || true)"
+  if [[ -n "${live}" ]]; then
+    echo "${live}"
+    return 0
+  fi
+  if ! ps -o stat= -p "${pgid}" 2>/dev/null | grep -q '^Z'; then
+    if kill -0 -- "-${pgid}" 2>/dev/null || kill -0 "${pgid}" 2>/dev/null; then
+      echo "${pgid}"
+      return 0
+    fi
+  fi
+  return 1
+}
 kill_pids() {
+  local pid any_alive
   for pid in "$@"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
+    [[ -n "${pid}" ]] || continue
+    if kill -0 -- "-${pid}" 2>/dev/null || kill -0 "${pid}" 2>/dev/null; then
+      kill -TERM -- "-${pid}" 2>/dev/null || true
+      kill -TERM "${pid}" 2>/dev/null || true
     fi
   done
-  sleep 5
+  for _ in 1 2 3 4 5; do
+    _reap_zombie_leaders "$@"
+    any_alive=0
+    for pid in "$@"; do
+      [[ -n "${pid}" ]] || continue
+      if _pgroup_live_pids "${pid}" >/dev/null 2>&1; then
+        any_alive=1
+        break
+      fi
+    done
+    [[ "${any_alive}" -eq 0 ]] && break
+    sleep 1
+  done
   for pid in "$@"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
+    [[ -n "${pid}" ]] || continue
+    if kill -0 -- "-${pid}" 2>/dev/null || kill -0 "${pid}" 2>/dev/null; then
+      kill -KILL -- "-${pid}" 2>/dev/null || true
+      kill -KILL "${pid}" 2>/dev/null || true
     fi
   done
+  for _ in 1 2 3; do
+    _reap_zombie_leaders "$@"
+    any_alive=0
+    for pid in "$@"; do
+      [[ -n "${pid}" ]] || continue
+      if _pgroup_live_pids "${pid}" >/dev/null 2>&1; then
+        any_alive=1
+        break
+      fi
+    done
+    [[ "${any_alive}" -eq 0 ]] && break
+    sleep 1
+  done
+  _reap_zombie_leaders "$@"
 }
 cleanup() {
-  kill_pids "${PIDS[@]:-}"
-  sleep 3
-  echo -n "gpus_after_release: "
-  nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | tr '\n' '|' | sed 's/|$//'
-  echo ""
+  local orig_rc=$?
+  if [[ "${_CLEANUP_DONE}" == "1" ]]; then
+    return 0
+  fi
+  _CLEANUP_DONE=1
+  set +eu
+  local release_failed=0
+  local pid live residual_list=""
+  if [[ "${#PIDS[@]}" -gt 0 ]]; then
+    kill_pids "${PIDS[@]}"
+    for pid in "${PIDS[@]}"; do
+      [[ -n "${pid}" ]] || continue
+      if live="$(_pgroup_live_pids "${pid}")"; then
+        residual_list="${residual_list:+${residual_list}; }pgid=${pid}(pids=${live})"
+      fi
+    done
+    if [[ -n "${residual_list}" ]]; then
+      echo "ERROR: PGROUP_RELEASE_INCOMPLETE ${residual_list}" >&2
+      echo "pgroup_release_status: FAIL (${residual_list})"
+      release_failed=1
+    else
+      echo "pgroup_release_status: OK (no residual processes in managed process groups)"
+    fi
+  else
+    echo "pgroup_release_status: OK (no servers started)"
+  fi
+
+  local used_gpus=()
+  if [[ "${#PIDS[@]}" -gt 0 && -n "${NEED_GPUS:-}" && "${#G[@]}" -ge "${NEED_GPUS}" ]]; then
+    used_gpus=("${G[@]:0:${NEED_GPUS}}")
+  fi
+
+  local py_bin="${PY_EXE:-python3}"
+  [[ -x "${py_bin}" ]] || py_bin="python3"
+
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local used_csv="" gpu_check_out="" py_rc=0
+    if [[ "${#used_gpus[@]}" -gt 0 ]]; then
+      used_csv="$(IFS=','; echo "${used_gpus[*]}")"
+      for _ in 1 2 3 4 5; do
+        py_rc=0
+        gpu_check_out="$("${py_bin}" -B - "${used_csv}" <<'PY' 2>&1
+import subprocess, sys
+used = [x.strip() for x in sys.argv[1].split(",") if x.strip()]
+gpu_out = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+    text=True,
+)
+app_out = subprocess.check_output(
+    ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"],
+    text=True,
+)
+uuid_out = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+    text=True,
+)
+uuid_to_idx = {}
+for ln in uuid_out.splitlines():
+    if "," in ln:
+        idx, u = [x.strip() for x in ln.split(",", 1)]
+        uuid_to_idx[u] = idx
+apps_by_idx = {}
+for ln in app_out.splitlines():
+    if "," in ln:
+        parts = [x.strip() for x in ln.split(",", 1)]
+        idx = uuid_to_idx.get(parts[0])
+        if idx is not None:
+            apps_by_idx.setdefault(idx, []).append(parts[1])
+mem_by_idx = {}
+for ln in gpu_out.splitlines():
+    if "," in ln:
+        idx, mem = [x.strip() for x in ln.split(",", 1)]
+        mem_by_idx[idx] = int(mem)
+bad = []
+for idx in used:
+    m = mem_by_idx.get(idx, -1)
+    ap = apps_by_idx.get(idx, [])
+    if m < 0 or m >= 500 or ap:
+        bad.append(f"gpu{idx}:mem={m}MiB,apps={','.join(ap) if ap else 'none'}")
+if bad:
+    print("UNRELEASED:" + "; ".join(bad))
+    sys.exit(1)
+print(f"OK:used_gpus={','.join(used)}")
+PY
+)" || py_rc=$?
+        if [[ "${py_rc}" -eq 0 ]]; then
+          break
+        fi
+        sleep 2
+      done
+    else
+      sleep 1
+    fi
+    echo -n "gpus_after_release: "
+    nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | tr '\n' '|' | sed 's/|$//'
+    echo ""
+    if [[ "${#used_gpus[@]}" -gt 0 ]]; then
+      if [[ "${py_rc}" -eq 0 && "${gpu_check_out}" == OK:* ]]; then
+        echo "gpu_release_status: OK (${gpu_check_out#OK:}, all <500MiB and 0 compute apps)"
+      else
+        echo "ERROR: GPU_NOT_RELEASED used_gpus=${used_csv} detail=${gpu_check_out}" >&2
+        echo "gpu_release_status: FAIL (${gpu_check_out})"
+        release_failed=1
+      fi
+    else
+      echo "gpu_release_status: OK (no GPUs allocated)"
+    fi
+  else
+    echo "gpus_after_release: UNAVAILABLE (nvidia-smi not found)"
+    if [[ "${#used_gpus[@]}" -gt 0 ]]; then
+      echo "ERROR: GPU_NOT_RELEASED nvidia-smi unavailable to verify used GPUs" >&2
+      echo "gpu_release_status: FAIL (nvidia-smi unavailable)"
+      release_failed=1
+    else
+      echo "gpu_release_status: OK (no GPUs allocated)"
+    fi
+  fi
+
+  if [[ "${release_failed}" -ne 0 && "${orig_rc}" -eq 0 ]]; then
+    exit 3
+  fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pick_ports() {
   "${PY_EXE}" -B - "$1" <<'PY'
