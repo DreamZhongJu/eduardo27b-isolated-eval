@@ -243,6 +243,12 @@ LEGACY_DIFFS: tuple[dict[str, str], ...] = (
 )
 
 
+# transformers 5.x stores ``_no_split_modules`` as a set, but veRL's ``apply_fsdp2`` indexes it with [0],
+# so the wrap classes must be explicit. Names are for Qwen3.6-27B (Qwen3_5ForConditionalGeneration).
+TUTOR_ARCHITECTURE = "Qwen3_5ForConditionalGeneration"
+FSDP_WRAP_CLASSES = ("Qwen3_5DecoderLayer", "Qwen3_5VisionBlock")
+
+
 def build_t074_overrides(
     *,
     work_dir: Path,
@@ -349,6 +355,8 @@ def build_t074_overrides(
         # veRL defaults the actor to fp32 (~25.5 GiB/GPU), which leaves too little free memory for vLLM.
         # bf16 applies to the frozen base; PEFT keeps the trainable LoRA weights in fp32 (as in T-053).
         f"actor_rollout_ref.actor.fsdp_config.model_dtype={hp['dtype']}",
+        "++actor_rollout_ref.actor.fsdp_config.wrap_policy.transformer_layer_cls_to_wrap="
+        f"[{','.join(FSDP_WRAP_CLASSES)}]",
         f"actor_rollout_ref.actor.fsdp_config.param_offload={str(bool(hp['param_offload'])).lower()}",
         f"actor_rollout_ref.actor.fsdp_config.optimizer_offload={str(bool(hp['optimizer_offload'])).lower()}",
         f"actor_rollout_ref.actor.checkpoint.save_contents=[{','.join(hp['checkpoint_save_contents'])}]",
@@ -500,6 +508,9 @@ def verify_resolved_config(cfg: Any, *, check_verl_registry: bool = False) -> di
     model_dtype = str(_get(cfg, "actor_rollout_ref.actor.fsdp_config.model_dtype"))
     if model_dtype not in ("bfloat16", "bf16"):
         raise ValueError(f"Resolved actor fsdp_config.model_dtype must be bf16, got {model_dtype!r}")
+    wrap = _get(cfg, "actor_rollout_ref.actor.fsdp_config.wrap_policy.transformer_layer_cls_to_wrap")
+    if wrap is None or isinstance(wrap, str) or tuple(str(x) for x in wrap) != FSDP_WRAP_CLASSES:
+        raise ValueError(f"Resolved fsdp_config.wrap_policy must list {FSDP_WRAP_CLASSES}, got {wrap!r}")
     test_freq = int(_get(cfg, "trainer.test_freq"))
     if test_freq > 0:
         raise ValueError(f"Resolved trainer.test_freq must be <= 0 (no Dev-100 validation), got {test_freq}")

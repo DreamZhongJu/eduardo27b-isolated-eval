@@ -114,8 +114,14 @@ def extract_rollout_sync_metrics(
         if hasattr(v, "aggregate"):
             v = v.aggregate()
         elif not isinstance(v, (int, float)) and hasattr(v, "__len__"):
-            # Before veRL's reduce_metrics each value is a per-rank list; reduce it the same way.
-            vals = [float(x) for x in v]
+            # Before veRL's reduce_metrics a value is a per-rank list, or a per-rank list of
+            # per-micro-batch lists (e.g. actor/pg_clipfrac); reduce it the same way (np.max/min/mean).
+            def _flat(o: Any) -> list[float]:
+                if not isinstance(o, (int, float)) and hasattr(o, "__len__"):
+                    return [f for x in o for f in _flat(x)]
+                return [float(o)]
+
+            vals = _flat(v)
             if not vals:
                 return None
             v = max(vals) if "max" in key else min(vals) if "min" in key else sum(vals) / len(vals)

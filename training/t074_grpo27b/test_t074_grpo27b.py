@@ -189,6 +189,8 @@ class TestT074ConfigAndEntrypoint(unittest.TestCase):
                 val = False
             elif v == "null":
                 val = None
+            elif v.startswith("[") and v.endswith("]"):
+                val = [x.strip() for x in v[1:-1].split(",") if x.strip()]  # Hydra yields a list
             else:
                 val = v.strip("'")
             cur = root
@@ -1605,6 +1607,8 @@ class TestT074KitV8Qwen4AndDownstreamPlumbing(unittest.TestCase):
             log.write_text(
                 "Traceback (most recent call last):\n"
                 "{'problem': 'Solve 2x=6', 'messages': [{'role': 'user', 'content': 'hidden'}]}\n"
+                '  File "/env/verl/trainer/ppo/ray_trainer.py", line 1, in fit\n'
+                "    boom()\n"
                 "RuntimeError: synthetic_boom\n",
                 encoding="utf-8",
             )
@@ -1752,7 +1756,7 @@ elif "trainer_entry" in j:
     rc = int(os.environ.get("T074_STUB_RC", "0"))
     if rc:
         print("Problem: SECRET_TEXT_1")
-        print("Traceback (most recent call last):\\nRuntimeError: stub trainer failure\\n[{'role': 'user', 'content': 'SECRET_TEXT_2'}]\\nValueError: Problem: SECRET_TEXT_3\\nSECRET_TEXT_4")
+        print("Traceback (most recent call last):\\n  File \\"/x/ray_trainer.py\\", line 1, in fit\\n    boom()\\nRuntimeError: stub trainer failure\\n  File \\"/x/json/decoder.py\\", line 2, in decode\\n    raise err\\nValueError: could not parse SECRET_TEXT_5\\n[{'role': 'user', 'content': 'SECRET_TEXT_2'}]\\nValueError: Problem: SECRET_TEXT_3\\nSECRET_TEXT_4")
     sys.exit(rc)
 else:
     sys.exit(97)
@@ -1859,6 +1863,7 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
         got, out, rec, base = self._run(steps_written=0)
         self.assertEqual(got, 6, out)
         self.assertIn("incomplete_steps: 0/3", out)
+        self.assertIn("trainer exited 0 but only 0/3 steps completed", out)
         self.assertIn("status: T074_SMOKE_FAILED", out)
 
     def test_children_outliving_trainer_are_terminated(self) -> None:
@@ -1876,7 +1881,7 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
     def test_per_rank_metric_lists_are_reduced_like_verl(self) -> None:
         m = te.extract_rollout_sync_metrics({
             "actor/kl_loss": [0.0, 0.01, 0.02, 0.03],
-            "actor/pg_clipfrac": [0.5, 0.5],
+            "actor/pg_clipfrac": [[0.2, 0.4], [0.6, 0.8], [0.2, 0.4], [0.6, 0.8]],  # per rank, per micro-batch
             "training/rollout_probs_diff_mean": [0.1, 0.3],
             "training/rollout_probs_diff_max": [0.2, 0.9],
         })
@@ -1899,9 +1904,53 @@ class TestStage1LauncherEndToEnd(unittest.TestCase):
         with self.assertRaises(ValueError):
             tcfg.verify_resolved_config(nested, check_verl_registry=False)
         nested["actor_rollout_ref"]["actor"]["fsdp_config"]["model_dtype"] = "bfloat16"
+        fc = nested["actor_rollout_ref"]["actor"]["fsdp_config"]
+        good = fc["wrap_policy"]["transformer_layer_cls_to_wrap"]
+        for bad in (None, "Qwen3_5DecoderLayer", ["Qwen3_5DecoderLayer"]):
+            fc["wrap_policy"]["transformer_layer_cls_to_wrap"] = bad
+            with self.assertRaises(ValueError):
+                tcfg.verify_resolved_config(nested, check_verl_registry=False)
+        fc["wrap_policy"]["transformer_layer_cls_to_wrap"] = good
         nested["trainer"]["test_freq"] = 1000
         with self.assertRaises(ValueError):
             tcfg.verify_resolved_config(nested, check_verl_registry=False)
+
+    def test_exception_message_withheld_when_origin_unknown_or_prose_module(self) -> None:
+        from training.t074_grpo27b import stage1_smoke as s1
+
+        lib = '  File "/env/verl/utils/fsdp_utils.py", line 546, in apply_fsdp2'
+        prose = '  File "/env/json/decoder.py", line 355, in raw_decode'
+        err = "TypeError: 'set' object is not subscriptable"
+        self.assertIn(err, s1._render_log_line([lib, "    x[0]", err], 2))
+        for rows in ([prose, "    raise", "JSONDecodeError: bad SECRET"], ["ValueError: bad SECRET"],
+                     ["(W pid=1) ERROR 12-27 grader ValueError: bad SECRET"]):
+            got = s1._render_log_line(rows, len(rows) - 1)
+            self.assertNotIn("SECRET", got)
+            self.assertIn("message withheld", got)
+        self.assertIn("CUDA error", s1._render_log_line(["RuntimeError: CUDA error: bad PTX"], 0))
+
+    def test_fsdp_wrap_class_check_rejects_wrong_model_and_missing_class(self) -> None:
+        import json
+        import sys
+        import types
+        from unittest import mock
+        from training.t074_grpo27b import stage1_smoke as s1
+
+        name = "transformers.models.qwen3_5.modeling_qwen3_5"
+        mod = types.ModuleType(name)
+        mod.Qwen3_5DecoderLayer = mod.Qwen3_5VisionBlock = object
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.json"
+            cfg.write_text(json.dumps({"architectures": [tcfg.TUTOR_ARCHITECTURE], "model_type": "qwen3_5"}))
+            with mock.patch.dict(sys.modules, {name: mod}), \
+                    mock.patch("importlib.import_module", lambda n: sys.modules[n]):
+                self.assertEqual(s1.verify_fsdp_wrap_classes(Path(td)), "ok")
+                del mod.Qwen3_5VisionBlock
+                with self.assertRaises(RuntimeError):
+                    s1.verify_fsdp_wrap_classes(Path(td))
+                cfg.write_text(json.dumps({"architectures": ["Other"], "model_type": "qwen3_5"}))
+                with self.assertRaises(RuntimeError):
+                    s1.verify_fsdp_wrap_classes(Path(td))
 
     def test_launcher_refuses_to_start_without_language_model_only(self) -> None:
         got, out, rec, base = self._run(help_text="usage: api_server")

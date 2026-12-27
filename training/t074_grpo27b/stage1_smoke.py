@@ -238,6 +238,21 @@ def probe_qwen4_help(qwen4_py: Path, *, timeout_s: float = 300.0) -> str:
     return out
 
 
+def verify_fsdp_wrap_classes(model_dir: Path = tcfg.SFT_MERGED_DIR) -> str:
+    """Check on the live machine that the explicit FSDP2 wrap classes exist for this model."""
+    import importlib
+
+    mcfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    if tcfg.TUTOR_ARCHITECTURE not in (mcfg.get("architectures") or []):
+        raise RuntimeError(f"Tutor architectures={mcfg.get('architectures')} != {tcfg.TUTOR_ARCHITECTURE}")
+    mt = str(mcfg.get("model_type"))
+    mod = importlib.import_module(f"transformers.models.{mt}.modeling_{mt}")
+    missing = [c for c in tcfg.FSDP_WRAP_CLASSES if not hasattr(mod, c)]
+    if missing:
+        raise RuntimeError(f"FSDP2 wrap classes missing from {mod.__name__}: {missing}")
+    return "ok"
+
+
 def build_proxy_cmd(
     py_exe: Path,
     *,
@@ -633,6 +648,36 @@ _ROOT_CAUSE_RE = re.compile(
     r"GateTimeoutError:|KeyError:|AttributeError:|EngineDeadError|Worker failed with error|"
     r"Failed to start|Address already in use)"
 )
+_TECH_ERROR_RE = re.compile(
+    r"(CUDA|cudaError|out of memory|OutOfMemory|Address already in use|EngineDeadError|NCCL|No space left|quota)",
+    re.IGNORECASE,
+)
+# Libraries and modules that parse problem/dialogue text and may quote it in exception messages.
+_PROSE_FRAME_RE = re.compile(r"(/eduardo/|/json/|math_verify|latex2sympy|/openai/|/httpx/|/pydantic|/ast\.py|/re/|sympy)")
+_EXC_TYPE_RE = re.compile(r"^(.*?\b\w*(?:Error|Exception|Interrupt)\b(?:\(\w+\))?):\s*\S")
+_FRAME_RE = re.compile(r'File "([^"]+)", line \d+')
+
+
+def _withhold_exception_message(raw_lines: Sequence[str], i: int) -> Optional[str]:
+    """Keep only the exception type when its origin is unknown or handles problem/dialogue text."""
+    m = _EXC_TYPE_RE.search(raw_lines[i])
+    if m is None or _TECH_ERROR_RE.search(raw_lines[i]) or _FRAME_RE.search(raw_lines[i]):
+        return None
+    if i and _FRAME_RE.search(raw_lines[i - 1]):
+        return None  # source line inside a traceback
+    frame = next((f.group(1) for j in range(i - 1, max(-1, i - 60), -1) if (f := _FRAME_RE.search(raw_lines[j]))), None)
+    if frame is not None and not _PROSE_FRAME_RE.search(frame):
+        return None
+    return f"{_sanitize_error_line(m.group(1), own=True)}: [message withheld; see server log]"
+
+
+def _render_log_line(raw_lines: Sequence[str], i: int) -> str:
+    body = _withhold_exception_message(raw_lines, i)
+    if body is None:
+        body = _sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)
+    return f"L{i + 1}: {body}"
+
+
 _SENSITIVE_PROSE_RE = re.compile(
     r'([\'"]messages[\'"]\s*:|[\'"]raw_prompt[\'"]\s*:|[\'"]problem[\'"]\s*:|'
     r'[\'"]ground_truth[\'"]\s*:|[\'"]transfer_problem[\'"]\s*:|'
@@ -683,12 +728,12 @@ def extract_earliest_error_snippet(
     if first_idx is None:
         start = max(0, len(raw_lines) - max_head_lines)
         for i in range(start, len(raw_lines)):
-            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)}")
+            out.append(_render_log_line(raw_lines, i))
         return out
 
     end_head = min(len(raw_lines), first_idx + max_head_lines)
     for i in range(first_idx, end_head):
-        out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)}")
+        out.append(_render_log_line(raw_lines, i))
         seen_idx.add(i)
 
     root_hits: list[int] = []
@@ -700,7 +745,7 @@ def extract_earliest_error_snippet(
     if root_hits:
         out.append("--- earliest_root_cause_lines ---")
         for i in root_hits:
-            out.append(f"L{i + 1}: {_sanitize_error_line(raw_lines[i], prev=raw_lines[i - 1] if i else None)}")
+            out.append(_render_log_line(raw_lines, i))
     return out
 
 
@@ -763,6 +808,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if qwen4_py != py_exe:
             probe_qwen4_help(qwen4_py)
             qwen4_flag_probe = "ok"
+        fsdp_wrap_classes = verify_fsdp_wrap_classes()
         raytmp = make_ray_tmp(base)
         ray_socket_bytes = len((str(raytmp) + _RAY_SOCK_SUFFIX).encode("utf-8"))
         for k, v in (
@@ -800,6 +846,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"service_gpus: {','.join(s['name'] + '=' + s['cuda_visible_devices'] for s in plan['services'])}")
         print(f"lora_hooks_wired: {res['lora_hooks_wired']}")
         print(f"qwen4_flag_probe: {qwen4_flag_probe}")
+        print(f"fsdp_wrap_classes: {fsdp_wrap_classes}")
         print(f"ray_socket_path_bytes: {ray_socket_bytes} (limit 107)")
         return int(res["rc"])
 
@@ -952,7 +999,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rc = 6
             print(f"incomplete_steps: {steps_done}/{args.steps}")
         if rc != 0:
-            failure_msg = f"trainer_entry exited with rc={rc}"
+            failure_msg = (
+                f"trainer exited 0 but only {steps_done}/{args.steps} steps completed"
+                if rc == 6 and steps_done != args.steps
+                else f"trainer_entry exited with rc={rc}"
+            )
             failed_logs.append(("trainer", "trainer.log"))
             for name, p in procs:
                 if p.poll() is not None and p.returncode != 0:
