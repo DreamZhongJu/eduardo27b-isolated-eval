@@ -375,7 +375,7 @@ def _check_config_consistency(
     }
 
     t070_manifest = _read_json_safe(t070_stage1_dir / "locked_manifest.json")
-    t070_summary = _read_json_safe(t070_stage1_dir / "stage1_summary.json")
+    t070_summary = _read_json_safe(t070_stage1_dir / "stage1_full_summary.json") or _read_json_safe(t070_stage1_dir / "stage1_summary.json")
     t053_summary = None
     if t053_stage3_dir.is_dir():
         for cand in sorted(t053_stage3_dir.glob("*summary*.json")):

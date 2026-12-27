@@ -513,11 +513,9 @@ async def evaluate_student_variants_batched_mode(
     if not student_clients:
         raise ValueError("student_clients must be non-empty")
 
-    try:
+    if require_runtime_deps:
         from training.cs_bsp_t052.batch_n_clients import call_student_batched_n as _caller
-    except Exception:
-        if require_runtime_deps:
-            raise
+    else:
         _caller = _call_student_batched_n_compat
 
     async def _eval_one_variant(idx: int, v: Mapping[str, Any]) -> dict[str, Any]:

@@ -88,7 +88,7 @@ T085_PROTOCOL_CONFIG: dict[str, Any] = {
 DEFAULT_T053_STAGE3_JSONL = (
     f"{PRO5000_BASE}/runs/t053_cs_bsp_27b_v1/stage3_eval/transcripts/dev100_27b_eval.jsonl"
 )
-DEFAULT_T070_STAGE1_DIR = f"{PRO5000_BASE}/runs/t070_csbsp_supplement_v1/stage1"
+DEFAULT_T070_STAGE1_DIR = f"{PRO5000_BASE}/runs/t070_csbsp_supplement_v1/stage1/full"
 DEFAULT_T070_ECHO_JSONL = f"{DEFAULT_T070_STAGE1_DIR}/transcripts/ECHO.jsonl"
 DEFAULT_PRETEST_CKPT = f"{PRO5000_BASE}/runs/t051_cs_bsp_dev100_v1/pretest/pretest_ckpt.jsonl"
 DEFAULT_DEV100_VAL_PARQUET = f"{PRO5000_BASE}/data/routeA_t026/val.parquet"
