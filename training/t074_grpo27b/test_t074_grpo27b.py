@@ -1346,5 +1346,85 @@ class TestT074KitV6SpaceAndCheckpointControl(unittest.TestCase):
                     else:
                         sys.modules[k] = old
 
+
+class TestT074KitV7QuotaAndSystemOutputParsing(unittest.TestCase):
+    """Kit v7 (inbox #12): column-based quota parsing + real Pro 5000 system-output fixtures."""
+
+    def _fake_disk_usage(self, path: str):
+        class _DU:
+            def __init__(self, free_gib: float) -> None:
+                self.free = int(free_gib * (1024 ** 3))
+        if path == "/dev/shm":
+            return _DU(61.56)
+        return _DU(417.27)
+
+    def test_quota_real_pro5000_nvme1n1_line(self) -> None:
+        real_out = (
+            "Disk quotas for user zhujie (uid 1000): \n"
+            "     Filesystem  blocks   quota   limit   grace   files   quota   limit   grace\n"
+            "   /dev/nvme1n1 304333080  314572800 524288000         1987172       0       0        \n"
+        )
+        info = s1.check_data_quota_gib(quota_output=real_out, disk_usage_fn=self._fake_disk_usage)
+        self.assertEqual(info["quota_fs"], "/dev/nvme1n1")
+        self.assertFalse(info["quota_over_soft"])
+        self.assertAlmostEqual(info["quota_used_gib"], 290.23, places=2)
+        self.assertAlmostEqual(info["quota_soft_gib"], 300.0, places=2)
+        self.assertAlmostEqual(info["quota_hard_gib"], 500.0, places=2)
+        self.assertAlmostEqual(info["quota_rem_gib"], 9.77, places=2)
+        self.assertAlmostEqual(info["df_shm_free_gib"], 61.56, places=2)
+        self.assertAlmostEqual(info["df_data_free_gib"], 417.27, places=2)
+
+    def test_quota_used_with_asterisk_over_soft_limit(self) -> None:
+        star_out = (
+            "Disk quotas for user zhujie (uid 1000):\n"
+            "     Filesystem  blocks   quota   limit   grace   files   quota   limit   grace\n"
+            "   /dev/nvme1n1 320000000* 314572800 524288000   6days 1987172       0       0\n"
+        )
+        info = s1.check_data_quota_gib(quota_output=star_out, disk_usage_fn=self._fake_disk_usage)
+        self.assertEqual(info["quota_fs"], "/dev/nvme1n1")
+        self.assertTrue(info["quota_over_soft"])
+        self.assertAlmostEqual(info["quota_rem_gib"], round((314572800 - 320000000) / (1024.0 ** 2), 2), places=2)
+        self.assertLess(info["quota_rem_gib"], 0.0)
+
+    def test_quota_long_device_name_wrapped_two_lines(self) -> None:
+        wrapped_out = (
+            "Disk quotas for user zhujie (uid 1000):\n"
+            "     Filesystem  blocks   quota   limit   grace   files   quota   limit   grace\n"
+            "   /dev/mapper/nvme1n1p1-very-long-volume-group-name\n"
+            "                304333080  314572800 524288000         1987172       0       0\n"
+        )
+        info = s1.check_data_quota_gib(quota_output=wrapped_out, disk_usage_fn=self._fake_disk_usage)
+        self.assertEqual(info["quota_fs"], "/dev/mapper/nvme1n1p1-very-long-volume-group-name")
+        self.assertAlmostEqual(info["quota_rem_gib"], 9.77, places=2)
+
+    def test_quota_missing_or_unparseable_raises_parse_failure_not_zero(self) -> None:
+        for bad_out in (
+            "",
+            "Disk quotas for user zhujie (uid 1000): none\n",
+            "Disk quotas for user zhujie (uid 1000):\n     Filesystem  blocks   quota   limit\n",
+            "quota: Cannot open quotafile on /data: Permission denied\n",
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                s1.check_data_quota_gib(quota_output=bad_out, disk_usage_fn=self._fake_disk_usage)
+            self.assertIn("解析失败", str(ctx.exception))
+            self.assertNotIn("0.0 GiB", str(ctx.exception))
+
+    def test_real_pro5000_nvidia_smi_idle_output_fixture(self) -> None:
+        real_gpu_mem = "0, 0\n1, 0\n2, 0\n3, 0\n4, 0\n5, 0\n6, 0\n7, 0\n"
+        real_gpu_apps = ""
+
+        def _fake_q(cmd):
+            if "--query-gpu=index,memory.used" in cmd:
+                return real_gpu_mem
+            if "--query-compute-apps=gpu_uuid,pid,used_memory" in cmd:
+                return real_gpu_apps
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        ok, reason, details = s1.check_gpus_idle(query_fn=_fake_q)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ALL_8_GPUS_IDLE")
+        self.assertEqual(details["mem_by_gpu"], {i: 0 for i in range(8)})
+        self.assertEqual(details["compute_apps"], [])
+
 if __name__ == "__main__":
     unittest.main()

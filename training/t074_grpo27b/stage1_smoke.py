@@ -309,25 +309,89 @@ def check_gpus_idle(
     return True, "ALL_8_GPUS_IDLE", {"mem_by_gpu": mem_by_gpu, "compute_apps": []}
 
 
-def check_data_quota_gib() -> dict[str, Any]:
-    """Best-effort personal quota check on /data (in addition to df free)."""
-    info: dict[str, Any] = {"df_data_free_gib": round(shutil.disk_usage("/data").free / (1024.0 ** 3), 2)}
-    info["df_shm_free_gib"] = round(shutil.disk_usage("/dev/shm").free / (1024.0 ** 3), 2)
-    try:
-        out = subprocess.check_output(["quota", "-u", "-w"], text=True, stderr=subprocess.STDOUT, timeout=10)
-        for line in out.splitlines():
-            if "/data" in line or re.search(r"\b\d+\*?\s+\d+\s+\d+\b", line):
-                nums = re.findall(r"(\d+)\*?", line)
-                if len(nums) >= 3:
-                    used_kb, soft_kb, hard_kb = int(nums[0]), int(nums[1]), int(nums[2])
-                    if soft_kb > 0:
-                        info["quota_used_gib"] = round(used_kb / (1024.0 ** 2), 2)
-                        info["quota_soft_gib"] = round(soft_kb / (1024.0 ** 2), 2)
-                        info["quota_hard_gib"] = round(hard_kb / (1024.0 ** 2), 2)
-                        info["quota_rem_gib"] = round((soft_kb - used_kb) / (1024.0 ** 2), 2)
-                        break
-    except Exception as exc:
-        info["quota_cmd_note"] = str(exc)
+def check_data_quota_gib(
+    *,
+    quota_output: Optional[str] = None,
+    disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
+) -> dict[str, Any]:
+    """Check /data and /dev/shm free space plus column-parsed personal /data quota.
+
+    Parses ``quota -u -w`` by whitespace columns (skipping column 0 filesystem/device
+    name such as ``/dev/nvme1n1``), handling over-soft ``*`` markers and wrapped
+    two-line device names. Raises ``RuntimeError`` containing ``解析失败`` when
+    ``quota`` fails or no valid quota row is found (never treats parse failure as 0).
+    """
+    info: dict[str, Any] = {
+        "df_data_free_gib": round(disk_usage_fn("/data").free / (1024.0 ** 3), 2),
+        "df_shm_free_gib": round(disk_usage_fn("/dev/shm").free / (1024.0 ** 3), 2),
+    }
+
+    if quota_output is None:
+        try:
+            proc = subprocess.run(
+                ["quota", "-u", "-w"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=10,
+                check=False,
+            )
+            out = proc.stdout or ""
+            rc = int(proc.returncode)
+        except Exception as exc:
+            raise RuntimeError(f"quota 解析失败: 命令执行异常 ({exc})") from exc
+    else:
+        out = str(quota_output)
+        rc = 0
+
+    num_used_re = re.compile(r"^(\d+)(\*?)$")
+    num_int_re = re.compile(r"^\d+$")
+    parsed_rows: list[tuple[str, int, int, int, bool]] = []
+    pending_fs: Optional[str] = None
+
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        tokens = line.split()
+        low = line.lower()
+        if low.startswith("disk quotas for") or tokens[0].lower() == "filesystem":
+            pending_fs = None
+            continue
+        if len(tokens) >= 4 and not num_used_re.match(tokens[0]):
+            m_used = num_used_re.match(tokens[1])
+            if m_used and num_int_re.match(tokens[2]) and num_int_re.match(tokens[3]):
+                parsed_rows.append(
+                    (tokens[0], int(m_used.group(1)), int(tokens[2]), int(tokens[3]), bool(m_used.group(2)))
+                )
+                pending_fs = None
+                continue
+        if len(tokens) == 1 and (tokens[0].startswith("/") or ":" in tokens[0]) and not num_used_re.match(tokens[0]):
+            pending_fs = tokens[0]
+            continue
+        if pending_fs is not None and len(tokens) >= 3:
+            m_used = num_used_re.match(tokens[0])
+            if m_used and num_int_re.match(tokens[1]) and num_int_re.match(tokens[2]):
+                parsed_rows.append(
+                    (pending_fs, int(m_used.group(1)), int(tokens[1]), int(tokens[2]), bool(m_used.group(2)))
+                )
+                pending_fs = None
+                continue
+        pending_fs = None
+
+    valid_rows = [r for r in parsed_rows if r[2] > 0]
+    chosen = next((r for r in valid_rows if "/data" in r[0]), valid_rows[0] if valid_rows else None)
+    if chosen is None:
+        snippet = " | ".join(l.strip() for l in out.splitlines() if l.strip())[:240]
+        raise RuntimeError(f"quota 解析失败 (rc={rc}): 未找到有效配额行 (stdout={snippet!r})")
+
+    fs_name, used_kb, soft_kb, hard_kb, over_soft = chosen
+    info["quota_fs"] = fs_name
+    info["quota_over_soft"] = over_soft
+    info["quota_used_gib"] = round(used_kb / (1024.0 ** 2), 2)
+    info["quota_soft_gib"] = round(soft_kb / (1024.0 ** 2), 2)
+    info["quota_hard_gib"] = round(hard_kb / (1024.0 ** 2), 2)
+    info["quota_rem_gib"] = round((soft_kb - used_kb) / (1024.0 ** 2), 2)
     return info
 
 
