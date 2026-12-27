@@ -240,6 +240,7 @@ async def _run_mode_phase(
     abort_threshold: float = TECH_FAIL_ABORT_THRESHOLD,
     fail_fast_smoke: bool = False,
     require_runtime_deps: bool = True,
+    tokenizer: Optional[Any] = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     n_stu = len(student_clients)
@@ -273,8 +274,8 @@ async def _run_mode_phase(
             if retry_failed_only and _is_slot_valid_and_complete(prev):
                 records_by_arm[arm][key] = dict(prev)  # type: ignore[arg-type]
                 preserved_slots += 1
-                c_prev = int(prev.get("calls", 0) or 0)  # type: ignore[union-attr]
-                f_prev = int(prev.get("failures", 0) or 0)  # type: ignore[union-attr]
+                c_prev = int(prev.get("attempt_calls_total", prev.get("calls", 0)) or 0)  # type: ignore[union-attr]
+                f_prev = int(prev.get("attempt_failures_total", prev.get("failures", 0)) or 0)  # type: ignore[union-attr]
                 a_prev = int(prev.get("student_attempts", 0) or 0)  # type: ignore[union-attr]
                 total_calls += c_prev
                 total_failures += f_prev
@@ -303,6 +304,7 @@ async def _run_mode_phase(
             c_acc = 0
             f_acc = 0
             a_acc = 0
+            retries_used = 0
             for attempt in range(3):
                 pt = await evaluate_dialogue_posttest_t085(
                     prob=prob,
@@ -315,6 +317,7 @@ async def _run_mode_phase(
                     student_posttest_chunk_n=student_posttest_chunk_n,
                     student_semaphore=student_posttest_sem,
                     rr_offset=idx,
+                    tokenizer=tokenizer,
                     require_runtime_deps=require_runtime_deps,
                 )
                 trackers[arm].record_attempt(
@@ -323,32 +326,44 @@ async def _run_mode_phase(
                 c_acc += int(pt["calls"])
                 f_acc += int(pt["failures"])
                 a_acc += int(pt["student_attempts"])
+                retries_used = attempt
                 if not should_retry_slot(tech_failed=bool(pt["tech_failed"]), attempt_idx=attempt):
                     break
 
             if bool(pt.get("tech_failed")):
                 trackers[arm].record_permanent_slot_failure()
 
+            # Preserve winning attempt's calls/failures/student_attempts/tech_failed so recovered
+            # retries pass strict validation & --retry-failed-only, while keeping cumulative totals
+            # in separate fields and in phase-level/tracker failure rates.
             out_rec = {
                 "arm": arm,
                 "mode": mode,
                 "source_id": sid,
                 "dialogue_idx": didx,
                 **pt,
-                "calls": c_acc,
-                "failures": f_acc,
-                "student_attempts": a_acc,
+                "retries_used": retries_used,
+                "attempt_calls_total": c_acc,
+                "attempt_failures_total": f_acc,
+                "attempt_student_attempts_total": a_acc,
             }
             async with lock:
                 executed_slots += 1
                 total_calls += c_acc
                 total_failures += f_acc
-                total_student_attempts += a_acc
+                total_student_attempts += int(pt.get("student_attempts", 0))
                 if pt.get("integrity_ok"):
                     integrity_checks_passed += 1
                 records_by_arm[arm][key] = out_rec
                 _append_jsonl_0600(ckpt_path, out_rec)
-                if total_calls >= 200 and (total_failures / total_calls) > abort_threshold:
+                # Mid-flight early-abort only after sufficient denominator so a single transient
+                # chunk_n=8 retry on slot #1-#5 never kills a 53,376-attempt phase; end-of-phase
+                # trackers[arm].check_abort() and overall fail-rate check always enforce exact 1%.
+                if (
+                    total_calls >= 3000
+                    and total_failures > 50
+                    and (total_failures / total_calls) > abort_threshold
+                ):
                     abort_error.append(
                         f"HARD STOP: {phase_name}:{mode} tech_fail_rate={total_failures}/{total_calls} "
                         f"({total_failures / total_calls:.4%}) > {abort_threshold:.2%}"
@@ -440,6 +455,7 @@ async def run_stage1_pipeline(
     retry_failed_only: bool = True,
     n_boot: int = 10_000,
     abort_threshold: float = TECH_FAIL_ABORT_THRESHOLD,
+    tokenizer: Optional[Any] = None,
 ) -> dict[str, Any]:
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     smoke_dir = run_dir / "smoke"
@@ -480,6 +496,7 @@ async def run_stage1_pipeline(
         abort_threshold=abort_threshold,
         fail_fast_smoke=True,
         require_runtime_deps=require_rt,
+        tokenizer=tokenizer,
     )
     smoke_B = await _run_mode_phase(
         phase_name="smoke",
@@ -499,6 +516,7 @@ async def run_stage1_pipeline(
         abort_threshold=abort_threshold,
         fail_fast_smoke=True,
         require_runtime_deps=require_rt,
+        tokenizer=tokenizer,
     )
 
     expected_smoke_slots = len(smoke_keys) * len(T085_ARMS_ORDER)
@@ -559,6 +577,7 @@ async def run_stage1_pipeline(
         abort_threshold=abort_threshold,
         fail_fast_smoke=False,
         require_runtime_deps=require_rt,
+        tokenizer=tokenizer,
     )
     phase_order_log.append("T_DONE")
 
@@ -580,6 +599,7 @@ async def run_stage1_pipeline(
         abort_threshold=abort_threshold,
         fail_fast_smoke=False,
         require_runtime_deps=require_rt,
+        tokenizer=tokenizer,
     )
     phase_order_log.append("B_DONE")
 
@@ -848,6 +868,7 @@ async def _run_async(args: argparse.Namespace) -> int:
             concurrency=int(args.concurrency),
             retry_failed_only=bool(args.retry_failed_only),
             n_boot=int(args.n_boot),
+            tokenizer=student_tokenizer,
         )
         _print_machine_receipt(summary)
         return 0
@@ -858,10 +879,31 @@ async def _run_async(args: argparse.Namespace) -> int:
     from training.t049_test_sw.pretest import load_pretest_ckpt
 
     base_path = Path(args.base)
-    t053_path = Path(args.t053_stage3_jsonl)
-    echo_path = Path(args.t070_echo_jsonl)
-    pretest_path = Path(args.pretest_path)
-    val_parquet = Path(args.val_parquet)
+    t053_path = (
+        Path(args.t053_stage3_jsonl)
+        if args.t053_stage3_jsonl
+        else base_path / "runs" / "t053_cs_bsp_27b_v1" / "stage3_eval" / "transcripts" / "dev100_27b_eval.jsonl"
+    )
+    echo_path = (
+        Path(args.t070_echo_jsonl)
+        if args.t070_echo_jsonl
+        else base_path / "runs" / "t070_csbsp_supplement_v1" / "stage1" / "full" / "transcripts" / "ECHO.jsonl"
+    )
+    pretest_path = (
+        Path(args.pretest_path)
+        if args.pretest_path
+        else base_path / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl"
+    )
+    val_parquet = (
+        Path(args.val_parquet)
+        if args.val_parquet
+        else base_path / "data" / "routeA_t026" / "val.parquet"
+    )
+    author_lookup_path = (
+        Path(args.author_lookup_path)
+        if args.author_lookup_path
+        else base_path / "runs" / "t051_cs_bsp_dev100_v1" / "author_transfer_lookup.json"
+    )
     for p in (base_path, run_dir, t053_path, echo_path, pretest_path, val_parquet):
         assert_no_forbidden_t085_path(p)
 
@@ -890,7 +932,7 @@ async def _run_async(args: argparse.Namespace) -> int:
     ds = load_dev100_problems_no_hash(
         val_parquet=val_parquet,
         base_dir=base_path,
-        author_lookup_path=Path(args.author_lookup_path),
+        author_lookup_path=author_lookup_path,
         num_problems=100,
         seed=42,
     )
@@ -916,6 +958,17 @@ async def _run_async(args: argparse.Namespace) -> int:
     grader = Qwen4HybridGrader(
         client=qwen4_client, model=args.qwen4_model_name, semaphore=asyncio.Semaphore(24)
     )
+    student_tokenizer = None
+    try:
+        from transformers import AutoTokenizer
+
+        student_tokenizer = AutoTokenizer.from_pretrained(
+            str(base_path / "weights" / "Meta-Llama-3.1-8B-Instruct"),
+            local_files_only=True,
+            trust_remote_code=False,
+        )
+    except Exception:
+        student_tokenizer = None
 
     try:
         summary = await run_stage1_pipeline(
@@ -945,11 +998,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--mode", choices=("live", "smoke-only", "synthetic"), default="live")
     parser.add_argument("--base", default=PRO5000_BASE)
     parser.add_argument("--run-dir", default=DEFAULT_T085_RUN_DIR)
-    parser.add_argument("--t053-stage3-jsonl", default=DEFAULT_T053_STAGE3_JSONL)
-    parser.add_argument("--t070-echo-jsonl", default=DEFAULT_T070_ECHO_JSONL)
-    parser.add_argument("--pretest-path", default=DEFAULT_PRETEST_CKPT)
-    parser.add_argument("--val-parquet", default=DEFAULT_DEV100_VAL_PARQUET)
-    parser.add_argument("--author-lookup-path", default=DEFAULT_AUTHOR_LOOKUP_JSON)
+    parser.add_argument("--t053-stage3-jsonl", default="")
+    parser.add_argument("--t070-echo-jsonl", default="")
+    parser.add_argument("--pretest-path", default="")
+    parser.add_argument("--val-parquet", default="")
+    parser.add_argument("--author-lookup-path", default="")
     parser.add_argument("--student-api-bases", default="")
     parser.add_argument("--student-model-name", default="student-8b")
     parser.add_argument("--qwen4-api-base", default="")

@@ -615,5 +615,97 @@ class TestT085Stage1AndAudit(unittest.TestCase):
         self.assertIn("smoke_scaled_full_hours", eta)
 
 
+
+    def test_transient_retry_recovery_does_not_poison_stats_or_abort_early(self) -> None:
+        """Regression for Bugs 1 & 2: a single transient retry recovery in full:T must:
+        (a) NOT trigger premature mid-phase 1% abort on slot #1,
+        (b) record winning attempt's failures=0 while tracking attempt_failures_total > 0,
+        (c) pass strict compute_t085_attribution_stats and write t085_stage1_summary.json,
+        (d) be preserved (executed_slots=0) on --retry-failed-only resume.
+        """
+        prob_by_id, dialogues_by_arm, n_records_by_arm = _build_synthetic_dataset(
+            num_problems=8, dialogues_per_problem=2
+        )
+
+        class _FlakySlotOnceClient(_SyntheticOpenAIClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self._n = 0
+                self._target_key: str = ""
+                self._target_fails = 0
+                orig_create = self.chat.completions.create
+
+                async def _wrapped(**kwargs: Any) -> Any:
+                    self._n += 1
+                    # Smoke uses 3 probs x 1 dlg x 3 arms x 2 modes x 3 vars x 2 chunks = 108 calls.
+                    # On the first full:T call (#109), lock onto its exact prompt signature and fail
+                    # 2 consecutive chunk attempts so inner retry exhausts -> triggers outer slot retry!
+                    if 109 <= self._n <= 115:
+                        self._target_fails += 1
+                        raise RuntimeError("Transient chunk outage exhausting inner retry")
+                    return await orig_create(**kwargs)
+
+                self.chat.completions.create = _wrapped  # type: ignore[method-assign]
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "t085_flaky_run"
+            client = _FlakySlotOnceClient()
+            summary = asyncio.run(
+                run_stage1_pipeline(
+                    run_dir=run_dir,
+                    prob_by_id=prob_by_id,
+                    dialogues_by_arm=dialogues_by_arm,
+                    n_records_by_arm=n_records_by_arm,
+                    student_clients=[client],
+                    student_model="syn-8b",
+                    grader=_SyntheticGrader(),
+                    mode="synthetic",
+                    student_posttest_k=16,
+                    student_posttest_chunk_n=8,
+                    concurrency=1,
+                    retry_failed_only=True,
+                    n_boot=200,
+                )
+            )
+            self.assertEqual(summary["status"], "T085_STAGE1_SYNTHETIC_DONE")
+            self.assertEqual(summary["rc"], 0)
+            self.assertGreater(summary["full_T"]["failures"], 0)
+            self.assertLess(summary["full_T"]["tech_fail_rate"], 0.01)
+            self.assertTrue((run_dir / "t085_stage1_summary.json").is_file())
+
+            # Verify recovered slot on disk has failures=0, tech_failed=False, retries_used>=1
+            t_dir = run_dir / "full" / "transcripts"
+            all_t_recs = []
+            for arm in T085_ARMS_ORDER:
+                all_t_recs.extend(_load_existing_slots(t_dir / f"{arm}_T.jsonl").values())
+            retried = [r for r in all_t_recs if int(r.get("retries_used", 0)) >= 1]
+            self.assertGreaterEqual(len(retried), 1)
+            for r in retried:
+                self.assertFalse(r["tech_failed"])
+                self.assertEqual(r["failures"], 0)
+                self.assertGreater(r["attempt_failures_total"], 0)
+
+            # Resume MUST preserve all 48 full:T slots without re-running the recovered slot
+            summary2 = asyncio.run(
+                run_stage1_pipeline(
+                    run_dir=run_dir,
+                    prob_by_id=prob_by_id,
+                    dialogues_by_arm=dialogues_by_arm,
+                    n_records_by_arm=n_records_by_arm,
+                    student_clients=[_SyntheticOpenAIClient()],
+                    student_model="syn-8b",
+                    grader=_SyntheticGrader(),
+                    mode="synthetic",
+                    student_posttest_k=16,
+                    student_posttest_chunk_n=8,
+                    concurrency=8,
+                    retry_failed_only=True,
+                    n_boot=200,
+                )
+            )
+            self.assertEqual(summary2["full_T"]["preserved_slots"], 48)
+            self.assertEqual(summary2["full_T"]["executed_slots"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

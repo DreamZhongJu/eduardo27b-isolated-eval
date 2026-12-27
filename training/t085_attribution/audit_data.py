@@ -683,25 +683,27 @@ def run_stage0_audit(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="T-085 Stage 0 Read-Only CPU Data & Config Audit")
     parser.add_argument("--base", default=PRO5000_BASE)
-    parser.add_argument("--t053-stage3-jsonl", default=DEFAULT_T053_STAGE3_JSONL)
-    parser.add_argument("--t070-stage1-dir", default=DEFAULT_T070_STAGE1_DIR)
-    parser.add_argument("--t070-echo-jsonl", default=DEFAULT_T070_ECHO_JSONL)
-    parser.add_argument("--pretest-path", default=DEFAULT_PRETEST_CKPT)
-    parser.add_argument("--val-parquet", default=DEFAULT_DEV100_VAL_PARQUET)
-    parser.add_argument("--author-lookup-path", default=DEFAULT_AUTHOR_LOOKUP_JSON)
+    parser.add_argument("--t053-stage3-jsonl", default="")
+    parser.add_argument("--t070-stage1-dir", default="")
+    parser.add_argument("--t070-echo-jsonl", default="")
+    parser.add_argument("--pretest-path", default="")
+    parser.add_argument("--val-parquet", default="")
+    parser.add_argument("--author-lookup-path", default="")
     parser.add_argument("--expected-dialogues-per-arm", type=int, default=EXPECTED_DIALOGUES_PER_ARM)
     parser.add_argument("--skip-weights", action="store_true")
     parser.add_argument("--synthetic-problems-json", default="")
     args = parser.parse_args(argv)
 
+    base_p = Path(args.base)
+    s1_dir = Path(args.t070_stage1_dir) if args.t070_stage1_dir else (base_p / "runs" / "t070_csbsp_supplement_v1" / "stage1" / "full")
     res = run_stage0_audit(
-        base_dir=Path(args.base),
-        t053_stage3_jsonl=Path(args.t053_stage3_jsonl),
-        t070_stage1_dir=Path(args.t070_stage1_dir),
-        t070_echo_jsonl=Path(args.t070_echo_jsonl),
-        pretest_path=Path(args.pretest_path),
-        val_parquet=Path(args.val_parquet),
-        author_lookup_path=Path(args.author_lookup_path),
+        base_dir=base_p,
+        t053_stage3_jsonl=Path(args.t053_stage3_jsonl) if args.t053_stage3_jsonl else (base_p / "runs" / "t053_cs_bsp_27b_v1" / "stage3_eval" / "transcripts" / "dev100_27b_eval.jsonl"),
+        t070_stage1_dir=s1_dir,
+        t070_echo_jsonl=Path(args.t070_echo_jsonl) if args.t070_echo_jsonl else (s1_dir / "transcripts" / "ECHO.jsonl"),
+        pretest_path=Path(args.pretest_path) if args.pretest_path else (base_p / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl"),
+        val_parquet=Path(args.val_parquet) if args.val_parquet else (base_p / "data" / "routeA_t026" / "val.parquet"),
+        author_lookup_path=Path(args.author_lookup_path) if args.author_lookup_path else (base_p / "runs" / "t051_cs_bsp_dev100_v1" / "author_transfer_lookup.json"),
         expected_dialogues_per_arm=int(args.expected_dialogues_per_arm),
         check_weights=not bool(args.skip_weights),
         synthetic_problems_json=Path(args.synthetic_problems_json) if args.synthetic_problems_json else None,
