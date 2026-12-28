@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 END_OF_CONVERSATION = "<end_of_conversation>"
 
 FORBIDDEN_VISIBLE_PRIVATE_TOKENS: tuple[str, ...] = (
+    END_OF_CONVERSATION,
     "<think>",
     "</think>",
     "<cs_bsp_memory>",
@@ -183,7 +184,7 @@ def assert_messages_no_private_tags(
     for idx, msg in enumerate(messages):
         content = str(msg.get("content") or "")
         for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS:
-            if tok in content:
+            if tok.lower() in content.lower():
                 raise PrivateTagLeakError(
                     f"Private tag {tok!r} leaked into {context} at message index {idx}"
                 )

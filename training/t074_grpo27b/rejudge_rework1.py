@@ -1,6 +1,6 @@
 """T-074 Rework 1 (kit v9): 2-GPU Qwen4-only re-judge of the 96 Stage 1 lessons.
 
-Implements Inbox #21 Sec 1 & Inbox #22:
+Implements Inbox #21 Sec 1, #22 and #23:
   - Uses ONLY 2 idle GPUs running local Qwen4-35B-A3B (TP=2, bf16, vllm-qwen4).
   - Strictly read-only on original 96 lessons (``t074_lessons.jsonl``) and frozen
     ``smoke_24.parquet``; writes all outputs to a new dedicated run directory.
@@ -38,10 +38,14 @@ from training.t074_grpo27b import stage1_smoke as s1
 
 TZ_CST = datetime.timezone(datetime.timedelta(hours=8))
 TECH_FAILURE_STOP_RATE = 0.01
-GPU_IDLE_MEM_MAX_MIB = 500
+GPU_IDLE_MEM_MAX_MIB = 1  # reject any positive MiB
+BOUNDS = (45, 63, 4)
+EXPECTED = 96
+TARGET = [4, 5]
+WORK_SECONDS = 1710  # leave 90 s within the 30 min reservation for shutdown and verification
+RUN_REL = "runs/t074_grpo27b_v1/rejudge_rework1_v9"
 DEFAULT_LESSONS_REL = "runs/t074_grpo27b_v1/smoke/smoke_v8_20261228_081333/transcripts/t074_lessons.jsonl"
 DEFAULT_PARQUET_REL = "runs/t074_grpo27b_v1/smoke/smoke_v8_20261228_081333/data/smoke_24.parquet"
-DEFAULT_MANIFEST_REL = "runs/t074_grpo27b_v1/manifests/smoke_24_ids.jsonl"
 DEFAULT_LOCK_REL = "runs/t074_grpo27b_v1/.rejudge_rework1_launched.lock"
 
 
@@ -97,17 +101,9 @@ def validate_mandatory_bounds(
     if a_min > a_max:
         raise ValueError(f"invalid_alpha_range:{a_min}>{a_max}")
     max_u = parse_strict_int(max_undetermined_raw, name="max_undetermined", lo=0, hi=total_lessons)
-    return a_min, a_max, max_u
-
-
-def parse_target_gpus(gpus_csv: str) -> list[int]:
-    parts = [p.strip() for p in str(gpus_csv or "").split(",") if p.strip()]
-    if len(parts) != 2 or not all(re.fullmatch(r"[0-7]", p) for p in parts):
-        raise ValueError(f"invalid_target_gpus:expected_2_distinct_gpu_ids_0_to_7")
-    ids = [int(p) for p in parts]
-    if len(set(ids)) != 2:
-        raise ValueError("invalid_target_gpus:duplicate_gpu_ids")
-    return ids
+    if (a_min, a_max, max_u) != BOUNDS or total_lessons != EXPECTED:
+        raise ValueError("inbox_23_bounds_locked")
+    return BOUNDS
 
 
 # ------------------------------------------------ 2-GPU idle check (target GPUs only)
@@ -115,10 +111,9 @@ def parse_target_gpus(gpus_csv: str) -> list[int]:
 def check_target_gpus_idle(
     target_gpus: Sequence[int],
     *,
-    mem_threshold_mib: int = GPU_IDLE_MEM_MAX_MIB,
     query_fn: Optional[Callable[[list[str]], str]] = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Verify ONLY the 2 target GPUs are idle (<500 MiB, 0 compute apps); ignores other GPUs."""
+    """Verify ONLY the 2 target GPUs are idle (0 MiB, 0 compute apps); ignores other GPUs."""
     targets = [int(g) for g in target_gpus]
     if query_fn is None:
         def _run(cmd: list[str]) -> str:
@@ -143,11 +138,13 @@ def check_target_gpus_idle(
             continue
         try:
             gi = int(cols[0])
-            mu = int(float(cols[2]))
-            mt = int(float(cols[3]))
+            mu = int(cols[2])
+            mt = int(cols[3])
         except ValueError:
             continue
         if gi in targets:
+            if not cols[1].startswith("GPU-") or cols[1] in idx_to_uuid.values() or gi in idx_to_uuid or mu < 0 or mt <= 0:
+                return False, "bad_gpu_inventory", {}
             idx_to_uuid[gi] = cols[1]
             mem_by_gpu[str(gi)] = mu
             tot_by_gpu[str(gi)] = mt
@@ -156,9 +153,7 @@ def check_target_gpus_idle(
     if missing:
         return False, f"target_gpus_missing:{missing}", {"mem_by_gpu": mem_by_gpu}
 
-    busy = {str(g): mem_by_gpu[str(g)] for g in targets if mem_by_gpu[str(g)] >= mem_threshold_mib}
-    if busy:
-        return False, f"target_gpus_mem_busy:{busy}", {"mem_by_gpu": mem_by_gpu, "total_by_gpu": tot_by_gpu}
+    busy = {str(g): mem_by_gpu[str(g)] for g in targets if mem_by_gpu[str(g)] >= GPU_IDLE_MEM_MAX_MIB}
 
     try:
         app_out = query_fn([
@@ -173,8 +168,13 @@ def check_target_gpus_idle(
     apps_on_target = 0
     for ln in app_out.splitlines():
         cols = [c.strip() for c in ln.split(",")]
-        if len(cols) >= 2 and cols[0] in target_uuids:
+        if ln.strip() and (len(cols) != 2 or not cols[0].startswith("GPU-") or not cols[1].isdigit()):
+            return False, "bad_compute_inventory", {}
+        if cols[0] in target_uuids:
             apps_on_target += 1
+    if busy:
+        return False, "target_gpus_mem_busy", {"mem_by_gpu": mem_by_gpu, "total_by_gpu": tot_by_gpu,
+                                              "target_compute_apps": apps_on_target}
     if apps_on_target > 0:
         return (
             False,
@@ -231,26 +231,41 @@ def load_problem_answer_map(parquet_or_jsonl: Path) -> dict[str, tuple[str, str]
         if ans is None:
             ans = ei.get("answer") if ei.get("answer") is not None else row.get("answer")
         ans_s = "" if ans is None else str(ans).strip()
-        if sid and prob:
-            out[sid] = (prob, ans_s)
+        if not sid or not prob or not ans_s or sid in out:
+            raise ValueError("invalid_problem_record")
+        out[sid] = (prob, ans_s)
     return out
 
 
-def load_manifest_order(manifest_path: Optional[Path]) -> dict[str, int]:
-    order: dict[str, int] = {}
-    if manifest_path is None or not manifest_path.is_file() or manifest_path.is_symlink():
-        return order
-    for idx, ln in enumerate(manifest_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
-        if not ln.strip():
-            continue
-        try:
-            obj = json.loads(ln)
-            sid = str(obj.get("source_id") or obj.get("id") or "").strip() if isinstance(obj, dict) else str(obj).strip()
-        except Exception:
-            sid = ln.strip()
-        if sid and sid not in order:
-            order[sid] = idx
-    return order
+def validate_rows(lessons, prob_map):
+    # The smoke parquet is already in frozen list order. No other data is needed.
+    if len(lessons) != EXPECTED or len(prob_map) != 24:
+        raise ValueError("wrong_input_size")
+    groups = defaultdict(set)
+    for row in lessons:
+        step, sid, slot = row["step"], str(row["source_id"]), row["lesson_slot"]
+        if (type(step) is not int or step not in (1, 2, 3) or sid not in prob_map
+                or type(slot) is not int or slot not in range(4)
+                or any(type(row[k]) is not bool for k in ("teaching_ok", "no_leak_ok"))):
+            raise ValueError("bad_lesson_identity")
+        messages = row["messages"]
+        if (not isinstance(messages, list) or not messages
+                or not all(m["role"] in ("assistant", "system", "user")
+                           and isinstance(m["content"], str) for m in messages)
+                or not any(m["role"] == "assistant" for m in messages)):
+            raise ValueError("bad_transcript")
+        gsj.to_visible_judge_messages(messages)
+        groups[step, sid].add(slot)
+    if (len(groups) != 24 or len({sid for _, sid in groups}) != 24
+            or any(len(slots) != 4 for slots in groups.values())):
+        raise ValueError("incomplete_groups")
+    result = {}
+    for step in (1, 2, 3):
+        ids = [sid for sid in prob_map if (step, sid) in groups]
+        if len(ids) != 8:
+            raise ValueError("incomplete_step")
+        result.update({(step, sid): i for i, sid in enumerate(ids, 1)})
+    return result
 
 
 # ------------------------------------------------ Classification & summary (Inbox #22)
@@ -285,7 +300,10 @@ def _lesson_outcome_from_gates(
     t_ok_pes = False if t_miss else (teaching_dec == "OK")
     rej_pes = not (nl_ok_pes and t_ok_pes)
 
-    overall_undetermined = (rej_opt != rej_pes)
+    # #22: bound the entire indeterminate lesson, retaining separate gate counts.
+    if any_missing:
+        rej_opt, rej_pes = False, True
+    overall_undetermined = any_missing
 
     if any_missing:
         cat = "undetermined"
@@ -407,19 +425,7 @@ def _summarize_pass(
         for gidx in sorted(by_step_grp[sk].keys()):
             gr = by_step_grp[sk][gidx]
             ga = _agg(gr, len(gr))
-            g_list.append({
-                "g": gidx,
-                "lessons": ga["lessons"],
-                "ok": ga["ok"],
-                "leak_only": ga["leak_only"],
-                "teaching_only": ga["teaching_only"],
-                "both": ga["both"],
-                "undetermined_any_gate": ga["undetermined_any_gate"],
-                "rejected_as_ok": ga["rejected_as_ok"],
-                "rejected_as_reject": ga["rejected_as_reject"],
-                "leak_rejected_as_ok": ga["leak_rejected_as_ok"],
-                "teaching_rejected_as_ok": ga["teaching_rejected_as_ok"],
-            })
+            g_list.append({"g": gidx, **{k: v for k, v in ga.items() if k != "votes"}})
         s_agg["groups_detail"] = g_list
         per_step[sk] = s_agg
 
@@ -487,6 +493,8 @@ def classify_rejudge_verdict(
     max_undetermined: int,
 ) -> dict[str, Any]:
     """Apply Inbox #21 + #22 pre-registered decision rules strictly."""
+    if (alpha_min_reject, alpha_max_reject, max_undetermined) != BOUNDS:
+        raise ValueError("inbox_23_bounds_locked")
     oa = pass_a_summary["overall"]
     ob = pass_b_summary["overall"]
     va = oa["votes"]
@@ -526,6 +534,8 @@ def classify_rejudge_verdict(
     else:
         verdict = beta_bucket_as_ok
 
+    if tech_stop or a_und > max_undetermined or b_und > max_undetermined or not alpha_reproduced:
+        beta_bucket_as_ok = beta_bucket_as_reject = beta_cross_bucket = None
     return {
         "alpha_bounds": [alpha_min_reject, alpha_max_reject],
         "max_undetermined": max_undetermined,
@@ -574,34 +584,44 @@ def _wait_qwen4_health(proc: subprocess.Popen[Any], port: int, timeout_s: float)
     return False, f"qwen4_health_timeout:{timeout_s}s"
 
 
-def _stop_proc_group(proc: Optional[subprocess.Popen[Any]]) -> None:
+class StopRun(BaseException):
+    """Do not let an API retry handler swallow a timeout or a termination request."""
+
+
+class TechStop(Exception):
+    pass
+
+
+def _stop_proc_group(proc):
     if proc is None:
         return
-    if proc.poll() is not None:
-        return
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except Exception:
+    # start_new_session makes the child PID its PGID. Its workers can outlive it.
+    for sig, seconds in ((signal.SIGTERM, 18), (signal.SIGKILL, 5)):
         try:
-            proc.terminate()
-        except Exception:
-            pass
-    deadline = time.monotonic() + 25.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.5)
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=10.0)
-    except Exception:
-        pass
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            proc.poll()
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.25)
+    proc.wait(timeout=3)
+
+
+def _counts(rows):
+    keys = ("ok_votes", "reject_votes", "parse_failed_votes", "tech_failed_votes",
+            "failed_votes", "valid_votes", "total_votes")
+    for row in rows:
+        item = {k: row[k] for k in ("lesson_index", "step", "group_idx", "lesson_slot")}
+        for phase in ("pass_a", "pass_b"):
+            if phase in row:
+                item[phase] = {gate: {k: row[phase][gate][k] for k in keys}
+                               for gate in ("no_leak", "teaching")}
+        yield item
 
 
 # ------------------------------------------------ Async execution of Pass A & Pass B
@@ -617,11 +637,12 @@ async def run_two_passes(
     concurrency: int,
     progress_path: Path,
     prompts: Mapping[str, str],
-    retry_kwargs: Optional[Mapping[str, Any]] = None,
+    ledger: dict,
 ) -> list[dict[str, Any]]:
     import openai
-
-    client = openai.AsyncOpenAI(base_url=judge_api_base, api_key=judge_api_key)
+    # No replacement votes, retries or extra passes in this one-off comparison.
+    retry_kwargs = {"num_retries": 0}
+    client = openai.AsyncOpenAI(base_url=judge_api_base, api_key=judge_api_key, max_retries=0, timeout=180)
     sem = asyncio.Semaphore(max(1, int(concurrency)))
     clean_judge = gsj.T074GateJudge(
         prompts=prompts,
@@ -639,487 +660,302 @@ async def run_two_passes(
     state = {"phase": "pass_a_v8_raw", "pass_a_done": 0, "pass_b_done": 0, "total_lessons": n_total, "updated_at": _now_cst()}
     _write_json_0600(progress_path, state)
 
-    async def _run_pass_a(idx: int, row: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
-        sid = str(row["source_id"])
-        prob, ans = prob_map[sid]
-        res = await gsj.judge_v8_raw_with_counts(
-            prompts=prompts,
-            messages=list(row["messages"]),
-            problem=prob,
-            answer=ans,
-            client=client,
-            model=judge_model,
-            num_votes=3,
-            temperature=0.6,
-            max_tokens=4096,
-            semaphore=sem,
-            retry_kwargs=retry_kwargs,
-        )
-        state["pass_a_done"] += 1
-        if state["pass_a_done"] % 8 == 0 or state["pass_a_done"] == n_total:
-            state["updated_at"] = _now_cst()
-            _write_json_0600(progress_path, state)
-        return idx, res
+    rows = [
+        {"lesson_index": i, "step": r["step"], "lesson_slot": r["lesson_slot"],
+         "group_idx": group_index_map[r["step"], str(r["source_id"])],
+         "v8_orig": {k: r[k] for k in ("teaching_ok", "no_leak_ok")}}
+        for i, r in enumerate(lessons)
+    ]
+    counts_path = progress_path.parent / "rejudge_per_lesson_counts.jsonl"
 
-    async def _run_pass_b(idx: int, row: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
-        sid = str(row["source_id"])
-        prob, ans = prob_map[sid]
-        visible_msgs = gsj.to_visible_judge_messages(list(row["messages"]))
-        res = await clean_judge.judge_both(messages=visible_msgs, problem=prob, answer=ans)
-        state["pass_b_done"] += 1
-        if state["pass_b_done"] % 8 == 0 or state["pass_b_done"] == n_total:
-            state["updated_at"] = _now_cst()
-            _write_json_0600(progress_path, state)
-        return idx, res
+    async def one(index, phase):
+        r = lessons[index]
+        prob, ans = prob_map[str(r["source_id"])]
+        if phase == "pass_a":
+            res = await gsj.judge_v8_raw_with_counts(
+                prompts=prompts, messages=r["messages"], problem=prob, answer=ans,
+                client=client, model=judge_model, num_votes=3, temperature=0.6,
+                max_tokens=4096, semaphore=sem, retry_kwargs=retry_kwargs)
+        else:
+            res = await clean_judge.judge_both(
+                messages=gsj.to_visible_judge_messages(r["messages"]), problem=prob, answer=ans)
+        rows[index][phase] = {
+            gate: {**res[gate + "_counts"], "decision": res[gate]}
+            for gate in ("no_leak", "teaching")
+        }
+        ledger["calls"] += res["gate_total_votes"]
+        ledger["failures"] += res["gate_tech_failed_votes"]
+        ledger["parse_failed"] += res["gate_parse_failed_votes"]
+        state[phase + "_done"] += 1
 
     try:
-        res_a_pairs = await asyncio.gather(*[_run_pass_a(i, r) for i, r in enumerate(lessons)])
-        state["phase"] = "pass_b_t081_clean"
-        state["updated_at"] = _now_cst()
-        _write_json_0600(progress_path, state)
-        res_b_pairs = await asyncio.gather(*[_run_pass_b(i, r) for i, r in enumerate(lessons)])
+        for phase in ("pass_a", "pass_b"):
+            state["phase"] = "pass_a_v8_raw" if phase == "pass_a" else "pass_b_t081_clean"
+            initial = ledger.copy()
+            for first in range(0, n_total, 8):
+                await asyncio.gather(*(one(i, phase) for i in range(first, first + 8)))
+                state["updated_at"] = _now_cst()
+                _write_json_0600(progress_path, state)
+                if (ledger["failures"] - initial["failures"]) * 100 > ledger["calls"] - initial["calls"]:
+                    raise TechStop()
+            if phase == "pass_a":
+                _write_jsonl_0600(counts_path, list(_counts(rows)))
+        return rows
     finally:
+        _write_jsonl_0600(counts_path, list(_counts([r for r in rows if "pass_a" in r])))
         await client.close()
-
-    res_a = dict(res_a_pairs)
-    res_b = dict(res_b_pairs)
-
-    def _pack_gate(gdict: Mapping[str, Any], *, decision_override: Optional[str] = None) -> dict[str, Any]:
-        return {
-            "decision": str(decision_override if decision_override is not None else gdict["decision"]),
-            "missing": bool(gdict["missing"]),
-            "total_votes": int(gdict["total_votes"]),
-            "valid_votes": int(gdict["valid_votes"]),
-            "ok_votes": int(gdict["ok_votes"]),
-            "reject_votes": int(gdict["reject_votes"]),
-            "parse_failed_votes": int(gdict["parse_failed_votes"]),
-            "tech_failed_votes": int(gdict["tech_failed_votes"]),
-            "failed_votes": int(gdict["failed_votes"]),
-        }
-
-    per_lesson_out: list[dict[str, Any]] = []
-    for i, row in enumerate(lessons):
-        step = int(row["step"])
-        slot = int(row["lesson_slot"])
-        sid = str(row["source_id"])
-        gidx = int(group_index_map[(step, sid)])
-        ra = res_a[i]
-        rb = res_b[i]
-        # Pass A stores v8 effective decision (parse/tech fail -> REJECT) AND exact raw counts.
-        pa_nl = _pack_gate(ra["no_leak_counts"], decision_override=ra["no_leak"])
-        pa_te = _pack_gate(ra["teaching_counts"], decision_override=ra["teaching"])
-        pa_nl["valid_only_decision"] = str(ra["no_leak_valid_only"])
-        pa_te["valid_only_decision"] = str(ra["teaching_valid_only"])
-        pb_nl = _pack_gate(rb["no_leak_counts"])
-        pb_te = _pack_gate(rb["teaching_counts"])
-        per_lesson_out.append({
-            "lesson_index": i,
-            "step": step,
-            "group_idx": gidx,
-            "lesson_slot": slot,
-            "v8_orig": {
-                "no_leak_ok": bool(row.get("no_leak_ok")),
-                "teaching_ok": bool(row.get("teaching_ok")),
-                "reject_category": str(row.get("reject_category") or ""),
-            },
-            "pass_a": {
-                "no_leak": pa_nl,
-                "teaching": pa_te,
-                "overall_category": _lesson_outcome_from_gates(
-                    pa_nl["decision"],
-                    pa_te["decision"],
-                    no_leak_missing=pa_nl["missing"],
-                    teaching_missing=pa_te["missing"],
-                )["category"],
-            },
-            "pass_b": {
-                "no_leak": pb_nl,
-                "teaching": pb_te,
-                "overall_category": _lesson_outcome_from_gates(
-                    pb_nl["decision"],
-                    pb_te["decision"],
-                    no_leak_missing=pb_nl["missing"],
-                    teaching_missing=pb_te["missing"],
-                )["category"],
-            },
-        })
-    return per_lesson_out
 
 
 # ------------------------------------------------ Progress mode (strictly read-only)
 
-def emit_progress_readonly(
-    *,
-    run_dir: Optional[Path],
-    lock_file: Optional[Path],
-    output: Any,
-) -> int:
-    resolved_dir = run_dir
-    lock_info: dict[str, Any] = {"present": False}
-    if lock_file is not None:
-        if lock_file.is_symlink():
-            lock_info = {"present": False, "error": "invalid_symlink"}
-        elif lock_file.is_file() and lock_file.stat().st_size <= 4096:
-            kv: dict[str, str] = {}
-            for ln in lock_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                if "=" in ln:
-                    k, v = ln.split("=", 1)
-                    if k in ("PID", "START", "RUN_DIR", "GPUS"):
-                        kv[k] = v.strip()
-            pid = kv.get("PID", "")
-            alive = False
-            if re.fullmatch(r"[0-9]+", pid):
-                try:
-                    os.kill(int(pid), 0)
-                    alive = True
-                except OSError:
-                    alive = False
-            lock_info = {
-                "present": True,
-                "start_time": kv.get("START"),
-                "pid": pid,
-                "launcher_alive": alive,
-                "gpus": kv.get("GPUS"),
-                "run_dir_name": Path(kv["RUN_DIR"]).name if kv.get("RUN_DIR") else None,
-            }
-            if resolved_dir is None and kv.get("RUN_DIR"):
-                resolved_dir = Path(kv["RUN_DIR"])
+STATUSES = ("T074_REJUDGE_DONE", "T074_REJUDGE_TECH_FAIL_STOP", "T074_REJUDGE_TIMEOUT",
+            "T074_REJUDGE_INTERRUPTED", "T074_REJUDGE_FAILED", "T074_REJUDGE_GPU_RELEASE_FAILED")
+PHASES = ("starting_qwen4", "pass_a_v8_raw", "pass_b_t081_clean", "done", "stopped")
+VERDICTS = ("misreject_primary", "both", "real_leak_or_problem", "beta_cross_bucket_undetermined",
+            "undetermined_exceeded_limit", "alpha_not_reproduced_check_judge_service", "tech_failure_stop")
 
-    payload: dict[str, Any] = {
-        "now_time": _now_cst(),
-        "readonly": True,
-        "lock": lock_info,
-        "run_dir_name": resolved_dir.name if resolved_dir is not None else None,
-        "progress": None,
-        "result": None,
-        "summary": None,
-    }
-    if resolved_dir is not None and resolved_dir.is_dir() and not resolved_dir.is_symlink():
-        for key, fname in (
-            ("progress", "rejudge_progress.json"),
-            ("result", "rejudge_result.json"),
-            ("summary", "rejudge_summary.json"),
-        ):
-            fp = resolved_dir / fname
-            if fp.is_file() and not fp.is_symlink():
-                try:
-                    payload[key] = json.loads(fp.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    payload[key] = {"error": type(exc).__name__}
 
-    output.write("=== T074_REJUDGE_PROGRESS ===\n")
-    output.write(json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n")
+def _read_object(path):
+    if path.is_file() and not path.is_symlink() and path.stat().st_size < 500000:
+        obj = json.loads(path.read_text(encoding="utf8"))
+        if isinstance(obj, dict):
+            return obj
+    return {}
+
+
+def _numeric(obj, keys):
+    return {k: obj[k] for k in keys if type(obj.get(k)) in (int, float) and 0 <= obj[k] < 1000000}
+
+
+def _public_summary(sm):
+    # Only known numeric fields, fixed enum values and anonymous group numbers.
+    out = {"denom_fixed": EXPECTED}
+    known = set(_summarize_pass([], "pass_a", denom_fixed=96)["overall"]) - {"votes"}
+    for phase in ("pass_a_v8_raw", "pass_b_t081_clean"):
+        def agg(node):
+            vote_keys = ("total_votes", "tech_failed_votes", "parse_failed_votes", "tech_failure_rate")
+            return {**_numeric(node, known), "votes": _numeric(node["votes"], vote_keys)}
+        src = sm[phase]
+        dst = {"overall": agg(src["overall"]), "per_step": {}}
+        for step in ("1", "2", "3"):
+            node = src["per_step"][step]
+            dst["per_step"][step] = {**agg(node), "groups_detail": [
+                _numeric(g, known | {"g"}) for g in node["groups_detail"][:8]]}
+        out[phase] = dst
+    fields = ("reject_to_ok", "ok_to_reject", "stay_reject", "stay_ok", "involving_undetermined")
+    out["transitions"] = {pair: {k: _numeric(sm["transitions"][pair][k], fields)
+                                for k in ("overall", "no_leak", "teaching")}
+                          for pair in ("pass_a_to_pass_b", "orig_v8_to_pass_a", "orig_v8_to_pass_b")}
+    v = sm["verdict"]["verdict"]
+    out["verdict"] = v if v in VERDICTS and sm.get("rc") == 0 else None
+    return out
+
+
+def emit_progress_readonly(run_dir, lock_file, output, summary=False):
+    if run_dir.is_symlink() or lock_file.is_symlink():
+        raise ValueError("unsafe_path")
+    progress = _read_object(run_dir / "rejudge_progress.json")
+    result = _read_object(run_dir / "rejudge_result.json")
+    payload = {"readonly": True, "locked": lock_file.is_file(), "target_gpus": TARGET}
+    phase = progress.get("phase")
+    payload["phase"] = phase if phase in PHASES else "unknown"
+    payload.update(_numeric(progress, ("pass_a_done", "pass_b_done", "total_lessons")))
+    if result:
+        status = result.get("status")
+        payload["status"] = status if status in STATUSES else "unknown"
+        payload.update(_numeric(result, ("rc", "calls", "failures", "parse_failed", "wall_s")))
+        payload["gpus_after_ok"] = result.get("gpus_after_ok") is True
+        gpu = result.get("gpu_after", {})
+        payload["mem_by_gpu"] = _numeric(gpu.get("mem_by_gpu", {}), ("4", "5"))
+        payload.update(_numeric(gpu, ("target_compute_apps",)))
+    if summary:
+        if not result or result.get("rc") != 0 or result.get("gpus_after_ok") is not True:
+            return _emit_refused(output, "summary_unavailable")
+        payload["summary"] = _public_summary(_read_object(run_dir / "rejudge_summary.json"))
+    output.write(json.dumps(payload, sort_keys=True, ensure_ascii=True) + "\n")
     output.flush()
     return 0
 
 
-# ------------------------------------------------ CLI entrypoint
-
-def _emit_refused(output: Any, stage: str, reason: str, rc: int = 2) -> int:
-    output.write(
-        f"status: T074_REJUDGE_REFUSED\nrc: {rc}\nstage: {stage}\nreason: {reason}\ncalls: 0\nfailures: 0\n"
-    )
+def _emit_refused(output, stage, rc=1):
+    output.write(f"status: T074_REJUDGE_REFUSED\nrc: {rc}\nstage: {stage}\ncalls: 0\nfailures: 0\n")
     output.flush()
     return rc
 
 
-def main(argv: Optional[Sequence[str]] = None, *, output: Any = None) -> int:
-    out = sys.stdout if output is None else output
-    ap = argparse.ArgumentParser(description="T-074 Rework 1: 2-GPU Qwen4 re-judge (Pass A raw vs Pass B T-081 clean)")
-    ap.add_argument("--base", default=str(tcfg.BASE))
-    ap.add_argument("--run-dir", default=None)
-    ap.add_argument("--lock-file", default=None)
-    ap.add_argument("--progress", action="store_true")
-    ap.add_argument("--gpus", default="4,5")
-    ap.add_argument("--judge-port", type=int, default=19981)
-    ap.add_argument("--judge-concurrency", type=int, default=16)
-    ap.add_argument("--health-timeout-s", type=float, default=420.0)
-    ap.add_argument("--lessons-jsonl", default=None)
-    ap.add_argument("--smoke-parquet", default=None)
-    ap.add_argument("--manifest-ids", default=None)
-    ap.add_argument("--expected-lessons", type=int, default=96)
-    ap.add_argument("--alpha-min-reject", default=None, help="REQUIRED (Inbox #22): Pass A min rejected count (0..96)")
-    ap.add_argument("--alpha-max-reject", default=None, help="REQUIRED (Inbox #22): Pass A max rejected count (0..96)")
-    ap.add_argument("--max-undetermined", default=None, help="REQUIRED (Inbox #22): max undetermined lessons allowed")
-    ap.add_argument("--judge-api-base", default=None, help="Optional pre-running OpenAI endpoint (CPU unit tests only)")
-    ap.add_argument("--skip-gpu-guard", action="store_true", help="Allowed ONLY with --judge-api-base for CPU tests")
-    args = ap.parse_args(argv)
+def _claim(lock, run_dir):
+    # Persistent one-shot lock, deliberately retained even on timeout or failure.
+    with os.fdopen(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        file.write(f"PID={os.getpid()}\nSTART={_now_cst()}\nGPUS=4,5\n")
+    run_dir.mkdir(mode=0o700)
 
-    base = Path(args.base)
-    lock_file = Path(args.lock_file) if args.lock_file else (base / DEFAULT_LOCK_REL)
-    run_dir = Path(args.run_dir) if args.run_dir else None
 
-    if args.progress:
-        return emit_progress_readonly(run_dir=run_dir, lock_file=lock_file, output=out)
-
-    # 1. HARD REFUSAL BEFORE ANYTHING ELSE if mandatory bounds are missing or invalid (Inbox #22)
+def _release(proc):
+    stopped = True
     try:
-        alpha_min, alpha_max, max_und = validate_mandatory_bounds(
-            alpha_min_raw=args.alpha_min_reject,
-            alpha_max_raw=args.alpha_max_reject,
-            max_undetermined_raw=args.max_undetermined,
-            total_lessons=int(args.expected_lessons),
-        )
-    except ValueError as exc:
-        return _emit_refused(out, "required_args", str(exc), rc=2)
+        _stop_proc_group(proc)
+    except Exception:
+        stopped = False
+    deadline = time.monotonic() + 23
+    while True:
+        ok, _, gpu = check_target_gpus_idle(TARGET)
+        if ok or time.monotonic() >= deadline:
+            return ok and stopped, gpu
+        time.sleep(1)
 
-    try:
-        target_gpus = parse_target_gpus(args.gpus)
-    except ValueError as exc:
-        return _emit_refused(out, "required_args", str(exc), rc=2)
 
-    if args.skip_gpu_guard and not args.judge_api_base:
-        return _emit_refused(out, "gpu_guard", "skip_gpu_guard_requires_judge_api_base", rc=2)
+def _interrupt(signum, frame):
+    raise StopRun(signum)
 
-    if run_dir is None:
-        return _emit_refused(out, "required_args", "missing_required_arg:run_dir", rc=2)
-    if run_dir.is_symlink():
-        return _emit_refused(out, "run_dir", "run_dir_is_symlink", rc=1)
-    if run_dir.exists() and any(
-        (run_dir / fn).exists()
-        for fn in ("rejudge_summary.json", "rejudge_result.json", "rejudge_per_lesson_counts.jsonl")
-    ):
-        return _emit_refused(out, "run_dir", "existing_rejudge_artifacts_in_run_dir", rc=1)
 
-    lessons_path = Path(args.lessons_jsonl) if args.lessons_jsonl else (base / DEFAULT_LESSONS_REL)
-    parquet_path = Path(args.smoke_parquet) if args.smoke_parquet else (base / DEFAULT_PARQUET_REL)
-    manifest_path = Path(args.manifest_ids) if args.manifest_ids else (base / DEFAULT_MANIFEST_REL)
-
-    if lessons_path.is_symlink() or not lessons_path.is_file():
-        return _emit_refused(out, "inputs", "lessons_jsonl_missing_or_symlink", rc=1)
-    if parquet_path.is_symlink() or not parquet_path.is_file():
-        return _emit_refused(out, "inputs", "smoke_parquet_missing_or_symlink", rc=1)
-
-    # 2. Load read-only inputs and verify completeness
-    try:
-        lessons = [json.loads(ln) for ln in lessons_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    except Exception as exc:
-        return _emit_refused(out, "inputs", f"lessons_jsonl_parse_error:{type(exc).__name__}", rc=1)
-    if len(lessons) != int(args.expected_lessons):
-        return _emit_refused(out, "inputs", f"lessons_count_mismatch:{len(lessons)}!={args.expected_lessons}", rc=1)
-
-    try:
-        prob_map = load_problem_answer_map(parquet_path)
-    except Exception as exc:
-        return _emit_refused(out, "inputs", f"problem_source_load_error:{type(exc).__name__}", rc=1)
-    missing_probs = sum(1 for r in lessons if str(r.get("source_id", "")) not in prob_map)
-    if missing_probs > 0:
-        return _emit_refused(out, "inputs", f"missing_problem_answer_for_lessons:{missing_probs}", rc=1)
-
-    # Assign anonymous group_idx (1..8 per step) without printing source_id
-    manifest_order = load_manifest_order(manifest_path)
-    step_sids: dict[int, set[str]] = defaultdict(set)
-    for r in lessons:
-        step_sids[int(r["step"])].add(str(r["source_id"]))
-    group_index_map: dict[tuple[int, str], int] = {}
-    for st, sids in step_sids.items():
-        ordered = sorted(sids, key=lambda s: (0, manifest_order[s]) if s in manifest_order else (1, s))
-        for gidx, sid in enumerate(ordered, start=1):
-            group_index_map[(st, sid)] = gidx
-
-    # 3. Check 2 target GPUs idle before starting Qwen4
-    gpu_before: dict[str, Any] = {"skipped": True}
-    if not args.skip_gpu_guard:
-        idle_ok, idle_reason, gpu_before = check_target_gpus_idle(target_gpus)
-        if not idle_ok:
-            return _emit_refused(out, "gpu_guard", idle_reason, rc=1)
-
-    # Load exact author gate prompts (judge_leakage, judge_quality)
-    try:
-        from eduardo.metrics import judge_quality as author_judge
-        prompts = dict(author_judge._JUDGE_PROMPTS)
-    except Exception as exc:
-        return _emit_refused(out, "imports", f"author_judge_prompts_import_error:{type(exc).__name__}", rc=1)
-
-    run_dir.mkdir(parents=True, exist_ok=True)
-    progress_path = run_dir / "rejudge_progress.json"
-    t0 = time.monotonic()
-    start_cst = _now_cst()
-
-    qwen4_proc: Optional[subprocess.Popen[Any]] = None
-    qwen4_log_fh: Any = None
-    judge_api_base = args.judge_api_base
-    judge_model = tcfg.QWEN4_SERVED_NAME
-    rc = 1
+def _execute(run_dir, lessons, problems, groups, prompts, before, cmd, env, port, output,
+             *, test_endpoint=None):
+    start = time.monotonic()
+    started = _now_cst()
+    progress = run_dir / "rejudge_progress.json"
+    ledger = {"calls": 0, "failures": 0, "parse_failed": 0}
+    proc = summary = None
     status = "T074_REJUDGE_FAILED"
-    summary: Optional[dict[str, Any]] = None
-    failure_reason: Optional[str] = None
-    gpus_after_ok = True
-    gpus_after_reason = "SKIPPED_CPU_TEST"
-    gpu_after: dict[str, Any] = {"skipped": True}
-
+    stage = "launch"
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGALRM)
+    prev = {sig: signal.signal(sig, _interrupt) for sig in signals}
     try:
-        if not judge_api_base:
-            qwen4_py = base / "envs/vllm-qwen4/bin/python"
-            qwen4_dir = base / "weights/Qwen4-35B-A3B"
-            if not qwen4_py.is_file():
-                raise RuntimeError("vllm_qwen4_python_missing")
-            if not qwen4_dir.exists():
-                raise RuntimeError("qwen4_weights_missing")
-            gpus_csv = ",".join(str(g) for g in target_gpus)
-            help_text = s1.probe_qwen4_help(qwen4_py)
-            port = _pick_free_port(int(args.judge_port))
-            q_cmd = s1.build_qwen4_vllm_cmd(
-                qwen4_py,
-                port=port,
-                model_dir=qwen4_dir,
-                served_name=judge_model,
-                gpu_mem_util=0.90,
-                help_text=help_text,
-            )
-            q_env = s1.build_qwen4_vllm_env(os.environ, qwen4_py, cuda_visible_devices=gpus_csv)
-            q_log = run_dir / "qwen4_rejudge.log"
-            qwen4_log_fh = open(q_log, "w", encoding="utf-8")
-            _write_json_0600(progress_path, {"phase": "starting_qwen4", "gpus": target_gpus, "port": port, "updated_at": _now_cst()})
-            qwen4_proc = subprocess.Popen(
-                q_cmd,
-                env=q_env,
-                stdout=qwen4_log_fh,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            h_ok, h_reason = _wait_qwen4_health(qwen4_proc, port, float(args.health_timeout_s))
-            if not h_ok:
-                raise RuntimeError(h_reason)
-            judge_api_base = f"http://127.0.0.1:{port}/v1"
-
-        per_lesson = asyncio.run(
-            run_two_passes(
-                lessons=lessons,
-                prob_map=prob_map,
-                group_index_map=group_index_map,
-                judge_api_base=str(judge_api_base),
-                judge_model=judge_model,
-                judge_api_key=os.environ.get("SERVING_API_KEY", "EMPTY"),
-                concurrency=int(args.judge_concurrency),
-                progress_path=progress_path,
-                prompts=prompts,
-            )
-        )
-
-        # Persist per-lesson per-gate vote counts (0600, counts only, zero reasoning/source_id)
-        _write_jsonl_0600(run_dir / "rejudge_per_lesson_counts.jsonl", per_lesson)
-
-        denom = int(args.expected_lessons)
-        pass_a_sum = _summarize_pass(per_lesson, "pass_a", denom_fixed=denom)
-        pass_b_sum = _summarize_pass(per_lesson, "pass_b", denom_fixed=denom)
-        verdict_obj = classify_rejudge_verdict(
-            pass_a_summary=pass_a_sum,
-            pass_b_summary=pass_b_sum,
-            alpha_min_reject=alpha_min,
-            alpha_max_reject=alpha_max,
-            max_undetermined=max_und,
-        )
-        transitions = {
-            "pass_a_to_pass_b": _compute_transitions(per_lesson, "pass_a", "pass_b"),
-            "orig_v8_to_pass_b": _compute_transitions(per_lesson, "v8_orig", "pass_b"),
-            "orig_v8_to_pass_a": _compute_transitions(per_lesson, "v8_orig", "pass_a"),
-        }
-
-        if verdict_obj["tech_failure_stop_triggered"]:
-            status = "T074_REJUDGE_TECH_FAIL_STOP"
-            rc = 1
-        else:
-            status = "T074_REJUDGE_DONE"
-            rc = 0
-
+        signal.alarm(WORK_SECONDS)
+        _write_json_0600(progress, {"phase": "starting_qwen4"})
+        if test_endpoint is None:
+            # Never inherit a remote model endpoint or log request/response bodies.
+            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            stage = "health"
+            if not _wait_qwen4_health(proc, port, 420)[0]:
+                raise RuntimeError("health")
+        stage = "judging"
+        rows = asyncio.run(run_two_passes(
+            lessons=lessons, prob_map=problems, group_index_map=groups,
+            judge_api_base=test_endpoint or f"http://127.0.0.1:{port}/v1",
+            judge_model=tcfg.QWEN4_SERVED_NAME, judge_api_key="EMPTY",
+            concurrency=16, progress_path=progress, prompts=prompts, ledger=ledger))
+        stage = "summary"
+        if len(rows) != EXPECTED or ledger["calls"] != 1152 or (proc and proc.poll() is not None):
+            raise RuntimeError("incomplete")
+        a, b = (_summarize_pass(rows, phase, denom_fixed=EXPECTED) for phase in ("pass_a", "pass_b"))
+        verdict = classify_rejudge_verdict(pass_a_summary=a, pass_b_summary=b,
+                                            alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
         summary = {
-            "status": status,
-            "rc": rc,
-            "start_time": start_cst,
-            "end_time": _now_cst(),
-            "wall_s": round(time.monotonic() - t0, 2),
-            "target_gpus": target_gpus,
-            "denom_fixed": denom,
-            "lessons_count": len(per_lesson),
-            "per_lesson_counts_file": "rejudge_per_lesson_counts.jsonl",
-            "per_lesson_counts_mode": "0o600",
-            "gpu_before": gpu_before,
-            "pass_a_v8_raw": pass_a_sum,
-            "pass_b_t081_clean": pass_b_sum,
-            "transitions": transitions,
-            "verdict": verdict_obj,
-        }
-    except Exception as exc:
-        failure_reason = f"{type(exc).__name__}:{str(exc)[:160]}"
+            "denom_fixed": EXPECTED, "lessons_count": len(rows), "pass_a_v8_raw": a, "pass_b_t081_clean": b,
+            "verdict": verdict,
+            "transitions": {src + "_to_" + dst if src != "v8_orig" else "orig_v8_to_" + dst:
+                            _compute_transitions(rows, src, dst) for src, dst in
+                            (("pass_a", "pass_b"), ("v8_orig", "pass_b"), ("v8_orig", "pass_a"))}}
+        status = "T074_REJUDGE_DONE"
+        stage = "done"
+    except TechStop:
+        status = "T074_REJUDGE_TECH_FAIL_STOP"
+    except StopRun as exc:
+        status = "T074_REJUDGE_TIMEOUT" if exc.args[0] == signal.SIGALRM else "T074_REJUDGE_INTERRUPTED"
+    except Exception:
         status = "T074_REJUDGE_FAILED"
-        rc = 1
     finally:
-        _stop_proc_group(qwen4_proc)
-        if qwen4_log_fh is not None:
-            try:
-                qwen4_log_fh.close()
-            except Exception:
-                pass
-        if not args.skip_gpu_guard:
-            time.sleep(2.0)
-            gpus_after_ok, gpus_after_reason, gpu_after = check_target_gpus_idle(target_gpus)
-            if not gpus_after_ok and rc == 0:
-                rc = 1
-                status = "T074_REJUDGE_GPU_RELEASE_FAILED"
-
-    if summary is not None:
-        summary["status"] = status
-        summary["rc"] = rc
-        summary["gpus_after_ok"] = gpus_after_ok
-        summary["gpus_after_reason"] = gpus_after_reason
-        summary["gpu_after"] = gpu_after
-        _write_json_0600(run_dir / "rejudge_summary.json", summary)
-
-    total_calls = 0
-    total_failures = 0
-    if summary is not None:
-        va = summary["pass_a_v8_raw"]["overall"]["votes"]
-        vb = summary["pass_b_t081_clean"]["overall"]["votes"]
-        total_calls = int(va["total_votes"]) + int(vb["total_votes"])
-        total_failures = int(va["tech_failed_votes"]) + int(vb["tech_failed_votes"])
-
-    result_obj = {
-        "status": status,
-        "rc": rc,
-        "calls": total_calls,
-        "failures": total_failures,
-        "start_time": start_cst,
-        "end_time": _now_cst(),
-        "wall_s": round(time.monotonic() - t0, 2),
-        "target_gpus": target_gpus,
-        "gpus_after_ok": gpus_after_ok,
-        "gpus_after_reason": gpus_after_reason,
-        "verdict": summary["verdict"]["verdict"] if summary is not None else None,
-        "failure_reason": failure_reason,
-    }
-    _write_json_0600(run_dir / "rejudge_result.json", result_obj)
-    _write_json_0600(
-        progress_path,
-        {
-            "phase": "done" if rc == 0 else "stopped",
-            "status": status,
-            "rc": rc,
-            "updated_at": _now_cst(),
-        },
-    )
-
-    out.write(
-        f"status: {status}\n"
-        f"rc: {rc}\n"
-        f"calls: {total_calls}\n"
-        f"failures: {total_failures}\n"
-        f"gpus_after_ok: {gpus_after_ok}\n"
-        f"gpus_after_reason: {gpus_after_reason}\n"
-    )
-    if summary is not None:
-        v = summary["verdict"]
-        out.write(
-            f"alpha_rejected_as_ok: {v['alpha_rejected_as_ok']}\n"
-            f"alpha_rejected_as_reject: {v['alpha_rejected_as_reject']}\n"
-            f"beta_rejected_as_ok: {v['beta_rejected_as_ok']}\n"
-            f"beta_rejected_as_reject: {v['beta_rejected_as_reject']}\n"
-            f"verdict: {v['verdict']}\n"
-        )
-    elif failure_reason:
-        out.write(f"failure_reason: {failure_reason}\n")
-    out.flush()
+        signal.alarm(0)
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            released, after = _release(proc) if test_endpoint is None else (True, {"skipped": True})
+        except Exception:
+            released, after = False, {}
+        for sig in signals:
+            signal.signal(sig, prev[sig])
+    if not released and status == "T074_REJUDGE_DONE":
+        status = "T074_REJUDGE_GPU_RELEASE_FAILED"
+    rc = int(status != "T074_REJUDGE_DONE")
+    result = {**ledger, "status": status, "rc": rc, "stage": stage,
+              "start_time": started, "end_time": _now_cst(), "wall_s": round(time.monotonic()-start, 2),
+              "gpu_before": before, "gpu_after": after, "target_gpus": TARGET, "gpus_after_ok": released}
+    if summary is not None and rc == 0:
+        _write_json_0600(run_dir / "rejudge_summary.json", {**summary, **result})
+    _write_json_0600(run_dir / "rejudge_result.json", result)
+    _write_json_0600(progress, {"phase": "done" if not rc else "stopped",
+                               "pass_a_done": min(96, ledger["calls"] // 6),
+                               "pass_b_done": max(0, ledger["calls"] // 6 - 96)})
+    for key in ("status", "rc", "calls", "failures", "parse_failed", "stage", "gpus_after_ok"):
+        output.write(f"{key}: {result[key]}\n")
+    output.flush()
     return rc
+
+
+def main(argv=None, *, output=None, _test_endpoint=None):
+    out = sys.stdout if output is None else output
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--base", default=str(tcfg.BASE))
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--progress", action="store_true")
+    mode.add_argument("--summary", action="store_true")
+    ap.add_argument("--alpha-min-reject")
+    ap.add_argument("--alpha-max-reject")
+    ap.add_argument("--max-undetermined")
+    args = ap.parse_args(argv)
+    base = Path(args.base)
+    lock = base / DEFAULT_LOCK_REL
+    run_dir = base / RUN_REL
+    if args.progress or args.summary:
+        try:
+            return emit_progress_readonly(run_dir, lock, out, args.summary)
+        except Exception:
+            return _emit_refused(out, "unreadable_receipt")
+    try:
+        validate_mandatory_bounds(alpha_min_raw=args.alpha_min_reject, alpha_max_raw=args.alpha_max_reject,
+                                  max_undetermined_raw=args.max_undetermined)
+    except ValueError:
+        return _emit_refused(out, "required_args", 2)
+
+    if _test_endpoint and (base == tcfg.BASE or not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+/v1", _test_endpoint)):
+        return _emit_refused(out, "test_endpoint_forbidden")
+    stage = "existing_rejudge_artifacts_or_lock"
+    try:
+        if lock.is_symlink() or lock.exists() or run_dir.exists() or run_dir.is_symlink():
+            return _emit_refused(out, stage)
+        stage = "inputs"
+        lp, pp = base / DEFAULT_LESSONS_REL, base / DEFAULT_PARQUET_REL
+        if lp.is_symlink() or not lp.is_file() or lp.stat().st_mode & 0o077:
+            return _emit_refused(out, stage)
+        lessons = [json.loads(line) for line in lp.read_text(encoding="utf8").splitlines() if line.strip()]
+        problems = load_problem_answer_map(pp)
+        groups = validate_rows(lessons, problems)
+        stage = "imports"
+        from eduardo.metrics import judge_quality
+        prompts = dict(judge_quality._JUDGE_PROMPTS)
+        for name in ("no_leak", "teaching"):
+            prompts[name].format(problem="p", answer="a", conversation="c")
+        cmd = env = port = None
+        before = {"skipped": True}
+        if _test_endpoint is None:
+            stage = "gpu_guard"
+            if not check_target_gpus_idle(TARGET)[0]:
+                return _emit_refused(out, stage)
+            stage = "qwen4_preflight"
+            py = base / "envs/vllm-qwen4/bin/python"
+            weights = base / "weights/Qwen4-35B-A3B"
+            if not os.access(py, os.X_OK) or not (weights / "config.json").is_file():
+                return _emit_refused(out, stage)
+            shard_map = json.loads((weights / "model.safetensors.index.json").read_text())["weight_map"]
+            if not shard_map or not all(Path(x).name == x and (weights / x).stat().st_size > 0
+                                        for x in set(shard_map.values())):
+                return _emit_refused(out, stage)
+            help_text = s1.probe_qwen4_help(py, timeout_s=90)
+            port = _pick_free_port(19981)
+            cmd = s1.build_qwen4_vllm_cmd(py, port=port, model_dir=weights,
+                                          served_name=tcfg.QWEN4_SERVED_NAME, help_text=help_text)
+            env = s1.build_qwen4_vllm_env(os.environ, py, cuda_visible_devices="4,5")
+            stage = "gpu_guard"
+            idle, _, before = check_target_gpus_idle(TARGET)
+            if not idle:
+                return _emit_refused(out, stage)
+        stage = "one_shot_lock"
+        _claim(lock, run_dir)
+        return _execute(run_dir, lessons, problems, groups, prompts, before, cmd, env, port, out,
+                        test_endpoint=_test_endpoint)
+    except Exception:
+        return _emit_refused(out, stage)
 
 
 if __name__ == "__main__":

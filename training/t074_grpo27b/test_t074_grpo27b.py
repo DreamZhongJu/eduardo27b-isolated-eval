@@ -2693,7 +2693,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
         self.assertIn("Try again", joined)
         self.assertIn("Nice work!", joined)
 
-        for tok in ("<think>", "</think>", "<cs_bsp_memory>", "[Spine]", "[State]", "[Phase]", "[Plan]"):
+        for tok in ("<think>", "</think>", "<cs_bsp_memory>", "</cs_bsp_memory>", "<end_of_conversation>", "[Spine]", "[State]", "[Phase]", "[Plan]"):
             with self.assertRaises(rw.LeakageViolationError):
                 rw.assert_no_teacher_thinking_leak([{"role": "assistant", "content": f"hello {tok} world"}])
 
@@ -2746,7 +2746,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
                         {"role": "user", "content": "Solve 2x = 6"},
                         {"role": "assistant", "content": "<think>PRIVATE_THOUGHT_777 answer is 3</think>Try dividing by 2."},
                         {"role": "user", "content": "x = 3"},
-                        {"role": "assistant", "content": "ORPHAN_THOUGHT_888</think>[Spine] x=3\nGood job!<end_of_conversation>"},
+                        {"role": "assistant", "content": "ORPHAN_THOUGHT_888</think>[Spine] x=3\n[Phase] PHASE_PRIVATE\n[State] STATE_PRIVATE\n[Plan] PLAN_PRIVATE\n<cs_bsp_memory>MEM_PRIVATE</cs_bsp_memory>Good job!<end_of_conversation>"},
                     ]
                     extra_info = {
                         "step": 1,
@@ -2778,7 +2778,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
                     # Assert 0 thinking/private tags ever reached the fake judge server
                     self.assertGreaterEqual(len(captured_judge_prompts), 6)
                     for jp in captured_judge_prompts:
-                        for bad in ("PRIVATE_THOUGHT_777", "ORPHAN_THOUGHT_888", "SYS_PRIVATE_999", "<think>", "</think>", "[Spine]"):
+                        for bad in ("PRIVATE_THOUGHT_777", "ORPHAN_THOUGHT_888", "SYS_PRIVATE_999", "<think>", "</think>", "[Spine]", "[State]", "[Plan]", "[Phase]", "<cs_bsp_memory>", "</cs_bsp_memory>", "MEM_PRIVATE", "PHASE_PRIVATE", "STATE_PRIVATE", "PLAN_PRIVATE"):
                             self.assertNotIn(bad, jp)
                         conv_seg = jp.split("==BEGIN CONVERSATION==", 1)[1].split("==END CONVERSATION==", 1)[0]
                         self.assertNotIn("<end_of_conversation>", conv_seg)
@@ -2855,14 +2855,17 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
         from training.t074_grpo27b import rejudge_rework1 as rj
 
         with tempfile.TemporaryDirectory() as td:
-            rdir = Path(td) / "out"
+            rdir = Path(td) / rj.RUN_REL
             bad_invocations = [
-                ["--run-dir", str(rdir)],
-                ["--run-dir", str(rdir), "--alpha-min-reject", "45", "--alpha-max-reject", "63"],
-                ["--run-dir", str(rdir), "--alpha-min-reject", "TBD", "--alpha-max-reject", "63", "--max-undetermined", "3"],
-                ["--run-dir", str(rdir), "--alpha-min-reject", "65", "--alpha-max-reject", "45", "--max-undetermined", "3"],
-                ["--run-dir", str(rdir), "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "100"],
+                ["--base", td],
+                ["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63"],
+                ["--base", td, "--alpha-min-reject", "TBD", "--alpha-max-reject", "63", "--max-undetermined", "3"],
+                ["--base", td, "--alpha-min-reject", "65", "--alpha-max-reject", "45", "--max-undetermined", "3"],
+                ["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "100"],
             ]
+            for lo, hi, limit in ((44, 63, 4), (45, 64, 4), (45, 63, 5), (45, 63, 3)):
+                bad_invocations.append(["--base", td, "--alpha-min-reject", str(lo),
+                                       "--alpha-max-reject", str(hi), "--max-undetermined", str(limit)])
             for argv in bad_invocations:
                 buf = io.StringIO()
                 rc = rj.main(argv, output=buf)
@@ -2870,6 +2873,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
                 self.assertIn("status: T074_REJUDGE_REFUSED", buf.getvalue())
                 self.assertIn("stage: required_args", buf.getvalue())
                 self.assertFalse(rdir.exists())
+                self.assertFalse((Path(td) / rj.DEFAULT_LOCK_REL).exists())
 
     def test_rejudge_verdict_buckets_cross_bucket_and_stop_rules(self):
         from training.t074_grpo27b import rejudge_rework1 as rj
@@ -2895,25 +2899,42 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
                 }
             }
 
+        def verdict(a, b):
+            return rj.classify_rejudge_verdict(pass_a_summary=a, pass_b_summary=b,
+                alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
+
+        for count in (44, 45, 63, 64):
+            v = verdict(_mk(count, count), _mk(9, 9))
+            self.assertEqual(v["alpha_reproduced"], count in (45, 63))
+            if count in (44, 64):
+                self.assertIsNone(v["beta_bucket_as_ok"])
+                self.assertEqual(v["verdict"], "alpha_not_reproduced_check_judge_service")
+        for na, nb in ((4, 4), (4, 5), (5, 4), (5, 5)):
+            v = verdict(_mk(52, 52+na, na), _mk(1, 1+nb, nb))
+            self.assertEqual(v["verdict"], "misreject_primary" if max(na, nb) == 4 else "undetermined_exceeded_limit")
+        for lo in (9, 28):
+            self.assertEqual(verdict(_mk(54, 54), _mk(lo, lo+1, 1))["verdict"], "beta_cross_bucket_undetermined")
+        self.assertFalse(verdict(_mk(54, 54, 0, 1, 100), _mk(1, 1))["tech_failure_stop_triggered"])
+        self.assertTrue(verdict(_mk(54, 54), _mk(1, 1, 0, 6, 576))["tech_failure_stop_triggered"])
         # 1. Misreject primary
-        v1 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(6, 6), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        v1 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(6, 6), alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
         self.assertEqual(v1["verdict"], "misreject_primary")
         # 2. Cross-bucket undetermined (8 -> 0-9, 10 -> 10-28)
-        v2 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(8, 10, und=2), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        v2 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(8, 10, und=2), alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
         self.assertTrue(v2["beta_cross_bucket"])
         self.assertEqual(v2["verdict"], "beta_cross_bucket_undetermined")
         # 3. Same-bucket undetermined (5 -> 0-9, 7 -> 0-9)
-        v3 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(5, 7, und=2), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        v3 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(5, 7, und=2), alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
         self.assertFalse(v3["beta_cross_bucket"])
         self.assertEqual(v3["verdict"], "misreject_primary")
         # 4. Undetermined exceeds limit
-        v4 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(5, 9, und=4), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        v4 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(5, 10, und=5), alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
         self.assertEqual(v4["verdict"], "undetermined_exceeded_limit")
         # 5. Alpha not reproduced -> do not interpret beta
-        v5 = rj.classify_rejudge_verdict(pass_a_summary=_mk(30, 30), pass_b_summary=_mk(5, 5), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        v5 = rj.classify_rejudge_verdict(pass_a_summary=_mk(30, 30), pass_b_summary=_mk(5, 5), alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
         self.assertEqual(v5["verdict"], "alpha_not_reproduced_check_judge_service")
         # 6. >1% tech failure stop
-        v6 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54, tech_fail=7), pass_b_summary=_mk(5, 5), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        v6 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54, tech_fail=7), pass_b_summary=_mk(5, 5), alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
         self.assertTrue(v6["tech_failure_stop_triggered"])
         self.assertEqual(v6["verdict"], "tech_failure_stop")
 
@@ -2926,7 +2947,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
             "2, GPU-2, 52000, 73415",
             "3, GPU-3, 52000, 73415",
             "4, GPU-4, 0, 73415",
-            "5, GPU-5, 12, 73415",
+            "5, GPU-5, 0, 73415",
             "6, GPU-6, 48000, 73415",
             "7, GPU-7, 48000, 73415",
         ])
@@ -2936,7 +2957,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
         self.assertEqual(reason, "TARGET_2_GPUS_IDLE")
 
         # Busy target GPU 4 memory
-        gpu_busy = gpu_csv.replace("4, GPU-4, 0,", "4, GPU-4, 900,")
+        gpu_busy = gpu_csv.replace("4, GPU-4, 0,", "4, GPU-4, 1,")
         ok2, reason2, _ = rj.check_target_gpus_idle([4, 5], query_fn=lambda cmd: gpu_busy if "--query-gpu" in cmd[1] else "")
         self.assertFalse(ok2)
         self.assertIn("target_gpus_mem_busy", reason2)
@@ -2991,15 +3012,18 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                les_p = root / "t074_lessons.jsonl"
-                pq_p = root / "smoke_24.jsonl"
-                mf_p = root / "smoke_24_ids.jsonl"
-                run_dir = root / "rejudge_out"
-
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+                les_p = root / rj.DEFAULT_LESSONS_REL
+                pq_p = root / rj.DEFAULT_PARQUET_REL
+                les_p.parent.mkdir(parents=True)
+                pq_p.parent.mkdir(parents=True)
+                run_dir = root / rj.RUN_REL
                 sids = [f"RJ_CANARY_SID_05_{i:02d}" for i in range(24)]
-                mf_p.write_text("\n".join(json.dumps({"source_id": s}) for s in sids) + "\n", encoding="utf-8")
-                pq_p.write_text("\n".join(json.dumps({"source_id": s, "problem": f"RJ_CANARY_PROB_01 {i}", "answer": "RJ_CANARY_ANS_02"}) for i, s in enumerate(sids)) + "\n", encoding="utf-8")
-
+                pq.write_table(pa.Table.from_pylist([
+                    {"extra_info": {"source_id": sid, "problem": f"RJ_CANARY_PROB_01 {i}"},
+                     "reward_model": {"ground_truth": "RJ_CANARY_ANS_02"}} for i, sid in enumerate(sids)
+                ]), pq_p)
                 rows = []
                 for idx in range(96):
                     step = idx // 32 + 1
@@ -3022,28 +3046,16 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
                         ],
                     })
                 les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-                les_before = les_p.read_bytes()
-
+                les_p.chmod(0o600)
+                before = les_p.stat().st_mtime_ns
                 buf = io.StringIO()
-                rc = rj.main(
-                    [
-                        "--base", str(root),
-                        "--run-dir", str(run_dir),
-                        "--lessons-jsonl", str(les_p),
-                        "--smoke-parquet", str(pq_p),
-                        "--manifest-ids", str(mf_p),
-                        "--alpha-min-reject", "48",
-                        "--alpha-max-reject", "60",
-                        "--max-undetermined", "3",
-                        "--judge-api-base", f"http://127.0.0.1:{port}/v1",
-                        "--skip-gpu-guard",
-                    ],
-                    output=buf,
-                )
+                argv = ["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63",
+                        "--max-undetermined", "4"]
+                rc = rj.main(argv, output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
                 self.assertEqual(rc, 0, buf.getvalue())
-                self.assertEqual(les_p.read_bytes(), les_before)
+                self.assertEqual(les_p.stat().st_mtime_ns, before)
                 self.assertIn("status: T074_REJUDGE_DONE", buf.getvalue())
-                self.assertIn("verdict: misreject_primary", buf.getvalue())
+                self.assertIn("calls: 1152", buf.getvalue())
 
                 # Pass B never saw thinking tags
                 self.assertEqual(len(pass_b_prompts), 192)
@@ -3075,7 +3087,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
 
                 # Progress mode is read-only and leaks 0 canaries
                 pbuf = io.StringIO()
-                prc = rj.main(["--base", str(root), "--run-dir", str(run_dir), "--progress"], output=pbuf)
+                prc = rj.main(["--base", td, "--progress"], output=pbuf)
                 self.assertEqual(prc, 0)
                 all_public = buf.getvalue() + "\n" + pbuf.getvalue() + "\n" + plc_txt + "\n" + (run_dir / "rejudge_summary.json").read_text(encoding="utf-8")
                 for c in canaries:
@@ -3083,25 +3095,88 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
 
                 # Re-running into existing run_dir is refused
                 buf2 = io.StringIO()
-                rc2 = rj.main(
-                    [
-                        "--base", str(root),
-                        "--run-dir", str(run_dir),
-                        "--lessons-jsonl", str(les_p),
-                        "--smoke-parquet", str(pq_p),
-                        "--alpha-min-reject", "48",
-                        "--alpha-max-reject", "60",
-                        "--max-undetermined", "3",
-                        "--judge-api-base", f"http://127.0.0.1:{port}/v1",
-                        "--skip-gpu-guard",
-                    ],
-                    output=buf2,
-                )
+                rc2 = rj.main(argv, output=buf2)
                 self.assertEqual(rc2, 1)
-                self.assertIn("existing_rejudge_artifacts_in_run_dir", buf2.getvalue())
+                self.assertIn("existing_rejudge_artifacts_or_lock", buf2.getvalue())
+                self.assertNotIn("verdict", pbuf.getvalue())
+                self.assertNotIn("rejected", pbuf.getvalue())
+                for row in plc_rows:
+                    for phase in ("pass_a", "pass_b"):
+                        for gate in ("no_leak", "teaching"):
+                            votes = row[phase][gate]
+                            self.assertTrue(all(type(n) is int for n in votes.values()))
+                            self.assertEqual(votes["ok_votes"] + votes["reject_votes"] + votes["failed_votes"], 3)
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+    def test_inbox23_lock_and_progress_reject_untrusted_values(self):
+        import io, json
+        from training.t074_grpo27b import rejudge_rework1 as rj
+        with tempfile.TemporaryDirectory() as td:
+            lock, run = Path(td) / "lock", Path(td) / "out"
+            rj._claim(lock, run)
+            with self.assertRaises(FileExistsError):
+                rj._claim(lock, Path(td) / "second")
+            (run / "rejudge_result.json").write_text(json.dumps({
+                "status": "CANARY", "rc": "CANARY", "failure_reason": "CANARY", "source_id": "CANARY",
+                "gpu_after": {"mem_by_gpu": {"4": "CANARY"}}, "score": 0.937}))
+            buf = io.StringIO()
+            self.assertEqual(rj.emit_progress_readonly(run, lock, buf), 0)
+            for bad in ("CANARY", "score", "source_id", "0.937"):
+                self.assertNotIn(bad, buf.getvalue())
+
+    def test_inbox23_parse_and_v8_effective_reject(self):
+        from training.t074_grpo27b import gate_sanitize_and_judge as g
+        for raw in ("{", '{"decision": "invalid"}', "garbage", "", None):
+            self.assertTrue(g.parse_gate_vote(raw)["parse_failed"])
+            self.assertTrue(g.parse_v8_author_vote(raw)["parse_failed"])
+        self.assertEqual(g.parse_gate_vote('{"decision":"OK",broken}')["parse_mode"], "regex")
+        votes = [g.parse_v8_author_vote(t) for t in ('{"decision":"OK"}', "{", "garbage")]
+        self.assertEqual(g.aggregate_v8_votes(votes)["v8_decision"], "REJECT")
+        self.assertEqual(g.aggregate_gate_votes(votes)["decision"], "OK")
+        self.assertTrue(g.aggregate_gate_votes(votes[1:])["missing"])
+
+
+    def test_inbox23_release_on_timeout_signal_and_failed_health(self):
+        import io, json, signal
+        from unittest import mock
+        from training.t074_grpo27b import rejudge_rework1 as rj
+        for fault, expected in ((rj.StopRun(signal.SIGALRM), "TIMEOUT"),
+                                (rj.StopRun(signal.SIGTERM), "INTERRUPTED"),
+                                (RuntimeError("CANARY"), "FAILED")):
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(
+                    rj.subprocess, "Popen") as child, mock.patch.object(
+                    rj, "_wait_qwen4_health", side_effect=fault), mock.patch.object(
+                    rj, "_stop_proc_group") as stop, mock.patch.object(
+                    rj, "check_target_gpus_idle", return_value=(True, "", {
+                        "mem_by_gpu": {"4": 0, "5": 0}, "target_compute_apps": 0})) as check:
+                root = Path(td)
+                buf = io.StringIO()
+                rc = rj._execute(root, [], {}, {}, {}, {}, [], {}, 19981, buf)
+                self.assertEqual(rc, 1)
+                stop.assert_called_once_with(child.return_value)
+                check.assert_called_once_with([4, 5])
+                result = json.loads((root / "rejudge_result.json").read_text())
+                self.assertTrue(result["gpus_after_ok"])
+                self.assertEqual(result["gpu_after"]["mem_by_gpu"], {"4": 0, "5": 0})
+                self.assertEqual(result["status"], "T074_REJUDGE_" + expected)
+                self.assertNotIn("CANARY", buf.getvalue() + str(result))
+
+    def test_inbox23_reject_bad_slot_inventory(self):
+        from training.t074_grpo27b import rejudge_rework1 as rj
+        rows = [dict(step=i//32+1, source_id=str(i//4), lesson_slot=i%4,
+                     teaching_ok=True, no_leak_ok=True,
+                     messages=[{"role": "assistant", "content": "<think></think>OK"}])
+                for i in range(96)]
+        problems = {str(i): ("p", "a") for i in range(24)}
+        self.assertEqual(len(rj.validate_rows(rows, problems)), 24)
+        rows[-1]["lesson_slot"] = 0
+        with self.assertRaises(ValueError):
+            rj.validate_rows(rows, problems)
+        with self.assertRaises(ValueError):
+            rj.validate_rows(rows[:-1], problems)
 
 
 if __name__ == "__main__":
