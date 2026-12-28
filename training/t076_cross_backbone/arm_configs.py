@@ -1,4 +1,4 @@
-"""T-076 locked 7-arm cross-backbone configuration, model revision locks, and prompt invariants.
+"""T-076 locked 4-arm (C1, C2, C3, A4) cross-backbone configuration, model revision locks, and prompt invariants.
 
 Reuses T-070's verified prompt templates, appendices, and decoding/budget constants read-only
 without modifying T-070 or any other task's code.
@@ -38,8 +38,14 @@ from training.t070_csbsp_supplement.arm_configs import (
 )
 from training.cs_bsp_t051.prompts_and_protocol import CS_BSP_PROTOCOL_BLOCK
 
-T076_RUN_VERSION = "t076_cross_backbone_v1"
+# kit v9 (Inbox #15): fresh run root. The v1 root keeps 14 files from 2026-12-20 that are NOT results;
+# only its already-installed isolated grading package is referenced, read-only.
+T076_RUN_VERSION = "t076_cross_backbone_v9"
 T076_RUN_ROOT = f"{PRO5000_BASE}/runs/{T076_RUN_VERSION}"
+T076_LEGACY_RUN_DIRNAME = "t076_cross_backbone_v1"
+T076_L2S_SITE_PARTS: tuple[str, ...] = (T076_LEGACY_RUN_DIRNAME, "deps_l2s154", "site")
+T076_L2S_SITE = f"{PRO5000_BASE}/runs/" + "/".join(T076_L2S_SITE_PARTS)
+T076_BASE_ENV_NAME = "pro5000-fast"
 
 # Canonical 4-arm ordering (Inbox #8, 2026-12-28: single group C1, C2, C3, A4; A1/A3/A6 dropped)
 T076_GROUP1_ARMS: tuple[str, ...] = ("C1", "C2", "C3", "A4")
@@ -97,6 +103,20 @@ QWEN38_27B_SHARD_MANIFEST: dict[str, dict[str, Any]] = {
     "model-00018-of-00018.safetensors": {"bytes": 3392197344, "lfs_sha256": "1d3479509e21494658f9b64d317f5ea8e55c4025d28c702d6c4d0b356ce8ea06"},
 }
 
+EDUARDO_27B_SHARD_MANIFEST: dict[str, dict[str, Any]] = {
+    "model-00001-of-00002.safetensors": {"bytes": 49972377736},
+    "model-00002-of-00002.safetensors": {"bytes": 4741230952},
+}
+
+# Per-shard bytes from the public repo listing; they sum to the 16,060,556,376 B measured on Pro 5000
+# (T-076 rework 5, section 7). Shards + metadata sum to T-055's 10-file 16,069,722,669 B receipt.
+STUDENT_LLAMA8B_SHARD_MANIFEST: dict[str, dict[str, Any]] = {
+    "model-00001-of-00004.safetensors": {"bytes": 4976698672},
+    "model-00002-of-00004.safetensors": {"bytes": 4999802720},
+    "model-00003-of-00004.safetensors": {"bytes": 4915916176},
+    "model-00004-of-00004.safetensors": {"bytes": 1168138808},
+}
+
 MODEL_LOCK_SPECS: dict[str, dict[str, Any]] = {
     "qwen38_27b": {
         "hf_repo": "Qwen/Qwen3.8-27B",
@@ -120,6 +140,22 @@ MODEL_LOCK_SPECS: dict[str, dict[str, Any]] = {
         "chat_template_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
         "index_sha256": "77042094076611b69791a610065f28b7013b8c621795fa86ddccc8bac7d1b9df",
         "shards": QWEN38_27B_SHARD_MANIFEST,
+        "index_total_size": 55562855904,
+        "index_weight_count": 1199,
+        "tokenizer_class": "Qwen2Tokenizer",
+        "model_max_length": 262144,
+        "meta_bytes": {
+            "config.json": 4312,
+            "generation_config.json": 202,
+            "chat_template.jinja": 9004,
+            "tokenizer_config.json": 9984,
+            "tokenizer.json": 12809320,
+            "vocab.json": 6722759,
+            "merges.txt": 3353259,
+            "model.safetensors.index.json": 112216,
+        },
+        # Historical owner receipt (2026-12-25); NOT recomputed by this kit.
+        "owner_receipt": "2026-12-25 QWEN38_WEIGHTS_OK 18/18",
     },
     "qwen36_27b": {
         "hf_repo": "Qwen/Qwen3.6-27B",
@@ -164,6 +200,41 @@ MODEL_LOCK_SPECS: dict[str, dict[str, Any]] = {
         "generation_config_sha256": "5264f0a3e636da545410862c0076c51e2efbb3ebe18a1d129d738d7c68f7c6a6",
         "chat_template_sha256": "2fbf099c2eb9284b19cc6188139e6f8aa840a93f4f9fcc937b3b89ae9b4fa837",
         "index_sha256": "0cc3f04468ef7cbee9fae18b0080428b6aa1f5da0d8cf3b104327e6824ca198f",
+        "shards": EDUARDO_27B_SHARD_MANIFEST,
+        "index_total_size": 54713457120,
+        "index_weight_count": 1184,
+        "tokenizer_class": "Qwen2Tokenizer",
+        "model_max_length": 262144,
+        "meta_bytes": {
+            "config.json": 3763,
+            "generation_config.json": 213,
+            "chat_template.jinja": 9460,
+            "tokenizer_config.json": 1165,
+            "tokenizer.json": 19989325,
+            "model.safetensors.index.json": 111110,
+        },
+    },
+    "student_llama8b": {
+        "hf_repo": "meta-llama/Llama-3.1-8B-Instruct",
+        "revision": None,  # never locked in an earlier task: reported as no-record, never as verified
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "dtype": "bfloat16",
+        "max_position_embeddings": 131072,
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "vocab_size": 128256,
+        "shard_count": 4,
+        "total_shard_bytes": 16060556376,
+        "shards": STUDENT_LLAMA8B_SHARD_MANIFEST,
+        "meta_bytes": {
+            "config.json": 855,
+            "generation_config.json": 184,
+            "tokenizer_config.json": 55351,
+            "tokenizer.json": 9085657,
+            "model.safetensors.index.json": 23950,
+        },
+        "embedded_chat_template": True,
     },
 }
 

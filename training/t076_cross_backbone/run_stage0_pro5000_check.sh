@@ -3,11 +3,21 @@ set -euo pipefail
 
 # T-076 Stage 0 read-only CPU precheck on Pro 5000 (GPU 0, Model calls 0, Agnes 0, zero file hashing).
 # Checks: /dev/shm free, /data quota (safe device-name parser), existing weights (count/bytes only),
-# 3 grading packages (with optional isolated deps_l2s154), Dev-100 manifest/pretest (count/keys/recorded checksums only).
+# 3 grading packages (versions + import origins), Dev-100 manifest, pretest evidence (all three checks).
+
+# Pretest evidence is fixed to all three checks (Inbox #16); any other request stops here.
+PRETEST_EVIDENCE_MODE="${PRETEST_EVIDENCE_MODE:-raw_and_report}"
+if [[ "${PRETEST_EVIDENCE_MODE}" != "raw_and_report" ]]; then
+  echo "HARD STOP: PRETEST_EVIDENCE_MODE must be raw_and_report" >&2
+  exit 2
+fi
 
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
-RUN_DIR="${RUN_DIR:-${BASE}/runs/t076_cross_backbone_v1/stage0_precheck}"
+RUN_DIR="${RUN_DIR:-${BASE}/runs/t076_cross_backbone_v9/stage0_precheck}"
 QWEN38_DIR="${QWEN38_DIR:-/dev/shm/zhujie_a_group/weights/Qwen3.8-27B}"
+EDUARDO_DIR="${EDUARDO_DIR:-${BASE}/weights/Eduardo-27b-3bbf17e}"
+QWEN4_DIR="${QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
+STUDENT_DIR="${STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
 T076_L2S_SITE="${T076_L2S_SITE:-${BASE}/runs/t076_cross_backbone_v1/deps_l2s154/site}"
 CODE_ROOT="$(pwd)"
 
@@ -39,14 +49,14 @@ echo "=== GRADING PACKAGES (ISOLATED SITE: ${T076_L2S_SITE}) ==="
 "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
   --check-grading-packages \
   --base-env-dir "${ENV_DIR}" \
-  --isolated-site-dir "${T076_L2S_SITE}" || true
+  --isolated-site-dir "${T076_L2S_SITE}"
 
 echo "=== WEIGHT & DEV-100 MANIFEST LOCKS (NO FILE HASHING) ==="
 "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
   --base "${BASE}" \
-  --qwen38-dir "${QWEN38_DIR}" \
-  --allow-missing-qwen38 \
-  --stage0-collect-evidence \
+  --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" \
+  --qwen4-dir "${QWEN4_DIR}" --student-dir "${STUDENT_DIR}" \
+  --pretest-evidence-mode "${PRETEST_EVIDENCE_MODE}" \
   --base-env-dir "${ENV_DIR}" \
   --isolated-site-dir "${T076_L2S_SITE}" \
   --out-json "${RUN_DIR}/stage0_precheck_receipt.json"

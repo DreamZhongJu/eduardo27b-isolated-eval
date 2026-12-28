@@ -12,8 +12,15 @@ if [[ "${CONFIRM_STAGE1_PASSED:-0}" != "1" ]]; then
   exit 2
 fi
 
+# Pretest evidence is fixed to all three checks (Inbox #16); any other request stops here.
+PRETEST_EVIDENCE_MODE="${PRETEST_EVIDENCE_MODE:-raw_and_report}"
+if [[ "${PRETEST_EVIDENCE_MODE}" != "raw_and_report" ]]; then
+  echo "HARD STOP: PRETEST_EVIDENCE_MODE must be raw_and_report" >&2
+  exit 2
+fi
+
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
-RUN_DIR="${RUN_DIR:-${BASE}/runs/t076_cross_backbone_v1/stage2_dev100}"
+RUN_DIR="${RUN_DIR:-${BASE}/runs/t076_cross_backbone_v9/stage2_dev100}"
 QWEN38_DIR="${QWEN38_DIR:-/dev/shm/zhujie_a_group/weights/Qwen3.8-27B}"
 EDUARDO_DIR="${EDUARDO_DIR:-${BASE}/weights/Eduardo-27b-3bbf17e}"
 QWEN4_DIR="${QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
@@ -123,7 +130,8 @@ if [[ -n "${RECORDED_PRETEST_SHA256}" ]]; then
 fi
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
   --base "${BASE}" --qwen38-dir "${QWEN38_DIR}" \
-  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" \
+  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" --student-dir "${STUDENT_DIR}" \
+  --pretest-evidence-mode "${PRETEST_EVIDENCE_MODE}" \
   --base-env-dir "${ENV_DIR}" --isolated-site-dir "${T076_L2S_SITE}" \
   ${PRETEST_ARGS[@]+"${PRETEST_ARGS[@]}"} \
   --out-json "${RUN_DIR}/stage2_weight_locks.json"
@@ -186,6 +194,8 @@ wait_url "http://127.0.0.1:${P_EDU}/v1/models" 900 "${PID_EDU}" eduardo
   --mode full --group qwen38_eduardo_group --confirm-stage1-passed \
   --base "${BASE}" --run-dir "${RUN_DIR}" \
   --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" \
+  --qwen4-dir "${QWEN4_DIR}" --student-dir "${STUDENT_DIR}" \
+  --pretest-evidence-mode "${PRETEST_EVIDENCE_MODE}" \
   --base-env-dir "${ENV_DIR}" --isolated-site-dir "${T076_L2S_SITE}" \
   ${PRETEST_ARGS[@]+"${PRETEST_ARGS[@]}"} \
   --qwen38-api-bases "http://127.0.0.1:${P_Q38}/v1" \

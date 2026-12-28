@@ -61,7 +61,7 @@ def _collect(root: Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build T-076 release kit zip (no file hashing)")
-    parser.add_argument("--version", default="v7", help="Kit version suffix (e.g. v7)")
+    parser.add_argument("--version", default="v9", help="Kit version suffix (e.g. v9)")
     args = parser.parse_args()
 
     out_zip = HERE / f"t076-cross-backbone-kit-{args.version}.zip"

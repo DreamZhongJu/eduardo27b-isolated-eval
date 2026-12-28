@@ -1,4 +1,5 @@
-"""T-076 Stage 0 CPU synthetic unit tests (Rework 2: all Inbox #2 & #3 positive/negative cases).
+"""T-076 Stage 0 CPU synthetic unit tests. `TestT076V9` covers rework 6 item by item; the live entry is
+tested separately in `test_t076_live_fake.py`.
 
 Covers:
   1. 7-arm prompt pairs & invariants
@@ -27,7 +28,9 @@ from dataclasses import replace
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
@@ -87,9 +90,14 @@ from training.t076_cross_backbone.arm_configs import (
     export_t076_locked_manifest,
 )
 from training.t076_cross_backbone.rollout_and_cache import (
+    LiveArmMonitor,
+    PrivateTagLeakAbort,
     check_student_view_isolation,
     compute_conversation_digest,
+    find_private_tags,
     run_t076_dialogue_with_telemetry,
+    run_t076_posttest_standard_with_samples,
+    validate_cached_slot,
     verify_served_model_identity,
 )
 from training.t076_cross_backbone.runner import (
@@ -103,10 +111,13 @@ from training.t076_cross_backbone.stats import (
     reconcile_slots_and_posttest,
 )
 from training.t076_cross_backbone.weight_locks import (
+    T076HardStop,
+    assert_not_legacy_run_dir,
+    dev100_data_paths,
+    load_locked_author_lookup,
     main as weight_locks_main,
     probe_template_serialization,
     verify_frozen_pretest_ckpt,
-    check_grading_packages,
     verify_qwen4_weight_lock_no_hash,
     verify_teacher_weight_lock,
 )
@@ -328,13 +339,17 @@ def _make_synthetic_weight_locks() -> dict[str, dict[str, object]]:
         mk: {
             "ok": True,
             "model_key": mk,
-            "meta_hashes": {
-                "model.safetensors.index.json": f"idx_sha_{mk}",
-                "chat_template.jinja": f"tmpl_sha_{mk}",
-            },
+            "lock_ids": {"weight_lock_id": f"idx_lock_{mk}", "template_lock_id": f"tmpl_lock_{mk}"},
         }
         for mk in ("qwen38_27b", "eduardo_27b")
     }
+
+
+# Fields every landed v9 slot row carries (closure requires them)
+_LANDED = {
+    "ever_solved": True, "started_utc": "2026-12-28T00:00:00.000+00:00",
+    "ended_utc": "2026-12-28T00:01:00.000+00:00", "elapsed_s": 60.0,
+}
 
 
 def _write_synthetic_pretest_ckpt(
@@ -507,51 +522,34 @@ class TestT076Stage0(unittest.TestCase):
         self.assertTrue(p38["turn1_has_xhigh_reasoning_prefix"])
         self.assertTrue(ped["turn1_has_xhigh_reasoning_prefix"])
         self.assertTrue(p38["turn2_history_think_preserved"])
+        self.assertTrue(p38["ok"] and ped["ok"], (p38["mismatches"], ped["mismatches"]))
+        # A Qwen3.6-style template under the Qwen3.8 lock is a mismatch
+        wrong = probe_template_serialization(_FakeTokenizer("qwen36"), model_key="qwen38_27b")
+        self.assertEqual(set(wrong["mismatches"]), {"turn1_rendering", "turn2_history_rendering"})
 
     def test_05_weight_locks_no_hash_and_strict_pretest_fields(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            real_dir = root / "real_qwen38"
-            real_dir.mkdir()
-            cfg = {
-                "architectures": ["Qwen3_5ForConditionalGeneration"],
-                "model_type": "qwen3_5",
-                "text_config": {"dtype": "bfloat16", "max_position_embeddings": 262144},
-            }
-            (real_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-            (real_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-            (real_dir / "generation_config.json").write_text("{}", encoding="utf-8")
-            (real_dir / "chat_template.jinja").write_text("tmpl", encoding="utf-8")
-            shards = sorted(MODEL_LOCK_SPECS["qwen38_27b"]["shards"].keys())
-            (real_dir / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": {f"w{i}": s for i, s in enumerate(shards)}}), encoding="utf-8"
-            )
-            for s in shards:
-                (real_dir / s).write_bytes(b"x")
-
-            ok_w = verify_teacher_weight_lock("qwen38_27b", real_dir, verify_shard_sizes=False)
-            self.assertTrue(ok_w["ok"])
-            self.assertFalse(ok_w["computed_file_hash"])
-            with self.assertRaises(RuntimeError):
-                verify_teacher_weight_lock("qwen38_27b", real_dir, verify_shard_sizes=False, verify_lfs_sha256=True)
-            # Per-shard size mismatch MUST fail
-            with self.assertRaises(AssertionError):
-                verify_teacher_weight_lock("qwen38_27b", real_dir, verify_shard_sizes=True)
-
             # 1) Valid T-051 pretest (no file hash computed!)
             pt = root / "pretest" / "pretest_ckpt.jsonl"
             pt_sha = _write_synthetic_pretest_ckpt(pt)
-            ok_pt = verify_frozen_pretest_ckpt(pt, recorded_expected_sha256=pt_sha)
+            # An expected value without any record next to the file is "no record" and must stop
+            no_rec = verify_frozen_pretest_ckpt(pt, recorded_expected_sha256=pt_sha)
+            self.assertFalse(no_rec["ok"])
+            self.assertEqual(no_rec["recorded_status"], "无记录")
+            ok_pt = verify_frozen_pretest_ckpt(pt)
             self.assertTrue(ok_pt["ok"], ok_pt)
             self.assertFalse(ok_pt["computed_file_hash"])
             self.assertEqual(ok_pt["line_count"], 278)
-            self.assertFalse(ok_pt["recorded_sha256_verified_against_sidecar"])
+            self.assertEqual((ok_pt["recorded_status"], ok_pt["file_hash_status"]), ("无记录", "未实算"))
 
             # 2) Sidecar mismatch against recorded_expected_sha256 MUST fail (no file hashing!)
             pt.with_name(pt.name + ".sha256").write_text("b" * 64 + "  pretest_ckpt.jsonl\n", encoding="utf-8")
             bad_side = verify_frozen_pretest_ckpt(pt, recorded_expected_sha256="a" * 64)
             self.assertFalse(bad_side["ok"])
             self.assertTrue(any("recorded_pretest_sha256_mismatch" in e for e in bad_side["errors"]))
+            self.assertEqual(bad_side["recorded_status"], "不符")
+            self.assertEqual(verify_frozen_pretest_ckpt(pt, recorded_expected_sha256="b" * 64)["recorded_status"], "已核")
 
             # 3) Wrong provenance metadata MUST fail
             pt_bad_meta = root / "pretest" / "bad_meta.jsonl"
@@ -824,7 +822,7 @@ class TestT076Stage0(unittest.TestCase):
         hw = {"p1": ["sb::v1", "auth::a1"], "p2": ["sb::v1", "auth::a1"]}
 
         def _mk(pid: str, arm: str, ridx: int, *, include_pt: bool = True, k: int = 16) -> dict:
-            d = {"problem_id": pid, "arm_id": arm, "rollout_idx": ridx, "calls": 100, "failures": 0, "final_valid": True}
+            d = {"problem_id": pid, "arm_id": arm, "rollout_idx": ridx, "calls": 100, "failures": 0, "final_valid": True, **_LANDED}
             if include_pt:
                 d["posttest_samples"] = {
                     "sb::v1": [{"sample_idx": i, "correct": True, "tech_failed": False} for i in range(k)],
@@ -865,7 +863,7 @@ class TestT076Stage0(unittest.TestCase):
                         "problem_id": pid, "arm_id": arm, "rollout_idx": 0, "final_valid": True,
                         "tiered_gw": base + offsets[arm], "tiered_pre_acc": 0.30, "tiered_post_acc": 0.30 + offsets[arm],
                         "eduardo_g": base + offsets[arm] * 0.8, "eduardo_pre_acc": 0.35, "eduardo_post_acc": 0.35 + offsets[arm] * 0.8,
-                        "ever_solved": True, "tutor_turns": 4, "blanked_turns": 0, "finish_reason": "end_of_conversation",
+                        **_LANDED, "tutor_turns": 4, "blanked_turns": 0, "finish_reason": "end_of_conversation",
                         "calls": 100, "failures": 0,
                     }
                 )
@@ -1228,14 +1226,14 @@ class TestT076Stage0(unittest.TestCase):
 
         # Reconciliation strict 1% boundary check (1/99 fails, 1/100 passes)
         r_99 = reconcile_slots_and_posttest(
-            [{"problem_id": "p1", "arm_id": "C1", "rollout_idx": 0, "calls": 99, "failures": 1, "final_valid": True}],
+            [{"problem_id": "p1", "arm_id": "C1", "rollout_idx": 0, "calls": 99, "failures": 1, "final_valid": True, **_LANDED}],
             expected_problem_ids=["p1"], expected_arms=("C1",), rollouts_per_problem=1,
         )
         self.assertFalse(r_99["closed_ok"])
         self.assertEqual(r_99["exceeded_fail_rate_arms"], ["C1"])
 
         r_100 = reconcile_slots_and_posttest(
-            [{"problem_id": "p1", "arm_id": "C1", "rollout_idx": 0, "calls": 100, "failures": 1, "final_valid": True}],
+            [{"problem_id": "p1", "arm_id": "C1", "rollout_idx": 0, "calls": 100, "failures": 1, "final_valid": True, **_LANDED}],
             expected_problem_ids=["p1"], expected_arms=("C1",), rollouts_per_problem=1,
         )
         self.assertTrue(r_100["closed_ok"])
@@ -1252,7 +1250,7 @@ class TestT076Stage0(unittest.TestCase):
             recs = [
                 {
                     "problem_id": "p1", "arm_id": a, "rollout_idx": 0, "final_valid": True,
-                    "tiered_gw": 0.2, "eduardo_g": 0.1, "calls": 100, "failures": 0,
+                    "tiered_gw": 0.2, "eduardo_g": 0.1, "calls": 100, "failures": 0, **_LANDED,
                 }
                 for a in T076_ALL_ARMS if a != missing_arm
             ]
@@ -1264,66 +1262,54 @@ class TestT076Stage0(unittest.TestCase):
             self.assertEqual(rep["reconciliation"]["missing_slots_count"], 1)
 
     def test_20_grading_package_check_positive_and_negatives(self) -> None:
-        import importlib.metadata as md
-
-        class _FakeDist:
-            def __init__(self, ver: str, loc: str) -> None:
-                self.version = ver
-                self._loc = loc
-
-            def locate_file(self, _p: str) -> str:
-                return self._loc
-
-        class _FakeMod:
-            def __init__(self, path: str) -> None:
-                self.__file__ = path
+        """Real files and a real interpreter: versions AND import origins, including symlink and missing cases."""
+        from training.t076_cross_backbone.synthetic_pro5000 import write_fake_dist
 
         with tempfile.TemporaryDirectory() as td:
-            benv = str(Path(td) / "base_env")
-            iso = str(Path(td) / "deps_l2s154" / "site")
-            Path(benv).mkdir(parents=True)
-            Path(iso).mkdir(parents=True)
+            root = Path(td)
 
-            dists_ok = {
-                "math-verify": _FakeDist("0.8.0", f"{benv}/site/math_verify/__init__.py"),
-                "latex2sympy2-extended": _FakeDist("1.10.2", f"{benv}/site/latex2sympy2_extended/__init__.py"),
-                "latex2sympy2": _FakeDist("1.5.4", f"{iso}/latex2sympy2.py"),
-            }
-            mods_ok = {
-                "math_verify": _FakeMod(f"{benv}/site/math_verify/__init__.py"),
-                "latex2sympy2_extended": _FakeMod(f"{benv}/site/latex2sympy2_extended/__init__.py"),
-                "latex2sympy2": _FakeMod(f"{iso}/latex2sympy2.py"),
-            }
-            with patch("importlib.metadata.distribution", side_effect=lambda n: dists_ok[n]),                  patch("importlib.import_module", side_effect=lambda m: mods_ok[m]):
-                ok = check_grading_packages(base_env_dir=benv, isolated_site_dir=iso)
-            self.assertTrue(ok["ok"], ok)
-            self.assertEqual(ok["packages"]["latex2sympy2"]["dist_origin"], "isolated")
-            self.assertEqual(ok["packages"]["math-verify"]["dist_origin"], "base_env")
+            def run(name: str, *, mv: str = "0.8.0", l2s_home: str = "iso", ext_home: str = "env", link: bool = False,
+                    env_name: str = "pro5000-fast", iso_run: str = "t076_cross_backbone_v1"):
+                case = root / name
+                env = case / "envs" / env_name
+                site = env / "lib" / "python3" / "site-packages"
+                iso = case / "runs" / iso_run / "deps_l2s154" / "site"
+                homes = {"env": site, "iso": iso, "other": case / "other"}
+                write_fake_dist(site, "math-verify", "math_verify", mv)
+                write_fake_dist(homes[ext_home], "latex2sympy2-extended", "latex2sympy2_extended", "1.10.2")
+                iso.mkdir(parents=True, exist_ok=True)
+                if l2s_home != "none":
+                    write_fake_dist(homes[l2s_home], "latex2sympy2", "latex2sympy2", "1.5.4")
+                if link:
+                    iso.rename(case / "real_site")
+                    iso.symlink_to(case / "real_site")
+                repo = Path(__file__).resolve().parents[2]
+                p = subprocess.run(
+                    [sys.executable, "-B", "-m", "training.t076_cross_backbone.weight_locks", "--check-grading-packages",
+                     "--base-env-dir", str(env), "--isolated-site-dir", str(iso)],
+                    cwd=repo, capture_output=True, text=True,
+                    env={**os.environ, "PYTHONPATH": ":".join(map(str, (site, homes["other"], iso, repo)))},
+                )
+                return p.returncode, p.stdout + p.stderr, iso
 
-            # Missing latex2sympy2
-            def _missing_l2s(name: str):
-                if name == "latex2sympy2":
-                    raise md.PackageNotFoundError(name)
-                return dists_ok[name]
-
-            with patch("importlib.metadata.distribution", side_effect=_missing_l2s),                  patch("importlib.import_module", side_effect=lambda m: (_ for _ in ()).throw(ImportError("no mod")) if m == "latex2sympy2" else mods_ok[m]):
-                bad_miss = check_grading_packages(base_env_dir=benv, isolated_site_dir=iso)
-            self.assertFalse(bad_miss["ok"])
-            self.assertFalse(bad_miss["packages"]["latex2sympy2"]["import_ok"])
-
-            # Wrong version
-            dists_bad_v = dict(dists_ok)
-            dists_bad_v["math-verify"] = _FakeDist("0.9.0", f"{benv}/site/math_verify/__init__.py")
-            with patch("importlib.metadata.distribution", side_effect=lambda n: dists_bad_v[n]),                  patch("importlib.import_module", side_effect=lambda m: mods_ok[m]):
-                bad_ver = check_grading_packages(base_env_dir=benv, isolated_site_dir=iso)
-            self.assertFalse(bad_ver["ok"])
-
-            # CLI exit code 2 on failure
-            buf = io.StringIO()
-            with patch("sys.stdout", buf), patch("sys.stderr", io.StringIO()),                  patch("importlib.metadata.distribution", side_effect=_missing_l2s),                  patch("importlib.import_module", side_effect=lambda m: (_ for _ in ()).throw(ImportError("no mod")) if m == "latex2sympy2" else mods_ok[m]):
-                rc = weight_locks_main(["--check-grading-packages", "--base-env-dir", benv, "--isolated-site-dir", iso])
-            self.assertEqual(rc, 2)
-            self.assertIn("status: T076_GRADING_PACKAGES_FAILED", buf.getvalue())
+            rc, out, iso = run("good")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("status: T076_GRADING_PACKAGES_OK", out)
+            self.assertIn(f"import_path={iso}/latex2sympy2.py", out)
+            self.assertIn("pkg_math_verify: version=0.8.0 import_ok=True dist_origin=base_env mod_origin=base_env", out)
+            for name, kw, needle in (
+                ("bad_version", {"mv": "0.9.0"}, "expected=0.8.0@base_env,got=0.9.0"),
+                ("missing", {"l2s_home": "none"}, "latex2sympy2:expected=1.5.4@isolated,got=None"),
+                ("l2s_in_env", {"l2s_home": "env"}, "mod_origin=base_env"),
+                ("ext_elsewhere", {"ext_home": "other"}, "mod_origin=other"),
+                ("symlinked_site", {"link": True}, "missing or is a symlink"),
+                ("wrong_env", {"env_name": "another-env"}, "must be an existing pro5000-fast env"),
+                ("v9_site", {"iso_run": "t076_cross_backbone_v9"}, "isolated_site_dir must end with"),
+            ):
+                rc, out, _ = run(name, **kw)
+                self.assertEqual(rc, 2, f"{name}: {out}")
+                self.assertIn("status: T076_GRADING_PACKAGES_FAILED", out)
+                self.assertIn(needle, out, name)
 
     def test_21_qwen4_no_hash_shard_and_byte_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1426,6 +1412,444 @@ class TestT076Stage0(unittest.TestCase):
             self.assertEqual(res["posttest_samples"][first_hk][0]["grade_source"], "sympy_exact")
 
         asyncio.run(_run())
+
+
+class TestT076V9(unittest.TestCase):
+    """Rework 6 (Inbox #15 items 1-7, slot timing, Inbox #16 evidence rule)."""
+
+    _setup = TestT076Stage0._g1_setup
+    _clients = TestT076Stage0._g1_clients
+
+    async def _group(self, run_dir: Path, grader, clients, **kw):
+        wlocks, toks, probes = self._setup()
+        tcs, scs = clients
+        return await execute_group_run(
+            mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=_make_synthetic_dev_problems(3),
+            rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+            tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
+            grader=grader, **{"concurrency": 4, "student_concurrency": 4, "bootstrap_draws": 50, **kw},
+        )
+
+    def _slots_and_history(self, run_dir: Path) -> tuple[Path, Path]:
+        stem = "t076_smoke_qwen38_eduardo_group"
+        return run_dir / "transcripts" / f"{stem}_slots.jsonl", run_dir / f"{stem}_monitor_history.json"
+
+    # --- item 1
+    def test_24_private_tag_stops_before_sending_in_all_four_arms(self) -> None:
+        leaks = {
+            "C1": ["[Spine] 1) read", "ok </think> more"],
+            "C2": ["[phase] PHASE_1"],
+            "C3": ["[Sp[Sp[Spine]ine]ine] 1) read", "x </CS_BSP_MEMORY>"],
+            "A4": ["<cs_bsp_memory>note</cs_bsp_memory>"],
+        }
+        specs = build_all_t076_arm_specs()
+
+        async def _run() -> None:
+            for aid, texts in leaks.items():
+                for text in texts:
+                    mon = LiveArmMonitor([aid])
+                    saved: list[int] = []
+                    mon.persist = lambda: saved.append(len(mon.incidents))
+                    student = _MockStudentClient()
+                    with self.assertRaises(PrivateTagLeakAbort):
+                        await run_t076_dialogue_with_telemetry(
+                            spec=specs[aid], problem_id="p", rollout_idx=0, problem="Solve x = 42.", gold_answer="42",
+                            tutor_client=_MockTutorClient([(f"plan</think>\n\n{text}", "stop")]),
+                            tutor_model=T076_SERVED_MODEL_NAMES[specs[aid].model_key],
+                            student_client=student, student_model="student-8b", grader=_MockHybridGrader(),
+                            tokenizer=_RoundTripTokenizer("qwen38"), weight_sha256="w", template_sha256="t", monitor=mon,
+                        )
+                    self.assertEqual(student.messages_seen, [], f"{aid}: request was sent")
+                    self.assertEqual(mon.abort_kind, "private_tag_leak")
+                    self.assertEqual(saved, [1])
+                    self.assertEqual((mon.incidents[0]["arm_id"], mon.incidents[0]["stage"]), (aid, "student_interaction"))
+                    snap = mon.snapshot()[aid]
+                    self.assertEqual((snap["final_failures"], snap["raw_attempt_failures"], snap["retries"]), (0, 0, 0))
+
+            # Posttest: the built messages are checked too, whatever the frozen builder returns
+            student, mon = _MockStudentClient(), LiveArmMonitor(["C1"])
+            with patch(
+                "training.cs_bsp_t052.batch_n_clients.build_posttest_messages_omit_teacher",
+                return_value=[{"role": "user", "content": "notes [Plan] x"}],
+            ), self.assertRaises(PrivateTagLeakAbort):
+                await run_t076_posttest_standard_with_samples(
+                    prob=_make_synthetic_dev_problems(1)[0], dialogue_messages=[{"role": "user", "content": "hi"}],
+                    student_clients=[student], student_model="student-8b", grader=_MockHybridGrader(), arm_id="C1", monitor=mon,
+                )
+            self.assertEqual(student.messages_seen, [])
+            self.assertEqual(mon.incidents[0]["stage"], "student_posttest_build")
+
+        asyncio.run(_run())
+        self.assertFalse(issubclass(PrivateTagLeakAbort, Exception))  # frozen `except Exception` cannot swallow it
+        self.assertIsNone(find_private_tags([{"role": "user", "content": "Plan: state the phase [1]"}]))
+
+    # --- item 2 and slot timing
+    def test_25_classroom_judge_failure_blocks_and_resume_rejudges_only_that_turn(self) -> None:
+        class _Grader(_MockHybridGrader):
+            """First classroom grade fails for good; student says 41 in every classroom, so other turns are 'wrong'."""
+
+            def __init__(self) -> None:
+                super().__init__(trigger_llm_on_wrong=False)
+                self.fail_next = True
+                self.classroom: list[str] = []
+
+            async def grade(self, problem, gold, pred):
+                if problem.startswith("Solve"):
+                    self.classroom.append(pred)
+                    if self.fail_next:
+                        self.fail_next = False
+                        return {"correct": False, "used_llm": True, "tech_failed": True, "source": "rule_then_llm_failed"}
+                return await super().grade(problem, gold, pred)
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                rd = Path(td) / "judge"
+                clients, gr = self._clients(), _Grader()
+                r1 = await self._group(rd, gr, clients)
+                rec = r1["report"]["reconciliation"]
+                self.assertEqual((r1["rc"], r1["status"]), (2, "T076_HARD_STOP_RECONCILE_FAILED"))
+                self.assertEqual((rec["dialogue_judge_failed_slots_count"], rec["missing_solve_slots_count"]), (1, 1))
+                self.assertEqual(rec["terminal_tech_failed_samples_count"], 0)  # posttest itself is complete
+                self.assertFalse(r1["report"]["comparable_results_valid"])
+                slots, _hist = self._slots_and_history(rd)
+                rows = [json.loads(x) for x in slots.read_text().splitlines()]
+                bad = next(r for r in rows if not r["final_valid"])
+                self.assertIsNone(bad["dialogue_grade_turns"][0]["correct"])
+                self.assertIsNone(bad["ever_solved"])
+
+                # A judgment edited by hand is rejected, not reused
+                bent = json.loads(json.dumps(bad))
+                bent["dialogue_grade_turns"][0].update(correct=True, tech_failed=False)
+                self.assertEqual(
+                    validate_cached_slot(bent, bent["cache_binding"])[:2], (False, "dialogue_grade_digest_mismatch")
+                )
+
+                n_grades, n_posttests = len(gr.classroom), gr.calls
+                sent = len(clients[1][0].messages_seen)
+                r2 = await self._group(rd, gr, clients)
+                self.assertEqual(r2["rc"], 0)
+                self.assertEqual(len(gr.classroom) - n_grades, 1)
+                self.assertEqual(gr.calls - n_posttests, 1)
+                self.assertEqual(len(clients[1][0].messages_seen), sent)
+                self.assertEqual(sum(v["final_failures"] for v in r2["report"]["live_arm_monitor"].values()), 1)
+                done = next(
+                    json.loads(x) for x in slots.read_text().splitlines()
+                    if (json.loads(x)["problem_id"], json.loads(x)["arm_id"]) == (bad["problem_id"], bad["arm_id"])
+                )
+                self.assertIsInstance(done["ever_solved"], bool)
+                self.assertEqual(done["history_final_failures"], 1)
+                self.assertEqual(done["dialogue_regraded_turns"], [2])
+                # Timing: first segment kept, total is the sum
+                self.assertEqual([x["kind"] for x in done["timing_segments"]], ["full", "resume"])
+                self.assertEqual(done["started_utc"], bad["started_utc"])
+                self.assertAlmostEqual(done["elapsed_s"], sum(x["elapsed_s"] for x in done["timing_segments"]), places=3)
+                self.assertEqual(len(r2["report"]["timing"]["slots"]), 12)
+
+        asyncio.run(_run())
+
+    def test_26_closure_needs_solve_item_and_times(self) -> None:
+        base = {"problem_id": "p1", "arm_id": "C1", "rollout_idx": 0, "calls": 100, "failures": 0, "final_valid": True, **_LANDED}
+        for change, closed in (
+            ({}, True), ({"ever_solved": False}, True), ({"ever_solved": None}, False),
+            ({"dialogue_grader_tech_failed": True}, False), ({"ended_utc": None}, False), ({"elapsed_s": None}, False),
+        ):
+            r = reconcile_slots_and_posttest(
+                [{**base, **change}], expected_problem_ids=["p1"], expected_arms=("C1",), rollouts_per_problem=1
+            )
+            self.assertEqual(r["closed_ok"], closed, change)
+
+    # --- item 3
+    def test_27_rescues_counted_by_kind_and_no_silent_sdk_retry(self) -> None:
+        from training.t076_cross_backbone import runner as runner_mod
+
+        self.assertEqual((runner_mod.TUTOR_TIMEOUT_S, runner_mod.STUDENT_TIMEOUT_S, runner_mod.JUDGE_TIMEOUT_S), (600.0, 300.0, 300.0))
+        source = Path(runner_mod.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count("AsyncOpenAI(base_url"), 1)
+        self.assertIn('AsyncOpenAI(base_url=url, api_key="EMPTY", max_retries=0, timeout=timeout_s)', source)
+
+        class _Student(_MockStudentClient):
+            """First merged request raises, second returns one answer too few, then normal."""
+
+            async def _create(self, **kwargs):
+                self.messages_seen.append([])
+                if len(self.messages_seen) == 1:
+                    raise RuntimeError("synthetic 500")
+                n = int(kwargs.get("n", 1))
+                return _FakeChatResp(["\\boxed{42}"] * (n - 1 if len(self.messages_seen) == 2 else n))
+
+        class _Grader:
+            def __init__(self) -> None:
+                self.n = 0
+
+            async def grade(self, *_a):
+                self.n += 1  # the first verdict needed 3 judge attempts
+                return {"correct": True, "used_llm": True, "tech_failed": False, "source": "llm", "attempts": 3 if self.n == 1 else 1}
+
+        async def _run() -> None:
+            mon = LiveArmMonitor(["C1"])
+            prob = {**_make_synthetic_dev_problems(1)[0], "author_variant": None}
+            prob["selfbuilt_variants"] = prob["selfbuilt_variants"][:1]
+
+            async def no_sleep(_s: float) -> None:
+                return None
+
+            with patch("training.cs_bsp_t052.batch_n_clients.asyncio.sleep", no_sleep):
+                res = await run_t076_posttest_standard_with_samples(
+                    prob=prob, dialogue_messages=[{"role": "user", "content": "hi"}], student_clients=[_Student()],
+                    student_model="student-8b", grader=_Grader(), arm_id="C1", monitor=mon,
+                    student_semaphore=asyncio.Semaphore(1),
+                )
+            snap = mon.snapshot()["C1"]
+            self.assertTrue(res["all_posttest_complete"])
+            # Two failed merged requests of 8 answers each were rescued, plus two attempts inside the judge
+            self.assertEqual(snap["rescued_by_kind"], {
+                "dialogue_request": 0, "dialogue_rerun": 0, "posttest_batch": 16, "posttest_sample_retry": 0, "judge_internal": 2})
+            self.assertEqual((snap["rescued_retries"], snap["raw_attempt_failures"], snap["final_failures"]), (18, 18, 0))
+            self.assertEqual(snap["calls"], 16 + 16 + 16)
+            self.assertEqual({k: res[k] for k in ("calls", "rescued_by_kind")}, {k: snap[k] for k in ("calls", "rescued_by_kind")})
+
+        asyncio.run(_run())
+
+    # --- item 4
+    def test_28_failure_history_survives_exception_and_corruption_stops(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                rd = Path(td) / "hist"
+                slots, hist = self._slots_and_history(rd)
+                clients = self._clients()
+
+                class _FailsOnce(_MockHybridGrader):
+                    async def grade(self, problem, gold, pred):
+                        if problem.startswith("Solve") and self.calls == 0:
+                            self.calls += 1
+                            return {"correct": False, "used_llm": True, "tech_failed": True, "source": "llm"}
+                        return await super().grade(problem, gold, pred)
+
+                gr = _FailsOnce(trigger_llm_on_wrong=False)
+                real_append, landed = runner_append(), []
+
+                def broken_append(path, rec):
+                    # History already holds this slot's counts before the row is written
+                    on_disk = json.loads(hist.read_text())["arms"][rec["arm_id"]]
+                    self.assertGreaterEqual(on_disk["calls"], rec["history_calls"])
+                    if len(landed) == 4:
+                        raise OSError("synthetic disk error")
+                    landed.append(rec["arm_id"])
+                    real_append(path, rec)
+
+                with patch("training.t076_cross_backbone.runner._append_jsonl_0600", broken_append):
+                    with self.assertRaises(OSError):
+                        await self._group(rd, gr, clients, concurrency=1)
+                saved = json.loads(hist.read_text())
+                self.assertEqual(saved["abort_kind"], "internal_error")
+                self.assertEqual(sum(h["final_failures"] for h in saved["arms"].values()), 1)
+                self.assertEqual(len(slots.read_text().splitlines()), 4)
+
+                r = await self._group(rd, gr, clients)
+                self.assertEqual(r["rc"], 0)
+                snap = r["report"]["live_arm_monitor"]
+                self.assertEqual(sum(v["final_failures"] for v in snap.values()), 1)
+                for a, v in snap.items():
+                    self.assertGreaterEqual(v["calls"], saved["arms"][a]["calls"])
+
+                good = hist.read_text()
+                low = json.loads(good)
+                low["arms"]["C1"]["final_failures"] = -1
+                fewer = json.loads(good)
+                for h in fewer["arms"].values():
+                    h.update(calls=0)
+                n_sent = len(clients[1][0].messages_seen)
+                for text in ("", good[:40], "[]", json.dumps(low), json.dumps(fewer), None):
+                    hist.unlink() if text is None else hist.write_text(text)
+                    with self.assertRaises(T076HardStop) as cm:
+                        await self._group(rd, gr, clients)
+                    self.assertEqual(cm.exception.status, "T076_HARD_STOP_MONITOR_HISTORY_CORRUPT")
+                    self.assertEqual(hist.read_text() if hist.exists() else None, text)
+                self.assertEqual(len(clients[1][0].messages_seen), n_sent)
+
+        def runner_append():
+            from training.t076_cross_backbone import runner as m
+            return m._append_jsonl_0600
+
+        asyncio.run(_run())
+
+    def test_29_history_write_is_atomic_and_follows_every_final_failure(self) -> None:
+        from training.t076_cross_backbone.runner import write_json_atomic
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "h.json"
+            write_json_atomic(p, {"v": 1})
+            with patch("os.replace", side_effect=OSError("synthetic")), self.assertRaises(OSError):
+                write_json_atomic(p, {"v": 2})
+            self.assertEqual(json.loads(p.read_text()), {"v": 1})
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        mon, seen = LiveArmMonitor(["C1"]), []
+        mon.persist = lambda: seen.append(mon.final_failures["C1"])
+        mon.record("C1", calls=100)
+        mon.record("C1", calls=1, raw_failures=1)
+        self.assertEqual(seen, [])
+        mon.record("C1", final_failures=1)
+        self.assertEqual(seen, [1])
+
+    # --- item 6
+    def test_30_pretest_evidence_needs_all_three_checks(self) -> None:
+        from training.t076_cross_backbone.pretest_evidence import verify_pretest_evidence
+        from training.t076_cross_backbone.synthetic_pro5000 import replaced_file, write_dev100
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base"
+            write_dev100(base)
+            paths = dev100_data_paths(base)
+            ckpt, val = paths["pretest_ckpt"], paths["val_parquet"]
+
+            def check(mode="raw_and_report"):
+                return verify_pretest_evidence(mode, pretest_ckpt=ckpt, val_parquet=val, expected_ckpt=ckpt)
+
+            ok = check()
+            self.assertTrue(ok["ok"], ok["errors"])
+            self.assertEqual(ok["groups"], {"base": "ok", "raw_keys": "ok", "raw_answers": "ok", "report": "ok"})
+            self.assertIs(ok["same_source_proven"], False)
+            self.assertIn("即使全部对上也证明不了当时用的是哪份学生权重和分词器", ok["same_source_gap"])
+            for mode in (None, "", "legacy_report", "all", "RAW_AND_REPORT"):
+                self.assertEqual((check(mode)["ok"], check(mode)["status"]), (False, "MODE_NOT_SELECTED"))
+                with patch("sys.stdout", io.StringIO()) as buf, patch("sys.stderr", io.StringIO()):
+                    rc = weight_locks_main(["--base", str(base), *(["--pretest-evidence-mode", mode] if mode is not None else [])])
+                self.assertEqual(rc, 2)
+                self.assertIn("status: T076_PRETEST_EVIDENCE_MODE_NOT_SELECTED", buf.getvalue())
+
+            items = sorted((ckpt.parent / "items").iterdir())
+            doc = json.loads(items[0].read_text())
+            flipped = json.loads(json.dumps(doc))
+            r0 = flipped["responses"][0]
+            r0["correct"] ^= 1
+            r0["status"] = "correct" if r0["correct"] else "incorrect"
+            short = {**doc, "responses": doc["responses"][:15]}
+            renamed = {**doc, "variant_id": "someone_else"}
+            raw = ckpt.read_bytes()
+            for path, content, bad_group, only_report_ok in (
+                (items[0], json.dumps(renamed).encode(), "raw_keys", True),
+                (items[0], None, "raw_keys", True),
+                (items[0], json.dumps(flipped).encode(), "raw_answers", True),
+                (items[0], json.dumps(short).encode(), "raw_answers", True),
+                (ckpt, raw.replace(b'"grader_llm_calls":16', b'"grader_llm_calls":15', 1), "report", False),
+                (ckpt, raw[:-1], "base", True),
+            ):
+                with replaced_file(path, content):
+                    res = check()
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["groups"][bad_group], "MISMATCH", res["errors"])
+                # The report alone would have passed most of these: that is why it is not enough
+                self.assertEqual(res["groups"]["report"] == "ok", only_report_ok)
+            (ckpt.parent / "items").rename(ckpt.parent / "gone")
+            self.assertEqual((check()["ok"], check()["status"]), (False, "INCOMPLETE"))
+
+    def test_31_author_mapping_is_exactly_the_100_problems(self) -> None:
+        ids = [f"s{i}" for i in range(100)]
+        good = {i: {"transfer_problem": "q", "transfer_answer": "1", "pre_solve_rate_transfer_problem": 0.5} for i in ids}
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "author_transfer_lookup.json"
+            p.write_text(json.dumps(good))
+            self.assertEqual(len(load_locked_author_lookup(p, ids)), 100)
+            for bad in (
+                {k: v for k, v in good.items() if k != "s7"}, {**good, "extra": good["s0"]},
+                {**good, "s7": {**good["s7"], "transfer_problem": " "}}, {**good, "s7": {"transfer_problem": "q"}}, [],
+            ):
+                p.write_text(json.dumps(bad))
+                with self.assertRaises(T076HardStop) as cm:
+                    load_locked_author_lookup(p, ids)
+                self.assertEqual(cm.exception.status, "T076_HARD_STOP_AUTHOR_LOOKUP")
+            p.unlink()
+            with self.assertRaises(T076HardStop):
+                load_locked_author_lookup(p, ids)
+
+    # --- item 7
+    def test_32_model_dirs_exact_names_bytes_fields_and_records(self) -> None:
+        from training.t076_cross_backbone.synthetic_pro5000 import (
+            replaced_file, write_hf_download_records, write_model_dir,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            dirs = {mk: write_model_dir(mk, Path(td) / mk) for mk in ("qwen38_27b", "eduardo_27b", "student_llama8b")}
+            for mk, d in dirs.items():
+                res = verify_teacher_weight_lock(mk, d)
+                self.assertEqual(res["per_shard_bytes_checked"], len(MODEL_LOCK_SPECS[mk]["shards"]))
+                self.assertEqual((res["revision_status"], res["recorded_lfs_status"], res["file_hash_status"]), ("无记录", "无记录", "未实算"))
+                self.assertFalse(res["computed_file_hash"])
+            q = dirs["qwen38_27b"]
+            self.assertEqual(verify_teacher_weight_lock("qwen38_27b", q)["owner_receipt"], "2026-12-25 QWEN38_WEIGHTS_OK 18/18")
+            with self.assertRaises(RuntimeError):
+                verify_teacher_weight_lock("qwen38_27b", q, verify_lfs_sha256=True)
+
+            def stops(mk: str, needle: str) -> None:
+                with self.assertRaises(AssertionError) as cm:
+                    verify_teacher_weight_lock(mk, dirs[mk])
+                self.assertIn(needle, str(cm.exception))
+                self.assertIn("do not re-download weights", str(cm.exception))
+
+            # Two shards swap one byte: count and total are unchanged, per-shard bytes are not
+            a, b = (q / n for n in sorted(MODEL_LOCK_SPECS["qwen38_27b"]["shards"])[:2])
+            sizes = a.stat().st_size, b.stat().st_size
+            os.truncate(a, sizes[0] - 1), os.truncate(b, sizes[1] + 1)
+            stops("qwen38_27b", "bytes: got")
+            os.truncate(a, sizes[0]), os.truncate(b, sizes[1])
+            extra = q / "model-extra.safetensors"
+            extra.write_bytes(b"x")
+            stops("qwen38_27b", "disk shard names")
+            extra.unlink()
+
+            def edited(path: Path, old: str, new: str) -> bytes:
+                raw = path.read_bytes()
+                out = raw.replace(old.encode(), new.encode(), 1)
+                self.assertNotEqual(out, raw)
+                return out.rstrip(b" ").ljust(len(raw))
+
+            idx, cfg, tok, gen = (q / n for n in ("model.safetensors.index.json", "config.json", "tokenizer_config.json", "generation_config.json"))
+            first = sorted(MODEL_LOCK_SPECS["qwen38_27b"]["shards"])[0]
+            for path, content, needle in (
+                (idx, edited(idx, f'"w0": "{first}"', '"w0": "model-other.safetensors"'), "index shard names"),
+                (cfg, edited(cfg, '"num_hidden_layers": 64', '"num_hidden_layers": 63'), "num_hidden_layers"),
+                (tok, edited(tok, "<|im_end|>", "<|im_xnd|>"), "eos_token"),
+                (gen, edited(gen, "248046", "248045"), "eos_token_id"),
+                (tok, tok.read_bytes() + b" ", "tokenizer_config.json bytes"),
+            ):
+                with replaced_file(path, content):
+                    stops("qwen38_27b", needle)
+
+            write_hf_download_records("qwen38_27b", q)
+            res = verify_teacher_weight_lock("qwen38_27b", q)
+            self.assertEqual((res["revision_status"], res["recorded_lfs_status"], res["file_hash_status"]), ("已核", "已核", "未实算"))
+            write_hf_download_records("qwen38_27b", q, revision="0" * 40)
+            stops("qwen38_27b", "recorded revision")
+            write_hf_download_records("student_llama8b", dirs["student_llama8b"], revision="1" * 40)
+            self.assertEqual(verify_teacher_weight_lock("student_llama8b", dirs["student_llama8b"])["revision_status"], "无记录")
+
+    # --- new run directory
+    def test_33_v9_run_dir_and_scripts(self) -> None:
+        from training.t076_cross_backbone.arm_configs import T076_L2S_SITE, T076_RUN_ROOT, T076_RUN_VERSION
+
+        self.assertEqual(T076_RUN_VERSION, "t076_cross_backbone_v9")
+        self.assertTrue(T076_RUN_ROOT.endswith("/runs/t076_cross_backbone_v9"))
+        self.assertTrue(T076_L2S_SITE.endswith("/runs/t076_cross_backbone_v1/deps_l2s154/site"))
+        with tempfile.TemporaryDirectory() as td:
+            old = Path(td) / "runs" / "t076_cross_backbone_v1"
+            old.mkdir(parents=True)
+            (Path(td) / "link").symlink_to(old)
+            for p in (old, old / "stage1_smoke", Path(td) / "link" / "x"):
+                with self.assertRaises(T076HardStop):
+                    assert_not_legacy_run_dir(p)
+            assert_not_legacy_run_dir(Path(td) / "runs" / "t076_cross_backbone_v9")
+        here = Path(__file__).resolve().parent
+        for name in ("run_stage0_pro5000_check.sh", "run_stage1_smoke.sh", "run_stage2_dev100.sh"):
+            text = (here / name).read_text(encoding="utf-8")
+            self.assertIn("runs/t076_cross_backbone_v9/", text)
+            self.assertNotIn("|| true\n\necho \"=== WEIGHT", text)
+            self.assertEqual([x for x in text.splitlines() if "t076_cross_backbone_v1/" in x and "deps_l2s154/site" not in x], [])
+            p = subprocess.run(
+                ["bash", str(here / name)], capture_output=True, text=True, cwd="/",
+                env={"PATH": os.environ["PATH"], "PRETEST_EVIDENCE_MODE": "legacy_report", "CONFIRM_STAGE1_PASSED": "1"},
+            )
+            self.assertEqual((p.returncode, p.stdout), (2, ""), name)
+            self.assertIn("must be raw_and_report", p.stderr)
 
 
 if __name__ == "__main__":

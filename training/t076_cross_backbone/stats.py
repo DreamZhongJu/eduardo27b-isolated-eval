@@ -6,11 +6,14 @@ Rework 2 guarantees:
     cumulative failure rate is below 1%.
   - When `closed_ok=False`, paired comparisons are blocked (`comparable_results_valid=False`) so
     incomplete/failed grading NEVER produces publishable comparisons.
+  - A failed or missing classroom judgment, or missing start/end times, also fails closure.
   - Cumulative failure history (`history_calls`, `history_failures`, `history_retries`) is
     preserved across retries and resumes (never reset to zero after a successful retry).
 """
 from __future__ import annotations
 
+from collections import Counter
+from datetime import datetime
 from decimal import Decimal
 import math
 import random
@@ -61,6 +64,7 @@ def reconcile_slots_and_posttest(
     expected_hw_keys_by_problem: Optional[Mapping[str, Sequence[str]]] = None,
     k_samples: int = 16,
     arm_history_override: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    strict_record_fields: bool = True,
 ) -> dict[str, Any]:
     """Reconcile RAW records BEFORE dedup/overwrite; reject any terminal failure or missing valid grading."""
     expected_slots: set[tuple[str, str, int]] = set()
@@ -81,6 +85,9 @@ def reconcile_slots_and_posttest(
     unexpected_hw_keys: list[str] = []
     terminal_tech_failed_samples: list[str] = []
     terminal_failed_slots: list[str] = []
+    dialogue_judge_failed_slots: list[str] = []
+    missing_solve_slots: list[str] = []
+    missing_timing_slots: list[str] = []
     observed_valid_posttest_attempts = 0
     planned_posttest_attempts = 0
     if expected_hw_keys_by_problem is not None:
@@ -93,6 +100,7 @@ def reconcile_slots_and_posttest(
     arm_raw_failures: dict[str, int] = {a: 0 for a in expected_arms}
     arm_rescued: dict[str, int] = {a: 0 for a in expected_arms}
     arm_retries: dict[str, int] = {a: 0 for a in expected_arms}
+    arm_rescued_by_kind: dict[str, Counter[str]] = {a: Counter() for a in expected_arms}
 
     for rec in records:
         pid = str(rec.get("problem_id", ""))
@@ -119,6 +127,15 @@ def reconcile_slots_and_posttest(
         if is_slot_term_fail:
             terminal_failed_slots.append(f"{pid}|{arm}|{ridx}")
 
+        # A failed or missing classroom judgment is a missing item, never "not solved"
+        if bool(rec.get("dialogue_grader_tech_failed", False)):
+            dialogue_judge_failed_slots.append(f"{pid}|{arm}|{ridx}")
+        if strict_record_fields:
+            if not isinstance(rec.get("ever_solved"), bool):
+                missing_solve_slots.append(f"{pid}|{arm}|{ridx}")
+            if not (rec.get("started_utc") and rec.get("ended_utc") and isinstance(rec.get("elapsed_s"), (int, float))):
+                missing_timing_slots.append(f"{pid}|{arm}|{ridx}")
+
         if arm in arm_calls:
             arm_calls[arm] += int(rec.get("history_calls", rec.get("calls", 0)))
             ff = int(rec.get("history_final_failures", rec.get("history_failures", rec.get("final_failures", rec.get("failures", 0)))))
@@ -128,6 +145,7 @@ def reconcile_slots_and_posttest(
             arm_raw_failures[arm] += max(rf, ff)
             arm_rescued[arm] += rs
             arm_retries[arm] += int(rec.get("history_retries", rec.get("retries", 0)))
+            arm_rescued_by_kind[arm].update(rec.get("rescued_by_kind") or {})
 
         if expected_hw_keys_by_problem is not None and pid in expected_hw_keys_by_problem:
             exp_hws = list(expected_hw_keys_by_problem[pid])
@@ -187,12 +205,14 @@ def reconcile_slots_and_posttest(
             rf = max(int(arm_history_override[arm].get("raw_attempt_failures", f)), f)
             rs = int(arm_history_override[arm].get("rescued_retries", 0))
             rt = int(arm_history_override[arm].get("retries", 0))
+            by_kind = dict(arm_history_override[arm].get("rescued_by_kind") or {})
         else:
             c = arm_calls[arm]
             f = arm_failures[arm]
             rf = arm_raw_failures[arm]
             rs = arm_rescued[arm]
             rt = arm_retries[arm]
+            by_kind = dict(arm_rescued_by_kind[arm])
         rate = (f / c) if c > 0 else 0.0
         # T-088 end-of-stage strict 1% check on final_failures (Decimal exactness)
         exceeded = (Decimal(f) > Decimal(c) * rate_dec) if c > 0 else (f > 0)
@@ -206,6 +226,7 @@ def reconcile_slots_and_posttest(
             "raw_attempt_failures": rf,
             "rescued_retries": rs,
             "retries": rt,
+            "rescued_by_kind": by_kind,
             "fail_rate": round(rate, 6),
             "exceeds_1pct_limit": exceeded,
         }
@@ -220,6 +241,9 @@ def reconcile_slots_and_posttest(
         and len(unexpected_hw_keys) == 0
         and len(terminal_tech_failed_samples) == 0
         and len(terminal_failed_slots) == 0
+        and len(dialogue_judge_failed_slots) == 0
+        and len(missing_solve_slots) == 0
+        and len(missing_timing_slots) == 0
         and len(exceeded_fail_rate_arms) == 0
         and (
             expected_hw_keys_by_problem is None
@@ -243,6 +267,9 @@ def reconcile_slots_and_posttest(
         "unexpected_hw_keys_count": len(unexpected_hw_keys),
         "terminal_tech_failed_samples_count": len(terminal_tech_failed_samples),
         "terminal_failed_slots_count": len(terminal_failed_slots),
+        "dialogue_judge_failed_slots_count": len(dialogue_judge_failed_slots),
+        "missing_solve_slots_count": len(missing_solve_slots),
+        "missing_timing_slots_count": len(missing_timing_slots),
         "planned_posttest_attempts": planned_posttest_attempts,
         "observed_posttest_attempts": observed_valid_posttest_attempts,
         "arm_tech_failure_summary": arm_fail_rates,
@@ -460,6 +487,65 @@ def compute_per_arm_process_and_cost(
     return out
 
 
+def compute_timing_report(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    arms: Sequence[str] = T076_ALL_ARMS,
+) -> dict[str, Any]:
+    """Start/end times per slot, per-arm elapsed summary, and C3 vs A4 start gaps on the same (problem, rollout)."""
+    slots = [
+        {k: r.get(k) for k in ("problem_id", "arm_id", "rollout_idx", "started_utc", "ended_utc", "elapsed_s")}
+        | {"segments": len(r.get("timing_segments") or [])}
+        for r in records
+        if r.get("started_utc") and r.get("ended_utc")
+    ]
+    starts = {
+        (x["problem_id"], x["rollout_idx"], x["arm_id"]): datetime.fromisoformat(x["started_utc"]) for x in slots
+    }
+    gaps = [
+        abs((t - starts[(pid, ridx, "A4")]).total_seconds())
+        for (pid, ridx, arm), t in starts.items()
+        if arm == "C3" and (pid, ridx, "A4") in starts
+    ]
+    return {
+        "first_started_utc": min((x["started_utc"] for x in slots), default=None),
+        "last_ended_utc": max((x["ended_utc"] for x in slots), default=None),
+        "per_arm_elapsed_s": {
+            a: _summary_stats([x["elapsed_s"] for x in slots if x["arm_id"] == a], sum(r.get("arm_id") == a for r in records))
+            for a in arms
+        },
+        "c3_a4_start_gap_s": _summary_stats(gaps),
+        "slots": slots,
+    }
+
+
+def compute_grading_and_memory_report(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    arms: Sequence[str] = T076_ALL_ARMS,
+) -> dict[str, dict[str, Any]]:
+    """Where verdicts came from (rule / llm), and in which teacher turns the C3 memory block was injected."""
+    out: dict[str, dict[str, Any]] = {}
+    for arm in arms:
+        recs = [r for r in records if r.get("arm_id") == arm]
+        posttest = Counter(
+            str(x.get("grade_source"))
+            for r in recs for items in (r.get("posttest_samples") or {}).values() for x in items
+        )
+        classroom = Counter(str(t.get("source")) for r in recs for t in (r.get("dialogue_grade_turns") or []))
+        lines = [list(r.get("injected_memory_lines_by_turn") or []) for r in recs]
+        later = [n for x in lines for n in x[1:]]
+        out[arm] = {
+            "posttest_grade_sources": dict(sorted(posttest.items())),
+            "classroom_grade_sources": dict(sorted(classroom.items())),
+            "memory_turn1_injected": sum(1 for x in lines if x and x[0] > 0),
+            "memory_turn2plus_turns": len(later),
+            "memory_turn2plus_injected": sum(1 for n in later if n > 0),
+            "memory_turn2plus_four_lines": sum(1 for n in later if n == 4),
+        }
+    return out
+
+
 def compute_t076_full_report(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -506,6 +592,8 @@ def compute_t076_full_report(
         "comparable_results_valid": comparable_valid,
         "reconciliation": recon,
         "per_arm": per_arm,
+        "timing": compute_timing_report(records, arms=expected_arms),
+        "grading_and_memory": compute_grading_and_memory_report(records, arms=expected_arms),
         "paired_bootstrap_tiered_gw": boot_tiered,
         "paired_bootstrap_eduardo_g": boot_eduardo,
     }
