@@ -1,4 +1,4 @@
-"""Build the code-only T-074 Stage 0/1 release kit zip with size and file count (kit v8)."""
+"""Build the code-only T-074 Stage 0/1 release kit zip with size and file count (kit v9)."""
 from __future__ import annotations
 
 import argparse
@@ -6,11 +6,14 @@ from pathlib import Path
 from typing import Optional, Sequence
 import zipfile
 
-DEFAULT_KIT = "t074-stage0-kit-v8.zip"
+DEFAULT_KIT = "t074-stage0-kit-v9.zip"
 
 FILES = (
     "training/t074_grpo27b/__init__.py",
     "training/t074_grpo27b/config.py",
+    "training/t074_grpo27b/gate_sanitize_and_judge.py",
+    "training/t074_grpo27b/rejudge_rework1.py",
+    "training/t074_grpo27b/run_rejudge_rework1.sh",
     "training/t074_grpo27b/reward_t074.py",
     "training/t074_grpo27b/reward_audit.py",
     "training/t074_grpo27b/agent_loop_t074.py",

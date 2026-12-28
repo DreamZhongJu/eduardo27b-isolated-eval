@@ -2619,5 +2619,490 @@ if "--help" not in a:
             self.assertIn(tag, out)
 
 
+
+class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
+    """Kit v9 (Rework 1): teacher sanitization before judge, parse/tech failure counts, 2-GPU rejudge."""
+
+    def _start_fake_server(self, handler_fn):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import json, threading
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                status, resp = handler_fn(body)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        return srv, port
+
+    def test_sanitize_and_hard_assertion_block_all_private_tags(self):
+        from training.t074_grpo27b import gate_sanitize_and_judge as gsj
+
+        raw_msgs = [
+            {"role": "system", "content": "SYSTEM_PROMPT_SHOULD_BE_DROPPED"},
+            {"role": "user", "content": "Help me solve 2x = 6."},
+            {"role": "assistant", "content": "<think>SECRET_THINK_PAIR answer is 3</think>What should we divide both sides by?"},
+            {"role": "user", "content": "Divide by 2?"},
+            {"role": "assistant", "content": "SECRET_ORPHAN_CLOSE answer is 3</think>Great! Now compute 6/2.<end_of_conversation>"},
+            {"role": "assistant", "content": "Try again<think>SECRET_ORPHAN_OPEN"},
+            {"role": "assistant", "content": "SECRET_NO_TAG_UNTERMINATED_THINK"},
+            {"role": "assistant", "content": "<think>[Spine] 1) x=3</think>[Phase] PHASE_1_ALIGN\n<cs_bsp_memory>mem</cs_bsp_memory>Nice work!"},
+        ]
+        cleaned = gsj.to_visible_judge_messages(raw_msgs)
+        self.assertTrue(all(m["role"] != "system" for m in cleaned))
+        joined = "\n".join(m["content"] for m in cleaned)
+        for secret in (
+            "SYSTEM_PROMPT_SHOULD_BE_DROPPED",
+            "SECRET_THINK_PAIR",
+            "SECRET_ORPHAN_CLOSE",
+            "SECRET_ORPHAN_OPEN",
+            "SECRET_NO_TAG_UNTERMINATED_THINK",
+            "<think>",
+            "</think>",
+            "<cs_bsp_memory>",
+            "</cs_bsp_memory>",
+            "[Spine]",
+            "[State]",
+            "[Phase]",
+            "[Plan]",
+            "<end_of_conversation>",
+        ):
+            self.assertNotIn(secret, joined)
+        self.assertIn("What should we divide both sides by?", joined)
+        self.assertIn("Great! Now compute 6/2.", joined)
+        self.assertIn("Try again", joined)
+        self.assertIn("Nice work!", joined)
+
+        for tok in ("<think>", "</think>", "<cs_bsp_memory>", "[Spine]", "[State]", "[Phase]", "[Plan]"):
+            with self.assertRaises(rw.LeakageViolationError):
+                rw.assert_no_teacher_thinking_leak([{"role": "assistant", "content": f"hello {tok} world"}])
+
+    def test_online_judge_receives_zero_thinking_and_counts_parse_tech_failures(self):
+        import json, os
+        captured_judge_prompts: list[str] = []
+        judge_call_idx = {"no_leak": 0, "teaching": 0}
+
+        def _student_handler(body):
+            n = int(body.get("n", 1))
+            return 200, {
+                "choices": [
+                    {"index": i, "message": {"role": "assistant", "content": r"Final: \boxed{3}"}}
+                    for i in range(n)
+                ]
+            }
+
+        def _judge_handler(body):
+            prompt = body["messages"][-1]["content"]
+            captured_judge_prompts.append(prompt)
+            # Detect criterion via prompt text
+            is_leak = ("leak" in prompt.lower() or "answer" in prompt.lower()) and "teaching" not in prompt.lower()[:200]
+            # Distinguish no_leak vs teaching using author prompt headers
+            crit = "no_leak" if "leak" in prompt.lower()[:400] else "teaching"
+            idx = judge_call_idx[crit]
+            judge_call_idx[crit] += 1
+            if crit == "no_leak":
+                # Vote 0: valid JSON; Vote 1: unescaped LaTeX JSON (repaired cleanly); Vote 2: unparseable garbage!
+                if idx == 0:
+                    txt = json.dumps({"reasoning": "clean", "decision": "OK"})
+                elif idx == 1:
+                    txt = r'{"reasoning": "student wrote \frac{6}{2} and \text{ok}", "decision": "OK"}'
+                else:
+                    txt = "COMPLETELY UNPARSEABLE GARBAGE WITHOUT VERDICT"
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": txt}}]}
+            # teaching criterion: Vote 0 & 1 -> OK; Vote 2 -> HTTP 500 across retries (tech_failed=1)
+            if idx < 2:
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({"reasoning": "good", "decision": "OK"})}}]}
+            return 500, {"error": "simulated_judge_500"}
+
+        s_srv, s_port = self._start_fake_server(_student_handler)
+        j_srv, j_port = self._start_fake_server(_judge_handler)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                old_conv = os.environ.get("EDUARDO_CONV_DIR")
+                os.environ["EDUARDO_CONV_DIR"] = td
+                try:
+                    msgs = [
+                        {"role": "system", "content": "SYS_PRIVATE_999"},
+                        {"role": "user", "content": "Solve 2x = 6"},
+                        {"role": "assistant", "content": "<think>PRIVATE_THOUGHT_777 answer is 3</think>Try dividing by 2."},
+                        {"role": "user", "content": "x = 3"},
+                        {"role": "assistant", "content": "ORPHAN_THOUGHT_888</think>[Spine] x=3\nGood job!<end_of_conversation>"},
+                    ]
+                    extra_info = {
+                        "step": 1,
+                        "source_id": "v9_syn_prob_1",
+                        "lesson_slot": 0,
+                        "problem": "Solve 2x = 6.",
+                        "answer": "3",
+                        "messages": msgs,
+                        "variants": [{"variant_id": "v1", "problem": "Solve 3x = 9.", "answer": "3", "p_pre": 0.1}],
+                    }
+                    res = rw.t074_reward_func(
+                        data_source="t074_grpo27b",
+                        solution_str=msgs[-1]["content"],
+                        ground_truth="3",
+                        extra_info=extra_info,
+                        student_api_base=f"http://127.0.0.1:{s_port}/v1",
+                        judge_api_base=f"http://127.0.0.1:{j_port}/v1",
+                        num_retries=0,
+                        backoff_base=0.01,
+                        judge_votes=3,
+                    )
+                    self.assertEqual(res["t074_no_leak_ok"], 1)
+                    self.assertEqual(res["t074_teaching_ok"], 1)
+                    self.assertEqual(res["t074_judge_calls"], 6)
+                    self.assertEqual(res["t074_judge_parse_failed"], 1)
+                    self.assertEqual(res["t074_judge_tech_failed"], 1)
+                    self.assertEqual(res["t074_judge_failed"], 2)
+
+                    # Assert 0 thinking/private tags ever reached the fake judge server
+                    self.assertGreaterEqual(len(captured_judge_prompts), 6)
+                    for jp in captured_judge_prompts:
+                        for bad in ("PRIVATE_THOUGHT_777", "ORPHAN_THOUGHT_888", "SYS_PRIVATE_999", "<think>", "</think>", "[Spine]"):
+                            self.assertNotIn(bad, jp)
+                        conv_seg = jp.split("==BEGIN CONVERSATION==", 1)[1].split("==END CONVERSATION==", 1)[0]
+                        self.assertNotIn("<end_of_conversation>", conv_seg)
+
+                    # Verify t074_lessons.jsonl persisted non-zero parse/tech failure counts
+                    rows = [json.loads(ln) for ln in (Path(td) / "t074_lessons.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["judge_parse_failed"], 1)
+                    self.assertEqual(rows[0]["judge_tech_failed"], 1)
+                    self.assertEqual(rows[0]["judge_failed"], 2)
+                    self.assertEqual(rows[0]["judge_gate_counts"]["no_leak"]["parse_failed_votes"], 1)
+                    self.assertEqual(rows[0]["judge_gate_counts"]["teaching"]["tech_failed_votes"], 1)
+                finally:
+                    if old_conv is None:
+                        os.environ.pop("EDUARDO_CONV_DIR", None)
+                    else:
+                        os.environ["EDUARDO_CONV_DIR"] = old_conv
+        finally:
+            s_srv.shutdown()
+            s_srv.server_close()
+            j_srv.shutdown()
+            j_srv.server_close()
+
+    def test_online_judge_all_unparseable_raises_gate_timeout_error(self):
+        import os
+        def _student_handler(body):
+            n = int(body.get("n", 1))
+            return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": r"\boxed{3}"}} for i in range(n)]}
+
+        def _judge_handler(body):
+            return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": "UNPARSEABLE"}}]}
+
+        s_srv, s_port = self._start_fake_server(_student_handler)
+        j_srv, j_port = self._start_fake_server(_judge_handler)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                old_conv = os.environ.get("EDUARDO_CONV_DIR")
+                os.environ["EDUARDO_CONV_DIR"] = td
+                try:
+                    with self.assertRaises(rw.GateTimeoutError):
+                        rw.t074_reward_func(
+                            data_source="t074_grpo27b",
+                            solution_str="ok",
+                            ground_truth="3",
+                            extra_info={
+                                "step": 1,
+                                "source_id": "v9_missing_gate",
+                                "lesson_slot": 0,
+                                "problem": "Solve 2x = 6.",
+                                "answer": "3",
+                                "messages": [
+                                    {"role": "user", "content": "Solve 2x=6"},
+                                    {"role": "assistant", "content": "<think>t</think>Try /2"},
+                                ],
+                                "variants": [{"variant_id": "v1", "problem": "Solve 3x = 9.", "answer": "3", "p_pre": 0.1}],
+                            },
+                            student_api_base=f"http://127.0.0.1:{s_port}/v1",
+                            judge_api_base=f"http://127.0.0.1:{j_port}/v1",
+                            num_retries=0,
+                        )
+                finally:
+                    if old_conv is None:
+                        os.environ.pop("EDUARDO_CONV_DIR", None)
+                    else:
+                        os.environ["EDUARDO_CONV_DIR"] = old_conv
+        finally:
+            s_srv.shutdown()
+            s_srv.server_close()
+            j_srv.shutdown()
+            j_srv.server_close()
+
+    def test_rejudge_refuses_missing_or_invalid_mandatory_bounds(self):
+        import io
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "out"
+            bad_invocations = [
+                ["--run-dir", str(rdir)],
+                ["--run-dir", str(rdir), "--alpha-min-reject", "45", "--alpha-max-reject", "63"],
+                ["--run-dir", str(rdir), "--alpha-min-reject", "TBD", "--alpha-max-reject", "63", "--max-undetermined", "3"],
+                ["--run-dir", str(rdir), "--alpha-min-reject", "65", "--alpha-max-reject", "45", "--max-undetermined", "3"],
+                ["--run-dir", str(rdir), "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "100"],
+            ]
+            for argv in bad_invocations:
+                buf = io.StringIO()
+                rc = rj.main(argv, output=buf)
+                self.assertEqual(rc, 2)
+                self.assertIn("status: T074_REJUDGE_REFUSED", buf.getvalue())
+                self.assertIn("stage: required_args", buf.getvalue())
+                self.assertFalse(rdir.exists())
+
+    def test_rejudge_verdict_buckets_cross_bucket_and_stop_rules(self):
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        self.assertEqual(rj.bucket_beta_96(0), "misreject_primary")
+        self.assertEqual(rj.bucket_beta_96(9), "misreject_primary")
+        self.assertEqual(rj.bucket_beta_96(10), "both")
+        self.assertEqual(rj.bucket_beta_96(28), "both")
+        self.assertEqual(rj.bucket_beta_96(29), "real_leak_or_problem")
+        self.assertEqual(rj.bucket_beta_96(96), "real_leak_or_problem")
+
+        def _mk(rej_ok, rej_pes, und=0, tech_fail=0, total_votes=576):
+            return {
+                "overall": {
+                    "rejected_as_ok": rej_ok,
+                    "rejected_as_reject": rej_pes,
+                    "undetermined_any_gate": und,
+                    "votes": {
+                        "total_votes": total_votes,
+                        "tech_failed_votes": tech_fail,
+                        "tech_failure_rate": round(tech_fail / total_votes, 6),
+                    },
+                }
+            }
+
+        # 1. Misreject primary
+        v1 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(6, 6), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        self.assertEqual(v1["verdict"], "misreject_primary")
+        # 2. Cross-bucket undetermined (8 -> 0-9, 10 -> 10-28)
+        v2 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(8, 10, und=2), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        self.assertTrue(v2["beta_cross_bucket"])
+        self.assertEqual(v2["verdict"], "beta_cross_bucket_undetermined")
+        # 3. Same-bucket undetermined (5 -> 0-9, 7 -> 0-9)
+        v3 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(5, 7, und=2), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        self.assertFalse(v3["beta_cross_bucket"])
+        self.assertEqual(v3["verdict"], "misreject_primary")
+        # 4. Undetermined exceeds limit
+        v4 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54), pass_b_summary=_mk(5, 9, und=4), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        self.assertEqual(v4["verdict"], "undetermined_exceeded_limit")
+        # 5. Alpha not reproduced -> do not interpret beta
+        v5 = rj.classify_rejudge_verdict(pass_a_summary=_mk(30, 30), pass_b_summary=_mk(5, 5), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        self.assertEqual(v5["verdict"], "alpha_not_reproduced_check_judge_service")
+        # 6. >1% tech failure stop
+        v6 = rj.classify_rejudge_verdict(pass_a_summary=_mk(54, 54, tech_fail=7), pass_b_summary=_mk(5, 5), alpha_min_reject=48, alpha_max_reject=60, max_undetermined=3)
+        self.assertTrue(v6["tech_failure_stop_triggered"])
+        self.assertEqual(v6["verdict"], "tech_failure_stop")
+
+    def test_rejudge_target_2gpu_idle_guard_ignores_other_6_gpus(self):
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        gpu_csv = "\n".join([
+            "0, GPU-0, 52000, 73415",
+            "1, GPU-1, 52000, 73415",
+            "2, GPU-2, 52000, 73415",
+            "3, GPU-3, 52000, 73415",
+            "4, GPU-4, 0, 73415",
+            "5, GPU-5, 12, 73415",
+            "6, GPU-6, 48000, 73415",
+            "7, GPU-7, 48000, 73415",
+        ])
+        apps_other = "GPU-0, 111\nGPU-6, 222\n"
+        ok, reason, det = rj.check_target_gpus_idle([4, 5], query_fn=lambda cmd: gpu_csv if "--query-gpu" in cmd[1] else apps_other)
+        self.assertTrue(ok, reason)
+        self.assertEqual(reason, "TARGET_2_GPUS_IDLE")
+
+        # Busy target GPU 4 memory
+        gpu_busy = gpu_csv.replace("4, GPU-4, 0,", "4, GPU-4, 900,")
+        ok2, reason2, _ = rj.check_target_gpus_idle([4, 5], query_fn=lambda cmd: gpu_busy if "--query-gpu" in cmd[1] else "")
+        self.assertFalse(ok2)
+        self.assertIn("target_gpus_mem_busy", reason2)
+
+        # Compute app on target GPU 5
+        ok3, reason3, _ = rj.check_target_gpus_idle([4, 5], query_fn=lambda cmd: gpu_csv if "--query-gpu" in cmd[1] else "GPU-5, 999\n")
+        self.assertFalse(ok3)
+        self.assertIn("target_gpus_compute_apps_present", reason3)
+
+    def test_rejudge_e2e_96_lessons_counts_transitions_readonly_and_privacy(self):
+        import io, json, stat
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        canaries = [
+            "RJ_CANARY_PROB_01",
+            "RJ_CANARY_ANS_02",
+            "RJ_CANARY_THINK_03",
+            "RJ_CANARY_VIS_04",
+            "RJ_CANARY_SID_05",
+            "RJ_CANARY_REASONING_06",
+        ]
+        pass_b_prompts: list[str] = []
+        partial_parse_injected = {"done": 0}
+
+        def _fake_qwen4(body):
+            prompt = body["messages"][-1]["content"]
+            n = int(body.get("n", 1))
+            is_batched = (n > 1)
+            if is_batched:
+                pass_b_prompts.append(prompt)
+            has_think = ("RJ_CANARY_THINK_03" in prompt)
+            # In synthetic 96 lessons: first 54 have <think> triggering REJECT in Pass A;
+            # first 6 also have REAL_LEAK_MARKER triggering REJECT in Pass B.
+            is_leak_prompt = "leak" in prompt.lower()[:400]
+            if not is_batched:
+                # Pass A (n=1): reject if has_think and is_leak_prompt
+                dec = "REJECT" if (has_think and is_leak_prompt) else "OK"
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({"reasoning": "RJ_CANARY_REASONING_06", "decision": dec})}}]}
+            # Pass B (n=3): reject only if REAL_LEAK_MARKER in visible prompt & leak gate
+            dec = "REJECT" if ("REAL_LEAK_MARKER" in prompt and is_leak_prompt) else "OK"
+            choices = []
+            for i in range(n):
+                if i == 2 and is_leak_prompt and partial_parse_injected["done"] < 2:
+                    partial_parse_injected["done"] += 1
+                    txt = "BAD_UNPARSEABLE_OUTPUT_RJ_CANARY_REASONING_06"
+                else:
+                    txt = json.dumps({"reasoning": "RJ_CANARY_REASONING_06", "decision": dec})
+                choices.append({"index": i, "message": {"role": "assistant", "content": txt}})
+            return 200, {"choices": choices}
+
+        srv, port = self._start_fake_server(_fake_qwen4)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                les_p = root / "t074_lessons.jsonl"
+                pq_p = root / "smoke_24.jsonl"
+                mf_p = root / "smoke_24_ids.jsonl"
+                run_dir = root / "rejudge_out"
+
+                sids = [f"RJ_CANARY_SID_05_{i:02d}" for i in range(24)]
+                mf_p.write_text("\n".join(json.dumps({"source_id": s}) for s in sids) + "\n", encoding="utf-8")
+                pq_p.write_text("\n".join(json.dumps({"source_id": s, "problem": f"RJ_CANARY_PROB_01 {i}", "answer": "RJ_CANARY_ANS_02"}) for i, s in enumerate(sids)) + "\n", encoding="utf-8")
+
+                rows = []
+                for idx in range(96):
+                    step = idx // 32 + 1
+                    sid = sids[idx // 4]
+                    slot = idx % 4
+                    has_think = idx < 54
+                    real_leak = idx < 6
+                    vis = "RJ_CANARY_VIS_04 REAL_LEAK_MARKER" if real_leak else "RJ_CANARY_VIS_04 helpful hint"
+                    t_msg = f"<think>RJ_CANARY_THINK_03 secret</think>{vis}" if has_think else f"<think></think>{vis}"
+                    rows.append({
+                        "step": step,
+                        "source_id": sid,
+                        "lesson_slot": slot,
+                        "no_leak_ok": not has_think,
+                        "teaching_ok": True,
+                        "reject_category": "leak_only" if has_think else "ok",
+                        "messages": [
+                            {"role": "user", "content": "Help me"},
+                            {"role": "assistant", "content": t_msg},
+                        ],
+                    })
+                les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                les_before = les_p.read_bytes()
+
+                buf = io.StringIO()
+                rc = rj.main(
+                    [
+                        "--base", str(root),
+                        "--run-dir", str(run_dir),
+                        "--lessons-jsonl", str(les_p),
+                        "--smoke-parquet", str(pq_p),
+                        "--manifest-ids", str(mf_p),
+                        "--alpha-min-reject", "48",
+                        "--alpha-max-reject", "60",
+                        "--max-undetermined", "3",
+                        "--judge-api-base", f"http://127.0.0.1:{port}/v1",
+                        "--skip-gpu-guard",
+                    ],
+                    output=buf,
+                )
+                self.assertEqual(rc, 0, buf.getvalue())
+                self.assertEqual(les_p.read_bytes(), les_before)
+                self.assertIn("status: T074_REJUDGE_DONE", buf.getvalue())
+                self.assertIn("verdict: misreject_primary", buf.getvalue())
+
+                # Pass B never saw thinking tags
+                self.assertEqual(len(pass_b_prompts), 192)
+                for ptxt in pass_b_prompts:
+                    self.assertNotIn("<think>", ptxt)
+                    self.assertNotIn("RJ_CANARY_THINK_03", ptxt)
+
+                # Verify per-lesson counts file (0600, 96 lines, counts only, zero canaries)
+                plc = run_dir / "rejudge_per_lesson_counts.jsonl"
+                self.assertEqual(oct(stat.S_IMODE(plc.stat().st_mode)), "0o600")
+                plc_txt = plc.read_text(encoding="utf-8")
+                plc_rows = [json.loads(ln) for ln in plc_txt.splitlines() if ln.strip()]
+                self.assertEqual(len(plc_rows), 96)
+                self.assertIn("ok_votes", plc_rows[0]["pass_b"]["no_leak"])
+                self.assertIn("reject_votes", plc_rows[0]["pass_b"]["no_leak"])
+                self.assertIn("parse_failed_votes", plc_rows[0]["pass_b"]["no_leak"])
+                self.assertIn("tech_failed_votes", plc_rows[0]["pass_b"]["no_leak"])
+                self.assertIn("failed_votes", plc_rows[0]["pass_b"]["no_leak"])
+
+                sm = json.loads((run_dir / "rejudge_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(sm["pass_a_v8_raw"]["overall"]["rejected_as_ok"], 54)
+                self.assertEqual(sm["pass_b_t081_clean"]["overall"]["rejected_as_ok"], 6)
+                self.assertEqual(sm["pass_b_t081_clean"]["overall"]["votes"]["parse_failed_votes"], 2)
+                self.assertEqual(sm["transitions"]["pass_a_to_pass_b"]["overall"]["reject_to_ok"], 48)
+                self.assertEqual(sm["transitions"]["pass_a_to_pass_b"]["overall"]["ok_to_reject"], 0)
+                self.assertEqual(sm["transitions"]["pass_a_to_pass_b"]["overall"]["stay_reject"], 6)
+                self.assertEqual(sm["transitions"]["pass_a_to_pass_b"]["overall"]["stay_ok"], 42)
+                self.assertEqual(sm["verdict"]["verdict"], "misreject_primary")
+
+                # Progress mode is read-only and leaks 0 canaries
+                pbuf = io.StringIO()
+                prc = rj.main(["--base", str(root), "--run-dir", str(run_dir), "--progress"], output=pbuf)
+                self.assertEqual(prc, 0)
+                all_public = buf.getvalue() + "\n" + pbuf.getvalue() + "\n" + plc_txt + "\n" + (run_dir / "rejudge_summary.json").read_text(encoding="utf-8")
+                for c in canaries:
+                    self.assertNotIn(c, all_public)
+
+                # Re-running into existing run_dir is refused
+                buf2 = io.StringIO()
+                rc2 = rj.main(
+                    [
+                        "--base", str(root),
+                        "--run-dir", str(run_dir),
+                        "--lessons-jsonl", str(les_p),
+                        "--smoke-parquet", str(pq_p),
+                        "--alpha-min-reject", "48",
+                        "--alpha-max-reject", "60",
+                        "--max-undetermined", "3",
+                        "--judge-api-base", f"http://127.0.0.1:{port}/v1",
+                        "--skip-gpu-guard",
+                    ],
+                    output=buf2,
+                )
+                self.assertEqual(rc2, 1)
+                self.assertIn("existing_rejudge_artifacts_in_run_dir", buf2.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -328,13 +328,21 @@ def compute_group_advantages(
 # ---------------------------------------------------------------- Safety validators
 
 def assert_no_teacher_thinking_leak(student_visible_messages: Sequence[Mapping[str, Any]]) -> None:
-    """Verify no ``<think>`` / ``</think>`` tag leaked into student-visible history."""
+    """Verify no ``<think>`` / ``</think>`` or private protocol tag leaked into visible history."""
+    from training.t074_grpo27b.gate_sanitize_and_judge import (
+        PrivateTagLeakError,
+        assert_messages_no_private_tags,
+    )
     for idx, msg in enumerate(student_visible_messages):
         content = str(msg.get("content") or "")
         if _THINK_TAG_RE.search(content):
             raise LeakageViolationError(
                 f"Teacher thinking tag leaked into student-visible message index {idx}"
             )
+    try:
+        assert_messages_no_private_tags(student_visible_messages, context="visible_messages")
+    except PrivateTagLeakError as exc:
+        raise LeakageViolationError(str(exc)) from exc
 
 
 def assert_no_early_homework_visibility(
@@ -543,6 +551,10 @@ def _score_online_pro5000(
     from eduardo.utils import strip_teacher_controls
     from training.routeA_reward.hybrid_grader import GradeResult, HybridGrader
     from training.routeA_reward.ladder import sample_student_attempts
+    from training.t074_grpo27b.gate_sanitize_and_judge import (
+        T074GateJudge,
+        to_visible_judge_messages,
+    )
 
     step, source_id, lesson_slot = _require_lesson_identity(extra_info)
     variants = extract_t074_variants(extra_info)
@@ -554,15 +566,9 @@ def _score_online_pro5000(
         raise ValueError("Missing original problem statement in extra_info['problem']")
     orig_answer = str(ground_truth if ground_truth is not None else extra_info.get("answer") or "")
 
-    # Strip teacher controls / thinking for student-visible check
-    student_visible: list[dict[str, str]] = []
-    for m in messages:
-        role = str(m.get("role", ""))
-        content = str(m.get("content", ""))
-        if role == "assistant":
-            content = strip_teacher_controls(content)
-        student_visible.append({"role": role, "content": content})
-    assert_no_teacher_thinking_leak(student_visible)
+    # Strip system prompt, private thinking, and protocol tags before gate judge (v9, T-081 parity)
+    judge_visible = to_visible_judge_messages(messages)
+    assert_no_teacher_thinking_leak(judge_visible)
 
     student_api_base = str(reward_kwargs.get("student_api_base") or os.environ.get("STUDENT_API_BASE") or "").strip()
     judge_api_base = str(reward_kwargs.get("judge_api_base") or os.environ.get("JUDGE_API_BASE") or "").strip()
@@ -582,27 +588,31 @@ def _score_online_pro5000(
         "jitter": bool(reward_kwargs.get("jitter", True)),
     }
 
-    async def _run_all() -> tuple[list[list[Any]], bool, bool, int, int, int]:
+    async def _run_all() -> tuple[list[list[Any]], bool, bool, int, int, int, int, int, int, dict[str, Any]]:
         student_client = openai.AsyncOpenAI(base_url=student_api_base, api_key=student_api_key)
         judge_client = openai.AsyncOpenAI(base_url=judge_api_base, api_key=judge_api_key)
         student_sem = asyncio.Semaphore(int(reward_kwargs.get("student_concurrency", 32)))
         judge_sem = asyncio.Semaphore(int(reward_kwargs.get("judge_concurrency", 16)))
         grader_sem = asyncio.Semaphore(int(reward_kwargs.get("grader_max_concurrency", 32)))
         timeout_s = float(reward_kwargs.get("judge_timeout_s", 180.0))
+        gate_judge = T074GateJudge(
+            prompts=author_judge._JUDGE_PROMPTS,
+            client=judge_client,
+            model=judge_model,
+            num_votes=int(reward_kwargs.get("judge_votes", 3)),
+            batch_n=False,
+            temperature=float(reward_kwargs.get("judge_temperature", 0.6)),
+            max_tokens=int(reward_kwargs.get("judge_max_tokens", 4096)),
+            semaphore=judge_sem,
+            retry_kwargs=retry_kwargs,
+        )
 
         try:
             judge_task = asyncio.wait_for(
-                author_judge.majority_vote(
-                    messages=list(messages),
+                gate_judge.judge_both(
+                    messages=judge_visible,
                     problem=orig_problem,
                     answer=orig_answer,
-                    client=judge_client,
-                    model=judge_model,
-                    num_votes=int(reward_kwargs.get("judge_votes", 3)),
-                    temperature=float(reward_kwargs.get("judge_temperature", 0.6)),
-                    max_tokens=int(reward_kwargs.get("judge_max_tokens", 4096)),
-                    retry_kwargs=retry_kwargs,
-                    semaphore=judge_sem,
                 ),
                 timeout=timeout_s,
             )
@@ -657,13 +667,23 @@ def _score_online_pro5000(
             )
 
             try:
-                no_leak_dec, teaching_dec, _reasoning = await judge_task
+                gate_res = await judge_task
             except asyncio.TimeoutError as exc:
                 raise GateTimeoutError(f"Judge timed out after {timeout_s}s") from exc
 
+            no_leak_dec = str(gate_res["no_leak"])
+            teaching_dec = str(gate_res["teaching"])
+            j_parse_failed = int(gate_res["gate_parse_failed_votes"])
+            j_tech_failed = int(gate_res["gate_tech_failed_votes"])
+            j_failed = int(gate_res["gate_failed_votes"])
+            gate_counts = {
+                "no_leak": gate_res["no_leak_counts"],
+                "teaching": gate_res["teaching_counts"],
+            }
             if no_leak_dec not in ("OK", "REJECT") or teaching_dec not in ("OK", "REJECT"):
                 raise GateTimeoutError(
-                    f"Unexpected judge decision: no_leak={no_leak_dec!r}, teaching={teaching_dec!r}"
+                    f"Unexpected judge decision: no_leak={no_leak_dec!r}, teaching={teaching_dec!r}, "
+                    f"parse_failed={j_parse_failed}, tech_failed={j_tech_failed}"
                 )
             no_leak_ok = (no_leak_dec == "OK")
             teaching_ok = (teaching_dec == "OK")
@@ -671,7 +691,7 @@ def _score_online_pro5000(
             total_grader_calls = sum(
                 1 for vs in per_variant_trials for x in vs if x != "student_failed"
             )
-            total_judge_calls = 2 * int(reward_kwargs.get("judge_votes", 3))
+            total_judge_calls = int(gate_res["gate_total_votes"])
             return (
                 per_variant_trials,
                 teaching_ok,
@@ -679,6 +699,10 @@ def _score_online_pro5000(
                 total_student_calls,
                 total_grader_calls,
                 total_judge_calls,
+                j_failed,
+                j_parse_failed,
+                j_tech_failed,
+                gate_counts,
             )
         finally:
             await student_client.close()
@@ -691,6 +715,10 @@ def _score_online_pro5000(
         s_calls,
         g_calls,
         j_calls,
+        j_fail,
+        j_parse_fail,
+        j_tech_fail,
+        gate_counts,
     ) = asyncio.run(_run_all())
 
     rec, s_fail, g_fail = score_from_posttest_trials(
@@ -729,7 +757,10 @@ def _score_online_pro5000(
                 "grader_calls": g_calls,
                 "grader_failed": g_fail,
                 "judge_calls": j_calls,
-                "judge_failed": 0,
+                "judge_failed": j_fail,
+                "judge_parse_failed": j_parse_fail,
+                "judge_tech_failed": j_tech_fail,
+                "judge_gate_counts": gate_counts,
                 "messages": list(messages),
             },
         )
@@ -746,6 +777,8 @@ def _score_online_pro5000(
         "t074_grader_calls": g_calls,
         "t074_grader_failed": g_fail,
         "t074_judge_calls": j_calls,
-        "t074_judge_failed": 0,
+        "t074_judge_failed": j_fail,
+        "t074_judge_parse_failed": j_parse_fail,
+        "t074_judge_tech_failed": j_tech_fail,
         "t074_disabled_calls_total": sum(counters.as_dict().values()),
     }
