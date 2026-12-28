@@ -1,8 +1,9 @@
-"""T-076 interleaved Dev-100 runner for Stage 1 smoke (7 x 3 = 21) and Stage 2 full (7 x 100 x 4 = 2,800).
+"""T-076 4-arm (C1,C2,C3,A4) interleaved Dev-100 runner: Stage 1 smoke (4x3=12), Stage 2 full (4x400=1,600, 71,168 posttest).
 
-Rework 2 guarantees:
+Inbox #8/#9 guarantees:
   - Matches T-070 `stage1_runner.py:234-245` exact dataset + frozen pretest loading & `Qwen4HybridGrader(client=..., model=...)`.
-  - Requires confirmed 64-hex `--expected-pretest-sha256` in Stage 1 & Stage 2 (never self-certifies).
+  - Zero real file hashing (owner 2026-12-26 decision); optional `--recorded-pretest-sha256` compares against already-recorded sidecar only.
+  - Default T-088 stop-report rule: runtime abort when `final_failures > max(1, calls*1%)`, strict 1% end-of-stage check, rescued retries excluded from final failures.
   - Live per-request `LiveArmMonitor`: tracks cumulative calls/failures/retries per arm on EVERY
     request; halts dispatching immediately when any arm exceeds 1% (never finishes full-slot retries first).
   - Fine-grained resume: retains valid dialogue `messages` and valid posttest samples on partial/failed
@@ -661,13 +662,19 @@ async def _run_live(args: argparse.Namespace) -> int:
     if len(pretest_map) != 278:
         raise AssertionError(f"HARD STOP: Expected 278 pretest keys, got {len(pretest_map)}")
 
+    from unittest.mock import patch as _mock_patch
     _seed_t051_author_lookup_cache(base, run_dir)
-    ds = load_t051_dev100_dataset(
-        base=base,
-        run_dir=run_dir,
-        val_parquet=DEFAULT_T026_VAL_PARQUET,
-        verify_sha256=False,
-    )
+    # Bypass legacy read-only headroom_runner.file_sha256(val_parquet) to strictly honor owner 12-26 no-file-hash rule
+    with _mock_patch(
+        "training.headroom_test.headroom_runner.file_sha256",
+        return_value="SKIPPED_NO_FILE_HASH_POLICY_20261226",
+    ):
+        ds = load_t051_dev100_dataset(
+            base=base,
+            run_dir=run_dir,
+            val_parquet=DEFAULT_T026_VAL_PARQUET,
+            verify_sha256=False,
+        )
     all_problems, _ = attach_t051_pretest_strict(ds["problems"], pretest_map)
     all_problems = sorted(all_problems, key=lambda p: str(p["source_id"]))
 

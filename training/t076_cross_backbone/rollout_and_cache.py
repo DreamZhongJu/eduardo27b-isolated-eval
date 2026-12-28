@@ -1056,7 +1056,7 @@ async def run_t076_posttest_standard_with_samples(
                     used_llm = bool(getattr(g, "llm_called", g.get("used_llm", False) if isinstance(g, Mapping) else False))
                     tech_fail = bool(getattr(g, "technical_failure", g.get("tech_failed", False) if isinstance(g, Mapping) else False))
                     is_ok = bool(getattr(g, "correct", g.get("correct", False) if isinstance(g, Mapping) else False))
-                    g_src = str(getattr(g, "method", g.get("source", "hybrid") if isinstance(g, Mapping) else "hybrid"))
+                    g_src = str(getattr(g, "source", None) or getattr(g, "method", None) or (g.get("source", "hybrid") if isinstance(g, Mapping) else "hybrid"))
                 except Exception:
                     dt_g = time.monotonic() - t0_g
                     used_llm = True

@@ -32,7 +32,7 @@ echo "[t076_stage0_precheck] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "=== SHM & DATA SPACE (NUMBERS ONLY) ==="
 df -B1 /dev/shm /data | awk 'NR>1{printf "fs=%s total_gib=%.2f used_gib=%.2f avail_gib=%.2f\n",$6,$2/1073741824,$3/1073741824,$4/1073741824}' || true
 if command -v quota >/dev/null 2>&1; then
-  quota -w 2>/dev/null | awk '$1 ~ /^\/dev\// {u=$2; s=$3; h=$4; gsub(/\*/,"",u); if (u ~ /^[0-9]+$/ && s ~ /^[0-9]+$/ && h ~ /^[0-9]+$/) printf "quota_used_gib=%.2f quota_soft_gib=%.2f quota_hard_gib=%.2f quota_rem_gib=%.2f\n",u/1048576,s/1048576,h/1048576,(s-u)/1048576}' || true
+  quota -w 2>/dev/null | awk '/^\/dev\// { if (NF >= 4) { u=$2; s=$3; h=$4; pending=0 } else { pending=1; next } } pending && NF >= 3 { u=$1; s=$2; h=$3; pending=0 } u != "" { gsub(/\*/,"",u); if (u ~ /^[0-9]+$/ && s ~ /^[0-9]+$/ && h ~ /^[0-9]+$/) { found=1; printf "quota_used_gib=%.2f quota_soft_gib=%.2f quota_hard_gib=%.2f quota_rem_gib=%.2f\n",u/1048576,s/1048576,h/1048576,(s-u)/1048576 } else { print "quota_parse_failed=1" }; u=""; s=""; h="" } END { if (!found) print "quota_parse_failed=1" }' || true
 fi
 
 echo "=== GRADING PACKAGES (ISOLATED SITE: ${T076_L2S_SITE}) ==="

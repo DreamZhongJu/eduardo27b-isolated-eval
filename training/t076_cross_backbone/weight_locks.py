@@ -591,6 +591,11 @@ def verify_frozen_pretest_ckpt(
         "line_count": line_count,
         "recorded_sha256": recorded_sha or recorded_expected_sha256,
         "recorded_sha256_sidecar": recorded_sha,
+        "recorded_sha256_verified_against_sidecar": bool(
+            recorded_expected_sha256 is not None
+            and recorded_sha is not None
+            and recorded_sha == recorded_expected_sha256.strip().lower()
+        ),
         "computed_file_hash": False,
         "unique_keys": len(seen_keys),
         "selfbuilt_keys": sb_count,

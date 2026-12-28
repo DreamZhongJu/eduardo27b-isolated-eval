@@ -125,7 +125,7 @@ CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.weight_lo
   --base "${BASE}" --qwen38-dir "${QWEN38_DIR}" \
   --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" \
   --base-env-dir "${ENV_DIR}" --isolated-site-dir "${T076_L2S_SITE}" \
-  "${PRETEST_ARGS[@]}" \
+  ${PRETEST_ARGS[@]+"${PRETEST_ARGS[@]}"} \
   --out-json "${RUN_DIR}/stage1_weight_locks.json"
 
 # 3. Check 8 free GPUs (< 500 MiB, no processes)
@@ -188,7 +188,7 @@ wait_url "http://127.0.0.1:${P_EDU}/v1/models" 900 "${PID_EDU}" eduardo
   --mode smoke --group qwen38_eduardo_group --base "${BASE}" --run-dir "${RUN_DIR}" \
   --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" \
   --base-env-dir "${ENV_DIR}" --isolated-site-dir "${T076_L2S_SITE}" \
-  "${PRETEST_ARGS[@]}" \
+  ${PRETEST_ARGS[@]+"${PRETEST_ARGS[@]}"} \
   --qwen38-api-bases "http://127.0.0.1:${P_Q38}/v1" \
   --eduardo-api-bases "http://127.0.0.1:${P_EDU}/v1" \
   --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \

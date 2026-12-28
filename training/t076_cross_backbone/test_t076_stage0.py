@@ -545,6 +545,7 @@ class TestT076Stage0(unittest.TestCase):
             self.assertTrue(ok_pt["ok"], ok_pt)
             self.assertFalse(ok_pt["computed_file_hash"])
             self.assertEqual(ok_pt["line_count"], 278)
+            self.assertFalse(ok_pt["recorded_sha256_verified_against_sidecar"])
 
             # 2) Sidecar mismatch against recorded_expected_sha256 MUST fail (no file hashing!)
             pt.with_name(pt.name + ".sha256").write_text("b" * 64 + "  pretest_ckpt.jsonl\n", encoding="utf-8")
@@ -1392,6 +1393,37 @@ class TestT076Stage0(unittest.TestCase):
             snap = mon.snapshot()["C1"]
             self.assertEqual(snap["final_failures"], 1)
             self.assertEqual(snap["raw_attempt_failures"], 2)
+
+        asyncio.run(_run())
+
+
+    def test_23_posttest_grade_result_source_field(self) -> None:
+        from dataclasses import dataclass
+        from training.t076_cross_backbone.rollout_and_cache import run_t076_posttest_standard_with_samples
+
+        @dataclass
+        class _GRSourceOnly:
+            correct: bool
+            llm_called: bool
+            technical_failure: bool
+            source: str
+
+        class _SrcGrader:
+            async def grade(self, problem: str, gold: str, pred: str) -> _GRSourceOnly:
+                return _GRSourceOnly(correct=True, llm_called=False, technical_failure=False, source="sympy_exact")
+
+        probs = _make_synthetic_dev_problems(1)
+        async def _run() -> None:
+            res = await run_t076_posttest_standard_with_samples(
+                prob=probs[0],
+                dialogue_messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "try x"}],
+                student_clients=[_MockStudentClient("The answer is \\boxed{42}.")],
+                student_model="student-8b",
+                grader=_SrcGrader(),
+                arm_id="C1",
+            )
+            first_hk = sorted(res["posttest_samples"].keys())[0]
+            self.assertEqual(res["posttest_samples"][first_hk][0]["grade_source"], "sympy_exact")
 
         asyncio.run(_run())
 
