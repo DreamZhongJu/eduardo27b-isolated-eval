@@ -2,19 +2,24 @@
 
 Self-contained inside ``training/t074_grpo27b`` (zero edits to T-081 files).
 Implements:
-  1. ``to_visible_judge_messages`` + ``assert_messages_no_private_tags`` matching
-     T-081 ``prompts_and_protocol.py`` / ``batch_n_clients.py`` so private thinking
-     and protocol tags are stripped and hard-asserted absent before gate judging.
-  2. ``parse_gate_vote`` + ``aggregate_gate_votes`` matching T-081 ``qwen4_judges.py``
-     (whitelist LaTeX backslash JSON repair + regex fallback), returning explicit
-     per-criterion ``ok_votes``, ``reject_votes``, ``parse_failed_votes``,
+  1. ``to_visible_judge_messages`` + ``assert_messages_no_private_tags`` aligned with
+     T-081 ``aaf1a6d8`` ``prompts_and_protocol.py`` / ``batch_n_clients.py`` on all valid
+     turns (including preserving student ``[Plan]`` lines while stripping teacher ``[Plan]``
+     lines), and fail-closed interception via ``PrivateTagLeakError`` on any ambiguous or
+     malformed private tag (nested/unclosed/extra ``<think>``, unclosed/orphan/nested
+     ``<cs_bsp_memory>``, inline protocol tags, or student private protocol tags) — never
+     deleting only the tag delimiter and exposing enclosed/trailing private content.
+  2. ``parse_gate_vote`` + ``aggregate_gate_votes`` aligned with T-081 ``aaf1a6d8``
+     ``cs_bsp_t051/qwen4_judges.py`` (balanced first ``{...}`` extraction outside quoted
+     strings + exact T-046/T-081 whitelist LaTeX backslash JSON repair + regex fallback),
+     returning explicit per-criterion ``ok_votes``, ``reject_votes``, ``parse_failed_votes``,
      ``tech_failed_votes``, ``failed_votes``, ``valid_votes``, ``total_votes``,
      ``decision`` (``OK``/``REJECT``/``MISSING``), and ``missing``.
   3. ``T074GateJudge`` (clean visible input, configurable ``batch_n``: ``False`` for
      v9 online training per Inbox #21 Sec 2.3; ``True`` for Rework 1 Pass B matching
      T-081 ``Qwen4BatchedGateJudge``) and ``judge_v8_raw_with_counts`` (Rework 1
      Pass A reproducing v8 raw-input ``eduardo.metrics.judge_quality`` behavior
-     while recording exact per-gate vote counts).
+     while recording exact per-gate vote counts), plus live in-flight/completed call tracking.
 """
 from __future__ import annotations
 
@@ -26,8 +31,8 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 END_OF_CONVERSATION = "<end_of_conversation>"
 
+# Matches T-081 aaf1a6d8 cs_bsp_t051/prompts_and_protocol.py:100-108 (student [Plan] preserved).
 FORBIDDEN_VISIBLE_PRIVATE_TOKENS: tuple[str, ...] = (
-    END_OF_CONVERSATION,
     "<think>",
     "</think>",
     "<cs_bsp_memory>",
@@ -35,28 +40,42 @@ FORBIDDEN_VISIBLE_PRIVATE_TOKENS: tuple[str, ...] = (
     "[Spine]",
     "[State]",
     "[Phase]",
+)
+
+TEACHER_FORBIDDEN_VISIBLE_TOKENS: tuple[str, ...] = (
+    END_OF_CONVERSATION,
+    *FORBIDDEN_VISIBLE_PRIVATE_TOKENS,
     "[Plan]",
 )
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
-_MEMORY_BLOCK_RE = re.compile(r"<cs_bsp_memory>.*?</cs_bsp_memory>", re.DOTALL | re.IGNORECASE)
+STUDENT_FORBIDDEN_VISIBLE_TOKENS: tuple[str, ...] = (
+    END_OF_CONVERSATION,
+    *FORBIDDEN_VISIBLE_PRIVATE_TOKENS,
+)
+
+_THINK_TAG_TOKEN_RE = re.compile(r"<\s*(/?)\s*think(?:\b[^>]*)?>", re.IGNORECASE)
+_MEMORY_TAG_TOKEN_RE = re.compile(r"<\s*(/?)\s*cs_bsp_memory(?:\b[^>]*)?>", re.IGNORECASE)
+_EOC_RE = re.compile(re.escape(END_OF_CONVERSATION), re.IGNORECASE)
 _PROTOCOL_LINE_RE = re.compile(r"(?im)^[ \t]*\[(?:Spine|State|Phase|Plan)\][^\n]*(?:\n|$)")
 _PROTOCOL_INLINE_RE = re.compile(r"\[(?:Spine|State|Phase|Plan)\]", re.IGNORECASE)
+_STUDENT_PROTOCOL_INLINE_RE = re.compile(r"\[(?:Spine|State|Phase)\]", re.IGNORECASE)
 _DECISION_RE = re.compile(r'"decision"\s*:\s*"?\s*(OK|REJECT)\b', re.I)
 
 _HEX4_ESCAPE_RE = re.compile(r"u[0-9a-fA-F]{4}")
 _ASCII_LETTERS_RE = re.compile(r"[A-Za-z]+")
-_FORBIDDEN_CONTROL_CHARS = frozenset(chr(c) for c in range(32) if c not in (9, 10, 13))
+# Exact match to T-081 aaf1a6d8 cs_bsp_t051/qwen4_judges.py:52-65.
+_FORBIDDEN_CONTROL_CHARS = ("\f", "\b", "\t", "\r")
 
-# T-046 / T-051 / T-081 whitelisted LaTeX commands starting with n, t, r.
 LATEX_NTR_WHITELIST: frozenset[str] = frozenset({
-    "nabla", "natural", "ne", "neg", "neq", "newline", "ni", "nless", "ngtr",
-    "nleq", "ngeq", "nmid", "notin", "nu", "Nu", "nwarrow", "nearrow",
-    "text", "textbf", "textrm", "textit", "texttt", "textstyle", "tan", "tanh",
-    "tau", "Tau", "theta", "Theta", "times", "to", "top", "tfrac", "tilde",
-    "triangle", "triangleleft", "triangleright", "triangleq",
-    "right", "rightarrow", "Rightarrow", "rho", "Rho", "rangle", "rfloor",
-    "rceil", "rm", "rceil",
+    # n-prefixed
+    "neq", "ne", "nabla", "nu", "not", "neg", "ni", "notin", "nmid", "nleq", "ngeq",
+    "nequiv", "nparallel", "nsim", "nsubseteq", "nsupseteq", "nwarrow", "nearrow",
+    # t-prefixed
+    "theta", "Theta", "times", "text", "textbf", "textrm", "textit", "texttt", "textstyle",
+    "tan", "tanh", "tau", "Tau", "to", "top", "tfrac", "tilde", "triangle",
+    "triangleleft", "triangleright", "triangleq",
+    # r-prefixed
+    "right", "rightarrow", "Rightarrow", "rho", "Rho", "rangle", "rfloor", "rceil", "rm",
 })
 
 QWEN4_NO_THINKING_EXTRA_BODY: dict[str, Any] = {
@@ -65,22 +84,120 @@ QWEN4_NO_THINKING_EXTRA_BODY: dict[str, Any] = {
 
 
 class PrivateTagLeakError(ValueError):
-    """Raised when private thinking or protocol tags remain in visible judge messages."""
+    """Raised when private thinking/protocol tags leak or have ambiguous boundaries."""
+
+
+def _strip_think_tags_strict(
+    raw: str,
+    *,
+    assume_thinking: bool,
+    allow_leading_orphan_close: bool,
+    context: str,
+) -> tuple[list[str], str, bool]:
+    """Parse and strip ``<think>...</think>`` strictly, rejecting ambiguous boundaries.
+
+    Never embeds raw text in exception messages.
+    """
+    matches = list(_THINK_TAG_TOKEN_RE.finditer(raw))
+    if not matches:
+        if assume_thinking:
+            t = raw.strip()
+            return ([t] if t else []), "", True
+        return [], raw, False
+
+    thinking_parts: list[str] = []
+    visible_parts: list[str] = []
+    pos = 0
+    depth = 0
+    seen_any_tag = False
+    think_start = 0
+
+    for m in matches:
+        tok = m.group(0)
+        if tok not in ("<think>", "</think>"):
+            raise PrivateTagLeakError(f"Ambiguous non-canonical think tag in {context}")
+        is_close = bool(m.group(1))
+        chunk = raw[pos : m.start()]
+        if not is_close:
+            if depth > 0:
+                raise PrivateTagLeakError(f"Ambiguous nested <think> tag in {context}")
+            if assume_thinking and not seen_any_tag and chunk.strip():
+                raise PrivateTagLeakError(
+                    f"Ambiguous text before <think> under assume_thinking in {context}"
+                )
+            visible_parts.append(chunk)
+            depth = 1
+            think_start = m.end()
+            seen_any_tag = True
+        else:
+            if depth == 1:
+                inner = raw[think_start : m.start()].strip()
+                if inner:
+                    thinking_parts.append(inner)
+                depth = 0
+                seen_any_tag = True
+            else:
+                if allow_leading_orphan_close and not seen_any_tag:
+                    head = chunk.strip()
+                    if head:
+                        thinking_parts.append(head)
+                    seen_any_tag = True
+                else:
+                    raise PrivateTagLeakError(f"Ambiguous orphan or extra </think> tag in {context}")
+        pos = m.end()
+
+    if depth > 0:
+        raise PrivateTagLeakError(f"Ambiguous unclosed <think> tag in {context}")
+
+    visible_parts.append(raw[pos:])
+    return thinking_parts, "".join(visible_parts), False
+
+
+def _strip_memory_blocks_strict(text: str, *, context: str) -> str:
+    """Strip balanced non-nested ``<cs_bsp_memory>...</cs_bsp_memory>`` blocks strictly.
+
+    Raises ``PrivateTagLeakError`` on unclosed, orphan-closing, or nested memory tags
+    instead of deleting only the tag delimiter.
+    """
+    matches = list(_MEMORY_TAG_TOKEN_RE.finditer(text))
+    if not matches:
+        return text
+
+    visible_parts: list[str] = []
+    pos = 0
+    depth = 0
+    for m in matches:
+        is_close = bool(m.group(1))
+        if not is_close:
+            if depth > 0:
+                raise PrivateTagLeakError(f"Ambiguous nested <cs_bsp_memory> tag in {context}")
+            visible_parts.append(text[pos : m.start()])
+            depth = 1
+        else:
+            if depth != 1:
+                raise PrivateTagLeakError(f"Ambiguous orphan </cs_bsp_memory> tag in {context}")
+            depth = 0
+        pos = m.end()
+
+    if depth > 0:
+        raise PrivateTagLeakError(f"Ambiguous unclosed <cs_bsp_memory> tag in {context}")
+
+    visible_parts.append(text[pos:])
+    return "".join(visible_parts)
 
 
 def strip_teacher_controls_local(text: str, *, assume_thinking: bool = True) -> str:
-    """Match ``eduardo.utils.strip_teacher_controls`` / T-081 ``strip_teacher_controls_local``."""
+    """Strict equivalent to T-081 ``strip_teacher_controls_local`` with ambiguous-tag fail-closed."""
     if not text:
         return ""
-    if assume_thinking and "</think>" not in text and "<think>" not in text:
-        return ""
-    cleaned = _THINK_BLOCK_RE.sub("", text)
-    if "</think>" in cleaned:
-        cleaned = cleaned.split("</think>", 1)[-1]
-    if "<think>" in cleaned:
-        cleaned = cleaned.split("<think>", 1)[0]
-    cleaned = cleaned.replace(END_OF_CONVERSATION, "")
-    return cleaned.strip()
+    _, visible, _ = _strip_think_tags_strict(
+        text,
+        assume_thinking=assume_thinking,
+        allow_leading_orphan_close=assume_thinking,
+        context="strip_teacher_controls_local",
+    )
+    visible = _EOC_RE.sub("", visible)
+    return visible.strip()
 
 
 def split_teacher_thinking_and_visible(
@@ -88,14 +205,27 @@ def split_teacher_thinking_and_visible(
     *,
     assume_thinking: bool = True,
 ) -> dict[str, Any]:
-    """Split raw teacher completion into thinking and sanitized visible text (T-081 parity)."""
+    """Split raw teacher completion into thinking and sanitized visible text.
+
+    Preserves T-081 parity on all unambiguous teacher turns (leading orphan ``</think>``,
+    paired ``<think>...</think>``, tagless unterminated-thinking blanked turn, clean
+    line-start ``[Spine]/[State]/[Phase]/[Plan]`` lines, and balanced
+    ``<cs_bsp_memory>...</cs_bsp_memory>`` blocks). Fails closed with
+    ``PrivateTagLeakError`` on any ambiguous or malformed private tag boundary.
+    """
     raw = raw_text or ""
     if not assume_thinking:
-        eoc_in_visible = END_OF_CONVERSATION in raw
-        vis_clean = strip_teacher_controls_local(raw, assume_thinking=False)
+        eoc_in_visible = bool(_EOC_RE.search(raw))
+        _, vis_raw, _ = _strip_think_tags_strict(
+            raw,
+            assume_thinking=False,
+            allow_leading_orphan_close=False,
+            context="split_teacher_no_think",
+        )
+        vis_clean = sanitize_visible_text(vis_raw, role="assistant")
         return {
             "thinking": "",
-            "visible_with_eoc": raw.strip(),
+            "visible_with_eoc": vis_raw.strip(),
             "visible_clean": vis_clean,
             "eoc_in_visible": eoc_in_visible,
             "unterminated_think": False,
@@ -103,54 +233,23 @@ def split_teacher_thinking_and_visible(
             "raw_visible_protocol_tag_leak": False,
         }
 
-    if "</think>" not in raw and "<think>" not in raw:
-        return {
-            "thinking": raw.strip(),
-            "visible_with_eoc": "",
-            "visible_clean": "",
-            "eoc_in_visible": False,
-            "unterminated_think": True,
-            "blanked": True,
-            "raw_visible_protocol_tag_leak": False,
-        }
-
-    thinking_parts: list[str] = []
-    for m in _THINK_BLOCK_RE.finditer(raw):
-        inner = m.group(0)[len("<think>") : -len("</think>")].strip()
-        if inner:
-            thinking_parts.append(inner)
-    rest = _THINK_BLOCK_RE.sub("", raw)
-
-    unterminated = False
-    if "</think>" in rest:
-        head, _, rest = rest.partition("</think>")
-        if head.strip():
-            thinking_parts.append(head.strip())
-    if "<think>" in rest:
-        rest, _, tail = rest.partition("<think>")
-        unterminated = True
-        tail_clean = tail.replace("<think>", "").replace("</think>", "").strip()
-        if tail_clean:
-            thinking_parts.append(tail_clean)
-    if "</think>" in rest:
-        rest = rest.replace("</think>", "")
-
+    thinking_parts, rest, unterminated = _strip_think_tags_strict(
+        raw,
+        assume_thinking=True,
+        allow_leading_orphan_close=True,
+        context="split_teacher_thinking",
+    )
     thinking_text = "\n".join(thinking_parts).strip()
     visible_with_eoc = rest.strip()
-    eoc_in_visible = END_OF_CONVERSATION in visible_with_eoc
+    eoc_in_visible = bool(_EOC_RE.search(visible_with_eoc))
 
-    vis_base = strip_teacher_controls_local(raw, assume_thinking=True)
+    vis_base = _EOC_RE.sub("", rest).strip()
     raw_leak = bool(
-        any(tok in vis_base for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS)
+        _MEMORY_TAG_TOKEN_RE.search(vis_base)
+        or _THINK_TAG_TOKEN_RE.search(vis_base)
         or _PROTOCOL_INLINE_RE.search(vis_base)
     )
-    vis_clean = vis_base
-    if raw_leak:
-        vis_clean = _MEMORY_BLOCK_RE.sub("", vis_clean)
-        vis_clean = _PROTOCOL_LINE_RE.sub("", vis_clean)
-        for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS:
-            vis_clean = vis_clean.replace(tok, "")
-        vis_clean = _PROTOCOL_INLINE_RE.sub("", vis_clean).strip()
+    vis_clean = sanitize_visible_text(vis_base, role="assistant")
 
     return {
         "thinking": thinking_text,
@@ -163,16 +262,46 @@ def split_teacher_thinking_and_visible(
     }
 
 
-def sanitize_visible_text(text: str) -> str:
-    """Defensively strip any private thinking or protocol tokens from a visible string."""
-    s = strip_teacher_controls_local(str(text or ""), assume_thinking=False)
-    s = _MEMORY_BLOCK_RE.sub("", s)
-    s = _PROTOCOL_LINE_RE.sub("", s)
-    for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS:
-        if tok in s:
-            s = s.replace(tok, "")
-    s = _PROTOCOL_INLINE_RE.sub("", s)
-    return s.strip()
+def sanitize_visible_text(text: str, *, role: str = "user") -> str:
+    """Sanitize a visible turn strictly without tag-only stripping of private content.
+
+    - ``role in ("assistant", "teacher")``: strips balanced ``<think>...</think>`` and
+      ``<cs_bsp_memory>...</cs_bsp_memory>`` blocks, full line-start
+      ``[Spine]/[State]/[Phase]/[Plan]`` status lines, and ``<end_of_conversation>``.
+      Raises ``PrivateTagLeakError`` if any ambiguous/inline protocol or malformed tag remains.
+    - ``role in ("user", "student")`` (T-081 ``batch_n_clients.py`` parity): preserves
+      student ``[Plan]`` lines/text; strips balanced ``<think>...</think>`` and
+      ``<cs_bsp_memory>...</cs_bsp_memory>`` blocks and ``<end_of_conversation>``;
+      raises ``PrivateTagLeakError`` on any malformed think/memory tag or private
+      ``[Spine]/[State]/[Phase]`` tag (never deletes only the tag delimiter).
+    """
+    is_teacher = role in ("assistant", "teacher")
+    ctx = "teacher_visible_text" if is_teacher else "student_visible_text"
+    _, s, _ = _strip_think_tags_strict(
+        str(text or ""),
+        assume_thinking=False,
+        allow_leading_orphan_close=False,
+        context=ctx,
+    )
+    s = _strip_memory_blocks_strict(s, context=ctx)
+    if is_teacher:
+        s = _PROTOCOL_LINE_RE.sub("", s)
+    s = _EOC_RE.sub("", s)
+    s = s.strip()
+
+    if _THINK_TAG_TOKEN_RE.search(s):
+        raise PrivateTagLeakError(f"Residual think tag in {ctx}")
+    if _MEMORY_TAG_TOKEN_RE.search(s):
+        raise PrivateTagLeakError(f"Residual memory tag in {ctx}")
+    if _EOC_RE.search(s):
+        raise PrivateTagLeakError(f"Residual control tag in {ctx}")
+    if is_teacher:
+        if _PROTOCOL_INLINE_RE.search(s):
+            raise PrivateTagLeakError(f"Ambiguous inline protocol tag in {ctx}")
+    else:
+        if _STUDENT_PROTOCOL_INLINE_RE.search(s):
+            raise PrivateTagLeakError(f"Ambiguous private protocol tag in {ctx}")
+    return s
 
 
 def assert_messages_no_private_tags(
@@ -180,24 +309,49 @@ def assert_messages_no_private_tags(
     *,
     context: str = "judge_messages",
 ) -> None:
-    """Hard-assert no private thinking or protocol tag exists in ``messages``."""
+    """Hard-assert no private thinking or protocol tag exists in ``messages``.
+
+    Enforces ``[Plan]`` prohibition on teacher/unspecified turns while allowing
+    legitimate student ``[Plan]`` text in ``user``/``student`` turns (T-081 parity).
+    Never includes raw message text in exception strings.
+    """
     for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "")
+        if role == "system":
+            continue
         content = str(msg.get("content") or "")
-        for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS:
-            if tok.lower() in content.lower():
-                raise PrivateTagLeakError(
-                    f"Private tag {tok!r} leaked into {context} at message index {idx}"
-                )
-        if _PROTOCOL_INLINE_RE.search(content):
+        if _THINK_TAG_TOKEN_RE.search(content):
             raise PrivateTagLeakError(
-                f"Protocol tag leaked into {context} at message index {idx}"
+                f"Private think tag leaked into {context} at message index {idx}"
             )
+        if _MEMORY_TAG_TOKEN_RE.search(content):
+            raise PrivateTagLeakError(
+                f"Private memory tag leaked into {context} at message index {idx}"
+            )
+        if _EOC_RE.search(content):
+            raise PrivateTagLeakError(
+                f"Private control tag leaked into {context} at message index {idx}"
+            )
+        if role in ("user", "student"):
+            if _STUDENT_PROTOCOL_INLINE_RE.search(content):
+                raise PrivateTagLeakError(
+                    f"Private protocol tag leaked into {context} at student message index {idx}"
+                )
+        else:
+            if _PROTOCOL_INLINE_RE.search(content):
+                raise PrivateTagLeakError(
+                    f"Protocol tag leaked into {context} at message index {idx}"
+                )
 
 
 def to_visible_judge_messages(
     dialogue_messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, str]]:
-    """Strip system turns, private thinking, and protocol tags before gate judging."""
+    """Strip system turns, private thinking, and protocol tags before gate judging.
+
+    Fails closed with ``PrivateTagLeakError`` on any ambiguous or malformed private tag
+    in teacher or student turns.
+    """
     out: list[dict[str, str]] = []
     for msg in dialogue_messages:
         role = str(msg.get("role", ""))
@@ -206,10 +360,9 @@ def to_visible_judge_messages(
         raw = str(msg.get("content", ""))
         if role in ("assistant", "teacher"):
             vis = str(split_teacher_thinking_and_visible(raw, assume_thinking=True)["visible_clean"])
-            vis = sanitize_visible_text(vis)
             out.append({"role": "assistant", "content": vis})
         else:
-            vis = sanitize_visible_text(raw)
+            vis = sanitize_visible_text(raw, role="user")
             out.append({"role": "user", "content": vis})
     assert_messages_no_private_tags(out, context="to_visible_judge_messages")
     return out
@@ -231,7 +384,7 @@ def render_gate_conversation(messages: Sequence[Mapping[str, Any]]) -> str:
 # ------------------------------------------------ JSON repair & gate vote parsing
 
 def repair_latex_json_backslashes(raw: str) -> str:
-    """T-046/T-081 whitelisted LaTeX backslash repair for JSON strings."""
+    """T-046/T-051/T-081 whitelisted LaTeX backslash repair for JSON strings."""
     out: list[str] = []
     n = len(raw)
     i = 0
@@ -289,10 +442,36 @@ def _strip_markdown_fence(text: str) -> tuple[str, bool]:
 
 
 def _extract_first_json_object(text: str) -> tuple[Optional[str], bool]:
+    """Extract the first balanced {...} JSON object outside quoted strings (T-081 aaf1a6d8 parity)."""
     start = text.find("{")
+    if start < 0:
+        return None, False
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    extracted = text[start : idx + 1]
+                    return extracted, (start > 0 or idx + 1 < len(text))
+    # Fallback: outermost { ... }
     end = text.rfind("}")
-    if start >= 0 and end > start:
-        return text[start : end + 1], (start > 0 or end < len(text) - 1)
+    if end > start:
+        return text[start : end + 1], True
     return None, False
 
 
@@ -330,15 +509,23 @@ def _has_suspicious_parsed_content(value: Any) -> bool:
 
 
 def parse_json_with_whitelist_repair(raw_text: Optional[str]) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
-    info: dict[str, Any] = {"used_repair": False, "error": None}
+    info: dict[str, Any] = {
+        "stripped_fence": False,
+        "extracted_braces": False,
+        "repaired_backslashes": False,
+        "used_repair": False,
+        "error": None,
+    }
     if not isinstance(raw_text, str) or not raw_text.strip():
         info["error"] = "empty"
         return None, info
     text = raw_text.strip()
     stripped, stripped_fence = _strip_markdown_fence(text)
-    obj_text, _ = _extract_first_json_object(stripped)
+    info["stripped_fence"] = stripped_fence
+    obj_text, extracted_braces = _extract_first_json_object(stripped)
     if obj_text is None and stripped_fence:
-        obj_text, _ = _extract_first_json_object(text)
+        obj_text, extracted_braces = _extract_first_json_object(text)
+    info["extracted_braces"] = extracted_braces
     candidate = obj_text if obj_text is not None else stripped
 
     try:
@@ -354,6 +541,7 @@ def parse_json_with_whitelist_repair(raw_text: Optional[str]) -> tuple[Optional[
             return strict_parsed, info
 
     repaired = repair_latex_json_backslashes(candidate)
+    info["repaired_backslashes"] = repaired != candidate
     info["used_repair"] = True
     try:
         parsed = json.loads(repaired)
@@ -367,7 +555,7 @@ def parse_json_with_whitelist_repair(raw_text: Optional[str]) -> tuple[Optional[
 
 
 def parse_gate_vote(raw_text: Optional[str]) -> dict[str, Any]:
-    """Parse one gate vote (T-081 parity). Never returns raw reasoning text."""
+    """Parse one gate vote (T-081 aaf1a6d8 parity). Never returns raw reasoning text."""
     obj, info = parse_json_with_whitelist_repair(raw_text)
     if isinstance(obj, dict):
         dec = str(obj.get("decision", "")).strip().upper()
@@ -520,6 +708,7 @@ async def _call_openai_n_with_retries(
     backoff_cap: float = 30.0,
     jitter: bool = True,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    call_tracker: Optional[dict[str, int]] = None,
 ) -> tuple[bool, list[str]]:
     n_req = int(n)
     kwargs: dict[str, Any] = {
@@ -532,19 +721,57 @@ async def _call_openai_n_with_retries(
     if n_req > 1:
         kwargs["n"] = n_req
 
+    async def _invoke_once() -> Any:
+        if call_tracker is not None:
+            call_tracker["requests_in_flight"] = int(call_tracker.get("requests_in_flight", 0)) + 1
+            call_tracker["calls_in_flight"] = int(call_tracker.get("calls_in_flight", 0)) + n_req
+            call_tracker["calls"] = (
+                int(call_tracker.get("calls_completed", 0)) + int(call_tracker["calls_in_flight"])
+            )
+        try:
+            resp = await client.chat.completions.create(**kwargs)
+        except Exception:
+            if call_tracker is not None:
+                call_tracker["requests_in_flight"] = int(call_tracker.get("requests_in_flight", 0)) - 1
+                call_tracker["calls_in_flight"] = int(call_tracker.get("calls_in_flight", 0)) - n_req
+                call_tracker["requests_completed"] = int(call_tracker.get("requests_completed", 0)) + 1
+                call_tracker["calls"] = (
+                    int(call_tracker.get("calls_completed", 0)) + int(call_tracker["calls_in_flight"])
+                )
+            raise
+        if call_tracker is not None:
+            call_tracker["requests_in_flight"] = int(call_tracker.get("requests_in_flight", 0)) - 1
+            call_tracker["calls_in_flight"] = int(call_tracker.get("calls_in_flight", 0)) - n_req
+            call_tracker["requests_completed"] = int(call_tracker.get("requests_completed", 0)) + 1
+            call_tracker["calls"] = (
+                int(call_tracker.get("calls_completed", 0)) + int(call_tracker["calls_in_flight"])
+            )
+        return resp
+
     for attempt in range(int(num_retries) + 1):
         try:
             if semaphore is not None:
                 async with semaphore:
-                    resp = await client.chat.completions.create(**kwargs)
+                    resp = await _invoke_once()
             else:
-                resp = await client.chat.completions.create(**kwargs)
+                resp = await _invoke_once()
             choices = list(getattr(resp, "choices", None) or [])
             if len(choices) != n_req:
                 raise RuntimeError(f"Expected {n_req} choices, got {len(choices)}")
+            if call_tracker is not None:
+                call_tracker["calls_completed"] = int(call_tracker.get("calls_completed", 0)) + n_req
+                call_tracker["calls"] = (
+                    int(call_tracker["calls_completed"]) + int(call_tracker.get("calls_in_flight", 0))
+                )
             return True, [str(c.message.content or "") for c in choices]
         except Exception:
             if attempt >= int(num_retries):
+                if call_tracker is not None:
+                    call_tracker["calls_completed"] = int(call_tracker.get("calls_completed", 0)) + n_req
+                    call_tracker["failures"] = int(call_tracker.get("failures", 0)) + n_req
+                    call_tracker["calls"] = (
+                        int(call_tracker["calls_completed"]) + int(call_tracker.get("calls_in_flight", 0))
+                    )
                 return False, []
             delay = min(float(backoff_cap), float(backoff_base) * (2.0 ** attempt))
             if jitter:
@@ -570,6 +797,7 @@ class T074GateJudge:
         retry_kwargs: Optional[Mapping[str, Any]] = None,
         extra_body: Optional[Mapping[str, Any]] = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        call_tracker: Optional[dict[str, int]] = None,
     ) -> None:
         self.prompts = dict(prompts)
         self.client = client
@@ -586,6 +814,7 @@ class T074GateJudge:
         self.jitter = bool(rk.get("jitter", True))
         self.extra_body = dict(QWEN4_NO_THINKING_EXTRA_BODY if extra_body is None else extra_body)
         self.sleep_fn = sleep_fn
+        self.call_tracker = call_tracker
 
     async def _run_criterion(
         self,
@@ -614,6 +843,7 @@ class T074GateJudge:
                 backoff_cap=self.backoff_cap,
                 jitter=self.jitter,
                 sleep_fn=self.sleep_fn,
+                call_tracker=self.call_tracker,
             )
             if not ok:
                 votes = [
@@ -621,7 +851,12 @@ class T074GateJudge:
                     for _ in range(n_votes)
                 ]
             else:
-                votes = [parse_gate_vote(raw) for raw in raw_list]
+                votes = []
+                for raw in raw_list:
+                    v = parse_gate_vote(raw)
+                    if self.call_tracker is not None and v.get("parse_failed"):
+                        self.call_tracker["parse_failed"] = int(self.call_tracker.get("parse_failed", 0)) + 1
+                    votes.append(v)
         else:
             async def _one() -> dict[str, Any]:
                 ok, raw_list = await _call_openai_n_with_retries(
@@ -638,10 +873,14 @@ class T074GateJudge:
                     backoff_cap=self.backoff_cap,
                     jitter=self.jitter,
                     sleep_fn=self.sleep_fn,
+                    call_tracker=self.call_tracker,
                 )
                 if not ok:
                     return {"valid": False, "decision": None, "parse_failed": False, "tech_failed": True, "parse_mode": "tech_failed"}
-                return parse_gate_vote(raw_list[0])
+                v = parse_gate_vote(raw_list[0])
+                if self.call_tracker is not None and v.get("parse_failed"):
+                    self.call_tracker["parse_failed"] = int(self.call_tracker.get("parse_failed", 0)) + 1
+                return v
 
             votes = list(await asyncio.gather(*[_one() for _ in range(n_votes)]))
 
@@ -692,6 +931,7 @@ async def judge_v8_raw_with_counts(
     retry_kwargs: Optional[Mapping[str, Any]] = None,
     extra_body: Optional[Mapping[str, Any]] = None,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    call_tracker: Optional[dict[str, int]] = None,
 ) -> dict[str, Any]:
     """Rework 1 Pass A: exact v8 raw-messages gate judging (n=1) + explicit per-gate vote counts."""
     rk = dict(retry_kwargs or {})
@@ -719,6 +959,7 @@ async def judge_v8_raw_with_counts(
                 backoff_cap=backoff_cap,
                 jitter=jitter,
                 sleep_fn=sleep_fn,
+                call_tracker=call_tracker,
             )
             if not ok:
                 return {
@@ -729,7 +970,10 @@ async def judge_v8_raw_with_counts(
                     "tech_failed": True,
                     "parse_mode": "tech_failed",
                 }
-            return parse_v8_author_vote(raw_list[0])
+            v = parse_v8_author_vote(raw_list[0])
+            if call_tracker is not None and v.get("parse_failed"):
+                call_tracker["parse_failed"] = int(call_tracker.get("parse_failed", 0)) + 1
+            return v
 
         votes = list(await asyncio.gather(*[_one() for _ in range(int(num_votes))]))
         return aggregate_v8_votes(votes)
@@ -752,3 +996,4 @@ async def judge_v8_raw_with_counts(
         "gate_failed_votes": int(no_leak_res["failed_votes"] + teach_res["failed_votes"]),
         "batch_n": False,
     }
+

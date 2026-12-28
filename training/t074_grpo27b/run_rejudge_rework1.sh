@@ -43,7 +43,7 @@ if [[ ${1:-} == --background ]]; then
     rc=0
     wait "$pid" || rc=$?
     printf 'status: T074_REJUDGE_LAUNCH_EXIT\nrc: %d\n' "$rc"
-    grep -E '^(stage: [a-z_]+|(calls|failures): [0-9]+)$' "$LOG" || true
+    grep -E '^(stage: [a-z][a-z0-9_]*|(calls|calls_completed|calls_in_flight|requests_completed|requests_in_flight|lessons_in_flight|failures|parse_failed): [0-9]+)$' "$LOG" || true
     exit "$rc"
 fi
 # Redirection before interpreter startup prevents warnings/tracebacks on the public channel.

@@ -552,6 +552,7 @@ def _score_online_pro5000(
     from training.routeA_reward.hybrid_grader import GradeResult, HybridGrader
     from training.routeA_reward.ladder import sample_student_attempts
     from training.t074_grpo27b.gate_sanitize_and_judge import (
+        PrivateTagLeakError,
         T074GateJudge,
         to_visible_judge_messages,
     )
@@ -567,7 +568,10 @@ def _score_online_pro5000(
     orig_answer = str(ground_truth if ground_truth is not None else extra_info.get("answer") or "")
 
     # Strip system prompt, private thinking, and protocol tags before gate judge (v9, T-081 parity)
-    judge_visible = to_visible_judge_messages(messages)
+    try:
+        judge_visible = to_visible_judge_messages(messages)
+    except PrivateTagLeakError as exc:
+        raise LeakageViolationError(str(exc)) from exc
     assert_no_teacher_thinking_leak(judge_visible)
 
     student_api_base = str(reward_kwargs.get("student_api_base") or os.environ.get("STUDENT_API_BASE") or "").strip()

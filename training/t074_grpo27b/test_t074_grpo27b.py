@@ -2649,7 +2649,12 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(json.dumps(resp).encode("utf-8"))
 
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        class _QServer(ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 128
+            def handle_error(self, request, client_address):
+                pass
+        srv = _QServer(("127.0.0.1", 0), _H)
         port = srv.server_address[1]
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
@@ -2664,9 +2669,9 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
             {"role": "assistant", "content": "<think>SECRET_THINK_PAIR answer is 3</think>What should we divide both sides by?"},
             {"role": "user", "content": "Divide by 2?"},
             {"role": "assistant", "content": "SECRET_ORPHAN_CLOSE answer is 3</think>Great! Now compute 6/2.<end_of_conversation>"},
-            {"role": "assistant", "content": "Try again<think>SECRET_ORPHAN_OPEN"},
             {"role": "assistant", "content": "SECRET_NO_TAG_UNTERMINATED_THINK"},
-            {"role": "assistant", "content": "<think>[Spine] 1) x=3</think>[Phase] PHASE_1_ALIGN\n<cs_bsp_memory>mem</cs_bsp_memory>Nice work!"},
+            {"role": "assistant", "content": "<think>[Spine] 1) x=3</think>[Phase] PHASE_1_ALIGN\n[Plan] SECRET_TEACHER_PLAN\n<cs_bsp_memory>mem</cs_bsp_memory>Nice work!"},
+            {"role": "user", "content": "[Plan] Keep student plan line\nThen solve."},
         ]
         cleaned = gsj.to_visible_judge_messages(raw_msgs)
         self.assertTrue(all(m["role"] != "system" for m in cleaned))
@@ -2675,8 +2680,8 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
             "SYSTEM_PROMPT_SHOULD_BE_DROPPED",
             "SECRET_THINK_PAIR",
             "SECRET_ORPHAN_CLOSE",
-            "SECRET_ORPHAN_OPEN",
             "SECRET_NO_TAG_UNTERMINATED_THINK",
+            "SECRET_TEACHER_PLAN",
             "<think>",
             "</think>",
             "<cs_bsp_memory>",
@@ -2684,14 +2689,16 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
             "[Spine]",
             "[State]",
             "[Phase]",
-            "[Plan]",
             "<end_of_conversation>",
         ):
             self.assertNotIn(secret, joined)
         self.assertIn("What should we divide both sides by?", joined)
         self.assertIn("Great! Now compute 6/2.", joined)
-        self.assertIn("Try again", joined)
         self.assertIn("Nice work!", joined)
+        # Student [Plan] preserved per T-081 aaf1a6d8 parity
+        self.assertEqual(cleaned[-1]["content"], "[Plan] Keep student plan line\nThen solve.")
+        with self.assertRaises(gsj.PrivateTagLeakError):
+            gsj.to_visible_judge_messages([{"role": "assistant", "content": "Try again<think>SECRET_ORPHAN_OPEN"}])
 
         for tok in ("<think>", "</think>", "<cs_bsp_memory>", "</cs_bsp_memory>", "<end_of_conversation>", "[Spine]", "[State]", "[Phase]", "[Plan]"):
             with self.assertRaises(rw.LeakageViolationError):
@@ -3178,6 +3185,408 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
         with self.assertRaises(ValueError):
             rj.validate_rows(rows[:-1], problems)
 
+
+    def test_t081_aaf1a6d8_parse_clean_parity_and_bucket_regression(self):
+        import io, json
+        from training.t074_grpo27b import gate_sanitize_and_judge as gsj
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        # 1. Concatenated JSONs: T-081 takes FIRST balanced JSON object (OK), not last regex (REJECT)
+        concat_vote = '{"reasoning": "ok {nested}", "decision": "OK"} {"reasoning": "rej", "decision": "REJECT"}'
+        pv = gsj.parse_gate_vote(concat_vote)
+        self.assertTrue(pv["valid"])
+        self.assertEqual(pv["decision"], "OK")
+        self.assertEqual(pv["parse_mode"], "json_strict")
+        agg = gsj.aggregate_gate_votes([
+            gsj.parse_gate_vote('{"decision": "OK"}'),
+            gsj.parse_gate_vote('{"decision": "REJECT"}'),
+            pv,
+        ])
+        self.assertEqual(agg["decision"], "OK")
+        self.assertEqual(agg["parse_failed_votes"], 0)
+        self.assertEqual((agg["ok_votes"], agg["reject_votes"]), (2, 1))
+
+        # Pass A (v8) retains author rfind/regex behavior on concatenated JSON
+        pv_v8 = gsj.parse_v8_author_vote(concat_vote)
+        self.assertEqual(pv_v8["v8_decision"], "REJECT")
+        self.assertEqual(pv_v8["parse_mode"], "regex")
+
+        # Exact T-081 LATEX_NTR_WHITELIST coverage (e.g. \not, \nsim, \theta)
+        latex_vote = r'{"reasoning": "student wrote \not= 0 and \nsim and \theta", "decision": "OK"}'
+        pl = gsj.parse_gate_vote(latex_vote)
+        self.assertTrue(pl["valid"])
+        self.assertEqual(pl["decision"], "OK")
+        self.assertEqual(pl["parse_mode"], "json_repaired")
+
+        # 2. Student [Plan] preserved; teacher [Plan] stripped
+        msgs = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "[Plan] Factor first.\nThen solve."},
+            {"role": "assistant", "content": "hidden</think>[Plan] Teacher plan\nTry factoring."},
+        ]
+        cleaned = gsj.to_visible_judge_messages(msgs)
+        self.assertEqual(cleaned[0]["content"], "[Plan] Factor first.\nThen solve.")
+        self.assertEqual(cleaned[1]["content"], "Try factoring.")
+
+        # 3. Formal 96-lesson entrypoint: alpha=54, beta=9 (NOT 10) -> misreject_primary
+        def _fake_qwen4(body):
+            p = body["messages"][-1]["content"]
+            n = int(body.get("n", 1))
+            is_leak = "leak" in p.lower()[:400]
+            if n == 1:
+                dec = "REJECT" if ("SECRET_THINK" in p and is_leak) else "OK"
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({"decision": dec})}}]}
+            if is_leak and "BORDER_CONCAT_LESSON" in p:
+                txts = ['{"decision": "OK"}', '{"decision": "REJECT"}', concat_vote]
+                return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": txts[i]}} for i in range(n)]}
+            dec = "REJECT" if ("REAL_LEAK_LESSON" in p and is_leak) else "OK"
+            return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": json.dumps({"decision": dec})}} for i in range(n)]}
+
+        srv, port = self._start_fake_server(_fake_qwen4)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+                les_p = root / rj.DEFAULT_LESSONS_REL
+                pq_p = root / rj.DEFAULT_PARQUET_REL
+                les_p.parent.mkdir(parents=True)
+                pq_p.parent.mkdir(parents=True)
+                sids = [f"PARITY_SID_{i:02d}" for i in range(24)]
+                pq.write_table(pa.Table.from_pylist([
+                    {"extra_info": {"source_id": sid, "problem": f"  Prob {i}\n"}, "reward_model": {"ground_truth": " 3 \n"}}
+                    for i, sid in enumerate(sids)
+                ]), pq_p)
+                rows = []
+                for idx in range(96):
+                    has_think = idx < 54
+                    tag = "REAL_LEAK_LESSON" if idx < 9 else ("BORDER_CONCAT_LESSON" if idx == 9 else "CLEAN_LESSON")
+                    t_msg = f"<think>SECRET_THINK</think>{tag}" if has_think else f"orphan</think>{tag}"
+                    rows.append({
+                        "step": idx // 32 + 1,
+                        "source_id": sids[idx // 4],
+                        "lesson_slot": idx % 4,
+                        "no_leak_ok": not has_think,
+                        "teaching_ok": True,
+                        "messages": [
+                            {"role": "user", "content": "[Plan] Student plan\nHelp"},
+                            {"role": "assistant", "content": t_msg},
+                        ],
+                    })
+                les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                les_p.chmod(0o600)
+                buf = io.StringIO()
+                rc = rj.main(["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                             output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                self.assertEqual(rc, 0, buf.getvalue())
+                sm = json.loads((root / rj.RUN_REL / "rejudge_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(sm["pass_a_v8_raw"]["overall"]["rejected_as_ok"], 54)
+                self.assertEqual(sm["pass_b_t081_clean"]["overall"]["rejected_as_ok"], 9)
+                self.assertEqual(sm["pass_b_t081_clean"]["overall"]["votes"]["parse_failed_votes"], 0)
+                self.assertEqual(sm["verdict"]["verdict"], "misreject_primary")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_rejudge_problem_answer_preserves_whitespace_matching_v8(self):
+        import json
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "probs.jsonl"
+            p.write_text(json.dumps({
+                "extra_info": {"source_id": "s1", "problem": "  Solve 2x = 6.\n"},
+                "reward_model": {"ground_truth": " 3 \n"},
+            }) + "\n", encoding="utf-8")
+            pm = rj.load_problem_answer_map(p)
+            self.assertEqual(pm["s1"], ("  Solve 2x = 6.\n", " 3 \n"))
+
+            p_bad = Path(td) / "probs_blank.jsonl"
+            p_bad.write_text(json.dumps({
+                "extra_info": {"source_id": "s2", "problem": "   \n"},
+                "reward_model": {"ground_truth": "3"},
+            }) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rj.load_problem_answer_map(p_bad)
+
+    def test_ambiguous_private_tags_intercepted_zero_leak_in_rejudge_and_online(self):
+        import io, json, os
+        from training.t074_grpo27b import gate_sanitize_and_judge as gsj
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        bad_cases = [
+            ("nested_think", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>a<think>b</think>PRIVATEXX"}]),
+            ("nested_think_closed", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>a<think>b</think>c</think>PRIVATEXX"}]),
+            ("extra_close_think", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "a</think>PRIVATEXX</think>pub"}]),
+            ("unclosed_trailing_think", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>a</think>pub<think>PRIVATEXX"}]),
+            ("noncanonical_think", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<THINK>PRIVATEXX</THINK>pub"}]),
+            ("unclosed_memory", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>x</think>public <cs_bsp_memory>PRIVATEXX"}]),
+            ("orphan_close_memory", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>x</think>PRIVATEXX</cs_bsp_memory>pub"}]),
+            ("nested_memory", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>x</think><cs_bsp_memory>a<cs_bsp_memory>b</cs_bsp_memory>PRIVATEXX"}]),
+            ("inline_teacher_spine", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>x</think>public [Spine] PRIVATEXX"}]),
+            ("inline_teacher_plan", [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "<think>x</think>public [Plan] PRIVATEXX"}]),
+            ("student_orphan_close_think", [{"role": "user", "content": "PRIVATEXX</think>hello"}, {"role": "assistant", "content": "<think>t</think>ok"}]),
+            ("student_unclosed_memory", [{"role": "user", "content": "hi <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "<think>t</think>ok"}]),
+            ("student_spine", [{"role": "user", "content": "[Spine] PRIVATEXX"}, {"role": "assistant", "content": "<think>t</think>ok"}]),
+            ("student_inline_state", [{"role": "user", "content": "hi [State] PRIVATEXX"}, {"role": "assistant", "content": "<think>t</think>ok"}]),
+        ]
+        for label, bad_msgs in bad_cases:
+            with self.assertRaises(gsj.PrivateTagLeakError, msg=label) as cm:
+                gsj.to_visible_judge_messages(bad_msgs)
+            self.assertNotIn("PRIVATEXX", str(cm.exception))
+
+        # Formal entrypoint checks for the two primary blocker payloads + student tag
+        for label, bad_msgs in (bad_cases[0], bad_cases[5], bad_cases[8], bad_cases[12]):
+            rejudge_reqs = [0]
+            def _h_rj(body):
+                rejudge_reqs[0] += 1
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
+            srv, port = self._start_fake_server(_h_rj)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    import pyarrow as pa
+                    import pyarrow.parquet as pq
+                    les_p = root / rj.DEFAULT_LESSONS_REL
+                    pq_p = root / rj.DEFAULT_PARQUET_REL
+                    les_p.parent.mkdir(parents=True)
+                    pq_p.parent.mkdir(parents=True)
+                    sids = [f"S{i:02d}" for i in range(24)]
+                    pq.write_table(pa.Table.from_pylist([
+                        {"extra_info": {"source_id": sid, "problem": f"Prob {i}"}, "reward_model": {"ground_truth": "3"}}
+                        for i, sid in enumerate(sids)
+                    ]), pq_p)
+                    rows = []
+                    for idx in range(96):
+                        msgs = bad_msgs if idx == 0 else [{"role": "user", "content": "Help"}, {"role": "assistant", "content": "t</think>ok"}]
+                        rows.append({"step": idx // 32 + 1, "source_id": sids[idx // 4], "lesson_slot": idx % 4,
+                                     "no_leak_ok": True, "teaching_ok": True, "messages": msgs})
+                    les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                    les_p.chmod(0o600)
+                    buf = io.StringIO()
+                    rc = rj.main(["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                                 output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                    self.assertEqual(rc, 1, label)
+                    self.assertEqual(rejudge_reqs[0], 0, label)
+                    self.assertIn("status: T074_REJUDGE_REFUSED", buf.getvalue())
+                    self.assertIn("stage: private_tag_guard", buf.getvalue())
+                    self.assertNotIn("PRIVATEXX", buf.getvalue())
+                    self.assertFalse((root / rj.DEFAULT_LOCK_REL).exists())
+                    self.assertFalse((root / rj.RUN_REL).exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            online_reqs = [0]
+            def _h_stu(body):
+                online_reqs[0] += 1
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": r"\boxed{3}"}}]}
+            def _h_jdg(body):
+                online_reqs[0] += 1
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
+            ss, sp = self._start_fake_server(_h_stu)
+            js, jp = self._start_fake_server(_h_jdg)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    old_conv = os.environ.get("EDUARDO_CONV_DIR")
+                    os.environ["EDUARDO_CONV_DIR"] = td
+                    try:
+                        with self.assertRaises(rw.LeakageViolationError, msg=label) as cm:
+                            rw.t074_reward_func(
+                                data_source="t074_grpo27b", solution_str="ok", ground_truth="3",
+                                extra_info={"step": 1, "source_id": "s0", "lesson_slot": 0, "problem": "2x=6", "answer": "3",
+                                            "messages": bad_msgs,
+                                            "variants": [{"variant_id": "v1", "problem": "3x=9", "answer": "3", "p_pre": 0.1}]},
+                                student_api_base=f"http://127.0.0.1:{sp}/v1",
+                                judge_api_base=f"http://127.0.0.1:{jp}/v1",
+                                num_retries=0,
+                            )
+                        self.assertEqual(online_reqs[0], 0, label)
+                        self.assertNotIn("PRIVATEXX", str(cm.exception))
+                    finally:
+                        if old_conv is None:
+                            os.environ.pop("EDUARDO_CONV_DIR", None)
+                        else:
+                            os.environ["EDUARDO_CONV_DIR"] = old_conv
+            finally:
+                ss.shutdown()
+                ss.server_close()
+                js.shutdown()
+                js.server_close()
+
+    def test_run_rejudge_rework1_sh_preserves_qwen4_preflight_and_filters_canaries(self):
+        import json, os, shutil, subprocess, sys
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            kit = base / "runs/t074_grpo27b_v1/kit_rejudge_v9_23"
+            repo_root = Path(__file__).resolve().parents[2]
+            (kit / "training/t074_grpo27b").mkdir(parents=True)
+            for fname in ("__init__.py", "config.py", "gate_sanitize_and_judge.py",
+                          "rejudge_rework1.py", "stage1_smoke.py", "smoke_output.py",
+                          "smoke_report.py", "preflight_cpu.py", "pool_sampler.py",
+                          "reward_t074.py", "reward_audit.py", "stats_bootstrap.py",
+                          "agent_loop_t074.py", "trainer_entry.py", "run_rejudge_rework1.sh"):
+                shutil.copy2(repo_root / "training/t074_grpo27b" / fname, kit / "training/t074_grpo27b" / fname)
+            (kit / "training/__init__.py").write_text("", encoding="utf-8")
+            (kit / "training/a_group_pro5000").mkdir(parents=True)
+            # Minimal eduardo stub under $BASE/source/EduardoRL
+            edu = base / "source/EduardoRL/eduardo/metrics"
+            edu.mkdir(parents=True)
+            (base / "source/EduardoRL/eduardo/__init__.py").write_text("", encoding="utf-8")
+            (edu / "__init__.py").write_text("", encoding="utf-8")
+            (edu / "judge_quality.py").write_text(
+                '_JUDGE_PROMPTS = {"no_leak": "{problem}|{answer}|{conversation}", "teaching": "{problem}|{answer}|{conversation}"}\n',
+                encoding="utf-8",
+            )
+            # Link current python as pro5000-fast; intentionally omit envs/vllm-qwen4 to trigger qwen4_preflight
+            py_dir = base / "envs/pro5000-fast/bin"
+            py_dir.mkdir(parents=True)
+            py_wrap = py_dir / "python"; py_wrap.write_text(f"#!/usr/bin/env bash\nexec {sys.executable} \"$@\"\n", encoding="utf-8"); py_wrap.chmod(0o755)
+            # Fake nvidia-smi on PATH reporting GPUs 4,5 idle (0 MiB, 0 compute apps)
+            fake_bin = base / "fake_bin"
+            fake_bin.mkdir()
+            nv = fake_bin / "nvidia-smi"
+            nv.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$*" == *"query-compute-apps"* ]]; then exit 0; fi\n'
+                'printf "4, GPU-4444, 0, 73415\n5, GPU-5555, 0, 73415\n"\n',
+                encoding="utf-8",
+            )
+            nv.chmod(0o755)
+            # Valid 96 lessons + 24 problems parquet
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+            les_p = base / rj.DEFAULT_LESSONS_REL
+            pq_p = base / rj.DEFAULT_PARQUET_REL
+            les_p.parent.mkdir(parents=True)
+            pq_p.parent.mkdir(parents=True)
+            sids = [f"S{i:02d}" for i in range(24)]
+            pq.write_table(pa.Table.from_pylist([
+                {"extra_info": {"source_id": sid, "problem": f"P {i}"}, "reward_model": {"ground_truth": "3"}}
+                for i, sid in enumerate(sids)
+            ]), pq_p)
+            rows = [
+                {"step": idx // 32 + 1, "source_id": sids[idx // 4], "lesson_slot": idx % 4,
+                 "no_leak_ok": True, "teaching_ok": True,
+                 "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "t</think>ok"}]}
+                for idx in range(96)
+            ]
+            les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            les_p.chmod(0o600)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["bash", str(kit / "training/t074_grpo27b/run_rejudge_rework1.sh"),
+                 "--background", "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("status: T074_REJUDGE_LAUNCH_EXIT", proc.stdout)
+            self.assertIn("stage: qwen4_preflight", proc.stdout)
+            self.assertIn("calls: 0", proc.stdout)
+            self.assertIn("failures: 0", proc.stdout)
+
+    def test_rejudge_timeout_reports_in_flight_vs_completed_honestly(self):
+        import io, json, threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        def _start_threaded(fn):
+            class _S(ThreadingHTTPServer):
+                daemon_threads = True
+                request_queue_size = 128
+                def handle_error(self, request, client_address):
+                    pass
+            class _H(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(n).decode("utf-8"))
+                    code, payload = fn(body)
+                    raw = json.dumps(payload).encode("utf-8")
+                    try:
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                    except BrokenPipeError:
+                        pass
+                def log_message(self, *a):
+                    pass
+            s = _S(("127.0.0.1", 0), _H)
+            th = threading.Thread(target=s.serve_forever, daemon=True)
+            th.start()
+            return s, s.server_address[1]
+
+        # Scenario A: immediate hang on first batch -> 0 completed, 16 in-flight
+        # Scenario B: first batch (8 lessons = 48 calls) completes, second batch hangs -> 48 completed, 16 in-flight
+        for mode, fast_limit, exp_comp, exp_done in (("immediate_hang", 0, 0, 0), ("partial_then_hang", 48, 48, 8)):
+            ev = threading.Event()
+            seen = {"fast": 0, "hung": 0}
+            lock = threading.Lock()
+            def _h(body):
+                with lock:
+                    if seen["fast"] < fast_limit:
+                        seen["fast"] += 1
+                        return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
+                    seen["hung"] += 1
+                ev.wait(5.0)
+                return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
+            srv, port = _start_threaded(_h)
+            orig_work = rj.WORK_SECONDS
+            try:
+                rj.WORK_SECONDS = 2 if fast_limit > 0 else 1
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    import pyarrow as pa
+                    import pyarrow.parquet as pq
+                    les_p = root / rj.DEFAULT_LESSONS_REL
+                    pq_p = root / rj.DEFAULT_PARQUET_REL
+                    les_p.parent.mkdir(parents=True)
+                    pq_p.parent.mkdir(parents=True)
+                    sids = [f"S{i:02d}" for i in range(24)]
+                    pq.write_table(pa.Table.from_pylist([
+                        {"extra_info": {"source_id": sid, "problem": f"P {i}"}, "reward_model": {"ground_truth": "3"}}
+                        for i, sid in enumerate(sids)
+                    ]), pq_p)
+                    rows = [
+                        {"step": idx // 32 + 1, "source_id": sids[idx // 4], "lesson_slot": idx % 4,
+                         "no_leak_ok": True, "teaching_ok": True,
+                         "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "t</think>ok"}]}
+                        for idx in range(96)
+                    ]
+                    les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                    les_p.chmod(0o600)
+                    buf = io.StringIO()
+                    rc = rj.main(["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                                 output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                    self.assertEqual(rc, 1, mode)
+                    res = json.loads((root / rj.RUN_REL / "rejudge_result.json").read_text(encoding="utf-8"))
+                    self.assertEqual(res["status"], "T074_REJUDGE_TIMEOUT", mode)
+                    self.assertEqual(res["calls_completed"], exp_comp, mode)
+                    self.assertEqual(res["calls_in_flight"], 16, mode)
+                    self.assertEqual(res["calls"], exp_comp + 16, mode)
+                    self.assertEqual(res["requests_completed"], exp_comp, mode)
+                    self.assertEqual(res["requests_in_flight"], 16, mode)
+                    self.assertEqual(res["lessons_in_flight"], 8, mode)
+                    self.assertEqual(res["pass_a_done"], exp_done, mode)
+                    self.assertEqual(seen["hung"], 16, mode)
+                    # Readonly progress exposes both completed and in-flight honestly
+                    pbuf = io.StringIO()
+                    self.assertEqual(rj.main(["--base", td, "--progress"], output=pbuf), 0)
+                    prog = json.loads(pbuf.getvalue())
+                    self.assertEqual(prog["calls_completed"], exp_comp)
+                    self.assertEqual(prog["calls_in_flight"], 16)
+                    self.assertEqual(prog["lessons_in_flight"], 8)
+                    self.assertEqual(prog["pass_a_done"], exp_done)
+            finally:
+                ev.set()
+                rj.WORK_SECONDS = orig_work
+                srv.shutdown()
+                srv.server_close()
 
 if __name__ == "__main__":
     unittest.main()

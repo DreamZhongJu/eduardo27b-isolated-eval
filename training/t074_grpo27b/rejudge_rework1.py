@@ -226,12 +226,12 @@ def load_problem_answer_map(parquet_or_jsonl: Path) -> dict[str, tuple[str, str]
                 rm = {}
         rm = rm if isinstance(rm, Mapping) else {}
         sid = str(ei.get("source_id") or ei.get("id") or row.get("source_id") or row.get("id") or "").strip()
-        prob = str(ei.get("problem") or row.get("problem") or "").strip()
+        prob = str(ei.get("problem") or row.get("problem") or "")
         ans = rm.get("ground_truth")
         if ans is None:
             ans = ei.get("answer") if ei.get("answer") is not None else row.get("answer")
-        ans_s = "" if ans is None else str(ans).strip()
-        if not sid or not prob or not ans_s or sid in out:
+        ans_s = "" if ans is None else str(ans)
+        if not sid or not prob.strip() or not ans_s.strip() or sid in out:
             raise ValueError("invalid_problem_record")
         out[sid] = (prob, ans_s)
     return out
@@ -644,6 +644,10 @@ async def run_two_passes(
     retry_kwargs = {"num_retries": 0}
     client = openai.AsyncOpenAI(base_url=judge_api_base, api_key=judge_api_key, max_retries=0, timeout=180)
     sem = asyncio.Semaphore(max(1, int(concurrency)))
+    for k in ("calls", "calls_completed", "calls_in_flight", "requests_completed",
+              "requests_in_flight", "lessons_in_flight", "pass_a_done", "pass_b_done",
+              "failures", "parse_failed"):
+        ledger.setdefault(k, 0)
     clean_judge = gsj.T074GateJudge(
         prompts=prompts,
         client=client,
@@ -654,10 +658,23 @@ async def run_two_passes(
         max_tokens=4096,
         semaphore=sem,
         retry_kwargs=retry_kwargs,
+        call_tracker=ledger,
     )
 
     n_total = len(lessons)
-    state = {"phase": "pass_a_v8_raw", "pass_a_done": 0, "pass_b_done": 0, "total_lessons": n_total, "updated_at": _now_cst()}
+    state = {
+        "phase": "pass_a_v8_raw",
+        "pass_a_done": 0,
+        "pass_b_done": 0,
+        "total_lessons": n_total,
+        "lessons_in_flight": 0,
+        "calls": 0,
+        "calls_completed": 0,
+        "calls_in_flight": 0,
+        "requests_completed": 0,
+        "requests_in_flight": 0,
+        "updated_at": _now_cst(),
+    }
     _write_json_0600(progress_path, state)
 
     rows = [
@@ -671,11 +688,13 @@ async def run_two_passes(
     async def one(index, phase):
         r = lessons[index]
         prob, ans = prob_map[str(r["source_id"])]
+        ledger["lessons_in_flight"] += 1
         if phase == "pass_a":
             res = await gsj.judge_v8_raw_with_counts(
                 prompts=prompts, messages=r["messages"], problem=prob, answer=ans,
                 client=client, model=judge_model, num_votes=3, temperature=0.6,
-                max_tokens=4096, semaphore=sem, retry_kwargs=retry_kwargs)
+                max_tokens=4096, semaphore=sem, retry_kwargs=retry_kwargs,
+                call_tracker=ledger)
         else:
             res = await clean_judge.judge_both(
                 messages=gsj.to_visible_judge_messages(r["messages"]), problem=prob, answer=ans)
@@ -683,10 +702,15 @@ async def run_two_passes(
             gate: {**res[gate + "_counts"], "decision": res[gate]}
             for gate in ("no_leak", "teaching")
         }
-        ledger["calls"] += res["gate_total_votes"]
-        ledger["failures"] += res["gate_tech_failed_votes"]
-        ledger["parse_failed"] += res["gate_parse_failed_votes"]
-        state[phase + "_done"] += 1
+        ledger["lessons_in_flight"] -= 1
+        ledger[phase + "_done"] += 1
+        state[phase + "_done"] = ledger[phase + "_done"]
+        state["lessons_in_flight"] = ledger["lessons_in_flight"]
+        state["calls"] = ledger["calls"]
+        state["calls_completed"] = ledger["calls_completed"]
+        state["calls_in_flight"] = ledger["calls_in_flight"]
+        state["requests_completed"] = ledger["requests_completed"]
+        state["requests_in_flight"] = ledger["requests_in_flight"]
 
     try:
         for phase in ("pass_a", "pass_b"):
@@ -696,7 +720,7 @@ async def run_two_passes(
                 await asyncio.gather(*(one(i, phase) for i in range(first, first + 8)))
                 state["updated_at"] = _now_cst()
                 _write_json_0600(progress_path, state)
-                if (ledger["failures"] - initial["failures"]) * 100 > ledger["calls"] - initial["calls"]:
+                if (ledger["failures"] - initial["failures"]) * 100 > ledger["calls_completed"] - initial["calls_completed"]:
                     raise TechStop()
             if phase == "pass_a":
                 _write_jsonl_0600(counts_path, list(_counts(rows)))
@@ -759,11 +783,18 @@ def emit_progress_readonly(run_dir, lock_file, output, summary=False):
     payload = {"readonly": True, "locked": lock_file.is_file(), "target_gpus": TARGET}
     phase = progress.get("phase")
     payload["phase"] = phase if phase in PHASES else "unknown"
-    payload.update(_numeric(progress, ("pass_a_done", "pass_b_done", "total_lessons")))
+    payload.update(_numeric(progress, (
+        "pass_a_done", "pass_b_done", "total_lessons", "lessons_in_flight",
+        "calls", "calls_completed", "calls_in_flight", "requests_completed", "requests_in_flight",
+    )))
     if result:
         status = result.get("status")
         payload["status"] = status if status in STATUSES else "unknown"
-        payload.update(_numeric(result, ("rc", "calls", "failures", "parse_failed", "wall_s")))
+        payload.update(_numeric(result, (
+            "rc", "calls", "calls_completed", "calls_in_flight",
+            "requests_completed", "requests_in_flight", "lessons_in_flight",
+            "failures", "parse_failed", "wall_s",
+        )))
         payload["gpus_after_ok"] = result.get("gpus_after_ok") is True
         gpu = result.get("gpu_after", {})
         payload["mem_by_gpu"] = _numeric(gpu.get("mem_by_gpu", {}), ("4", "5"))
@@ -813,7 +844,7 @@ def _execute(run_dir, lessons, problems, groups, prompts, before, cmd, env, port
     start = time.monotonic()
     started = _now_cst()
     progress = run_dir / "rejudge_progress.json"
-    ledger = {"calls": 0, "failures": 0, "parse_failed": 0}
+    ledger = {"calls": 0, "calls_completed": 0, "calls_in_flight": 0, "requests_completed": 0, "requests_in_flight": 0, "lessons_in_flight": 0, "pass_a_done": 0, "pass_b_done": 0, "failures": 0, "parse_failed": 0}
     proc = summary = None
     status = "T074_REJUDGE_FAILED"
     stage = "launch"
@@ -836,7 +867,7 @@ def _execute(run_dir, lessons, problems, groups, prompts, before, cmd, env, port
             judge_model=tcfg.QWEN4_SERVED_NAME, judge_api_key="EMPTY",
             concurrency=16, progress_path=progress, prompts=prompts, ledger=ledger))
         stage = "summary"
-        if len(rows) != EXPECTED or ledger["calls"] != 1152 or (proc and proc.poll() is not None):
+        if (len(rows) != EXPECTED or ledger["calls_completed"] != 1152 or ledger["calls_in_flight"] != 0 or ledger["lessons_in_flight"] != 0 or (proc and proc.poll() is not None)):
             raise RuntimeError("incomplete")
         a, b = (_summarize_pass(rows, phase, denom_fixed=EXPECTED) for phase in ("pass_a", "pass_b"))
         verdict = classify_rejudge_verdict(pass_a_summary=a, pass_b_summary=b,
@@ -874,10 +905,22 @@ def _execute(run_dir, lessons, problems, groups, prompts, before, cmd, env, port
     if summary is not None and rc == 0:
         _write_json_0600(run_dir / "rejudge_summary.json", {**summary, **result})
     _write_json_0600(run_dir / "rejudge_result.json", result)
-    _write_json_0600(progress, {"phase": "done" if not rc else "stopped",
-                               "pass_a_done": min(96, ledger["calls"] // 6),
-                               "pass_b_done": max(0, ledger["calls"] // 6 - 96)})
-    for key in ("status", "rc", "calls", "failures", "parse_failed", "stage", "gpus_after_ok"):
+    _write_json_0600(progress, {
+        "phase": "done" if not rc else "stopped",
+        "pass_a_done": ledger["pass_a_done"],
+        "pass_b_done": ledger["pass_b_done"],
+        "total_lessons": len(lessons),
+        "lessons_in_flight": ledger["lessons_in_flight"],
+        "calls": ledger["calls"],
+        "calls_completed": ledger["calls_completed"],
+        "calls_in_flight": ledger["calls_in_flight"],
+        "requests_completed": ledger["requests_completed"],
+        "requests_in_flight": ledger["requests_in_flight"],
+        "updated_at": _now_cst(),
+    })
+    for key in ("status", "rc", "calls", "calls_completed", "calls_in_flight",
+                "requests_completed", "requests_in_flight", "lessons_in_flight",
+                "failures", "parse_failed", "stage", "gpus_after_ok"):
         output.write(f"{key}: {result[key]}\n")
     output.flush()
     return rc
@@ -954,6 +997,8 @@ def main(argv=None, *, output=None, _test_endpoint=None):
         _claim(lock, run_dir)
         return _execute(run_dir, lessons, problems, groups, prompts, before, cmd, env, port, out,
                         test_endpoint=_test_endpoint)
+    except gsj.PrivateTagLeakError:
+        return _emit_refused(out, "private_tag_guard")
     except Exception:
         return _emit_refused(out, stage)
 
