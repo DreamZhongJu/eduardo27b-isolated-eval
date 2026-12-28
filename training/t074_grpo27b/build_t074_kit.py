@@ -1,4 +1,4 @@
-"""Build the code-only T-074 Stage 0/1 release kit zip with size and file count (kit v9)."""
+"""Build the code-only T-074 Stage 0/1 release kit zip with size and file count (kit v10)."""
 from __future__ import annotations
 
 import argparse
@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 import zipfile
 
-DEFAULT_KIT = "t074-stage0-kit-v9.zip"
+DEFAULT_KIT = "t074-stage0-kit-v10.zip"
 
 FILES = (
     "training/t074_grpo27b/__init__.py",

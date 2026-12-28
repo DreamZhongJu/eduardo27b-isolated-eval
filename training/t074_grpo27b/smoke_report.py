@@ -169,13 +169,27 @@ def summarize_smoke_run(
     )
 
     n_lessons = len(lesson_rows)
-    cat_counts = {"ok": 0, "teaching_only": 0, "leak_only": 0, "both": 0}
+    cat_counts = {
+        "ok": 0,
+        "teaching_only": 0,
+        "leak_only": 0,
+        "both": 0,
+        "student_unclosed_tag": 0,
+    }
     raw_all: list[float] = []
     raw_ok: list[float] = []
     raw_rej: list[float] = []
+    judge_calls_total = 0
+    judge_failed_total = 0
+    judge_parse_failed_total = 0
+    judge_tech_failed_total = 0
     for r in lesson_rows:
         cat = str(r.get("reject_category") or "ok")
         cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        judge_calls_total += int(r.get("judge_calls") or 0)
+        judge_failed_total += int(r.get("judge_failed") or 0)
+        judge_parse_failed_total += int(r.get("judge_parse_failed") or 0)
+        judge_tech_failed_total += int(r.get("judge_tech_failed") or 0)
         rs = r.get("raw_score")
         if rs is not None:
             f = float(rs)
@@ -185,7 +199,11 @@ def summarize_smoke_run(
             else:
                 raw_rej.append(f)
 
+    judge_rejected_count = cat_counts["teaching_only"] + cat_counts["leak_only"] + cat_counts["both"]
+    student_unclosed_tag_count = cat_counts["student_unclosed_tag"]
     n_rejected = n_lessons - cat_counts["ok"]
+    judge_rejected_rate = (judge_rejected_count / n_lessons) if n_lessons > 0 else 0.0
+    student_unclosed_tag_rate = (student_unclosed_tag_count / n_lessons) if n_lessons > 0 else 0.0
     overall_reject_rate = (n_rejected / n_lessons) if n_lessons > 0 else 0.0
     reject_rate_stop = overall_reject_rate > REJECT_RATE_STOP_THRESHOLD
 
@@ -233,11 +251,21 @@ def summarize_smoke_run(
         "gating": {
             "n_lessons": n_lessons,
             "counts": cat_counts,
+            "judge_rejected_count": judge_rejected_count,
+            "judge_rejected_rate": round(judge_rejected_rate, 6),
+            "student_unclosed_tag_count": student_unclosed_tag_count,
+            "student_unclosed_tag_rate": round(student_unclosed_tag_rate, 6),
+            "total_rejected_count": n_rejected,
             "overall_reject_rate": round(overall_reject_rate, 6),
             "teaching_only_rate": round(cat_counts["teaching_only"] / n_lessons, 6) if n_lessons else 0.0,
             "leak_only_rate": round(cat_counts["leak_only"] / n_lessons, 6) if n_lessons else 0.0,
             "both_reject_rate": round(cat_counts["both"] / n_lessons, 6) if n_lessons else 0.0,
             "reject_rate_stop_triggered": reject_rate_stop,
+            "judge_calls_total": judge_calls_total,
+            "judge_failed_total": judge_failed_total,
+            "judge_parse_failed_total": judge_parse_failed_total,
+            "judge_tech_failed_total": judge_tech_failed_total,
+            "judge_skipped_lessons": student_unclosed_tag_count,
             "raw_score_all": _dist_summary(raw_all),
             "raw_score_ok": _dist_summary(raw_ok),
             "raw_score_rejected": _dist_summary(raw_rej),
@@ -294,6 +322,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"est_stage2_hours: {t['est_stage2_hours']}")
     print(f"est_stage3_hours: {t['est_stage3_hours']}")
     print(f"est_total_hours: {t['est_total_hours']}")
+    print(f"judge_rejected_count: {g['judge_rejected_count']}")
+    print(f"judge_rejected_rate: {g['judge_rejected_rate']}")
+    print(f"student_unclosed_tag_count: {g['student_unclosed_tag_count']}")
+    print(f"student_unclosed_tag_rate: {g['student_unclosed_tag_rate']}")
+    print(f"total_rejected_count: {g['total_rejected_count']}")
     print(f"overall_reject_rate: {g['overall_reject_rate']}")
     print(f"reject_rate_stop_triggered: {g['reject_rate_stop_triggered']}")
     print(f"stage2_lr_recommendation: {summary['stage2_lr_recommendation']}")

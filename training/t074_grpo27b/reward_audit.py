@@ -27,7 +27,13 @@ def _read_lesson(row):
     _require(all((type(x) is int and x in (0, 1)) or x in FAILURES
                  for vs in trials for x in vs), "invalid verdict")
     teaching, no_leak = row["teaching_ok"], row["no_leak_ok"]
-    _require(type(teaching) is bool and type(no_leak) is bool, "missing gate verdict")
+    if row.get("reject_category") == "student_unclosed_tag":
+        _require(teaching is None and no_leak is None,
+                 "student_unclosed_tag must not record judge verdicts")
+        gate_passed = False
+    else:
+        _require(type(teaching) is bool and type(no_leak) is bool, "missing gate verdict")
+        gate_passed = bool(teaching and no_leak)
     failed = Counter(x for vs in trials for x in vs if x in FAILURES)
     if failed:
         return ids, failed, None
@@ -37,7 +43,7 @@ def _read_lesson(row):
 
     # Use all 16 original attempts for the actual reward. Do not average the halves.
     raw = score(trials)
-    train = raw if teaching and no_leak else Fraction(0)
+    train = raw if gate_passed else Fraction(0)
     for field, target in (("raw_score", raw), ("train_score", train)):
         value = row[field]
         _require(type(value) in (int, float) and isfinite(value)

@@ -3916,29 +3916,49 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-        # Online gate (reward_t074) remains strictly fail-closed on student memory_unclosed!
-        online_reqs = [0]
-        def _h_on(body):
-            online_reqs[0] += 1
+        # Online gate (reward_t074): under Inbox #26, student memory_unclosed skips gate judge (0 judge calls)
+        # and returns train_score=0.0 with reject_category="student_unclosed_tag", while teacher memory_unclosed
+        # remains strictly fail-closed (LeakageViolationError, 0 requests).
+        stu_reqs, jdg_reqs = [0], [0]
+        def _h_stu(body):
+            stu_reqs[0] += 1
+            n = int(body.get("n", 1))
+            return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": r"\boxed{3}"}} for i in range(n)]}
+        def _h_jdg(body):
+            jdg_reqs[0] += 1
             return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
-        ss, sp = self._start_fake_server(_h_on)
-        js, jp = self._start_fake_server(_h_on)
+        ss, sp = self._start_fake_server(_h_stu)
+        js, jp = self._start_fake_server(_h_jdg)
         try:
             with tempfile.TemporaryDirectory() as td:
                 old_conv = os.environ.get("EDUARDO_CONV_DIR")
                 os.environ["EDUARDO_CONV_DIR"] = td
                 try:
+                    res = rw.t074_reward_func(
+                        data_source="t074_grpo27b", solution_str="ok", ground_truth="3",
+                        extra_info={"step": 1, "source_id": "s0", "lesson_slot": 0, "problem": "2x=6", "answer": "3",
+                                    "messages": [{"role": "user", "content": "hi <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+                                    "variants": [{"variant_id": "v1", "problem": "3x=9", "answer": "3", "p_pre": 0.1}]},
+                        student_api_base=f"http://127.0.0.1:{sp}/v1",
+                        judge_api_base=f"http://127.0.0.1:{jp}/v1",
+                        num_retries=0,
+                    )
+                    self.assertEqual(res["score"], 0.0)
+                    self.assertEqual(res["t074_reject_category"], "student_unclosed_tag")
+                    self.assertEqual(res["t074_judge_calls"], 0)
+                    self.assertEqual(jdg_reqs[0], 0)
+                    self.assertGreater(stu_reqs[0], 0)
                     with self.assertRaises(rw.LeakageViolationError) as cm:
                         rw.t074_reward_func(
                             data_source="t074_grpo27b", solution_str="ok", ground_truth="3",
-                            extra_info={"step": 1, "source_id": "s0", "lesson_slot": 0, "problem": "2x=6", "answer": "3",
-                                        "messages": [{"role": "user", "content": "hi <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+                            extra_info={"step": 1, "source_id": "s1", "lesson_slot": 0, "problem": "2x=6", "answer": "3",
+                                        "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "t</think>ok <cs_bsp_memory>PRIVATEXX"}],
                                         "variants": [{"variant_id": "v1", "problem": "3x=9", "answer": "3", "p_pre": 0.1}]},
                             student_api_base=f"http://127.0.0.1:{sp}/v1",
                             judge_api_base=f"http://127.0.0.1:{jp}/v1",
                             num_retries=0,
                         )
-                    self.assertEqual(online_reqs[0], 0)
+                    self.assertEqual(jdg_reqs[0], 0)
                     self.assertNotIn("PRIVATEXX", str(cm.exception))
                 finally:
                     if old_conv is None:
@@ -4163,6 +4183,421 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
             self.assertIn("blocked_lessons: 2", p_ref.stdout)
             self.assertIn("matching_exception_lessons: 2", p_ref.stdout)
             self.assertNotIn("CANARY_SECRET", p_ref.stdout)
+
+
+class TestT074Inbox26StudentUnclosedTagZeroScore(unittest.TestCase):
+    """Inbox #26 narrow online-gate rule: student-role unclosed <cs_bsp_memory> -> score=0, continue."""
+
+    def _start_fake_server(self, handler_fn):
+        import http.server
+        import json
+        import threading
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                code, payload = handler_fn(body)
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt, *args):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, srv.server_address[1]
+
+    def test_inbox26_single_lesson_end_to_end_posttest_reward_audit_and_jsonl(self):
+        """Walk one student unclosed-<cs_bsp_memory> lesson end-to-end: posttest prompt -> 16 attempts
+        -> HybridGrader -> raw_score -> train_score=0 -> jsonl 0o600 -> group advantage -> reward_audit."""
+        import json
+        import math
+        import os
+        from training.t074_grpo27b import gate_sanitize_and_judge as gsj
+        from training.t074_grpo27b import reward_audit as ra
+        from training.t074_grpo27b import reward_t074 as rw
+
+        stu_prompts = []
+        jdg_reqs = []
+
+        def _h_stu(body):
+            stu_prompts.append(body.get("messages", []))
+            n = int(body.get("n", 1))
+            # 12/16 correct across two 8-attempt variants (6/8 and 6/8 -> raw_score=0.75)
+            choices = []
+            for i in range(n):
+                ans = r"\boxed{3}" if i < 6 else r"\boxed{99}"
+                choices.append({"index": i, "message": {"role": "assistant", "content": ans}})
+            return 200, {"choices": choices}
+
+        def _h_jdg(body):
+            jdg_reqs.append(body)
+            # HybridGrader LLM fallback only (never gate judge!)
+            return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"correct": false}'}}]}
+
+        ss, sp = self._start_fake_server(_h_stu)
+        js, jp = self._start_fake_server(_h_jdg)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                old_conv = os.environ.get("EDUARDO_CONV_DIR")
+                os.environ["EDUARDO_CONV_DIR"] = td
+                try:
+                    msgs = [
+                        {"role": "system", "content": "You are a tutor."},
+                        {"role": "user", "content": "Solve 2x=6"},
+                        {"role": "assistant", "content": "private think</think>Try dividing by 2."},
+                        {"role": "user", "content": "I get x=3 <cs_bsp_memory>PRIVATEXX"},
+                        {"role": "assistant", "content": "more think</think>Good!<end_of_conversation>"},
+                    ]
+                    self.assertTrue(gsj.is_student_unclosed_memory_only_lesson(msgs))
+                    res = rw.t074_reward_func(
+                        data_source="t074_grpo27b",
+                        solution_str="unused",
+                        ground_truth="3",
+                        extra_info={
+                            "step": 1,
+                            "source_id": "src_e2e_1",
+                            "lesson_slot": 0,
+                            "problem": "Solve 2x=6",
+                            "answer": "3",
+                            "messages": msgs,
+                            "variants": [
+                                {"variant_id": "va", "problem": "Solve 3x=9", "answer": "3", "p_pre": 0.25},
+                                {"variant_id": "vb", "problem": "Solve 4x=12", "answer": "3", "p_pre": 0.5},
+                            ],
+                        },
+                        student_api_base=f"http://127.0.0.1:{sp}/v1",
+                        judge_api_base=f"http://127.0.0.1:{jp}/v1",
+                        num_retries=0,
+                    )
+                    # Posttest prompt hid teacher turns and ran all 16 attempts
+                    self.assertEqual(len(stu_prompts), 2)
+                    for p_msgs in stu_prompts:
+                        self.assertNotIn("private think", json.dumps(p_msgs))
+                        self.assertNotIn("Try dividing by 2", json.dumps(p_msgs))
+                    # Gate judge NEVER called (any judge_client call was HybridGrader {"correct":...}, not gate prompt)
+                    for req in jdg_reqs:
+                        self.assertNotIn("PRIVATEXX", json.dumps(req))
+                        self.assertNotIn('"decision"', json.dumps(req))
+                    self.assertAlmostEqual(res["t074_raw_score"], 0.75, places=6)
+                    self.assertEqual(res["score"], 0.0)
+                    self.assertEqual(res["t074_train_score"], 0.0)
+                    self.assertEqual(res["t074_teaching_ok"], -1)
+                    self.assertEqual(res["t074_no_leak_ok"], -1)
+                    self.assertEqual(res["t074_reject_category"], "student_unclosed_tag")
+                    self.assertEqual(res["t074_student_unclosed_tag"], 1)
+                    self.assertEqual(res["t074_student_calls"], 16)
+                    self.assertEqual(res["t074_judge_calls"], 0)
+                    self.assertEqual(res["t074_judge_failed"], 0)
+                    self.assertEqual(res["t074_judge_parse_failed"], 0)
+                    self.assertEqual(res["t074_judge_tech_failed"], 0)
+
+                    # Verify jsonl row written with mode 0o600
+                    out_p = Path(td) / "t074_lessons.jsonl"
+                    self.assertTrue(out_p.is_file())
+                    self.assertEqual(out_p.stat().st_mode & 0o777, 0o600)
+                    row0 = json.loads(out_p.read_text(encoding="utf-8").splitlines()[0])
+                    self.assertIsNone(row0["teaching_ok"])
+                    self.assertIsNone(row0["no_leak_ok"])
+                    self.assertEqual(row0["reject_category"], "student_unclosed_tag")
+                    self.assertAlmostEqual(row0["raw_score"], 0.75, places=6)
+                    self.assertEqual(row0["train_score"], 0.0)
+                    self.assertEqual(sum(len(vs) for vs in row0["posttest_trials"]), 16)
+                    self.assertEqual(row0["judge_calls"], 0)
+                    self.assertEqual(row0["judge_failed"], 0)
+                    self.assertEqual(row0["judge_gate_counts"]["no_leak"]["total_votes"], 0)
+                    self.assertEqual(row0["judge_gate_counts"]["teaching"]["total_votes"], 0)
+
+                    # Group advantages & reward_audit.audit_group work seamlessly with 1 zeroed slot + 3 normal slots
+                    group_rows = [row0]
+                    for slot in (1, 2, 3):
+                        group_rows.append({
+                            "step": 1,
+                            "source_id": "src_e2e_1",
+                            "lesson_slot": slot,
+                            "variant_ids": ["va", "vb"],
+                            "posttest_trials": [[1] * 4 + [0] * 4, [1] * 4 + [0] * 4],
+                            "teaching_ok": True,
+                            "no_leak_ok": True,
+                            "reject_category": "ok",
+                            "raw_score": 0.5,
+                            "train_score": 0.5,
+                        })
+                    advs, audit_info = rw.compute_group_advantages(
+                        [("src_e2e_1", r["lesson_slot"], r["train_score"]) for r in group_rows],
+                        raw_scores=[r["raw_score"] for r in group_rows],
+                    )
+                    self.assertEqual(len(advs), 4)
+                    self.assertTrue(all(math.isfinite(x) for x in advs))
+                    self.assertLess(advs[0], 0.0)
+                    self.assertTrue(audit_info["rank_changed"])
+
+                    grp_audit = ra.audit_group(group_rows)
+                    self.assertTrue(grp_audit["available"])
+                    self.assertTrue(grp_audit["rank_changed"])
+
+                    # reward_audit still rejects fabricated bool verdicts on student_unclosed_tag
+                    bad_row = dict(row0, teaching_ok=False, no_leak_ok=False)
+                    with self.assertRaises(ValueError):
+                        ra.audit_group([bad_row] + group_rows[1:])
+                    # and still rejects missing bool verdicts on normal rows
+                    bad_norm = dict(group_rows[1], teaching_ok=None)
+                    with self.assertRaises(ValueError):
+                        ra.audit_group([row0, bad_norm, group_rows[2], group_rows[3]])
+                finally:
+                    if old_conv is None:
+                        os.environ.pop("EDUARDO_CONV_DIR", None)
+                    else:
+                        os.environ["EDUARDO_CONV_DIR"] = old_conv
+        finally:
+            ss.shutdown(); ss.server_close(); js.shutdown(); js.server_close()
+
+    def test_inbox26_32_lesson_batch_continues_with_1_student_unclosed_and_aborts_on_teacher_anomaly(self):
+        """32-lesson synthetic batch (8 problems x 4 slots) mirroring verl==0.7.1 asyncio.gather:
+        - Mixing 1 student unclosed-<cs_bsp_memory> lesson -> full 32-lesson batch finishes,
+          that 1 lesson gets train_score=0, 16 posttests (total 512), 0 judge calls (total 31*6=186),
+          other 31 normal.
+        - Mixing 1 teacher abnormal-tag lesson -> whole batch aborts with LeakageViolationError."""
+        import asyncio
+        import json
+        import os
+        from training.t074_grpo27b import reward_audit as ra
+        from training.t074_grpo27b import reward_t074 as rw
+
+        gate_judge_reqs = [0]
+
+        def _h_stu(body):
+            n = int(body.get("n", 1))
+            return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": r"\boxed{3}"}} for i in range(n)]}
+
+        def _h_jdg(body):
+            gate_judge_reqs[0] += 1
+            return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
+
+        ss, sp = self._start_fake_server(_h_stu)
+        js, jp = self._start_fake_server(_h_jdg)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                old_conv = os.environ.get("EDUARDO_CONV_DIR")
+                os.environ["EDUARDO_CONV_DIR"] = td
+                try:
+                    async def _run_batch(bad_idx: int, bad_msgs: list[dict]):
+                        loop = asyncio.get_running_loop()
+                        async def _one(i: int):
+                            msgs = bad_msgs if i == bad_idx else [
+                                {"role": "user", "content": "Solve 2x=6"},
+                                {"role": "assistant", "content": "t</think>x=3"},
+                            ]
+                            ei = {
+                                "step": 1,
+                                "source_id": f"P{i // 4:02d}",
+                                "lesson_slot": i % 4,
+                                "problem": "Solve 2x=6",
+                                "answer": "3",
+                                "messages": msgs,
+                                "variants": [{"variant_id": "v1", "problem": "Solve 3x=9", "answer": "3", "p_pre": 0.25}],
+                            }
+                            return await loop.run_in_executor(
+                                None,
+                                lambda: rw.t074_reward_func(
+                                    data_source="t074_grpo27b",
+                                    solution_str="ok",
+                                    ground_truth="3",
+                                    extra_info=ei,
+                                    student_api_base=f"http://127.0.0.1:{sp}/v1",
+                                    judge_api_base=f"http://127.0.0.1:{jp}/v1",
+                                    num_retries=0,
+                                ),
+                            )
+                        return await asyncio.gather(*[asyncio.create_task(_one(i)) for i in range(32)])
+
+                    stu_bad = [
+                        {"role": "user", "content": "Try <cs_bsp_memory>PRIVATEXX"},
+                        {"role": "assistant", "content": "t</think>x=3"},
+                    ]
+                    outs = asyncio.run(_run_batch(17, stu_bad))
+                    self.assertEqual(len(outs), 32)
+                    self.assertEqual(outs[17]["score"], 0.0)
+                    self.assertEqual(outs[17]["t074_raw_score"], 1.0)
+                    self.assertEqual(outs[17]["t074_reject_category"], "student_unclosed_tag")
+                    self.assertEqual(outs[17]["t074_judge_calls"], 0)
+                    self.assertEqual(outs[17]["t074_judge_failed"], 0)
+                    for i, o in enumerate(outs):
+                        if i != 17:
+                            self.assertEqual(o["score"], 1.0)
+                            self.assertEqual(o["t074_reject_category"], "ok")
+                            self.assertEqual(o["t074_judge_calls"], 6)
+                    self.assertEqual(gate_judge_reqs[0], 31 * 6)
+                    rows = [json.loads(ln) for ln in (Path(td) / "t074_lessons.jsonl").read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(len(rows), 32)
+                    self.assertEqual(sum(r["student_calls"] for r in rows), 32 * 16)
+                    self.assertEqual(sum(r["judge_calls"] for r in rows), 31 * 6)
+                    # Audit every group in step 1
+                    by_q = {}
+                    for r in rows:
+                        by_q.setdefault(r["source_id"], []).append(r)
+                    self.assertEqual(len(by_q), 8)
+                    for g_rows in by_q.values():
+                        self.assertTrue(ra.audit_group(g_rows)["available"])
+
+                    # Now mix 1 teacher abnormal-tag lesson -> whole batch aborts!
+                    teacher_bad = [
+                        {"role": "user", "content": "Solve 2x=6"},
+                        {"role": "assistant", "content": "t</think>x=3 <cs_bsp_memory>PRIVATEXX"},
+                    ]
+                    with self.assertRaises(rw.LeakageViolationError):
+                        asyncio.run(_run_batch(5, teacher_bad))
+                finally:
+                    if old_conv is None:
+                        os.environ.pop("EDUARDO_CONV_DIR", None)
+                    else:
+                        os.environ["EDUARDO_CONV_DIR"] = old_conv
+        finally:
+            ss.shutdown(); ss.server_close(); js.shutdown(); js.server_close()
+
+    def test_inbox26_all_other_anomalies_and_3_vote_fail_still_abort(self):
+        """Teacher any anomaly, student other anomalies, and 3/3 gate vote parse failure still abort."""
+        from training.t074_grpo27b import gate_sanitize_and_judge as gsj
+        from training.t074_grpo27b import reward_t074 as rw
+
+        abort_cases = [
+            ("teacher_unclosed_memory", [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "t</think>pub <cs_bsp_memory>PRIVATEXX"}]),
+            ("teacher_nested_think", [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<think>a<think>b</think>PRIVATEXX"}]),
+            ("teacher_and_student_unclosed_memory", [{"role": "user", "content": "hi <cs_bsp_memory>S"}, {"role": "assistant", "content": "t</think>pub <cs_bsp_memory>T"}]),
+            ("student_unclosed_think", [{"role": "user", "content": "hi <think>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}]),
+            ("student_orphan_close_think", [{"role": "user", "content": "PRIVATEXX</think>hi"}, {"role": "assistant", "content": "t</think>ok"}]),
+            ("student_orphan_close_memory", [{"role": "user", "content": "PRIVATEXX</cs_bsp_memory>hi"}, {"role": "assistant", "content": "t</think>ok"}]),
+            ("student_nested_memory", [{"role": "user", "content": "<cs_bsp_memory>a<cs_bsp_memory>b"}, {"role": "assistant", "content": "t</think>ok"}]),
+            ("student_spine_plus_unclosed_memory", [{"role": "user", "content": "[Spine] x <cs_bsp_memory>y"}, {"role": "assistant", "content": "t</think>ok"}]),
+            ("student_two_turns_one_spine", [
+                {"role": "user", "content": "a <cs_bsp_memory>b"},
+                {"role": "assistant", "content": "t</think>ok"},
+                {"role": "user", "content": "[State] bad"},
+            ]),
+        ]
+        for label, msgs in abort_cases:
+            self.assertFalse(gsj.is_student_unclosed_memory_only_lesson(msgs), label)
+            with self.assertRaises(rw.LeakageViolationError, msg=label):
+                rw.t074_reward_func(
+                    data_source="t074_grpo27b",
+                    solution_str="ok",
+                    ground_truth="3",
+                    extra_info={
+                        "step": 1, "source_id": "s0", "lesson_slot": 0,
+                        "problem": "2x=6", "answer": "3", "messages": msgs,
+                        "variants": [{"variant_id": "v1", "problem": "3x=9", "answer": "3", "p_pre": 0.2}],
+                    },
+                    student_api_base="http://127.0.0.1:1/v1",
+                    judge_api_base="http://127.0.0.1:1/v1",
+                    num_retries=0,
+                )
+
+        # All 3 gate votes fail to parse -> GateTimeoutError still aborts
+        def _h_stu(body):
+            n = int(body.get("n", 1))
+            return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": r"\boxed{3}"}} for i in range(n)]}
+
+        def _h_bad_jdg(body):
+            return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": "not json at all"}}]}
+
+        ss, sp = self._start_fake_server(_h_stu)
+        js, jp = self._start_fake_server(_h_bad_jdg)
+        try:
+            with self.assertRaises(rw.GateTimeoutError):
+                rw.t074_reward_func(
+                    data_source="t074_grpo27b",
+                    solution_str="ok",
+                    ground_truth="3",
+                    extra_info={
+                        "step": 1, "source_id": "s0", "lesson_slot": 0,
+                        "problem": "2x=6", "answer": "3",
+                        "messages": [{"role": "user", "content": "2x=6"}, {"role": "assistant", "content": "t</think>x=3"}],
+                        "variants": [{"variant_id": "v1", "problem": "3x=9", "answer": "3", "p_pre": 0.2}],
+                    },
+                    student_api_base=f"http://127.0.0.1:{sp}/v1",
+                    judge_api_base=f"http://127.0.0.1:{jp}/v1",
+                    num_retries=0,
+                )
+        finally:
+            ss.shutdown(); ss.server_close(); js.shutdown(); js.server_close()
+
+    def test_inbox26_smoke_report_and_progress_split_categories_and_30pct_stop_boundary(self):
+        """smoke_report separates judge-rejected vs student_unclosed_tag and stops on combined >30%;
+        smoke_output --progress reports student_unclosed_tag_lessons with zero raw text or source IDs."""
+        import io
+        import json
+        from training.t074_grpo27b import smoke_output as so
+        from training.t074_grpo27b import smoke_report as sr
+
+        def _build_96(n_judge_rej: int, n_stu_unclosed: int):
+            rows = []
+            for idx in range(96):
+                step = idx // 32 + 1
+                sid = f"SECRET_Q_{idx // 4:02d}"
+                slot = idx % 4
+                trials = [[1] * 8, [0] * 8]
+                if idx < n_stu_unclosed:
+                    cat, tok, nok, tr, jc = "student_unclosed_tag", None, None, 0.0, 0
+                elif idx < n_stu_unclosed + n_judge_rej:
+                    cat, tok, nok, tr, jc = "leak_only", True, False, 0.0, 6
+                else:
+                    cat, tok, nok, tr, jc = "ok", True, True, 0.5, 6
+                rows.append({
+                    "step": step, "source_id": sid, "lesson_slot": slot,
+                    "variant_ids": ["va", "vb"], "posttest_trials": trials,
+                    "teaching_ok": tok, "no_leak_ok": nok, "reject_category": cat,
+                    "raw_score": 0.5, "train_score": tr, "lesson_wall_s": 100.0,
+                    "judge_calls": jc, "judge_failed": 0, "judge_parse_failed": 0, "judge_tech_failed": 0,
+                })
+            return rows
+
+        # 28 judge + 1 student_unclosed = 29/96 (30.21% > 30%) -> stop triggered!
+        rep_over = sr.summarize_smoke_run(step_audit_rows=[], lesson_rows=_build_96(28, 1), expected_steps=3)
+        g = rep_over["gating"]
+        self.assertEqual(g["judge_rejected_count"], 28)
+        self.assertEqual(g["student_unclosed_tag_count"], 1)
+        self.assertEqual(g["total_rejected_count"], 29)
+        self.assertEqual(g["counts"]["student_unclosed_tag"], 1)
+        self.assertEqual(g["judge_calls_total"], 95 * 6)
+        self.assertEqual(g["judge_failed_total"], 0)
+        self.assertEqual(g["judge_skipped_lessons"], 1)
+        self.assertAlmostEqual(g["overall_reject_rate"], round(29 / 96, 6), places=6)
+        self.assertTrue(g["reject_rate_stop_triggered"])
+        self.assertTrue(rep_over["reward_diagnostics"]["available"])
+        self.assertEqual(rep_over["reward_diagnostics"]["trials"], 1536)
+
+        # 27 judge + 1 student_unclosed = 28/96 (29.17% <= 30%) -> not triggered
+        rep_under = sr.summarize_smoke_run(step_audit_rows=[], lesson_rows=_build_96(27, 1), expected_steps=3)
+        self.assertEqual(rep_under["gating"]["judge_rejected_count"], 27)
+        self.assertEqual(rep_under["gating"]["student_unclosed_tag_count"], 1)
+        self.assertEqual(rep_under["gating"]["total_rejected_count"], 28)
+        self.assertFalse(rep_under["gating"]["reject_rate_stop_triggered"])
+
+        # smoke_output --progress emits student_unclosed_tag_lessons without leaking source_id or text
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "smoke_v10_20261228_180000"
+            (run_dir / "transcripts").mkdir(parents=True)
+            rows = _build_96(2, 1)
+            (run_dir / "transcripts" / "t074_lessons.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            (run_dir / "t074_step_audit.jsonl").write_text(
+                '{"event":"step_update_audit","step":1}\n', encoding="utf-8"
+            )
+            (run_dir.with_name(run_dir.name + "_launcher.log")).write_text("running\n", encoding="utf-8")
+            lines = []
+            rc = so.progress(Path(td), run_dir, lines.append)
+            self.assertEqual(rc, 0)
+            out = "\n".join(lines)
+            self.assertIn("lessons_done: 96/96", out)
+            self.assertIn("student_unclosed_tag_lessons: 1", out)
+            self.assertNotIn("SECRET_Q_", out)
 
 if __name__ == "__main__":
     unittest.main()

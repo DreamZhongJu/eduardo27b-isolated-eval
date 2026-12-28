@@ -177,9 +177,11 @@ def counts(run_dir: Path, emit: Callable) -> None:
     except Exception:
         emit("steps_done: unavailable")
     try:
-        lessons = student = grader = 0
+        lessons = student = grader = student_unclosed_tag = 0
         for row in _rows(run_dir / "transcripts" / "t074_lessons.jsonl"):
             lessons += 1
+            if row.get("reject_category") == "student_unclosed_tag":
+                student_unclosed_tag += 1
             if not isinstance(row["posttest_trials"], list):
                 raise ValueError()
             for variants in row["posttest_trials"]:
@@ -190,6 +192,7 @@ def counts(run_dir: Path, emit: Callable) -> None:
         emit(f"lessons_done: {lessons}/96")
         emit(f"student_failed: {student}")
         emit(f"grader_failed: {grader}")
+        emit(f"student_unclosed_tag_lessons: {student_unclosed_tag}")
     except Exception:
         emit("lessons_done: unavailable")
 

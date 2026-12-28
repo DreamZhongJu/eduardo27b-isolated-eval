@@ -41,6 +41,7 @@ ADV_EPS = 1e-6
 PRETEST_ATTEMPTS_DENOM = 16.0
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 _NAT_SPLIT_RE = re.compile(r"(\d+)")
+REJECT_CATEGORY_STUDENT_UNCLOSED_TAG = "student_unclosed_tag"
 
 
 class GateTimeoutError(RuntimeError):
@@ -90,9 +91,9 @@ class LessonScoreRecord:
     train_score: float
     raw_fraction: Fraction
     train_fraction: Fraction
-    teaching_ok: bool
-    no_leak_ok: bool
-    reject_category: str          # "ok" | "teaching_only" | "leak_only" | "both"
+    teaching_ok: Optional[bool]
+    no_leak_ok: Optional[bool]
+    reject_category: str          # "ok" | "teaching_only" | "leak_only" | "both" | "student_unclosed_tag"
     per_variant_acc: tuple[float, ...]
     attempts_allocation: tuple[int, ...]
 
@@ -216,6 +217,7 @@ def score_from_posttest_trials(
     teaching_ok: Optional[bool],
     no_leak_ok: Optional[bool],
     gate_timed_out: bool = False,
+    student_unclosed_tag_zero: bool = False,
 ) -> tuple[LessonScoreRecord, int, int]:
     """Compute score from per-trial verdicts while separating technical failures.
 
@@ -224,8 +226,15 @@ def score_from_posttest_trials(
     When technical failures occur, each failed trial is counted separately and
     NOT coerced to 0 in ``posttest_trials``; for the scalar reward fallback,
     per-variant accuracy uses only valid graded trials (0 if all failed).
+    When ``student_unclosed_tag_zero=True`` (Inbox #26), gate judging was skipped:
+    ``raw_score`` is still computed from the 16 post-test trials, ``train_score``
+    is zeroed, ``teaching_ok``/``no_leak_ok`` stay ``None``, and
+    ``reject_category`` is ``"student_unclosed_tag"``.
     """
-    if gate_timed_out or teaching_ok is None or no_leak_ok is None:
+    if student_unclosed_tag_zero:
+        if gate_timed_out or teaching_ok is not None or no_leak_ok is not None:
+            raise ValueError("student_unclosed_tag_zero requires teaching_ok=None, no_leak_ok=None, gate_timed_out=False")
+    elif gate_timed_out or teaching_ok is None or no_leak_ok is None:
         raise GateTimeoutError("Gate verdict missing or timed out")
 
     n_var = len(posttest_trials)
@@ -254,18 +263,32 @@ def score_from_posttest_trials(
         fracs.append(Fraction(valid_correct, valid_total) if valid_total > 0 else Fraction(0))
 
     raw_frac = sum(fracs, Fraction(0)) / Fraction(n_var)
-    train_frac = raw_frac if (teaching_ok and no_leak_ok) else Fraction(0)
-    rec = LessonScoreRecord(
-        raw_score=float(raw_frac),
-        train_score=float(train_frac),
-        raw_fraction=raw_frac,
-        train_fraction=train_frac,
-        teaching_ok=bool(teaching_ok),
-        no_leak_ok=bool(no_leak_ok),
-        reject_category=classify_rejection(bool(teaching_ok), bool(no_leak_ok)),
-        per_variant_acc=tuple(float(f) for f in fracs),
-        attempts_allocation=tuple(len(vs) for vs in posttest_trials),
-    )
+    if student_unclosed_tag_zero:
+        train_frac = Fraction(0)
+        rec = LessonScoreRecord(
+            raw_score=float(raw_frac),
+            train_score=0.0,
+            raw_fraction=raw_frac,
+            train_fraction=train_frac,
+            teaching_ok=None,
+            no_leak_ok=None,
+            reject_category=REJECT_CATEGORY_STUDENT_UNCLOSED_TAG,
+            per_variant_acc=tuple(float(f) for f in fracs),
+            attempts_allocation=tuple(len(vs) for vs in posttest_trials),
+        )
+    else:
+        train_frac = raw_frac if (teaching_ok and no_leak_ok) else Fraction(0)
+        rec = LessonScoreRecord(
+            raw_score=float(raw_frac),
+            train_score=float(train_frac),
+            raw_fraction=raw_frac,
+            train_fraction=train_frac,
+            teaching_ok=bool(teaching_ok),
+            no_leak_ok=bool(no_leak_ok),
+            reject_category=classify_rejection(bool(teaching_ok), bool(no_leak_ok)),
+            per_variant_acc=tuple(float(f) for f in fracs),
+            attempts_allocation=tuple(len(vs) for vs in posttest_trials),
+        )
     return rec, student_failed, grader_failed
 
 
@@ -554,6 +577,7 @@ def _score_online_pro5000(
     from training.t074_grpo27b.gate_sanitize_and_judge import (
         PrivateTagLeakError,
         T074GateJudge,
+        is_student_unclosed_memory_only_lesson,
         to_visible_judge_messages,
     )
 
@@ -567,12 +591,21 @@ def _score_online_pro5000(
         raise ValueError("Missing original problem statement in extra_info['problem']")
     orig_answer = str(ground_truth if ground_truth is not None else extra_info.get("answer") or "")
 
-    # Strip system prompt, private thinking, and protocol tags before gate judge (v9, T-081 parity)
+    # Strip system prompt, private thinking, and protocol tags before gate judge (v9, T-081 parity).
+    # Inbox #26 narrow rule: ONLY when failing solely due to student-role unclosed <cs_bsp_memory>
+    # (think_none), skip gate judging (0 calls/votes) and zero train_score while keeping 16 post-tests.
+    student_unclosed_tag_zero = False
+    judge_visible: Optional[list[dict[str, str]]] = None
     try:
         judge_visible = to_visible_judge_messages(messages)
     except PrivateTagLeakError as exc:
-        raise LeakageViolationError(str(exc)) from exc
-    assert_no_teacher_thinking_leak(judge_visible)
+        if is_student_unclosed_memory_only_lesson(messages):
+            student_unclosed_tag_zero = True
+        else:
+            raise LeakageViolationError(str(exc)) from exc
+    if not student_unclosed_tag_zero:
+        assert judge_visible is not None
+        assert_no_teacher_thinking_leak(judge_visible)
 
     student_api_base = str(reward_kwargs.get("student_api_base") or os.environ.get("STUDENT_API_BASE") or "").strip()
     judge_api_base = str(reward_kwargs.get("judge_api_base") or os.environ.get("JUDGE_API_BASE") or "").strip()
@@ -592,34 +625,51 @@ def _score_online_pro5000(
         "jitter": bool(reward_kwargs.get("jitter", True)),
     }
 
-    async def _run_all() -> tuple[list[list[Any]], bool, bool, int, int, int, int, int, int, dict[str, Any]]:
+    def _zero_skipped_gate_counts() -> dict[str, Any]:
+        return {
+            "decision": "SKIPPED_STUDENT_UNCLOSED_TAG",
+            "missing": False,
+            "skipped_student_unclosed_tag": True,
+            "total_votes": 0,
+            "valid_votes": 0,
+            "ok_votes": 0,
+            "reject_votes": 0,
+            "parse_failed_votes": 0,
+            "tech_failed_votes": 0,
+            "failed_votes": 0,
+        }
+
+    async def _run_all() -> tuple[list[list[Any]], Optional[bool], Optional[bool], int, int, int, int, int, int, dict[str, Any]]:
         student_client = openai.AsyncOpenAI(base_url=student_api_base, api_key=student_api_key)
         judge_client = openai.AsyncOpenAI(base_url=judge_api_base, api_key=judge_api_key)
         student_sem = asyncio.Semaphore(int(reward_kwargs.get("student_concurrency", 32)))
         judge_sem = asyncio.Semaphore(int(reward_kwargs.get("judge_concurrency", 16)))
         grader_sem = asyncio.Semaphore(int(reward_kwargs.get("grader_max_concurrency", 32)))
         timeout_s = float(reward_kwargs.get("judge_timeout_s", 180.0))
-        gate_judge = T074GateJudge(
-            prompts=author_judge._JUDGE_PROMPTS,
-            client=judge_client,
-            model=judge_model,
-            num_votes=int(reward_kwargs.get("judge_votes", 3)),
-            batch_n=False,
-            temperature=float(reward_kwargs.get("judge_temperature", 0.6)),
-            max_tokens=int(reward_kwargs.get("judge_max_tokens", 4096)),
-            semaphore=judge_sem,
-            retry_kwargs=retry_kwargs,
-        )
 
         try:
-            judge_task = asyncio.wait_for(
-                gate_judge.judge_both(
-                    messages=judge_visible,
-                    problem=orig_problem,
-                    answer=orig_answer,
-                ),
-                timeout=timeout_s,
-            )
+            judge_task = None
+            if not student_unclosed_tag_zero:
+                assert judge_visible is not None
+                gate_judge = T074GateJudge(
+                    prompts=author_judge._JUDGE_PROMPTS,
+                    client=judge_client,
+                    model=judge_model,
+                    num_votes=int(reward_kwargs.get("judge_votes", 3)),
+                    batch_n=False,
+                    temperature=float(reward_kwargs.get("judge_temperature", 0.6)),
+                    max_tokens=int(reward_kwargs.get("judge_max_tokens", 4096)),
+                    semaphore=judge_sem,
+                    retry_kwargs=retry_kwargs,
+                )
+                judge_task = asyncio.wait_for(
+                    gate_judge.judge_both(
+                        messages=judge_visible,
+                        problem=orig_problem,
+                        answer=orig_answer,
+                    ),
+                    timeout=timeout_s,
+                )
 
             grader = HybridGrader(
                 client=judge_client,
@@ -670,32 +720,45 @@ def _score_online_pro5000(
                 await asyncio.gather(*[_eval_variant(vspec, n_att) for vspec, n_att in allocated])
             )
 
-            try:
-                gate_res = await judge_task
-            except asyncio.TimeoutError as exc:
-                raise GateTimeoutError(f"Judge timed out after {timeout_s}s") from exc
-
-            no_leak_dec = str(gate_res["no_leak"])
-            teaching_dec = str(gate_res["teaching"])
-            j_parse_failed = int(gate_res["gate_parse_failed_votes"])
-            j_tech_failed = int(gate_res["gate_tech_failed_votes"])
-            j_failed = int(gate_res["gate_failed_votes"])
-            gate_counts = {
-                "no_leak": gate_res["no_leak_counts"],
-                "teaching": gate_res["teaching_counts"],
-            }
-            if no_leak_dec not in ("OK", "REJECT") or teaching_dec not in ("OK", "REJECT"):
-                raise GateTimeoutError(
-                    f"Unexpected judge decision: no_leak={no_leak_dec!r}, teaching={teaching_dec!r}, "
-                    f"parse_failed={j_parse_failed}, tech_failed={j_tech_failed}"
-                )
-            no_leak_ok = (no_leak_dec == "OK")
-            teaching_ok = (teaching_dec == "OK")
             total_student_calls = sum(n_att for _, n_att in allocated)
             total_grader_calls = sum(
                 1 for vs in per_variant_trials for x in vs if x != "student_failed"
             )
-            total_judge_calls = int(gate_res["gate_total_votes"])
+            if student_unclosed_tag_zero:
+                no_leak_ok: Optional[bool] = None
+                teaching_ok: Optional[bool] = None
+                total_judge_calls = 0
+                j_failed = 0
+                j_parse_failed = 0
+                j_tech_failed = 0
+                gate_counts = {
+                    "no_leak": _zero_skipped_gate_counts(),
+                    "teaching": _zero_skipped_gate_counts(),
+                }
+            else:
+                assert judge_task is not None
+                try:
+                    gate_res = await judge_task
+                except asyncio.TimeoutError as exc:
+                    raise GateTimeoutError(f"Judge timed out after {timeout_s}s") from exc
+
+                no_leak_dec = str(gate_res["no_leak"])
+                teaching_dec = str(gate_res["teaching"])
+                j_parse_failed = int(gate_res["gate_parse_failed_votes"])
+                j_tech_failed = int(gate_res["gate_tech_failed_votes"])
+                j_failed = int(gate_res["gate_failed_votes"])
+                gate_counts = {
+                    "no_leak": gate_res["no_leak_counts"],
+                    "teaching": gate_res["teaching_counts"],
+                }
+                if no_leak_dec not in ("OK", "REJECT") or teaching_dec not in ("OK", "REJECT"):
+                    raise GateTimeoutError(
+                        f"Unexpected judge decision: no_leak={no_leak_dec!r}, teaching={teaching_dec!r}, "
+                        f"parse_failed={j_parse_failed}, tech_failed={j_tech_failed}"
+                    )
+                no_leak_ok = (no_leak_dec == "OK")
+                teaching_ok = (teaching_dec == "OK")
+                total_judge_calls = int(gate_res["gate_total_votes"])
             return (
                 per_variant_trials,
                 teaching_ok,
@@ -729,6 +792,7 @@ def _score_online_pro5000(
         posttest_trials,
         teaching_ok=teaching_ok,
         no_leak_ok=no_leak_ok,
+        student_unclosed_tag_zero=student_unclosed_tag_zero,
     )
     counters.assert_all_zero()
 
@@ -773,9 +837,10 @@ def _score_online_pro5000(
         "score": rec.train_score,
         "t074_raw_score": rec.raw_score,
         "t074_train_score": rec.train_score,
-        "t074_teaching_ok": int(rec.teaching_ok),
-        "t074_no_leak_ok": int(rec.no_leak_ok),
+        "t074_teaching_ok": (-1 if rec.teaching_ok is None else int(rec.teaching_ok)),
+        "t074_no_leak_ok": (-1 if rec.no_leak_ok is None else int(rec.no_leak_ok)),
         "t074_reject_category": rec.reject_category,
+        "t074_student_unclosed_tag": int(student_unclosed_tag_zero),
         "t074_student_calls": s_calls,
         "t074_student_failed": s_fail,
         "t074_grader_calls": g_calls,

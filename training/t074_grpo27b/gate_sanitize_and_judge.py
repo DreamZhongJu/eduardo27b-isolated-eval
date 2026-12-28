@@ -344,6 +344,95 @@ def assert_messages_no_private_tags(
                 )
 
 
+def is_student_role_unclosed_memory_turn(content: str) -> bool:
+    """Return True iff a student-role turn matches the exact narrow Inbox #24/#26 signature:
+
+    - Zero ``<think>``/``</think>`` tags anywhere (``think_none``).
+    - Exactly one unclosed ``<cs_bsp_memory>`` open tag, with zero nested or orphan
+      ``</cs_bsp_memory>`` tags (``memory_unclosed``).
+    - Visible text before that unclosed ``<cs_bsp_memory>`` passes student sanitization.
+    """
+    text = str(content or "")
+    if _THINK_TAG_TOKEN_RE.search(text):
+        return False
+    matches = list(_MEMORY_TAG_TOKEN_RE.finditer(text))
+    if not matches:
+        return False
+    depth = 0
+    unclosed_open_start = -1
+    for m in matches:
+        is_close = bool(m.group(1))
+        if not is_close:
+            if depth > 0:
+                return False
+            depth = 1
+            unclosed_open_start = m.start()
+        else:
+            if depth != 1:
+                return False
+            depth = 0
+            unclosed_open_start = -1
+    if depth != 1 or unclosed_open_start < 0:
+        return False
+    try:
+        sanitize_visible_text(text[:unclosed_open_start], role="user")
+    except PrivateTagLeakError:
+        return False
+    return True
+
+
+def is_student_unclosed_memory_only_lesson(
+    dialogue_messages: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True iff ``dialogue_messages`` fails ``to_visible_judge_messages`` SOLELY due to
+    student-role (``user``/``student``) turn(s) matching ``is_student_role_unclosed_memory_turn``.
+
+    Returns False on valid lessons, any teacher turn anomaly, any non-unclosed-memory
+    student tag anomaly (e.g. ``<think>``, orphan ``</cs_bsp_memory>``, nested
+    ``<cs_bsp_memory>``, ``[Spine]``/``[State]``/``[Phase]``), or unknown roles.
+    """
+    try:
+        to_visible_judge_messages(dialogue_messages)
+        return False
+    except PrivateTagLeakError:
+        pass
+
+    failing_student_indices: list[int] = []
+    for idx, msg in enumerate(dialogue_messages):
+        role = str(msg.get("role") or "")
+        if role == "system":
+            continue
+        content = str(msg.get("content") or "")
+        try:
+            if role in ("assistant", "teacher"):
+                vis = str(split_teacher_thinking_and_visible(content, assume_thinking=True)["visible_clean"])
+                assert_messages_no_private_tags([{"role": "assistant", "content": vis}], context="chk_t")
+            elif role in ("user", "student"):
+                vis = sanitize_visible_text(content, role="user")
+                assert_messages_no_private_tags([{"role": "user", "content": vis}], context="chk_s")
+            else:
+                vis = sanitize_visible_text(content, role=role)
+                assert_messages_no_private_tags([{"role": role, "content": vis}], context="chk_o")
+        except PrivateTagLeakError:
+            if role not in ("user", "student"):
+                return False
+            if not is_student_role_unclosed_memory_turn(content):
+                return False
+            failing_student_indices.append(idx)
+
+    if not failing_student_indices:
+        return False
+    blanked = [
+        ({**dict(m), "content": ""} if i in failing_student_indices else m)
+        for i, m in enumerate(dialogue_messages)
+    ]
+    try:
+        to_visible_judge_messages(blanked)
+    except PrivateTagLeakError:
+        return False
+    return True
+
+
 def to_visible_judge_messages(
     dialogue_messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, str]]:
