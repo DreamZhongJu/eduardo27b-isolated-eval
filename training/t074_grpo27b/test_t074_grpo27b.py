@@ -3420,7 +3420,7 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            kit = base / "runs/t074_grpo27b_v1/kit_rejudge_v9_23"
+            kit = base / "runs/t074_grpo27b_v1/kit_rejudge_v9_24"
             repo_root = Path(__file__).resolve().parents[2]
             (kit / "training/t074_grpo27b").mkdir(parents=True)
             for fname in ("__init__.py", "config.py", "gate_sanitize_and_judge.py",
@@ -3587,6 +3587,582 @@ class TestKitV9GateSanitizeAndRejudge(unittest.TestCase):
                 rj.WORK_SECONDS = orig_work
                 srv.shutdown()
                 srv.server_close()
+
+    def test_inbox24_single_student_unclosed_memory_exception_both_orig_verdicts_and_positions(self):
+        import io, json, stat
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        # Cover first batch (0), middle batch (44), last batch (95), and both orig v8 verdicts (ok vs reject).
+        scenarios = [
+            (0, True, True, "ok", "ok", "Hello <cs_bsp_memory>\n[Spine] 1) x=3\nCANARY_SKIP_PAYLOAD"),
+            (44, False, True, "leak_only", "reject", "My try <cs_bsp_memory>CANARY_SKIP_PAYLOAD"),
+            (95, False, False, "both", "reject", "<cs_bsp_memory>CANARY_SKIP_PAYLOAD"),
+        ]
+        for skip_idx, orig_nl_ok, orig_t_ok, orig_cat, expected_orig_verdict, bad_student_text in scenarios:
+            http_counts = {"pass_a": 0, "pass_b": 0, "leaked_skip_canary": 0}
+            canaries = ["CANARY_SKIP_PAYLOAD", "CANARY_SKIP_PROB", "CANARY_SKIP_SID", "CANARY_SKIP_THINK"]
+
+            def _fake_qwen4(body):
+                p = body["messages"][-1]["content"]
+                n = int(body.get("n", 1))
+                if any(c in p for c in ("CANARY_SKIP_PAYLOAD", "CANARY_SKIP_LESSON_TAG")):
+                    http_counts["leaked_skip_canary"] += 1
+                is_leak = "leak" in p.lower()[:400]
+                if n == 1:
+                    http_counts["pass_a"] += 1
+                    dec = "REJECT" if ("INBOX24_THINK_REJ" in p and is_leak) else "OK"
+                    return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({"decision": dec})}}]}
+                http_counts["pass_b"] += 1
+                dec = "REJECT" if ("INBOX24_REAL_LEAK" in p and is_leak) else "OK"
+                return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": json.dumps({"decision": dec})}} for i in range(n)]}
+
+            srv, port = self._start_fake_server(_fake_qwen4)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    import pyarrow as pa
+                    import pyarrow.parquet as pq
+                    les_p = root / rj.DEFAULT_LESSONS_REL
+                    pq_p = root / rj.DEFAULT_PARQUET_REL
+                    les_p.parent.mkdir(parents=True)
+                    pq_p.parent.mkdir(parents=True)
+                    run_dir = root / rj.RUN_REL
+                    sids = [f"CANARY_SKIP_SID_{i:02d}" for i in range(24)]
+                    pq.write_table(pa.Table.from_pylist([
+                        {"extra_info": {"source_id": sid, "problem": f"CANARY_SKIP_PROB {i}"},
+                         "reward_model": {"ground_truth": "3"}}
+                        for i, sid in enumerate(sids)
+                    ]), pq_p)
+                    rows = []
+                    pass_a_rej_assigned = 0
+                    pass_b_rej_assigned = 0
+                    for idx in range(96):
+                        if idx == skip_idx:
+                            msgs = [
+                                {"role": "system", "content": "SYS"},
+                                {"role": "user", "content": "CANARY_SKIP_LESSON_TAG " + bad_student_text},
+                                {"role": "assistant", "content": "CANARY_SKIP_THINK</think>Clean teacher turn"},
+                            ]
+                            rows.append({
+                                "step": idx // 32 + 1,
+                                "source_id": sids[idx // 4],
+                                "lesson_slot": idx % 4,
+                                "no_leak_ok": orig_nl_ok,
+                                "teaching_ok": orig_t_ok,
+                                "reject_category": orig_cat,
+                                "messages": msgs,
+                            })
+                        else:
+                            is_a_rej = pass_a_rej_assigned < 53
+                            if is_a_rej:
+                                pass_a_rej_assigned += 1
+                            is_b_rej = pass_b_rej_assigned < 6
+                            if is_b_rej:
+                                pass_b_rej_assigned += 1
+                            vis = "INBOX24_REAL_LEAK" if is_b_rej else "helpful hint"
+                            t_msg = f"INBOX24_THINK_REJ</think>{vis}" if is_a_rej else f"<think>ok</think>{vis}"
+                            rows.append({
+                                "step": idx // 32 + 1,
+                                "source_id": sids[idx // 4],
+                                "lesson_slot": idx % 4,
+                                "no_leak_ok": not is_a_rej,
+                                "teaching_ok": True,
+                                "reject_category": "leak_only" if is_a_rej else "ok",
+                                "messages": [
+                                    {"role": "user", "content": "Help me"},
+                                    {"role": "assistant", "content": t_msg},
+                                ],
+                            })
+                    les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                    les_p.chmod(0o600)
+                    before_mtime = les_p.stat().st_mtime_ns
+
+                    buf = io.StringIO()
+                    argv = ["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"]
+                    rc = rj.main(argv, output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                    self.assertEqual(rc, 0, f"skip_idx={skip_idx}: {buf.getvalue()}")
+                    self.assertEqual(les_p.stat().st_mtime_ns, before_mtime)
+
+                    # Exact call / HTTP counts: 95 lessons judged, 0 calls for skipped lesson
+                    self.assertEqual(http_counts["leaked_skip_canary"], 0)
+                    self.assertEqual(http_counts["pass_a"], 570)
+                    self.assertEqual(http_counts["pass_b"], 190)
+                    self.assertIn("status: T074_REJUDGE_DONE", buf.getvalue())
+                    self.assertIn("calls: 1140", buf.getvalue())
+                    self.assertIn("calls_completed: 1140", buf.getvalue())
+                    self.assertIn("calls_in_flight: 0", buf.getvalue())
+                    self.assertIn("requests_completed: 760", buf.getvalue())
+                    self.assertIn("preflight_excluded_lessons: 1", buf.getvalue())
+
+                    # Per-lesson counts file: 96 lines, 0600, skipped lesson has 0 votes on both gates
+                    plc = run_dir / "rejudge_per_lesson_counts.jsonl"
+                    self.assertEqual(oct(stat.S_IMODE(plc.stat().st_mode)), "0o600")
+                    plc_rows = [json.loads(ln) for ln in plc.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    self.assertEqual(len(plc_rows), 96)
+                    for r in plc_rows:
+                        is_skip = (r["lesson_index"] == skip_idx)
+                        self.assertEqual(r["preflight_excluded"], is_skip)
+                        exp_v = 0 if is_skip else 3
+                        for phase in ("pass_a", "pass_b"):
+                            for gate in ("no_leak", "teaching"):
+                                v = r[phase][gate]
+                                self.assertEqual(v["total_votes"], exp_v)
+                                self.assertEqual(v["ok_votes"] + v["reject_votes"] + v["failed_votes"], exp_v)
+                                if is_skip:
+                                    self.assertEqual(v["tech_failed_votes"], 0)
+                                    self.assertEqual(v["parse_failed_votes"], 0)
+
+                    # Progress readonly check (no verdict/rejected keys, honest 95/95 + 1 excluded)
+                    pbuf = io.StringIO()
+                    self.assertEqual(rj.main(["--base", td, "--progress"], output=pbuf), 0)
+                    prog = json.loads(pbuf.getvalue())
+                    self.assertEqual(prog["pass_a_done"], 95)
+                    self.assertEqual(prog["pass_b_done"], 95)
+                    self.assertEqual(prog["target_judged_lessons"], 95)
+                    self.assertEqual(prog["preflight_excluded_lessons"], 1)
+                    self.assertEqual(prog["total_lessons"], 96)
+                    self.assertEqual(prog["calls_completed"], 1140)
+                    self.assertEqual(prog["requests_completed"], 760)
+                    self.assertNotIn("verdict", pbuf.getvalue())
+                    self.assertNotIn("rejected", pbuf.getvalue())
+
+                    # Summary readonly check (explicit Pass A exception + orig v8 ok/reject + fixed denoms)
+                    sbuf = io.StringIO()
+                    self.assertEqual(rj.main(["--base", td, "--summary"], output=sbuf), 0)
+                    spayload = json.loads(sbuf.getvalue())
+                    sm = spayload["summary"]
+                    self.assertEqual(sm["denom_fixed"], 96)
+                    self.assertEqual(sm["verdict"], "misreject_primary")
+                    for ph in ("pass_a_v8_raw", "pass_b_t081_clean"):
+                        ov = sm[ph]["overall"]
+                        self.assertEqual(ov["denom"], 96)
+                        self.assertEqual(ov["lessons"], 96)
+                        self.assertEqual(ov["judged_lessons"], 95)
+                        self.assertEqual(ov["preflight_excluded"], 1)
+                        self.assertEqual(ov["undetermined_any_gate"], 1)
+                        self.assertEqual(ov["undetermined_from_preflight"], 1)
+                        self.assertEqual(ov["undetermined_from_judging"], 0)
+                        self.assertEqual(ov["votes"]["total_votes"], 570)
+                        self.assertEqual(sum(sm[ph]["per_step"][st]["denom"] for st in ("1", "2", "3")), 96)
+                        for st in ("1", "2", "3"):
+                            self.assertEqual(sm[ph]["per_step"][st]["denom"], 32)
+                            self.assertEqual(sum(g["denom"] for g in sm[ph]["per_step"][st]["groups_detail"]), 32)
+                            self.assertTrue(all(g["denom"] == 4 for g in sm[ph]["per_step"][st]["groups_detail"]))
+                    self.assertEqual(sm["pass_a_v8_raw"]["overall"]["rejected_as_ok"], 53)
+                    self.assertEqual(sm["pass_a_v8_raw"]["overall"]["rejected_as_reject"], 54)
+                    self.assertEqual(sm["pass_b_t081_clean"]["overall"]["rejected_as_ok"], 6)
+                    self.assertEqual(sm["pass_b_t081_clean"]["overall"]["rejected_as_reject"], 7)
+
+                    # Transition tables preserve denominator 96 with skipped lesson in involving_undetermined
+                    for pair in ("pass_a_to_pass_b", "orig_v8_to_pass_a", "orig_v8_to_pass_b"):
+                        tr = sm["transitions"][pair]["overall"]
+                        self.assertEqual(sum(tr.values()), 96)
+                        self.assertEqual(tr["involving_undetermined"], 1)
+
+                    # Explicit Inbox #24 exception block
+                    exc = sm["inbox24_exception"]
+                    self.assertTrue(exc["applied"])
+                    self.assertTrue(exc["pass_a_exception_vs_inbox21_raw"])
+                    self.assertEqual(exc["pass_a_fewer_lessons_sent_than_v8"], 1)
+                    self.assertEqual(exc["pass_a_judged_lessons"], 95)
+                    self.assertEqual(exc["pass_b_judged_lessons"], 95)
+                    self.assertEqual(exc["preflight_excluded_lessons"], 1)
+                    self.assertEqual(exc["remaining_undetermined_allowance_per_pass"], 3)
+                    self.assertEqual(exc["expected_votes_per_pass"], 570)
+                    self.assertEqual(exc["expected_total_votes"], 1140)
+                    self.assertEqual(exc["expected_pass_a_http_requests"], 570)
+                    self.assertEqual(exc["expected_pass_b_http_requests"], 190)
+                    self.assertEqual(exc["expected_total_http_requests"], 760)
+                    self.assertEqual(len(exc["excluded_lessons"]), 1)
+                    item = exc["excluded_lessons"][0]
+                    self.assertEqual(item["lesson_index"], skip_idx)
+                    self.assertEqual(item["reason"], "student_role_turn_memory_unclosed_think_none")
+                    self.assertFalse(item["pass_a_called"])
+                    self.assertFalse(item["pass_b_called"])
+                    self.assertEqual(item["pass_a_votes"], 0)
+                    self.assertEqual(item["pass_b_votes"], 0)
+                    self.assertEqual(item["orig_v8_verdict"], expected_orig_verdict)
+                    self.assertEqual(item["orig_v8_rejected"], expected_orig_verdict == "reject")
+                    self.assertEqual(item["orig_v8_reject_category"], orig_cat)
+                    self.assertEqual(item["orig_v8_no_leak_ok"], orig_nl_ok)
+                    self.assertEqual(item["orig_v8_teaching_ok"], orig_t_ok)
+                    self.assertTrue(item["orig_v8_reject_category_field_present"])
+                    self.assertTrue(item["orig_v8_reject_category_consistent"])
+
+                    # Zero canary leakage across all public outputs and persisted files
+                    all_text = (
+                        buf.getvalue()
+                        + pbuf.getvalue()
+                        + sbuf.getvalue()
+                        + plc.read_text(encoding="utf-8")
+                        + (run_dir / "rejudge_summary.json").read_text(encoding="utf-8")
+                    )
+                    for c in canaries:
+                        self.assertNotIn(c, all_text)
+
+                    # Idempotency: second run refused with zero calls
+                    buf2 = io.StringIO()
+                    rc2 = rj.main(argv, output=buf2, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                    self.assertEqual(rc2, 1)
+                    self.assertIn("stage: existing_rejudge_artifacts_or_lock", buf2.getvalue())
+                    self.assertEqual(http_counts["pass_a"], 570)
+                    self.assertEqual(http_counts["pass_b"], 190)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_inbox24_extra_or_nonmatching_anomalies_refused_and_online_gate_strict(self):
+        import io, json, os
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        def _make_base(td, overrides, bad_reject_cat=False):
+            root = Path(td)
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+            les_p = root / rj.DEFAULT_LESSONS_REL
+            pq_p = root / rj.DEFAULT_PARQUET_REL
+            les_p.parent.mkdir(parents=True)
+            pq_p.parent.mkdir(parents=True)
+            sids = [f"S{i:02d}" for i in range(24)]
+            pq.write_table(pa.Table.from_pylist([
+                {"extra_info": {"source_id": sid, "problem": f"P {i}"}, "reward_model": {"ground_truth": "3"}}
+                for i, sid in enumerate(sids)
+            ]), pq_p)
+            rows = []
+            for idx in range(96):
+                msgs = overrides.get(idx, [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "t</think>ok"}])
+                rows.append({
+                    "step": idx // 32 + 1,
+                    "source_id": sids[idx // 4],
+                    "lesson_slot": idx % 4,
+                    "no_leak_ok": False if (bad_reject_cat and idx == 0) else True,
+                    "teaching_ok": True,
+                    "reject_category": "ok",
+                    "messages": msgs,
+                })
+            les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            les_p.chmod(0o600)
+
+        refusal_cases = [
+            ("two_matching_student_mem_unclosed", {
+                0: [{"role": "user", "content": "a <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+                50: [{"role": "user", "content": "b <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+            }, {"blocked_lessons": 2, "blocked_turns": 2, "teacher_blocked_turns": 0, "student_blocked_turns": 2, "matching_exception_lessons": 2}),
+            ("one_matching_plus_one_teacher_nested", {
+                10: [{"role": "user", "content": "a <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+                80: [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<think>a<think>b</think>PRIVATEXX"}],
+            }, {"blocked_lessons": 2, "blocked_turns": 2, "teacher_blocked_turns": 1, "student_blocked_turns": 1, "matching_exception_lessons": 1}),
+            ("two_bad_student_turns_same_lesson", {
+                5: [
+                    {"role": "user", "content": "u1 <cs_bsp_memory>PRIVATEXX"},
+                    {"role": "assistant", "content": "t</think>ok"},
+                    {"role": "user", "content": "u2 <cs_bsp_memory>PRIVATEXX"},
+                ],
+            }, {"blocked_lessons": 1, "blocked_turns": 2, "teacher_blocked_turns": 0, "student_blocked_turns": 2, "matching_exception_lessons": 0}),
+            ("student_mem_unclosed_plus_teacher_fail_same_lesson", {
+                5: [
+                    {"role": "user", "content": "u1 <cs_bsp_memory>PRIVATEXX"},
+                    {"role": "assistant", "content": "<think>a<think>b</think>PRIVATEXX"},
+                ],
+            }, {"blocked_lessons": 1, "blocked_turns": 2, "teacher_blocked_turns": 1, "student_blocked_turns": 1, "matching_exception_lessons": 0}),
+            ("student_mem_unclosed_with_think_not_think_none", {
+                5: [{"role": "user", "content": "<think>x</think> <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+            }, {"blocked_lessons": 1, "blocked_turns": 1, "teacher_blocked_turns": 0, "student_blocked_turns": 1, "matching_exception_lessons": 0}),
+            ("student_spine_before_unclosed_mem", {
+                5: [{"role": "user", "content": "[Spine] x <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+            }, {"blocked_lessons": 1, "blocked_turns": 1, "teacher_blocked_turns": 0, "student_blocked_turns": 1, "matching_exception_lessons": 0}),
+            ("student_nested_memory", {
+                5: [{"role": "user", "content": "<cs_bsp_memory>a<cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+            }, {"blocked_lessons": 1, "blocked_turns": 1, "teacher_blocked_turns": 0, "student_blocked_turns": 1, "matching_exception_lessons": 0}),
+            ("student_orphan_close_memory", {
+                5: [{"role": "user", "content": "PRIVATEXX</cs_bsp_memory>"}, {"role": "assistant", "content": "t</think>ok"}],
+            }, {"blocked_lessons": 1, "blocked_turns": 1, "teacher_blocked_turns": 0, "student_blocked_turns": 1, "matching_exception_lessons": 0}),
+            ("teacher_mem_unclosed_not_student", {
+                5: [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "t</think>pub <cs_bsp_memory>PRIVATEXX"}],
+            }, {"blocked_lessons": 1, "blocked_turns": 1, "teacher_blocked_turns": 1, "student_blocked_turns": 0, "matching_exception_lessons": 0}),
+        ]
+
+        reqs = [0]
+        def _h(body):
+            reqs[0] += 1
+            return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
+        srv, port = self._start_fake_server(_h)
+        try:
+            for label, overrides, exp_counts in refusal_cases:
+                with tempfile.TemporaryDirectory() as td:
+                    _make_base(td, overrides)
+                    buf = io.StringIO()
+                    rc = rj.main(["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                                 output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                    out = buf.getvalue()
+                    self.assertEqual(rc, 1, f"{label}: {out}")
+                    self.assertIn("stage: private_tag_guard", out, label)
+                    self.assertNotIn("PRIVATEXX", out, label)
+                    for k, v in exp_counts.items():
+                        self.assertIn(f"{k}: {v}", out, f"{label}: missing {k}={v} in {out}")
+                    self.assertFalse((Path(td) / rj.DEFAULT_LOCK_REL).exists(), label)
+                    self.assertFalse((Path(td) / rj.RUN_REL).exists(), label)
+
+            # Inconsistent reject_category refused at stage: inputs
+            with tempfile.TemporaryDirectory() as td:
+                _make_base(td, {}, bad_reject_cat=True)
+                buf = io.StringIO()
+                rc = rj.main(["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                             output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                self.assertEqual(rc, 1)
+                self.assertIn("stage: inputs", buf.getvalue())
+            self.assertEqual(reqs[0], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Online gate (reward_t074) remains strictly fail-closed on student memory_unclosed!
+        online_reqs = [0]
+        def _h_on(body):
+            online_reqs[0] += 1
+            return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"OK"}'}}]}
+        ss, sp = self._start_fake_server(_h_on)
+        js, jp = self._start_fake_server(_h_on)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                old_conv = os.environ.get("EDUARDO_CONV_DIR")
+                os.environ["EDUARDO_CONV_DIR"] = td
+                try:
+                    with self.assertRaises(rw.LeakageViolationError) as cm:
+                        rw.t074_reward_func(
+                            data_source="t074_grpo27b", solution_str="ok", ground_truth="3",
+                            extra_info={"step": 1, "source_id": "s0", "lesson_slot": 0, "problem": "2x=6", "answer": "3",
+                                        "messages": [{"role": "user", "content": "hi <cs_bsp_memory>PRIVATEXX"}, {"role": "assistant", "content": "t</think>ok"}],
+                                        "variants": [{"variant_id": "v1", "problem": "3x=9", "answer": "3", "p_pre": 0.1}]},
+                            student_api_base=f"http://127.0.0.1:{sp}/v1",
+                            judge_api_base=f"http://127.0.0.1:{jp}/v1",
+                            num_retries=0,
+                        )
+                    self.assertEqual(online_reqs[0], 0)
+                    self.assertNotIn("PRIVATEXX", str(cm.exception))
+                finally:
+                    if old_conv is None:
+                        os.environ.pop("EDUARDO_CONV_DIR", None)
+                    else:
+                        os.environ["EDUARDO_CONV_DIR"] = old_conv
+        finally:
+            ss.shutdown(); ss.server_close(); js.shutdown(); js.server_close()
+
+    def test_inbox24_bounds_cross_boundary_undetermined_and_570_tech_stop(self):
+        import io, json
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        def _mk(rej_ok, rej_pes, und=1, tech_fail=0, total_votes=570):
+            return {
+                "overall": {
+                    "rejected_as_ok": rej_ok,
+                    "rejected_as_reject": rej_pes,
+                    "undetermined_any_gate": und,
+                    "votes": {
+                        "total_votes": total_votes,
+                        "tech_failed_votes": tech_fail,
+                        "tech_failure_rate": round(tech_fail / total_votes, 6),
+                    },
+                }
+            }
+
+        def v(a, b):
+            return rj.classify_rejudge_verdict(pass_a_summary=a, pass_b_summary=b,
+                                               alpha_min_reject=45, alpha_max_reject=63, max_undetermined=4)
+
+        # Pass A u=1 boundary tests:
+        # 43..44 completely outside -> not reproduced; 44..45 crosses 45 -> alpha_cross_boundary_undetermined
+        # 45..46 and 62..63 inside -> reproduced; 63..64 crosses 63 -> alpha_cross_boundary_undetermined
+        # 64..65 completely outside -> not reproduced; none of outside/cross-boundary interpret beta!
+        r43 = v(_mk(43, 44, und=1), _mk(5, 6, und=1))
+        self.assertEqual(r43["verdict"], "alpha_not_reproduced_check_judge_service")
+        self.assertFalse(r43["alpha_cross_boundary"])
+        self.assertIsNone(r43["beta_bucket_as_ok"])
+
+        r44 = v(_mk(44, 45, und=1), _mk(5, 6, und=1))
+        self.assertEqual(r44["verdict"], "alpha_cross_boundary_undetermined")
+        self.assertTrue(r44["alpha_cross_boundary"])
+        self.assertFalse(r44["alpha_reproduced"])
+        self.assertIsNone(r44["beta_bucket_as_ok"])
+
+        r45 = v(_mk(45, 46, und=1), _mk(5, 6, und=1))
+        self.assertEqual(r45["verdict"], "misreject_primary")
+        self.assertTrue(r45["alpha_reproduced"])
+
+        r62 = v(_mk(62, 63, und=1), _mk(5, 6, und=1))
+        self.assertEqual(r62["verdict"], "misreject_primary")
+
+        r63 = v(_mk(63, 64, und=1), _mk(5, 6, und=1))
+        self.assertEqual(r63["verdict"], "alpha_cross_boundary_undetermined")
+        self.assertTrue(r63["alpha_cross_boundary"])
+        self.assertIsNone(r63["beta_bucket_as_ok"])
+
+        r64 = v(_mk(64, 65, und=1), _mk(5, 6, und=1))
+        self.assertEqual(r64["verdict"], "alpha_not_reproduced_check_judge_service")
+        self.assertFalse(r64["alpha_cross_boundary"])
+        self.assertIsNone(r64["beta_bucket_as_ok"])
+
+        # Pass B u=1 bucket crossings at 9 (9..10) and 28 (28..29)
+        self.assertEqual(v(_mk(53, 54, und=1), _mk(8, 9, und=1))["verdict"], "misreject_primary")
+        self.assertEqual(v(_mk(53, 54, und=1), _mk(9, 10, und=1))["verdict"], "beta_cross_bucket_undetermined")
+        self.assertEqual(v(_mk(53, 54, und=1), _mk(10, 11, und=1))["verdict"], "both")
+        self.assertEqual(v(_mk(53, 54, und=1), _mk(27, 28, und=1))["verdict"], "both")
+        self.assertEqual(v(_mk(53, 54, und=1), _mk(28, 29, und=1))["verdict"], "beta_cross_bucket_undetermined")
+        self.assertEqual(v(_mk(53, 54, und=1), _mk(29, 30, und=1))["verdict"], "real_leak_or_problem")
+
+        # 1 preflight + 3 judging = 4 (ok) vs 1 preflight + 4 judging = 5 (exceeded)
+        self.assertEqual(v(_mk(50, 54, und=4), _mk(4, 8, und=4))["verdict"], "misreject_primary")
+        self.assertEqual(v(_mk(50, 55, und=5), _mk(4, 8, und=4))["verdict"], "undetermined_exceeded_limit")
+        self.assertEqual(v(_mk(50, 54, und=4), _mk(4, 9, und=5))["verdict"], "undetermined_exceeded_limit")
+
+        # Actual 570-vote tech-failure stop line (>1%): 5/570 OK, 6/570 STOP
+        self.assertFalse(v(_mk(53, 54, und=1, tech_fail=5, total_votes=570), _mk(5, 6, und=1, tech_fail=5, total_votes=570))["tech_failure_stop_triggered"])
+        self.assertTrue(v(_mk(53, 54, und=1, tech_fail=6, total_votes=570), _mk(5, 6, und=1, tech_fail=0, total_votes=570))["tech_failure_stop_triggered"])
+        self.assertTrue(v(_mk(53, 54, und=1, tech_fail=0, total_votes=570), _mk(5, 6, und=1, tech_fail=6, total_votes=570))["tech_failure_stop_triggered"])
+
+        # Formal 96-lesson e2e with 1 preflight-excluded + 3 all-unparseable (total u=4 -> ok) vs + 4 all-unparseable (total u=5 -> undetermined_exceeded_limit)
+        for extra_unparse, exp_verdict in ((3, "misreject_primary"), (4, "undetermined_exceeded_limit")):
+            def _h_u(body):
+                p = body["messages"][-1]["content"]
+                n = int(body.get("n", 1))
+                is_leak = "leak" in p.lower()[:400]
+                if n == 1:
+                    dec = "REJECT" if ("A_REJ_MARK" in p and is_leak) else "OK"
+                    return 200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({"decision": dec})}}]}
+                if is_leak and "UNPARSE_MARK" in p:
+                    return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": "UNPARSEABLE_OUTPUT"}} for i in range(n)]}
+                dec = "REJECT" if ("B_REJ_MARK" in p and is_leak) else "OK"
+                return 200, {"choices": [{"index": i, "message": {"role": "assistant", "content": json.dumps({"decision": dec})}} for i in range(n)]}
+            srv, port = self._start_fake_server(_h_u)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    import pyarrow as pa
+                    import pyarrow.parquet as pq
+                    les_p = root / rj.DEFAULT_LESSONS_REL
+                    pq_p = root / rj.DEFAULT_PARQUET_REL
+                    les_p.parent.mkdir(parents=True)
+                    pq_p.parent.mkdir(parents=True)
+                    sids = [f"U{i:02d}" for i in range(24)]
+                    pq.write_table(pa.Table.from_pylist([
+                        {"extra_info": {"source_id": sid, "problem": f"P {i}"}, "reward_model": {"ground_truth": "3"}}
+                        for i, sid in enumerate(sids)
+                    ]), pq_p)
+                    rows = []
+                    for idx in range(96):
+                        if idx == 12:
+                            msgs = [{"role": "user", "content": "hi <cs_bsp_memory>tail"}, {"role": "assistant", "content": "t</think>ok"}]
+                        else:
+                            a_tag = "A_REJ_MARK" if idx < 52 else "a_ok"
+                            b_tag = "UNPARSE_MARK" if (20 <= idx < 20 + extra_unparse) else ("B_REJ_MARK" if idx < 3 else "b_ok")
+                            msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": f"{a_tag}</think>{b_tag}"}]
+                        rows.append({"step": idx // 32 + 1, "source_id": sids[idx // 4], "lesson_slot": idx % 4,
+                                     "no_leak_ok": idx >= 52, "teaching_ok": True,
+                                     "reject_category": "leak_only" if idx < 52 else "ok", "messages": msgs})
+                    les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                    les_p.chmod(0o600)
+                    buf = io.StringIO()
+                    rc = rj.main(["--base", td, "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                                 output=buf, _test_endpoint=f"http://127.0.0.1:{port}/v1")
+                    self.assertEqual(rc, 0, buf.getvalue())
+                    sbuf = io.StringIO()
+                    self.assertEqual(rj.main(["--base", td, "--summary"], output=sbuf), 0)
+                    sm = json.loads(sbuf.getvalue())["summary"]
+                    self.assertEqual(sm["pass_b_t081_clean"]["overall"]["undetermined_any_gate"], 1 + extra_unparse)
+                    self.assertEqual(sm["pass_b_t081_clean"]["overall"]["undetermined_from_preflight"], 1)
+                    self.assertEqual(sm["pass_b_t081_clean"]["overall"]["undetermined_from_judging"], extra_unparse)
+                    self.assertEqual(sm["verdict"], exp_verdict)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # Summary whitelist rejects poisoned strings inside inbox24_exception & verdict
+        poisoned = {
+            "rc": 0,
+            "pass_a_v8_raw": {"overall": {"denom": 96, "votes": {}}, "per_step": {s: {"denom": 32, "votes": {}, "groups_detail": []} for s in ("1", "2", "3")}},
+            "pass_b_t081_clean": {"overall": {"denom": 96, "votes": {}}, "per_step": {s: {"denom": 32, "votes": {}, "groups_detail": []} for s in ("1", "2", "3")}},
+            "transitions": {p: {g: {} for g in ("overall", "no_leak", "teaching")} for p in ("pass_a_to_pass_b", "orig_v8_to_pass_a", "orig_v8_to_pass_b")},
+            "verdict": {"verdict": "CANARY_V", "beta_bucket_as_ok": "CANARY_B", "alpha_bounds": ["CANARY"]},
+            "inbox24_exception": {
+                "policy": "CANARY_POL",
+                "applied": True,
+                "excluded_lessons": [{"orig_v8_verdict": "CANARY_OV", "orig_v8_reject_category": "CANARY_CAT", "reason": "CANARY_R", "source_id": "CANARY_SID"}],
+            },
+        }
+        pub = json.dumps(rj._public_summary(poisoned))
+        self.assertNotIn("CANARY", pub)
+
+    def test_inbox24_shell_rejects_old_kit_dir_and_works_via_abs_path(self):
+        import json, os, shutil, subprocess, sys
+        from training.t074_grpo27b import rejudge_rework1 as rj
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo_root = Path(__file__).resolve().parents[2]
+            # 1. Old directory name kit_rejudge_v9_23 must be rejected with rc=2
+            old_kit = base / "runs/t074_grpo27b_v1/kit_rejudge_v9_23"
+            (old_kit / "training/t074_grpo27b").mkdir(parents=True)
+            shutil.copy2(repo_root / "training/t074_grpo27b/run_rejudge_rework1.sh",
+                         old_kit / "training/t074_grpo27b/run_rejudge_rework1.sh")
+            p_old = subprocess.run(
+                ["bash", str(old_kit / "training/t074_grpo27b/run_rejudge_rework1.sh"), "--progress"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_old.returncode, 2)
+
+            # 2. New directory kit_rejudge_v9_24 invoked via absolute path from /tmp works for --progress & prints safe counts on refusal
+            new_kit = base / "runs/t074_grpo27b_v1/kit_rejudge_v9_24"
+            (new_kit / "training/t074_grpo27b").mkdir(parents=True)
+            for fname in ("__init__.py", "config.py", "gate_sanitize_and_judge.py",
+                          "rejudge_rework1.py", "stage1_smoke.py", "smoke_output.py",
+                          "smoke_report.py", "preflight_cpu.py", "pool_sampler.py",
+                          "reward_t074.py", "reward_audit.py", "stats_bootstrap.py",
+                          "agent_loop_t074.py", "trainer_entry.py", "run_rejudge_rework1.sh"):
+                shutil.copy2(repo_root / "training/t074_grpo27b" / fname, new_kit / "training/t074_grpo27b" / fname)
+            (new_kit / "training/__init__.py").write_text("", encoding="utf-8")
+            (new_kit / "training/a_group_pro5000").mkdir(parents=True)
+            py_dir = base / "envs/pro5000-fast/bin"
+            py_dir.mkdir(parents=True)
+            py_wrap = py_dir / "python"
+            py_wrap.write_text(f"#!/usr/bin/env bash\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+            py_wrap.chmod(0o755)
+
+            abs_sh = str((new_kit / "training/t074_grpo27b/run_rejudge_rework1.sh").resolve())
+            p_prog = subprocess.run(["bash", abs_sh, "--progress"], cwd="/tmp", capture_output=True, text=True, timeout=20)
+            self.assertEqual(p_prog.returncode, 0, p_prog.stdout + p_prog.stderr)
+            prog_obj = json.loads(p_prog.stdout)
+            self.assertTrue(prog_obj["readonly"])
+            self.assertFalse(prog_obj["locked"])
+
+            # Refusal with 2 blocked lessons exposes numeric counts through shell line 46 whitelist
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+            les_p = base / rj.DEFAULT_LESSONS_REL
+            pq_p = base / rj.DEFAULT_PARQUET_REL
+            les_p.parent.mkdir(parents=True)
+            pq_p.parent.mkdir(parents=True)
+            sids = [f"S{i:02d}" for i in range(24)]
+            pq.write_table(pa.Table.from_pylist([
+                {"extra_info": {"source_id": sid, "problem": f"P {i}"}, "reward_model": {"ground_truth": "3"}}
+                for i, sid in enumerate(sids)
+            ]), pq_p)
+            rows = []
+            for idx in range(96):
+                u_msg = "CANARY_SECRET <cs_bsp_memory>tail" if idx in (0, 1) else "Hi"
+                rows.append({"step": idx // 32 + 1, "source_id": sids[idx // 4], "lesson_slot": idx % 4,
+                             "no_leak_ok": True, "teaching_ok": True, "reject_category": "ok",
+                             "messages": [{"role": "user", "content": u_msg}, {"role": "assistant", "content": "t</think>ok"}]})
+            les_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            les_p.chmod(0o600)
+            p_ref = subprocess.run(
+                ["bash", abs_sh, "--background", "--alpha-min-reject", "45", "--alpha-max-reject", "63", "--max-undetermined", "4"],
+                cwd="/tmp", capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(p_ref.returncode, 1, p_ref.stdout + p_ref.stderr)
+            self.assertIn("stage: private_tag_guard", p_ref.stdout)
+            self.assertIn("blocked_lessons: 2", p_ref.stdout)
+            self.assertIn("matching_exception_lessons: 2", p_ref.stdout)
+            self.assertNotIn("CANARY_SECRET", p_ref.stdout)
 
 if __name__ == "__main__":
     unittest.main()

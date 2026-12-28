@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# T-074 inbox 23. The only background job is the one-shot two-pass judge.
+# T-074 inbox 24. The only background job is the one-shot two-pass judge.
 set -euo pipefail
 umask 077
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-[[ "$KIT" == */runs/t074_grpo27b_v1/kit_rejudge_v9_23 ]] || exit 2
-BASE="${KIT%/runs/t074_grpo27b_v1/kit_rejudge_v9_23}"
+[[ "$KIT" == */runs/t074_grpo27b_v1/kit_rejudge_v9_24 ]] || exit 2
+BASE="${KIT%/runs/t074_grpo27b_v1/kit_rejudge_v9_24}"
 ROOT="$BASE/runs/t074_grpo27b_v1"
 RUN="$ROOT/rejudge_rework1_v9"
 LOCK="$ROOT/.rejudge_rework1_launched.lock"
@@ -43,7 +43,7 @@ if [[ ${1:-} == --background ]]; then
     rc=0
     wait "$pid" || rc=$?
     printf 'status: T074_REJUDGE_LAUNCH_EXIT\nrc: %d\n' "$rc"
-    grep -E '^(stage: [a-z][a-z0-9_]*|(calls|calls_completed|calls_in_flight|requests_completed|requests_in_flight|lessons_in_flight|failures|parse_failed): [0-9]+)$' "$LOG" || true
+    grep -E '^(stage: [a-z][a-z0-9_]*|(calls|calls_completed|calls_in_flight|requests_completed|requests_in_flight|lessons_in_flight|preflight_excluded_lessons|failures|parse_failed|blocked_lessons|blocked_turns|teacher_blocked_turns|student_blocked_turns|matching_exception_lessons): [0-9]+)$' "$LOG" || true
     exit "$rc"
 fi
 # Redirection before interpreter startup prevents warnings/tracebacks on the public channel.
