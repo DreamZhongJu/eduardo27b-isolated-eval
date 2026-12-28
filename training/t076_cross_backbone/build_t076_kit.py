@@ -1,8 +1,7 @@
-"""Build code-only T-076 release ZIP kit + .sha256 (zero data/logs/secrets)."""
+"""Build code-only T-076 release ZIP kit (zero data/logs/secrets; no file hashing per 12-26 rule)."""
 from __future__ import annotations
 
 import argparse
-import hashlib
 from pathlib import Path
 import zipfile
 
@@ -61,23 +60,23 @@ def _collect(root: Path) -> list[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build T-076 release kit zip")
-    parser.add_argument("--version", default="v1", help="Kit version suffix (e.g. v1)")
+    parser = argparse.ArgumentParser(description="Build T-076 release kit zip (no file hashing)")
+    parser.add_argument("--version", default="v7", help="Kit version suffix (e.g. v7)")
     args = parser.parse_args()
 
-    rels = _collect(REPO_ROOT)
     out_zip = HERE / f"t076-cross-backbone-kit-{args.version}.zip"
+    if out_zip.exists():
+        raise FileExistsError(f"Refusing to overwrite existing release kit: {out_zip}")
+
+    rels = _collect(REPO_ROOT)
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for rel in rels:
             zf.write(REPO_ROOT / rel, arcname=rel)
 
-    digest = hashlib.sha256(out_zip.read_bytes()).hexdigest()
-    sha_file = out_zip.with_suffix(".zip.sha256")
-    sha_file.write_text(f"{digest}  {out_zip.name}\n", encoding="utf-8")
     print(f"kit_zip: {out_zip.name}")
     print(f"kit_files: {len(rels)}")
     print(f"kit_bytes: {out_zip.stat().st_size}")
-    print(f"kit_sha256: {digest}")
+    print("file_hashing: disabled_by_policy_20261226")
     return 0
 
 

@@ -32,7 +32,6 @@ from training.t076_cross_backbone.arm_configs import (
     T076_ALL_ARMS,
     T076_DEFAULT_MODEL_PATHS,
     T076_GROUP1_ARMS,
-    T076_GROUP2_ARMS,
     T076_RUN_ROOT,
     T076_RUN_VERSION,
     T076_SERVED_MODEL_NAMES,
@@ -54,6 +53,7 @@ from training.t076_cross_backbone.rollout_and_cache import (
 )
 from training.t076_cross_backbone.stats import compute_t076_full_report
 from training.t076_cross_backbone.weight_locks import (
+    check_grading_packages,
     probe_template_serialization,
     verify_frozen_pretest_ckpt,
     verify_teacher_weight_lock,
@@ -187,13 +187,11 @@ def load_cached_slots_state(
 
 
 def select_group_arms(group: str) -> tuple[str, ...]:
-    if group == "qwen38_eduardo_group":
+    if group in ("qwen38_eduardo_group", "all"):
         return T076_GROUP1_ARMS
-    if group == "qwen36_group":
-        return T076_GROUP2_ARMS
-    if group == "all":
-        return T076_ALL_ARMS
-    raise ValueError(f"Unknown group: {group!r}")
+    raise ValueError(
+        f"Unsupported group {group!r}; T-076 4-arm mode only runs qwen38_eduardo_group (C1,C2,C3,A4)."
+    )
 
 
 async def execute_group_run(
@@ -243,8 +241,8 @@ async def execute_group_run(
             spec=spec,
             problem_id=item["problem_id"],
             rollout_idx=item["rollout_idx"],
-            weight_sha256=weight_locks[mk]["meta_hashes"]["model.safetensors.index.json"],
-            template_sha256=weight_locks[mk]["meta_hashes"]["chat_template.jinja"],
+            weight_sha256=(weight_locks[mk].get("lock_ids", {}).get("weight_lock_id") or weight_locks[mk]["meta_hashes"]["model.safetensors.index.json"]),
+            template_sha256=(weight_locks[mk].get("lock_ids", {}).get("template_lock_id") or weight_locks[mk]["meta_hashes"]["chat_template.jinja"]),
             run_version=T076_RUN_VERSION,
         )
 
@@ -288,23 +286,33 @@ async def execute_group_run(
             saved_mon = {}
 
     jsonl_arm_totals: dict[str, dict[str, int]] = {
-        a: {"calls": 0, "failures": 0, "retries": 0} for a in target_arms
+        a: {"calls": 0, "final_failures": 0, "raw_attempt_failures": 0, "rescued_retries": 0, "retries": 0}
+        for a in target_arms
     }
     for rec in list(fully_valid.values()) + list(partial_resumable.values()):
         a = str(rec["arm_id"])
         if a in jsonl_arm_totals:
+            ff = int(rec.get("history_final_failures", rec.get("history_failures", rec.get("final_failures", rec.get("failures", 0)))))
+            rf = max(int(rec.get("history_raw_attempt_failures", rec.get("raw_attempt_failures", ff))), ff)
+            rs = int(rec.get("history_rescued_retries", rec.get("rescued_retries", 0)))
             jsonl_arm_totals[a]["calls"] += int(rec.get("history_calls", rec.get("calls", 0)))
-            jsonl_arm_totals[a]["failures"] += int(rec.get("history_failures", rec.get("failures", 0)))
+            jsonl_arm_totals[a]["final_failures"] += ff
+            jsonl_arm_totals[a]["raw_attempt_failures"] += rf
+            jsonl_arm_totals[a]["rescued_retries"] += rs
             jsonl_arm_totals[a]["retries"] += int(rec.get("history_retries", rec.get("retries", 0)))
 
     monitor = LiveArmMonitor(target_arms)
     for a in target_arms:
         sm = saved_mon.get(a, {})
         jm = jsonl_arm_totals[a]
+        sm_ff = int(sm.get("final_failures", sm.get("failures", 0)))
+        sm_rf = max(int(sm.get("raw_attempt_failures", sm_ff)), sm_ff)
         monitor.seed_history(
             a,
             calls=max(int(sm.get("calls", 0)), jm["calls"]),
-            failures=max(int(sm.get("failures", 0)), jm["failures"]),
+            final_failures=max(sm_ff, jm["final_failures"]),
+            raw_attempt_failures=max(sm_rf, jm["raw_attempt_failures"]),
+            rescued_retries=max(int(sm.get("rescued_retries", 0)), jm["rescued_retries"]),
             retries=max(int(sm.get("retries", 0)), jm["retries"]),
         )
 
@@ -347,7 +355,9 @@ async def execute_group_run(
 
             prior = partial_resumable.get(slot)
             hist_calls = int(prior.get("history_calls", prior.get("calls", 0))) if prior else 0
-            hist_failures = int(prior.get("history_failures", prior.get("failures", 0))) if prior else 0
+            hist_failures = int(prior.get("history_final_failures", prior.get("history_failures", prior.get("failures", 0)))) if prior else 0
+            hist_raw_failures = max(int(prior.get("history_raw_attempt_failures", hist_failures)), hist_failures) if prior else 0
+            hist_rescued = int(prior.get("history_rescued_retries", 0)) if prior else 0
             hist_retries = int(prior.get("history_retries", prior.get("retries", 0))) if prior else 0
 
             roll: Optional[dict[str, Any]] = None
@@ -379,19 +389,28 @@ async def execute_group_run(
                             student_model=student_model_name,
                             grader=grader,
                             tokenizer=tokenizers[mk],
-                            weight_sha256=weight_locks[mk]["meta_hashes"]["model.safetensors.index.json"],
-                            template_sha256=weight_locks[mk]["meta_hashes"]["chat_template.jinja"],
+                            weight_sha256=(weight_locks[mk].get("lock_ids", {}).get("weight_lock_id") or weight_locks[mk]["meta_hashes"]["model.safetensors.index.json"]),
+                            template_sha256=(weight_locks[mk].get("lock_ids", {}).get("template_lock_id") or weight_locks[mk]["meta_hashes"]["chat_template.jinja"]),
                             tutor_semaphore=tutor_sems[mk],
                             student_semaphore=student_sem,
                             monitor=monitor,
                             run_version=T076_RUN_VERSION,
+                            is_final_attempt=(dlg_att == int(max_retries_per_slot)),
                         )
                         teacher_tel_recs = roll.pop("_teacher_telemetry_records")
                         stu_int_tel_recs = roll.pop("_student_interaction_telemetry_records")
                         hist_calls += int(roll.get("calls", 0))
-                        hist_failures += int(roll.get("failures", 0))
+                        hist_raw_failures += int(roll.get("raw_attempt_failures", roll.get("failures", 0)))
+                        hist_rescued += int(roll.get("rescued_retries", 0))
                         if not bool(roll.get("dialogue_tech_failed", False)):
+                            if dlg_att > 0:
+                                hist_rescued += 1
+                                monitor.record(aid, calls=0, rescued_retries=1)
                             break
+                        if dlg_att == int(max_retries_per_slot):
+                            hist_failures += int(roll.get("failures", 1))
+                        else:
+                            hist_failures += int(roll.get("dialogue_grader_tech_failed", False))
 
                 assert roll is not None
                 judge_slot_recs: list[dict[str, Any]] = []
@@ -410,9 +429,15 @@ async def execute_group_run(
                         "eduardo_post_acc": None,
                         "history_calls": hist_calls,
                         "history_failures": hist_failures,
+                        "history_final_failures": hist_failures,
+                        "history_raw_attempt_failures": max(hist_raw_failures, hist_failures),
+                        "history_rescued_retries": hist_rescued,
                         "history_retries": hist_retries,
                         "calls": hist_calls,
                         "failures": hist_failures,
+                        "final_failures": hist_failures,
+                        "raw_attempt_failures": max(hist_raw_failures, hist_failures),
+                        "rescued_retries": hist_rescued,
                         "retries": hist_retries,
                     }
                 else:
@@ -434,7 +459,9 @@ async def execute_group_run(
                     )
                     pt_stu_recs = pt_res.pop("_student_posttest_telemetry_records")
                     hist_calls += int(pt_res.get("calls", 0))
-                    hist_failures += int(pt_res.get("failures", 0))
+                    hist_failures += int(pt_res.get("final_failures", pt_res.get("failures", 0)))
+                    hist_raw_failures += int(pt_res.get("raw_attempt_failures", pt_res.get("failures", 0)))
+                    hist_rescued += int(pt_res.get("rescued_retries", 0))
                     hist_retries += int(pt_res.get("retries", 0))
 
                     if prior is not None and not teacher_tel_recs:
@@ -465,8 +492,8 @@ async def execute_group_run(
                         spec=spec,
                         problem_id=pid,
                         rollout_idx=ridx,
-                        weight_sha256=weight_locks[mk]["meta_hashes"]["model.safetensors.index.json"],
-                        template_sha256=weight_locks[mk]["meta_hashes"]["chat_template.jinja"],
+                        weight_sha256=(weight_locks[mk].get("lock_ids", {}).get("weight_lock_id") or weight_locks[mk]["meta_hashes"]["model.safetensors.index.json"]),
+                        template_sha256=(weight_locks[mk].get("lock_ids", {}).get("template_lock_id") or weight_locks[mk]["meta_hashes"]["chat_template.jinja"]),
                         run_version=T076_RUN_VERSION,
                         conversation_digest=compute_conversation_digest(roll["messages"]),
                         posttest_digest=pt_res["posttest_digest"],
@@ -488,9 +515,15 @@ async def execute_group_run(
                         "tech_failed": (not final_valid),
                         "history_calls": hist_calls,
                         "history_failures": hist_failures,
+                        "history_final_failures": hist_failures,
+                        "history_raw_attempt_failures": max(hist_raw_failures, hist_failures),
+                        "history_rescued_retries": hist_rescued,
                         "history_retries": hist_retries,
                         "calls": hist_calls,
                         "failures": hist_failures,
+                        "final_failures": hist_failures,
+                        "raw_attempt_failures": max(hist_raw_failures, hist_failures),
+                        "rescued_retries": hist_rescued,
                         "retries": hist_retries,
                     }
 
@@ -558,7 +591,7 @@ async def execute_group_run(
     if duplicate_valid_count > 0:
         status = "T076_HARD_STOP_DUPLICATE_CACHE_SLOTS"
         rc = 2
-    elif monitor.abort_reason is not None:
+    elif monitor.abort_reason is not None or bool(report["reconciliation"]["exceeded_fail_rate_arms"]):
         status = "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED"
         rc = 2
     elif not closed_ok:
@@ -570,8 +603,13 @@ async def execute_group_run(
 
     print(f"status: {status}")
     print(f"rc: {rc}")
+    total_raw_f = sum(v.get("raw_attempt_failures", 0) for v in snap.values())
+    total_rescued = sum(v.get("rescued_retries", 0) for v in snap.values())
+    print(f"fail_rate_policy: {monitor.fail_rate_policy}")
     print(f"calls: {total_calls}")
     print(f"failures: {total_failures}")
+    print(f"raw_attempt_failures: {total_raw_f}")
+    print(f"rescued_retries: {total_rescued}")
     print(f"closed_ok: {closed_ok}")
     print(f"comparable_results_valid: {report['comparable_results_valid']}")
     print(f"newly_computed_slots: {len(newly_computed_records)}")
@@ -602,15 +640,20 @@ async def _run_live(args: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(run_dir, 0o700)
 
-    # 1. Strictly verify frozen T-051 278-key pretest WITH MANDATORY confirmed SHA-256
+    pkg_check = check_grading_packages(
+        base_env_dir=args.base_env_dir,
+        isolated_site_dir=args.isolated_site_dir,
+    )
+    if not pkg_check["ok"]:
+        raise RuntimeError(f"HARD STOP: Grading package check failed: {pkg_check['errors']}")
+
     pretest_path = Path(
         args.pretest_ckpt
         or (base / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl")
     )
     pt_check = verify_frozen_pretest_ckpt(
         pretest_path,
-        expected_sha256=args.expected_pretest_sha256,
-        require_expected_sha256=True,
+        recorded_expected_sha256=args.recorded_pretest_sha256,
     )
     if not pt_check["ok"]:
         raise RuntimeError(f"HARD STOP: Frozen pretest check failed: {pt_check['errors']}")
@@ -623,7 +666,7 @@ async def _run_live(args: argparse.Namespace) -> int:
         base=base,
         run_dir=run_dir,
         val_parquet=DEFAULT_T026_VAL_PARQUET,
-        verify_sha256=True,
+        verify_sha256=False,
     )
     all_problems, _ = attach_t051_pretest_strict(ds["problems"], pretest_map)
     all_problems = sorted(all_problems, key=lambda p: str(p["source_id"]))
@@ -640,12 +683,10 @@ async def _run_live(args: argparse.Namespace) -> int:
     model_dirs = {
         "qwen38_27b": Path(args.qwen38_dir),
         "eduardo_27b": Path(args.eduardo_dir),
-        "qwen36_27b": Path(args.qwen36_dir),
     }
     api_bases_by_model: dict[str, list[str]] = {
         "qwen38_27b": [u.strip() for u in (args.qwen38_api_bases or "").split(",") if u.strip()],
         "eduardo_27b": [u.strip() for u in (args.eduardo_api_bases or "").split(",") if u.strip()],
-        "qwen36_27b": [u.strip() for u in (args.qwen36_api_bases or "").split(",") if u.strip()],
     }
     active_model_keys = sorted({specs[a].model_key for a in target_arms})
 
@@ -655,9 +696,7 @@ async def _run_live(args: argparse.Namespace) -> int:
     tutor_clients_by_model: dict[str, list[AsyncOpenAI]] = {}
 
     for mk in active_model_keys:
-        wlock = verify_teacher_weight_lock(
-            mk, model_dirs[mk], verify_lfs_sha256=(mk == "qwen38_27b")
-        )
+        wlock = verify_teacher_weight_lock(mk, model_dirs[mk])
         weight_locks[mk] = wlock
         tok = AutoTokenizer.from_pretrained(str(model_dirs[mk]), trust_remote_code=True)
         tokenizers[mk] = tok
@@ -703,19 +742,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--mode", choices=("dry-run", "smoke", "full"), default="dry-run")
     parser.add_argument(
         "--group",
-        choices=("qwen38_eduardo_group", "qwen36_group", "all"),
-        default="all",
+        choices=("qwen38_eduardo_group", "all"),
+        default="qwen38_eduardo_group",
     )
     parser.add_argument("--base", default=PRO5000_BASE)
     parser.add_argument("--run-dir", default=f"{T076_RUN_ROOT}/stage1_smoke")
     parser.add_argument("--pretest-ckpt", default=None)
-    parser.add_argument("--expected-pretest-sha256", default=None)
+    parser.add_argument("--recorded-pretest-sha256", default=None)
+    parser.add_argument("--base-env-dir", default=None)
+    parser.add_argument("--isolated-site-dir", default=None)
     parser.add_argument("--qwen38-dir", default=T076_DEFAULT_MODEL_PATHS["qwen38_27b"])
     parser.add_argument("--eduardo-dir", default=T076_DEFAULT_MODEL_PATHS["eduardo_27b"])
-    parser.add_argument("--qwen36-dir", default=T076_DEFAULT_MODEL_PATHS["qwen36_27b"])
     parser.add_argument("--qwen38-api-bases", default="")
     parser.add_argument("--eduardo-api-bases", default="")
-    parser.add_argument("--qwen36-api-bases", default="")
     parser.add_argument("--student-api-bases", default="")
     parser.add_argument("--student-model-name", default="student-8b")
     parser.add_argument("--qwen4-api-base", default="")
@@ -729,14 +768,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         manifest = export_t076_locked_manifest()
         budget = estimate_t076_budget()
         g1_sched = build_interleaved_schedule([f"dev_{i:03d}" for i in range(100)], T076_GROUP1_ARMS, 4)
-        g2_sched = build_interleaved_schedule([f"dev_{i:03d}" for i in range(100)], T076_GROUP2_ARMS, 4)
         print("status: T076_STAGE0_DRYRUN_OK")
         print("rc: 0")
         print("calls: 0")
         print("failures: 0")
+        print("fail_rate_policy: t088_hybrid")
+        print(f"arms: {','.join(T076_GROUP1_ARMS)}")
         print(f"locked_manifest_sha256: {manifest['manifest_sha256']}")
         print(f"planned_stage1_smoke_rollouts: {budget['stage1_smoke']['rollouts']}")
-        print(f"planned_stage2_dev100_rollouts: {len(g1_sched) + len(g2_sched)}")
+        print(f"planned_stage2_dev100_rollouts: {len(g1_sched)}")
         print(f"planned_stage2_posttest_attempts: {budget['stage2_dev100']['planned_posttest_attempts']}")
         return 0
 

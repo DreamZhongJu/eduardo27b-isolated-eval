@@ -41,26 +41,25 @@ from training.cs_bsp_t051.prompts_and_protocol import CS_BSP_PROTOCOL_BLOCK
 T076_RUN_VERSION = "t076_cross_backbone_v1"
 T076_RUN_ROOT = f"{PRO5000_BASE}/runs/{T076_RUN_VERSION}"
 
-# Canonical arm ordering: Group 1 (Qwen3.8 + Eduardo) then Group 2 (Qwen3.6)
+# Canonical 4-arm ordering (Inbox #8, 2026-12-28: single group C1, C2, C3, A4; A1/A3/A6 dropped)
 T076_GROUP1_ARMS: tuple[str, ...] = ("C1", "C2", "C3", "A4")
-T076_GROUP2_ARMS: tuple[str, ...] = ("A1", "A3", "A6")
-T076_ALL_ARMS: tuple[str, ...] = T076_GROUP1_ARMS + T076_GROUP2_ARMS
+T076_ALL_ARMS: tuple[str, ...] = T076_GROUP1_ARMS
+T076_ACTIVE_MODEL_KEYS: tuple[str, ...] = ("qwen38_27b", "eduardo_27b")
 
-# 3 matched cross-backbone prompt pairs: (Qwen3.8 arm, Qwen3.6 arm)
-T076_PROMPT_PAIRS: tuple[tuple[str, str], ...] = (
+# Reference prompt mapping from T-070 (read-only template source; A1/A3/A6 are NOT executed)
+T076_REFERENCE_T070_PROMPT_MAP: tuple[tuple[str, str], ...] = (
     ("C1", "A1"),
     ("C2", "A3"),
     ("C3", "A6"),
 )
 
-# Only A6 and C3 may inject Turn 2+ 4-line <cs_bsp_memory>
-T076_MEMORY_ARMS: frozenset[str] = frozenset({"A6", "C3"})
+# Only C3 may inject Turn 2+ 4-line <cs_bsp_memory>
+T076_MEMORY_ARMS: frozenset[str] = frozenset({"C3"})
 
 # Locked served-model-name per model_key (hard-checked at runtime against /v1/models)
 T076_SERVED_MODEL_NAMES: dict[str, str] = {
     "qwen38_27b": "tutor-qwen38-27b",
     "eduardo_27b": "tutor-eduardo-27b",
-    "qwen36_27b": "tutor-qwen36-27b",
     "student_llama8b": "student-8b",
     "qwen4_judge": "qwen4-35b-a3b",
 }
@@ -290,49 +289,27 @@ def build_all_t076_arm_specs(
             interleave_group="qwen38_eduardo_group",
             reference_source="T-070 A4 / T-056 C7_edu27b verbatim",
         ),
-        # Group 2: Qwen3.6-27B (A1, A3, A6)
-        "A1": _clone_arm(
-            t070["A1"],
-            arm_id="A1",
-            display_name="Qwen3.6-27B native standard prompt (T-070 A1)",
-            model_key="qwen36_27b",
-            tutor_family="qwen36_27b",
-            interleave_group="qwen36_group",
-            reference_source="T-070 A1 verbatim",
-        ),
-        "A3": _clone_arm(
-            t070["A3"],
-            arm_id="A3",
-            display_name="Qwen3.6-27B + Phase II wrap-up instruction (T-070 A3)",
-            model_key="qwen36_27b",
-            tutor_family="qwen36_27b",
-            interleave_group="qwen36_group",
-            reference_source="T-070 A3 verbatim",
-        ),
-        "A6": _clone_arm(
-            t070["A6"],
-            arm_id="A6",
-            display_name="Qwen3.6-27B + full CS-BSP protocol & 4-line memory (T-070 A6)",
-            model_key="qwen36_27b",
-            tutor_family="qwen36_27b",
-            interleave_group="qwen36_group",
-            reference_source="T-070 A6 matched verbatim",
-        ),
     }
 
-    assert_t076_arm_invariants(specs)
+    assert_t076_arm_invariants(specs, t070_ref=t070)
     return specs
 
 
-def assert_t076_arm_invariants(specs: Mapping[str, T070ArmSpec]) -> None:
-    """Enforce all T-076 v1 card & common-spec invariants across the 7 arms."""
+def assert_t076_arm_invariants(
+    specs: Mapping[str, T070ArmSpec],
+    *,
+    t070_ref: Optional[Mapping[str, T070ArmSpec]] = None,
+) -> None:
+    """Enforce all T-076 4-arm (C1, C2, C3, A4) invariants (Inbox #8)."""
     expected_keys = set(T076_ALL_ARMS)
     if set(specs.keys()) != expected_keys:
-        raise AssertionError(f"Expected exact 7 arms {sorted(expected_keys)}, got {sorted(specs.keys())}")
+        raise AssertionError(f"Expected exact 4 arms {sorted(expected_keys)}, got {sorted(specs.keys())}")
 
-    # 1. Exact prompt equality BEFORE {problem} substitution for the 3 cross-backbone pairs
-    for q38_arm, q36_arm in T076_PROMPT_PAIRS:
-        s38, s36 = specs[q38_arm], specs[q36_arm]
+    ref = t070_ref if t070_ref is not None else build_all_t070_arm_specs()
+    # 1. Exact prompt/decoding/budget equality BEFORE {problem} substitution against T-070 read-only ref
+    for q38_arm, ref_arm in T076_REFERENCE_T070_PROMPT_MAP:
+        s38, s36 = specs[q38_arm], ref[ref_arm]
+        q36_arm = f"T070.{ref_arm}"
         if s38.system_prompt_template != s36.system_prompt_template:
             raise AssertionError(f"Prompt template mismatch between {q38_arm} and {q36_arm}")
         if s38.system_prompt_sha256 != s36.system_prompt_sha256:
@@ -395,11 +372,9 @@ def assert_t076_arm_invariants(specs: Mapping[str, T070ArmSpec]) -> None:
         assert s.student_posttest_k == 16, f"{aid} posttest k must be 16"
         assert s.model_key in T076_SERVED_MODEL_NAMES, f"{aid} unknown model_key {s.model_key}"
 
-    # 5. Grouping check: Group 1 = C1,C2,C3,A4; Group 2 = A1,A3,A6
+    # 5. Single-group check: all 4 arms live in qwen38_eduardo_group
     for aid in T076_GROUP1_ARMS:
         assert specs[aid].interleave_group == "qwen38_eduardo_group", f"{aid} wrong group"
-    for aid in T076_GROUP2_ARMS:
-        assert specs[aid].interleave_group == "qwen36_group", f"{aid} wrong group"
 
     # 6. Ensure C3/A6 appendix matches CS_BSP_PROTOCOL_BLOCK and C2/A3 matches PHASE2_WRAPUP_APPENDIX
     assert specs["C2"].appendix_sha256 == sha256_text(PHASE2_WRAPUP_APPENDIX)
@@ -434,15 +409,20 @@ def export_t076_locked_manifest(
         "judge_model": "Qwen4-35B-A3B",
         "author_teacher_prompt_sha256": LOCKED_AUTHOR_TEACHER_PROMPT_SHA256,
         "author_student_prompt_sha256": LOCKED_AUTHOR_STUDENT_PROMPT_SHA256,
+        "arm_count": len(T076_ALL_ARMS),
+        "fail_rate_policy": "t088_hybrid",
+        "planned_smoke_rollouts": 12,
+        "planned_full_rollouts": 1600,
+        "planned_full_posttest_attempts": 71168,
         "groups": {
             "qwen38_eduardo_group": list(T076_GROUP1_ARMS),
-            "qwen36_group": list(T076_GROUP2_ARMS),
         },
-        "prompt_pairs": [[a, b] for a, b in T076_PROMPT_PAIRS],
+        "reference_t070_prompt_map": [[a, b] for a, b in T076_REFERENCE_T070_PROMPT_MAP],
         "memory_arms": sorted(T076_MEMORY_ARMS),
         "model_locks": {
             k: {fk: fv for fk, fv in v.items() if fk != "shards"}
             for k, v in MODEL_LOCK_SPECS.items()
+            if k in T076_ACTIVE_MODEL_KEYS
         },
         "template_serialization_diff": TEMPLATE_SERIALIZATION_DIFF,
         "arms": arms_out,

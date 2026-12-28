@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# T-076 Stage 0 read-only CPU precheck on Pro 5000 (GPU 0, Model calls 0, Agnes 0).
-# Checks: /data quota & /dev/shm free, existing weights & symlinks, Qwen3.8 presence,
-# pro5000-fast / vllm-qwen4 versions, Dev-100 manifest hashes, and free GPU count.
+# T-076 Stage 0 read-only CPU precheck on Pro 5000 (GPU 0, Model calls 0, Agnes 0, zero file hashing).
+# Checks: /dev/shm free, /data quota (safe device-name parser), existing weights (count/bytes only),
+# 3 grading packages (with optional isolated deps_l2s154), Dev-100 manifest/pretest (count/keys/recorded checksums only).
 
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
 RUN_DIR="${RUN_DIR:-${BASE}/runs/t076_cross_backbone_v1/stage0_precheck}"
 QWEN38_DIR="${QWEN38_DIR:-/dev/shm/zhujie_a_group/weights/Qwen3.8-27B}"
+T076_L2S_SITE="${T076_L2S_SITE:-${BASE}/runs/t076_cross_backbone_v1/deps_l2s154/site}"
 CODE_ROOT="$(pwd)"
 
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 export CUDA_VISIBLE_DEVICES=""
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
-export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
+export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL${T076_L2S_SITE:+:${T076_L2S_SITE}}"
 
 ENV_DIR="${BASE}/envs/pro5000-fast"
 if [[ ! -d "${ENV_DIR}" ]]; then
@@ -28,39 +29,26 @@ chmod 700 "${RUN_DIR}"
 
 echo "[t076_stage0_precheck] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-echo "=== DISK & SHM ==="
-df -h /data /dev/shm || true
+echo "=== SHM & DATA SPACE (NUMBERS ONLY) ==="
+df -B1 /dev/shm /data | awk 'NR>1{printf "fs=%s total_gib=%.2f used_gib=%.2f avail_gib=%.2f\n",$6,$2/1073741824,$3/1073741824,$4/1073741824}' || true
 if command -v quota >/dev/null 2>&1; then
-  quota -s 2>/dev/null || true
+  quota -w 2>/dev/null | awk '$1 ~ /^\/dev\// {u=$2; s=$3; h=$4; gsub(/\*/,"",u); if (u ~ /^[0-9]+$/ && s ~ /^[0-9]+$/ && h ~ /^[0-9]+$/) printf "quota_used_gib=%.2f quota_soft_gib=%.2f quota_hard_gib=%.2f quota_rem_gib=%.2f\n",u/1048576,s/1048576,h/1048576,(s-u)/1048576}' || true
 fi
 
-echo "=== WEIGHTS & SYMLINKS ==="
-ls -la "${BASE}/weights" /dev/shm/zhujie_a_group 2>/dev/null || true
-find "${BASE}" /dev/shm -maxdepth 4 -iname "*qwen3.8*" -o -iname "*qwen3_8*" 2>/dev/null || true
+echo "=== GRADING PACKAGES (ISOLATED SITE: ${T076_L2S_SITE}) ==="
+"${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
+  --check-grading-packages \
+  --base-env-dir "${ENV_DIR}" \
+  --isolated-site-dir "${T076_L2S_SITE}" || true
 
-echo "=== PACKAGE VERSIONS (Worker Rule #10) ==="
-"${PY_EXE}" -B - <<'PY'
-import importlib.metadata as md, json
-pkgs = {}
-for p in ("math-verify", "latex2sympy2-extended", "latex2sympy2", "vllm", "transformers", "torch"):
-    try:
-        pkgs[p] = md.version(p)
-    except Exception:
-        pkgs[p] = "MISSING"
-print("grading_and_runtime_packages:", json.dumps(pkgs, sort_keys=True))
-assert pkgs["math-verify"] == "0.8.0", f"math-verify mismatch: {pkgs['math-verify']}"
-assert pkgs["latex2sympy2-extended"] == "1.10.2", f"latex2sympy2-extended mismatch: {pkgs['latex2sympy2-extended']}"
-PY
-
-echo "=== CPU UNIT TESTS ==="
-"${PY_EXE}" -B -m unittest training.t076_cross_backbone.test_t076_stage0
-
-echo "=== WEIGHT & DEV-100 MANIFEST LOCKS ==="
+echo "=== WEIGHT & DEV-100 MANIFEST LOCKS (NO FILE HASHING) ==="
 "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
   --base "${BASE}" \
   --qwen38-dir "${QWEN38_DIR}" \
   --allow-missing-qwen38 \
   --stage0-collect-evidence \
+  --base-env-dir "${ENV_DIR}" \
+  --isolated-site-dir "${T076_L2S_SITE}" \
   --out-json "${RUN_DIR}/stage0_precheck_receipt.json"
 
 echo "[t076_stage0_precheck] end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

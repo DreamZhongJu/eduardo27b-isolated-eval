@@ -11,6 +11,7 @@ Rework 2 guarantees:
 """
 from __future__ import annotations
 
+from decimal import Decimal
 import math
 import random
 from typing import Any, Mapping, Optional, Sequence
@@ -25,19 +26,16 @@ from training.t070_csbsp_supplement.stats import (
 )
 from training.t076_cross_backbone.arm_configs import T076_ALL_ARMS
 
+# 4-arm only scheduled comparisons (Inbox #8, 2026-12-28: no cross-gen, no DiD)
 T076_SCHEDULED_COMPARISONS: tuple[tuple[str, str, str, str], ...] = (
-    ("C3 - C1", "主对照", "C3", "C1"),
-    ("C3 - A4", "同基座系统", "C3", "A4"),
+    ("C3 - A4", "主对照(同基座系统)", "C3", "A4"),
+    ("C3 - C1", "主对照(完整提示增益)", "C3", "C1"),
     ("C2 - C1", "收尾贡献", "C2", "C1"),
     ("C3 - C2", "其余策略增量", "C3", "C2"),
-    ("C1 - A1", "基座参照", "C1", "A1"),
     ("A4 - C1", "官方相对基座", "A4", "C1"),
-    ("A3 - A1", "3.6 复核", "A3", "A1"),
-    ("A6 - A3", "3.6 复核", "A6", "A3"),
-    ("A6 - A1", "3.6 复核", "A6", "A1"),
 )
 
-T076_EXPLORATORY_DID = ("(C3 - C1) - (A6 - A1)", "探索", ("C3", "C1"), ("A6", "A1"))
+T076_EXPLORATORY_DID = None
 
 
 def _summary_stats(vals: Sequence[float], total_n: int = 0) -> dict[str, Any]:
@@ -92,6 +90,8 @@ def reconcile_slots_and_posttest(
 
     arm_calls: dict[str, int] = {a: 0 for a in expected_arms}
     arm_failures: dict[str, int] = {a: 0 for a in expected_arms}
+    arm_raw_failures: dict[str, int] = {a: 0 for a in expected_arms}
+    arm_rescued: dict[str, int] = {a: 0 for a in expected_arms}
     arm_retries: dict[str, int] = {a: 0 for a in expected_arms}
 
     for rec in records:
@@ -121,7 +121,12 @@ def reconcile_slots_and_posttest(
 
         if arm in arm_calls:
             arm_calls[arm] += int(rec.get("history_calls", rec.get("calls", 0)))
-            arm_failures[arm] += int(rec.get("history_failures", rec.get("failures", 0)))
+            ff = int(rec.get("history_final_failures", rec.get("history_failures", rec.get("final_failures", rec.get("failures", 0)))))
+            rf = int(rec.get("history_raw_attempt_failures", rec.get("raw_attempt_failures", ff)))
+            rs = int(rec.get("history_rescued_retries", rec.get("rescued_retries", 0)))
+            arm_failures[arm] += ff
+            arm_raw_failures[arm] += max(rf, ff)
+            arm_rescued[arm] += rs
             arm_retries[arm] += int(rec.get("history_retries", rec.get("retries", 0)))
 
         if expected_hw_keys_by_problem is not None and pid in expected_hw_keys_by_problem:
@@ -174,22 +179,32 @@ def reconcile_slots_and_posttest(
 
     arm_fail_rates: dict[str, dict[str, Any]] = {}
     exceeded_fail_rate_arms: list[str] = []
+    rate_dec = Decimal(str(MAX_TECH_FAIL_RATE))
     for arm in expected_arms:
         if arm_history_override and arm in arm_history_override:
             c = int(arm_history_override[arm].get("calls", 0))
-            f = int(arm_history_override[arm].get("failures", 0))
+            f = int(arm_history_override[arm].get("final_failures", arm_history_override[arm].get("failures", 0)))
+            rf = max(int(arm_history_override[arm].get("raw_attempt_failures", f)), f)
+            rs = int(arm_history_override[arm].get("rescued_retries", 0))
             rt = int(arm_history_override[arm].get("retries", 0))
         else:
             c = arm_calls[arm]
             f = arm_failures[arm]
+            rf = arm_raw_failures[arm]
+            rs = arm_rescued[arm]
             rt = arm_retries[arm]
         rate = (f / c) if c > 0 else 0.0
-        exceeded = rate > MAX_TECH_FAIL_RATE
+        # T-088 end-of-stage strict 1% check on final_failures (Decimal exactness)
+        exceeded = (Decimal(f) > Decimal(c) * rate_dec) if c > 0 else (f > 0)
         if exceeded:
             exceeded_fail_rate_arms.append(arm)
         arm_fail_rates[arm] = {
+            "fail_rate_policy": "t088_hybrid",
             "calls": c,
             "failures": f,
+            "final_failures": f,
+            "raw_attempt_failures": rf,
+            "rescued_retries": rs,
             "retries": rt,
             "fail_rate": round(rate, 6),
             "exceeds_1pct_limit": exceeded,
@@ -306,18 +321,7 @@ def compute_shared_paired_bootstrap(
                 }
             )
 
-    did_out: Optional[dict[str, Any]] = None
-    did_label, did_tier, (a1, b1), (a2, b2) = T076_EXPLORATORY_DID
-    if all(x in arm_vecs for x in (a1, b1, a2, b2)):
-        did_vec = [
-            (arm_vecs[a1][i] - arm_vecs[b1][i]) - (arm_vecs[a2][i] - arm_vecs[b2][i])
-            for i in range(n)
-        ]
-        did_out = {
-            "label": did_label,
-            "tier": did_tier,
-            **_boot_diff_pp(did_vec),
-        }
+    did_out: Optional[dict[str, Any]] = None  # Disabled in 4-arm mode (Inbox #8)
 
     return {
         "metric": metric_key,

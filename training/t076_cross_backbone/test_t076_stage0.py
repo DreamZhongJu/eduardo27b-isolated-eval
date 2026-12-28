@@ -80,7 +80,7 @@ from training.t076_cross_backbone.arm_configs import (
     T076_ALL_ARMS,
     T076_GROUP1_ARMS,
     T076_MEMORY_ARMS,
-    T076_PROMPT_PAIRS,
+    T076_REFERENCE_T070_PROMPT_MAP,
     T076_SERVED_MODEL_NAMES,
     assert_t076_arm_invariants,
     build_all_t076_arm_specs,
@@ -96,6 +96,7 @@ from training.t076_cross_backbone.runner import (
     build_interleaved_schedule,
     execute_group_run,
     main as runner_main,
+    select_group_arms,
 )
 from training.t076_cross_backbone.stats import (
     compute_t076_full_report,
@@ -105,6 +106,8 @@ from training.t076_cross_backbone.weight_locks import (
     main as weight_locks_main,
     probe_template_serialization,
     verify_frozen_pretest_ckpt,
+    check_grading_packages,
+    verify_qwen4_weight_lock_no_hash,
     verify_teacher_weight_lock,
 )
 
@@ -330,7 +333,7 @@ def _make_synthetic_weight_locks() -> dict[str, dict[str, object]]:
                 "chat_template.jinja": f"tmpl_sha_{mk}",
             },
         }
-        for mk in ("qwen38_27b", "eduardo_27b", "qwen36_27b")
+        for mk in ("qwen38_27b", "eduardo_27b")
     }
 
 
@@ -408,24 +411,57 @@ _STANDARD_TUTOR_CYCLE = [
 
 
 class TestT076Stage0(unittest.TestCase):
-    def test_01_seven_arms_prompt_pairs_and_invariants(self) -> None:
+    def _g1_setup(self):
+        wlocks = _make_synthetic_weight_locks()
+        toks = {
+            "qwen38_27b": _RoundTripTokenizer("qwen38"),
+            "eduardo_27b": _RoundTripTokenizer("eduardo"),
+        }
+        probes = {mk: probe_template_serialization(tok, model_key=mk) for mk, tok in toks.items()}
+        return wlocks, toks, probes
+
+    def _g1_clients(self, tutor_cycle=None, student_ans="The answer is \\boxed{42}."):
+        cyc = tutor_cycle if tutor_cycle is not None else _STANDARD_TUTOR_CYCLE
+        tcs = {
+            "qwen38_27b": [_MockTutorClient(cyc, repeat_cycle=True)],
+            "eduardo_27b": [_MockTutorClient(cyc, repeat_cycle=True)],
+        }
+        scs = [_MockStudentClient(student_ans)]
+        return tcs, scs
+
+    def test_01_four_arms_prompt_ref_and_invariants(self) -> None:
+        from training.t070_csbsp_supplement.arm_configs import build_all_t070_arm_specs
         specs = build_all_t076_arm_specs()
+        self.assertEqual(tuple(specs.keys()), ("C1", "C2", "C3", "A4"))
         self.assertEqual(tuple(specs.keys()), T076_ALL_ARMS)
-        for q38_arm, q36_arm in T076_PROMPT_PAIRS:
-            self.assertEqual(specs[q38_arm].system_prompt_template, specs[q36_arm].system_prompt_template)
-            self.assertEqual(specs[q38_arm].system_prompt_sha256, specs[q36_arm].system_prompt_sha256)
-            self.assertEqual(specs[q38_arm].use_cs_bsp_memory, specs[q36_arm].use_cs_bsp_memory)
+        t070 = build_all_t070_arm_specs()
+        for q38_arm, ref_arm in T076_REFERENCE_T070_PROMPT_MAP:
+            self.assertEqual(specs[q38_arm].system_prompt_template, t070[ref_arm].system_prompt_template)
+            self.assertEqual(specs[q38_arm].system_prompt_sha256, t070[ref_arm].system_prompt_sha256)
+            self.assertEqual(specs[q38_arm].use_cs_bsp_memory, t070[ref_arm].use_cs_bsp_memory)
         self.assertEqual(specs["A4"].system_prompt_template, specs["C1"].system_prompt_template)
-        self.assertEqual({a for a, s in specs.items() if s.use_cs_bsp_memory}, set(T076_MEMORY_ARMS))
+        self.assertEqual({a for a, s in specs.items() if s.use_cs_bsp_memory}, {"C3"})
+        self.assertEqual(set(T076_MEMORY_ARMS), {"C3"})
 
         bad = dict(specs)
         bad["C1"] = replace(specs["C1"], system_prompt_template=specs["C2"].system_prompt_template)
         with self.assertRaises(AssertionError):
             assert_t076_arm_invariants(bad)
 
+        missing = dict(specs)
+        missing.pop("A4")
+        with self.assertRaises(AssertionError):
+            assert_t076_arm_invariants(missing)
+
         m1 = export_t076_locked_manifest(specs)
         m2 = export_t076_locked_manifest(specs)
         self.assertEqual(m1["manifest_sha256"], m2["manifest_sha256"])
+        self.assertEqual(m1["arm_count"], 4)
+        self.assertEqual(m1["fail_rate_policy"], "t088_hybrid")
+        self.assertEqual(m1["planned_smoke_rollouts"], 12)
+        self.assertEqual(m1["planned_full_rollouts"], 1600)
+        self.assertEqual(m1["planned_full_posttest_attempts"], 71168)
+        self.assertEqual(list(m1["groups"].keys()), ["qwen38_eduardo_group"])
 
     def test_02_forbidden_test_paths_blocked(self) -> None:
         for bad_path in ("/data/test500_eval/eval.jsonl", "runs/t056_test500/out.jsonl", "data/test.parquet"):
@@ -437,7 +473,7 @@ class TestT076Stage0(unittest.TestCase):
         async def _run_all() -> None:
             for aid in T076_ALL_ARMS:
                 spec = specs[aid]
-                fam = "qwen38" if spec.model_key == "qwen38_27b" else ("eduardo" if spec.model_key == "eduardo_27b" else "qwen36")
+                fam = "qwen38" if spec.model_key == "qwen38_27b" else "eduardo"
                 tok = _RoundTripTokenizer(family=fam)
                 tc = _MockTutorClient(list(_STANDARD_TUTOR_CYCLE))
                 sc = _MockStudentClient("I think the answer is \\boxed{42}.")
@@ -446,7 +482,7 @@ class TestT076Stage0(unittest.TestCase):
                     problem="Solve x = 42.", gold_answer="42",
                     tutor_client=tc, tutor_model=T076_SERVED_MODEL_NAMES[spec.model_key],
                     student_client=sc, student_model="student-8b", grader=_MockHybridGrader(),
-                    tokenizer=tok, weight_sha256="wsha_test", template_sha256="tsha_test",
+                    tokenizer=tok, weight_sha256="wlock_test", template_sha256="tlock_test",
                 )
                 self.assertGreaterEqual(len(res["messages"]), 4)
                 self.assertNotIn("</cs_bsp_memory>", tc.prompts_seen[0])
@@ -472,7 +508,7 @@ class TestT076Stage0(unittest.TestCase):
         self.assertTrue(ped["turn1_has_xhigh_reasoning_prefix"])
         self.assertTrue(p38["turn2_history_think_preserved"])
 
-    def test_05_weight_locks_and_strict_pretest_freeze_all_negatives(self) -> None:
+    def test_05_weight_locks_no_hash_and_strict_pretest_fields(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             real_dir = root / "real_qwen38"
@@ -493,76 +529,76 @@ class TestT076Stage0(unittest.TestCase):
             for s in shards:
                 (real_dir / s).write_bytes(b"x")
 
-            self.assertTrue(verify_teacher_weight_lock("qwen38_27b", real_dir, strict_metadata_sha=False, verify_shard_sizes=False)["ok"])
+            ok_w = verify_teacher_weight_lock("qwen38_27b", real_dir, verify_shard_sizes=False)
+            self.assertTrue(ok_w["ok"])
+            self.assertFalse(ok_w["computed_file_hash"])
+            with self.assertRaises(RuntimeError):
+                verify_teacher_weight_lock("qwen38_27b", real_dir, verify_shard_sizes=False, verify_lfs_sha256=True)
+            # Per-shard size mismatch MUST fail
             with self.assertRaises(AssertionError):
-                verify_teacher_weight_lock("qwen38_27b", real_dir, strict_metadata_sha=False, verify_shard_sizes=False, verify_lfs_sha256=True)
+                verify_teacher_weight_lock("qwen38_27b", real_dir, verify_shard_sizes=True)
 
-            # 1) Valid T-051 pretest + confirmed SHA-256 -> ok=True, hash_locked=True
+            # 1) Valid T-051 pretest (no file hash computed!)
             pt = root / "pretest" / "pretest_ckpt.jsonl"
             pt_sha = _write_synthetic_pretest_ckpt(pt)
-            ok_pt = verify_frozen_pretest_ckpt(pt, expected_sha256=pt_sha, require_expected_sha256=True)
+            ok_pt = verify_frozen_pretest_ckpt(pt, recorded_expected_sha256=pt_sha)
             self.assertTrue(ok_pt["ok"], ok_pt)
-            self.assertTrue(ok_pt["hash_locked"])
+            self.assertFalse(ok_pt["computed_file_hash"])
+            self.assertEqual(ok_pt["line_count"], 278)
 
-            # 2) Negative: unpassed SHA-256 (default Stage 1/2) MUST fail!
-            no_hash = verify_frozen_pretest_ckpt(pt, expected_sha256=None, require_expected_sha256=True)
-            self.assertFalse(no_hash["ok"])
-            self.assertFalse(no_hash["hash_locked"])
+            # 2) Sidecar mismatch against recorded_expected_sha256 MUST fail (no file hashing!)
+            pt.with_name(pt.name + ".sha256").write_text("b" * 64 + "  pretest_ckpt.jsonl\n", encoding="utf-8")
+            bad_side = verify_frozen_pretest_ckpt(pt, recorded_expected_sha256="a" * 64)
+            self.assertFalse(bad_side["ok"])
+            self.assertTrue(any("recorded_pretest_sha256_mismatch" in e for e in bad_side["errors"]))
 
-            # 3) Negative: wrong SHA-256 MUST fail!
-            bad_hash = verify_frozen_pretest_ckpt(pt, expected_sha256="a" * 64, require_expected_sha256=True)
-            self.assertFalse(bad_hash["ok"])
-
-            # 4) Negative: wrong provenance metadata (wrong student or fp16) MUST fail even without hash check!
+            # 3) Wrong provenance metadata MUST fail
             pt_bad_meta = root / "pretest" / "bad_meta.jsonl"
-            bm_sha = _write_synthetic_pretest_ckpt(pt_bad_meta, student_model="Wrong-Student-7B", dtype="float16")
-            bm_res = verify_frozen_pretest_ckpt(pt_bad_meta, expected_sha256=bm_sha, require_expected_sha256=True)
+            _write_synthetic_pretest_ckpt(pt_bad_meta, student_model="Wrong-Student-7B", dtype="float16")
+            bm_res = verify_frozen_pretest_ckpt(pt_bad_meta)
             self.assertFalse(bm_res["ok"])
             self.assertTrue(any("provenance_mismatch" in e for e in bm_res["errors"]))
 
-            # 5) Negative: grader_tech_failed=1 MUST fail!
+            # 4) grader_tech_failed=1 MUST fail
             pt_gtf = root / "pretest" / "gtf.jsonl"
-            gtf_sha = _write_synthetic_pretest_ckpt(pt_gtf, grader_tech_failed_first=1)
-            gtf_res = verify_frozen_pretest_ckpt(pt_gtf, expected_sha256=gtf_sha, require_expected_sha256=True)
-            self.assertFalse(gtf_res["ok"])
+            _write_synthetic_pretest_ckpt(pt_gtf, grader_tech_failed_first=1)
+            self.assertFalse(verify_frozen_pretest_ckpt(pt_gtf)["ok"])
 
-            # 6) Negative: k_samples=15 MUST fail!
+            # 5) k_samples=15 MUST fail
             pt_k15 = root / "pretest" / "k15.jsonl"
-            k15_sha = _write_synthetic_pretest_ckpt(pt_k15, k_samples_first=15)
-            k15_res = verify_frozen_pretest_ckpt(pt_k15, expected_sha256=k15_sha, require_expected_sha256=True)
-            self.assertFalse(k15_res["ok"])
+            _write_synthetic_pretest_ckpt(pt_k15, k_samples_first=15)
+            self.assertFalse(verify_frozen_pretest_ckpt(pt_k15)["ok"])
 
-            # 7) CLI without --expected-pretest-sha256 & without --stage0-collect-evidence -> rc=2
+            # 6) CLI --verify-lfs-sha256 MUST be rejected with rc=2
             buf = io.StringIO()
             with patch("sys.stdout", buf), patch("sys.stderr", io.StringIO()):
-                rc = weight_locks_main(
-                    ["--base", str(root), "--pretest-ckpt", str(pt), "--allow-missing-qwen38", "--out-json", str(root / "r.json")]
-                )
+                rc = weight_locks_main(["--verify-lfs-sha256"])
             self.assertEqual(rc, 2)
             self.assertIn("status: T076_PRECHECK_FAILED", buf.getvalue())
 
     def test_06_empty_reply_and_wrong_service_routing(self) -> None:
         self.assertTrue(
-            verify_served_model_identity("http://127.0.0.1:9999/v1", "tutor-qwen38-27b", models_response_override={"data": [{"id": "tutor-qwen38-27b"}]})["ok"]
+            verify_served_model_identity(
+                "http://127.0.0.1:9999/v1",
+                "tutor-qwen38-27b",
+                models_response_override={"data": [{"id": "tutor-qwen38-27b"}]},
+            )["ok"]
         )
         with self.assertRaises(RuntimeError):
-            verify_served_model_identity("http://127.0.0.1:9999/v1", "tutor-qwen38-27b", models_response_override={"data": [{"id": "tutor-qwen36-27b"}]})
+            verify_served_model_identity(
+                "http://127.0.0.1:9999/v1",
+                "tutor-qwen38-27b",
+                models_response_override={"data": [{"id": "tutor-eduardo-27b"}]},
+            )
 
-    def test_07_two_group_7x3_e2e_parity_closure_and_idempotent_resume(self) -> None:
+    def test_07_single_group_4x3_e2e_parity_closure_and_idempotent_resume(self) -> None:
         probs = _make_synthetic_dev_problems(3)
-        wlocks = _make_synthetic_weight_locks()
-        toks = {
-            "qwen38_27b": _RoundTripTokenizer("qwen38"),
-            "eduardo_27b": _RoundTripTokenizer("eduardo"),
-            "qwen36_27b": _RoundTripTokenizer("qwen36"),
-        }
-        probes = {mk: probe_template_serialization(t, model_key=mk) for mk, t in toks.items()}
+        wlocks, toks, probes = self._g1_setup()
 
         async def _run_e2e() -> None:
             with tempfile.TemporaryDirectory() as td:
                 run_dir = Path(td) / "stage1_smoke"
-                tcs = {mk: [_MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)] for mk in toks}
-                scs = [_MockStudentClient("The answer is \\boxed{42}.")]
+                tcs, scs = self._g1_clients()
                 gr = _MockHybridGrader(trigger_llm_on_wrong=True)
 
                 r1 = await execute_group_run(
@@ -571,19 +607,12 @@ class TestT076Stage0(unittest.TestCase):
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=4, student_concurrency=4, bootstrap_draws=200,
                 )
-                r2 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
-                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
-                    grader=gr, concurrency=4, student_concurrency=4, bootstrap_draws=200,
-                )
-                self.assertEqual((r1["rc"], r2["rc"]), (0, 0))
+                self.assertEqual(r1["rc"], 0)
                 self.assertTrue(r1["report"]["comparable_results_valid"])
-                self.assertTrue(r2["report"]["comparable_results_valid"])
                 self.assertEqual(r1["report"]["reconciliation"]["observed_posttest_attempts"], 12 * 3 * 16)
-                self.assertEqual(r2["report"]["reconciliation"]["observed_posttest_attempts"], 9 * 3 * 16)
+                self.assertEqual(r1["report"]["reconciliation"]["expected_slots"], 12)
+                self.assertIsNone(r1["report"]["paired_bootstrap_tiered_gw"]["did"])
 
-                # Parity check vs T-070 evaluate_dialogue_posttest_mode
                 g1_jsonl = run_dir / "transcripts" / "t076_smoke_qwen38_eduardo_group_slots.jsonl"
                 rec0 = json.loads(g1_jsonl.read_text(encoding="utf-8").splitlines()[0])
                 p0 = [p for p in probs if p["source_id"] == rec0["problem_id"]][0]
@@ -594,7 +623,6 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertAlmostEqual(rec0["tiered_gw"], ref["wnorm_g_over_w"], places=9)
                 self.assertAlmostEqual(rec0["eduardo_g"], ref["author_transfer_g"], places=9)
 
-                # Idempotent resume
                 r1_again = await execute_group_run(
                     mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
@@ -607,14 +635,10 @@ class TestT076Stage0(unittest.TestCase):
         asyncio.run(_run_e2e())
 
     def test_08_sub_1pct_terminal_grader_failure_blocked_and_partial_resume_keeps_history(self) -> None:
-        """Exact reproduction of Review #1: <1% terminal grader failure MUST NOT be scored as wrong or closed_ok."""
-        probs = _make_synthetic_dev_problems(6)  # 6 probs x ~55 calls/arm = ~330 calls/arm -> 3 fails = ~0.91% < 1%
-        wlocks = _make_synthetic_weight_locks()
-        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
-        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+        probs = _make_synthetic_dev_problems(6)
+        wlocks, toks, probes = self._g1_setup()
 
         class _SingleSampleFailGrader:
-            """Fails ONLY sample 0 (all 3 attempts) of problem 5's author posttest for each arm (rate < 1%)."""
             def __init__(self, fail_active: bool = True) -> None:
                 self.fail_active = fail_active
                 self._counts: dict[str, int] = {}
@@ -623,7 +647,6 @@ class TestT076Stage0(unittest.TestCase):
                 if self.fail_active and "Author transfer 47" in problem:
                     c = self._counts.get(problem, 0)
                     self._counts[problem] = c + 1
-                    # Each arm runs 16 initial + 2 retries = 18 calls; fail sample 0 on attempt 0, 1, 2
                     pos_in_arm = c % 18
                     if pos_in_arm in (0, 16, 17):
                         return {"correct": False, "used_llm": True, "tech_failed": True, "source": "qwen4_fail"}
@@ -632,26 +655,22 @@ class TestT076Stage0(unittest.TestCase):
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
                 run_dir = Path(td) / "sub_1pct_test"
-                tc = _MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)
-                sc = _MockStudentClient("The answer is \\boxed{42}.")
+                tcs, scs = self._g1_clients()
 
-                # Run 1: default retries=2, concurrency=1; terminal failure occurs (<1% fail rate!)
                 r_fail = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_SingleSampleFailGrader(fail_active=True),
                     concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
                 )
-                # MUST NOT close or produce comparable results!
                 self.assertEqual(r_fail["rc"], 2)
                 self.assertFalse(r_fail["report"]["reconciliation"]["closed_ok"])
                 self.assertFalse(r_fail["report"]["comparable_results_valid"])
                 self.assertGreater(r_fail["report"]["reconciliation"]["terminal_tech_failed_samples_count"], 0)
                 self.assertGreater(r_fail["report"]["reconciliation"]["terminal_failed_slots_count"], 0)
 
-                # Verify failed slot has eduardo_g=None (NOT 15/16 wrong!)
-                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen36_group_slots.jsonl"
+                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen38_eduardo_group_slots.jsonl"
                 recs = [json.loads(l) for l in jsonl_p.read_text(encoding="utf-8").splitlines() if l.strip()]
                 failed_recs = [r for r in recs if not r["final_valid"]]
                 self.assertGreater(len(failed_recs), 0)
@@ -659,83 +678,83 @@ class TestT076Stage0(unittest.TestCase):
                     self.assertIsNone(fr["eduardo_g"])
                     self.assertIsNone(fr["eduardo_post_acc"])
 
-                tutor_calls_before_resume = len(tc.prompts_seen)
-                prior_total_failures = sum(v["failures"] for v in r_fail["report"]["live_arm_monitor"].values())
+                tutor_calls_before = sum(len(c.prompts_seen) for cs in tcs.values() for c in cs)
+                prior_total_failures = sum(v["final_failures"] for v in r_fail["report"]["live_arm_monitor"].values())
                 self.assertGreater(prior_total_failures, 0)
 
-                # Run 2: recover grader -> resume keeps original dialogue (0 new tutor calls!), fills ONLY missing samples
                 r_recov = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_SingleSampleFailGrader(fail_active=False),
                     concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(r_recov["rc"], 0)
                 self.assertTrue(r_recov["report"]["reconciliation"]["closed_ok"])
                 self.assertTrue(r_recov["report"]["comparable_results_valid"])
-                self.assertEqual(len(tc.prompts_seen), tutor_calls_before_resume, "Resume must NOT re-run valid dialogues!")
+                self.assertEqual(sum(len(c.prompts_seen) for cs in tcs.values() for c in cs), tutor_calls_before)
                 self.assertEqual(r_recov["report"]["partial_resumed_slots"], len(failed_recs))
-                # Historical failure count MUST NOT reset to zero!
-                recov_total_failures = sum(v["failures"] for v in r_recov["report"]["live_arm_monitor"].values())
-                self.assertEqual(recov_total_failures, prior_total_failures)
+                self.assertEqual(
+                    sum(v["final_failures"] for v in r_recov["report"]["live_arm_monitor"].values()),
+                    prior_total_failures,
+                )
 
-                # Run 3: restart after recovery -> 0 recompute AND failure history STILL preserved!
                 r_restart = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_SingleSampleFailGrader(fail_active=False),
                     concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(r_restart["rc"], 0)
                 self.assertEqual(r_restart["report"]["newly_computed_slots"], 0)
-                self.assertEqual(r_restart["report"]["reused_cached_slots"], 18)
-                restart_total_failures = sum(v["failures"] for v in r_restart["report"]["live_arm_monitor"].values())
-                self.assertEqual(restart_total_failures, prior_total_failures)
+                self.assertEqual(r_restart["report"]["reused_cached_slots"], 24)
+                self.assertEqual(
+                    sum(v["final_failures"] for v in r_restart["report"]["live_arm_monitor"].values()),
+                    prior_total_failures,
+                )
 
         asyncio.run(_run())
 
-    def test_09_transient_retry_zero_recompute_and_tamper_correct_or_score_rejected(self) -> None:
-        """Exact reproduction of Review #2: transient retry succeeds -> 0 recompute; tamper correct or tiered_gw -> rejected."""
+    def test_09_transient_retry_rescued_zero_recompute_and_tamper_rejected(self) -> None:
         probs = _make_synthetic_dev_problems(3)
-        wlocks = _make_synthetic_weight_locks()
-        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
-        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+        wlocks, toks, probes = self._g1_setup()
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
                 run_dir = Path(td) / "tamper_test"
-                tc = _MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)
-                sc = _MockStudentClient("The answer is \\boxed{42}.")
-                # Fail ONLY 1st call on problem 2 author posttest -> retry succeeds immediately
+                tcs, scs = self._g1_clients()
                 gr = _MockHybridGrader(trigger_llm_on_wrong=False, fail_problem_substr="Author transfer 44", fail_first_n_on_substr=1)
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=gr,
                     concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(r1["rc"], 0)
-                f1 = sum(v["failures"] for v in r1["report"]["live_arm_monitor"].values())
-                self.assertEqual(f1, 1)
+                # T-088 rule: rescued retry is NOT counted as final failure, reported separately!
+                mon1 = r1["report"]["live_arm_monitor"]
+                self.assertEqual(sum(v["final_failures"] for v in mon1.values()), 0)
+                self.assertEqual(sum(v["rescued_retries"] for v in mon1.values()), 1)
+                self.assertEqual(sum(v["raw_attempt_failures"] for v in mon1.values()), 1)
 
-                # Restart immediately -> MUST be 0 recompute and keep failure count == 1!
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_MockHybridGrader(trigger_llm_on_wrong=False),
                     concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(r2["report"]["newly_computed_slots"], 0)
-                self.assertEqual(r2["report"]["reused_cached_slots"], 9)
-                self.assertEqual(sum(v["failures"] for v in r2["report"]["live_arm_monitor"].values()), 1)
+                self.assertEqual(r2["report"]["reused_cached_slots"], 12)
+                mon2 = r2["report"]["live_arm_monitor"]
+                self.assertEqual(sum(v["final_failures"] for v in mon2.values()), 0)
+                self.assertEqual(sum(v["rescued_retries"] for v in mon2.values()), 1)
+                self.assertEqual(sum(v["raw_attempt_failures"] for v in mon2.values()), 1)
 
-                # Negative A: tamper 1 `tiered_gw` -> 0.123456789 MUST be rejected & recomputed!
-                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen36_group_slots.jsonl"
+                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen38_eduardo_group_slots.jsonl"
                 lines = jsonl_p.read_text(encoding="utf-8").splitlines()
                 rec0 = json.loads(lines[0])
                 orig_gw = rec0["tiered_gw"]
@@ -744,9 +763,9 @@ class TestT076Stage0(unittest.TestCase):
                 jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
                 r_gw = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_MockHybridGrader(trigger_llm_on_wrong=False),
                     concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
@@ -755,7 +774,6 @@ class TestT076Stage0(unittest.TestCase):
                 new_rec0 = json.loads(jsonl_p.read_text(encoding="utf-8").splitlines()[0])
                 self.assertAlmostEqual(new_rec0["tiered_gw"], orig_gw, places=9)
 
-                # Negative B: flip 1 `correct` boolean in `posttest_samples` MUST be rejected & recomputed!
                 lines = jsonl_p.read_text(encoding="utf-8").splitlines()
                 rec1 = json.loads(lines[1])
                 first_hk = sorted(rec1["posttest_samples"].keys())[0]
@@ -764,9 +782,9 @@ class TestT076Stage0(unittest.TestCase):
                 jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
                 r_bit = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_MockHybridGrader(trigger_llm_on_wrong=False),
                     concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
@@ -775,21 +793,19 @@ class TestT076Stage0(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_10_live_exceed_1pct_halts_mid_run_with_default_retries_and_concurrency(self) -> None:
+    def test_10_live_exceed_t088_limit_halts_mid_run(self) -> None:
         probs = _make_synthetic_dev_problems(3)
-        wlocks = _make_synthetic_weight_locks()
-        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
-        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+        wlocks, toks, probes = self._g1_setup()
 
         async def _run_abort() -> None:
             with tempfile.TemporaryDirectory() as td:
                 gr = _MockHybridGrader(fail_all_llm=True)
+                tcs, scs = self._g1_clients()
                 res = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=Path(td) / "abort_live",
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=Path(td) / "abort_live",
                     problems=probs, rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks,
-                    template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [_MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)]},
-                    student_clients=[_MockStudentClient()], student_model_name="student-8b",
+                    template_probes=probes, tutor_clients_by_model=tcs,
+                    student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(res["rc"], 2)
@@ -797,8 +813,7 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertIsNotNone(res["report"]["abort_reason"])
                 self.assertGreater(res["report"]["skipped_due_to_abort"], 0)
                 self.assertFalse(res["report"]["comparable_results_valid"])
-                # Must stop early rather than running all 9 x 48 x 3 = 1,296 grader calls!
-                self.assertLess(gr.calls, 100)
+                self.assertLess(gr.calls, 250)
 
         asyncio.run(_run_abort())
 
@@ -837,8 +852,8 @@ class TestT076Stage0(unittest.TestCase):
         self.assertFalse(r_dup["closed_ok"])
         self.assertEqual(r_dup["duplicate_slots_count"], 1)
 
-    def test_12_paired_bootstrap_did_schedule_and_dry_run(self) -> None:
-        offsets = {"C1": 0.20, "C2": 0.25, "C3": 0.30, "A4": 0.26, "A1": 0.18, "A3": 0.21, "A6": 0.24}
+    def test_12_paired_bootstrap_4arm_no_did_schedule_and_dry_run(self) -> None:
+        offsets = {"C1": 0.20, "C2": 0.25, "C3": 0.30, "A4": 0.26}
         pids = [f"p{i:02d}" for i in range(20)]
         recs = []
         for idx, pid in enumerate(pids):
@@ -850,7 +865,7 @@ class TestT076Stage0(unittest.TestCase):
                         "tiered_gw": base + offsets[arm], "tiered_pre_acc": 0.30, "tiered_post_acc": 0.30 + offsets[arm],
                         "eduardo_g": base + offsets[arm] * 0.8, "eduardo_pre_acc": 0.35, "eduardo_post_acc": 0.35 + offsets[arm] * 0.8,
                         "ever_solved": True, "tutor_turns": 4, "blanked_turns": 0, "finish_reason": "end_of_conversation",
-                        "calls": 10, "failures": 0,
+                        "calls": 100, "failures": 0,
                     }
                 )
         rep = compute_t076_full_report(
@@ -858,8 +873,10 @@ class TestT076Stage0(unittest.TestCase):
         )
         self.assertTrue(rep["comparable_results_valid"])
         comps = {c["label"]: c for c in rep["paired_bootstrap_tiered_gw"]["comparisons"]}
+        self.assertEqual(set(comps.keys()), {"C3 - A4", "C3 - C1", "C2 - C1", "C3 - C2", "A4 - C1"})
         self.assertAlmostEqual(comps["C3 - C1"]["point_pp"], 10.0, places=3)
-        self.assertAlmostEqual(rep["paired_bootstrap_tiered_gw"]["did"]["point_pp"], 4.0, places=3)
+        self.assertAlmostEqual(comps["C3 - A4"]["point_pp"], 4.0, places=3)
+        self.assertIsNone(rep["paired_bootstrap_tiered_gw"]["did"])
 
         sched = build_interleaved_schedule([f"d{i}" for i in range(4)], T076_GROUP1_ARMS, 1)
         self.assertEqual(set(sched[i * 4]["arm_id"] for i in range(4)), set(T076_GROUP1_ARMS))
@@ -868,14 +885,14 @@ class TestT076Stage0(unittest.TestCase):
         with patch("sys.stdout", buf):
             rc = runner_main(["--mode", "dry-run"])
         self.assertEqual(rc, 0)
-        self.assertIn("status: T076_STAGE0_DRYRUN_OK", buf.getvalue())
-
+        out = buf.getvalue()
+        self.assertIn("status: T076_STAGE0_DRYRUN_OK", out)
+        self.assertIn("fail_rate_policy: t088_hybrid", out)
+        self.assertIn("planned_stage1_smoke_rollouts: 12", out)
+        self.assertIn("planned_stage2_dev100_rollouts: 1600", out)
+        self.assertIn("planned_stage2_posttest_attempts: 71168", out)
 
     def test_13_dialogue_grader_tech_fail_live_abort_restart_parity_and_missing_solve(self) -> None:
-        """Inbox #4 #1/#3: dialogue grader GradeResult(llm_called=True, technical_failure=True)
-        hits LiveArmMonitor in real time, halts >1% on first run with rc=2, exact restart matches
-        calls/failures/rc, and failed dialogue grader turns record ever_solved=None (not False).
-        """
         from dataclasses import dataclass
 
         @dataclass
@@ -892,20 +909,16 @@ class TestT076Stage0(unittest.TestCase):
                 return _FakeGradeResult(correct=True, llm_called=False, technical_failure=False, method="rule")
 
         probs = _make_synthetic_dev_problems(3)
-        wlocks = _make_synthetic_weight_locks()
-        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
-        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+        wlocks, toks, probes = self._g1_setup()
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
                 run_dir = Path(td) / "dlg_grader_abort"
-                tcs = {"qwen36_27b": [_MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)]}
-                scs = [_MockStudentClient("The answer is \\boxed{42}.")]
+                tcs, scs = self._g1_clients()
                 gr = _DialogueOnlyFailGrader()
 
-                # Run 1: Group 2, 3 probs, concurrency=12, default retries=2
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=12, student_concurrency=12, max_retries_per_slot=2, bootstrap_draws=100,
@@ -914,31 +927,29 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertEqual(r1["status"], "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED")
                 self.assertFalse(r1["report"]["comparable_results_valid"])
                 c1 = sum(v["calls"] for v in r1["report"]["live_arm_monitor"].values())
-                f1 = sum(v["failures"] for v in r1["report"]["live_arm_monitor"].values())
+                f1 = sum(v["final_failures"] for v in r1["report"]["live_arm_monitor"].values())
                 self.assertGreater(f1, 0)
 
-                # Run 2: exact restart on same dir -> MUST produce identical calls, failures, status, rc=2
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=12, student_concurrency=12, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 c2 = sum(v["calls"] for v in r2["report"]["live_arm_monitor"].values())
-                f2 = sum(v["failures"] for v in r2["report"]["live_arm_monitor"].values())
+                f2 = sum(v["final_failures"] for v in r2["report"]["live_arm_monitor"].values())
                 self.assertEqual(r2["rc"], r1["rc"])
                 self.assertEqual(r2["status"], r1["status"])
                 self.assertEqual((c2, f2), (c1, f1))
 
-            # Single dialogue grader failure (no abort) -> ever_solved=None, solved_turn=None, excluded from solve den
             specs = build_all_t076_arm_specs()
             res_single = await run_t076_dialogue_with_telemetry(
-                spec=specs["A1"], problem_id="p_miss_solve", rollout_idx=0,
+                spec=specs["C1"], problem_id="p_miss_solve", rollout_idx=0,
                 problem="Solve x = 42.", gold_answer="42",
                 tutor_client=_MockTutorClient(list(_STANDARD_TUTOR_CYCLE)),
-                tutor_model="tutor-qwen36-27b",
+                tutor_model="tutor-qwen38-27b",
                 student_client=_MockStudentClient("maybe 41"), student_model="student-8b",
-                grader=_DialogueOnlyFailGrader(), tokenizer=_RoundTripTokenizer("qwen36"),
+                grader=_DialogueOnlyFailGrader(), tokenizer=_RoundTripTokenizer("qwen38"),
                 weight_sha256="w", template_sha256="t",
             )
             self.assertIsNone(res_single["ever_solved"])
@@ -946,10 +957,10 @@ class TestT076Stage0(unittest.TestCase):
             self.assertTrue(res_single["dialogue_grader_tech_failed"])
 
             rep = compute_t076_full_report(
-                [res_single, {"problem_id": "p2", "arm_id": "A1", "rollout_idx": 0, "final_valid": True, "ever_solved": True, "calls": 10, "failures": 0}],
-                expected_problem_ids=["p_miss_solve", "p2"], expected_arms=("A1",), rollouts_per_problem=1, bootstrap_draws=100,
+                [res_single, {"problem_id": "p2", "arm_id": "C1", "rollout_idx": 0, "final_valid": True, "ever_solved": True, "calls": 100, "failures": 0}],
+                expected_problem_ids=["p_miss_solve", "p2"], expected_arms=("C1",), rollouts_per_problem=1, bootstrap_draws=100,
             )
-            proc = rep["per_arm"]["A1"]["process"]
+            proc = rep["per_arm"]["C1"]["process"]
             self.assertEqual(proc["example_solve_den"], 1)
             self.assertEqual(proc["example_solve_missing_count"], 1)
             self.assertEqual(proc["example_solve_rate"], 1.0)
@@ -957,13 +968,8 @@ class TestT076Stage0(unittest.TestCase):
         asyncio.run(_run())
 
     def test_14_incomplete_cache_flipped_sample_rejected_end_to_end(self) -> None:
-        """Inbox #4 #2/#3: flipping 1 valid sample inside an incomplete (final_valid=False) record
-        MUST be rejected by load_cached_slots_state and NOT enter partial_resumable.
-        """
         probs = _make_synthetic_dev_problems(6)
-        wlocks = _make_synthetic_weight_locks()
-        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
-        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+        wlocks, toks, probes = self._g1_setup()
 
         class _Sub1PctFailGrader:
             def __init__(self, active: bool) -> None:
@@ -981,21 +987,18 @@ class TestT076Stage0(unittest.TestCase):
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
                 run_dir = Path(td) / "incomplete_tamper"
-                tc = _MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)
-                sc = _MockStudentClient("The answer is \\boxed{42}.")
+                tcs, scs = self._g1_clients()
 
-                # Run 1: produces 18 rows with 3 incomplete (final_valid=False) rows on prob 5
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_Sub1PctFailGrader(True),
                     concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(r1["rc"], 2)
 
-                # Flip 1 already-correct author sample (sample_idx=1) in ONE incomplete row
-                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen36_group_slots.jsonl"
+                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen38_eduardo_group_slots.jsonl"
                 lines = jsonl_p.read_text(encoding="utf-8").splitlines()
                 flipped_pid = None
                 for idx, ln in enumerate(lines):
@@ -1009,18 +1012,16 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertIsNotNone(flipped_pid)
                 jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-                # Run 2: tampered incomplete row MUST be rejected (NOT partial_resumed); only the other 2 partial-resume
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_Sub1PctFailGrader(False),
                     concurrency=4, student_concurrency=4, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(r2["rc"], 0)
                 self.assertEqual(r2["report"]["rejected_cached_lines"], 1)
-                self.assertEqual(r2["report"]["partial_resumed_slots"], 2)
-                # Verify recomputed slot restored 100% author accuracy (1.0, NOT 15/16 = 0.9375)
+                self.assertEqual(r2["report"]["partial_resumed_slots"], 3)
                 final_recs = [json.loads(l) for l in jsonl_p.read_text(encoding="utf-8").splitlines() if l.strip()]
                 target = [r for r in final_recs if (r["problem_id"], r["arm_id"]) == flipped_pid][0]
                 self.assertAlmostEqual(target["eduardo_post_acc"], 1.0, places=9)
@@ -1028,41 +1029,34 @@ class TestT076Stage0(unittest.TestCase):
         asyncio.run(_run())
 
     def test_15_duplicate_valid_row_appended_blocks_and_preserves_cache_file(self) -> None:
-        """Inbox #4 #2/#3: appending a duplicate valid row to a 9-row cache MUST return rc=2,
-        report duplicate_slots_count=1, block comparisons, and NEVER overwrite the raw cache file.
-        """
         probs = _make_synthetic_dev_problems(3)
-        wlocks = _make_synthetic_weight_locks()
-        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
-        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+        wlocks, toks, probes = self._g1_setup()
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
                 run_dir = Path(td) / "dup_valid_test"
-                tc = _MockTutorClient(_STANDARD_TUTOR_CYCLE, repeat_cycle=True)
-                sc = _MockStudentClient("The answer is \\boxed{42}.")
+                tcs, scs = self._g1_clients()
                 gr = _MockHybridGrader(trigger_llm_on_wrong=False)
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=gr,
                     concurrency=4, student_concurrency=4, bootstrap_draws=100,
                 )
                 self.assertEqual(r1["rc"], 0)
 
-                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen36_group_slots.jsonl"
+                jsonl_p = run_dir / "transcripts" / "t076_smoke_qwen38_eduardo_group_slots.jsonl"
                 orig_lines = jsonl_p.read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(orig_lines), 9)
-                # Append a duplicate of row 0 -> 10 lines total
+                self.assertEqual(len(orig_lines), 12)
                 raw_with_dup = "\n".join(orig_lines + [orig_lines[0]]) + "\n"
                 jsonl_p.write_text(raw_with_dup, encoding="utf-8")
 
                 r_dup = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
-                    tutor_clients_by_model={"qwen36_27b": [tc]}, student_clients=[sc],
+                    tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=gr,
                     concurrency=4, student_concurrency=4, bootstrap_draws=100,
                 )
@@ -1071,91 +1065,92 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertEqual(r_dup["report"]["reconciliation"]["duplicate_slots_count"], 1)
                 self.assertFalse(r_dup["report"]["reconciliation"]["closed_ok"])
                 self.assertFalse(r_dup["report"]["comparable_results_valid"])
-                # Raw 10-line cache file MUST remain completely untouched as forensic evidence!
                 self.assertEqual(jsonl_p.read_text(encoding="utf-8"), raw_with_dup)
 
         asyncio.run(_run())
 
-    def test_16_teacher_empty_reply_counted_for_a1_a6_and_restart_parity(self) -> None:
-        """Inbox #5: teacher returning empty string on turn 1 MUST count failures=1 in both
-        persisted record and LiveArmMonitor (matching T-070 for both A1 & A6), halt >1% on
-        first run, and produce identical calls/failures/rc on exact restart.
-        """
+    def test_16_teacher_empty_reply_counted_for_c1_c3_and_restart_parity(self) -> None:
         from training.t070_csbsp_supplement.live_rollout import rollout_t070_dialogue
         from training.t076_cross_backbone.rollout_and_cache import LiveArmMonitor
 
         specs = build_all_t076_arm_specs()
         probs = _make_synthetic_dev_problems(1)
-        wlocks = _make_synthetic_weight_locks()
-        toks = {"qwen36_27b": _RoundTripTokenizer("qwen36")}
-        probes = {"qwen36_27b": probe_template_serialization(toks["qwen36_27b"], model_key="qwen36_27b")}
+        wlocks, toks, probes = self._g1_setup()
 
         async def _run() -> None:
-            # 1) Direct parity vs frozen T-070 for BOTH A1 (author loop) and A6 (memory loop)
-            for aid in ("A1", "A6"):
+            for aid in ("C1", "C3"):
                 spec = specs[aid]
                 t070_res = await rollout_t070_dialogue(
                     spec=spec, problem="Solve x = 42.", gold_answer="42",
-                    tutor_client=_MockTutorClient([("", "stop")]), tutor_model="tutor-qwen36-27b",
+                    tutor_client=_MockTutorClient([("", "stop")]), tutor_model="tutor-qwen38-27b",
                     student_client=_MockStudentClient(), student_model="student-8b",
-                    grader=_MockHybridGrader(), tokenizer=_RoundTripTokenizer("qwen36"),
+                    grader=_MockHybridGrader(), tokenizer=_RoundTripTokenizer("qwen38"),
                 )
                 mon = LiveArmMonitor([aid])
                 t076_res = await run_t076_dialogue_with_telemetry(
                     spec=spec, problem_id="p_empty_1", rollout_idx=0,
                     problem="Solve x = 42.", gold_answer="42",
-                    tutor_client=_MockTutorClient([("", "stop")]), tutor_model="tutor-qwen36-27b",
+                    tutor_client=_MockTutorClient([("", "stop")]), tutor_model="tutor-qwen38-27b",
                     student_client=_MockStudentClient(), student_model="student-8b",
-                    grader=_MockHybridGrader(), tokenizer=_RoundTripTokenizer("qwen36"),
+                    grader=_MockHybridGrader(), tokenizer=_RoundTripTokenizer("qwen38"),
                     weight_sha256="w", template_sha256="t", monitor=mon,
                 )
                 self.assertEqual(t070_res["finish_reason"], "teacher_empty")
                 self.assertEqual(t076_res["finish_reason"], "teacher_empty")
                 self.assertTrue(t076_res["dialogue_tech_failed"])
                 self.assertEqual(t076_res["failures"], int(t070_res["failures"]))
-                self.assertEqual(t076_res["failures"], 1)
-                self.assertEqual(mon.snapshot()[aid]["failures"], 1)
-                self.assertEqual(mon.snapshot()[aid]["calls"], 1)
-                self.assertTrue(mon.abort_event.is_set())
+                snap = mon.snapshot()[aid]
+                self.assertEqual((snap["calls"], snap["final_failures"]), (1, 1))
+                # T-088 runtime limit is max(1, 1*0.01)=1 -> not aborted at 1; strict 1% fails at end!
+                self.assertFalse(mon.abort_event.is_set())
+                self.assertTrue(snap["exceeds_1pct_limit"])
 
-            # 2) Full execute_group_run E2E: first run halts >1% (rc=2); exact restart matches counts & rc
             with tempfile.TemporaryDirectory() as td:
                 run_dir = Path(td) / "teacher_empty_e2e"
-                tcs = {"qwen36_27b": [_MockTutorClient([("", "stop")], repeat_cycle=True)]}
-                scs = [_MockStudentClient()]
+                tcs, scs = self._g1_clients(tutor_cycle=[("", "stop")])
                 gr = _MockHybridGrader()
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 self.assertEqual(r1["rc"], 2)
-                self.assertEqual(r1["status"], "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED")
                 self.assertFalse(r1["report"]["comparable_results_valid"])
                 c1 = sum(v["calls"] for v in r1["report"]["live_arm_monitor"].values())
-                f1 = sum(v["failures"] for v in r1["report"]["live_arm_monitor"].values())
-                self.assertEqual((c1, f1), (1, 1))
+                f1 = sum(v["final_failures"] for v in r1["report"]["live_arm_monitor"].values())
+                self.assertGreater(f1, 0)
 
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen36_group", run_dir=run_dir, problems=probs,
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
                 )
                 c2 = sum(v["calls"] for v in r2["report"]["live_arm_monitor"].values())
-                f2 = sum(v["failures"] for v in r2["report"]["live_arm_monitor"].values())
+                f2 = sum(v["final_failures"] for v in r2["report"]["live_arm_monitor"].values())
                 self.assertEqual(r2["rc"], r1["rc"])
-                self.assertEqual(r2["status"], r1["status"])
-                self.assertEqual((c2, f2), (c1, f1))
+                self.assertEqual(r2["status"], "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED")
+                self.assertEqual(r1["status"], "T076_HARD_STOP_TECH_FAIL_RATE_EXCEEDED")
+                # Resume accumulates without resetting: f2 exceeds f1 and triggers runtime abort
+                self.assertGreaterEqual(f2, f1)
+                self.assertGreaterEqual(c2, c1)
+                self.assertIsNotNone(r2["report"]["abort_reason"])
+                # Third restart after runtime abort matches r2 exactly (0 new calls)
+                r3 = await execute_group_run(
+                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
+                    tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
+                    grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
+                )
+                c3 = sum(v["calls"] for v in r3["report"]["live_arm_monitor"].values())
+                f3 = sum(v["final_failures"] for v in r3["report"]["live_arm_monitor"].values())
+                self.assertEqual((r3["rc"], r3["status"], c3, f3), (r2["rc"], r2["status"], c2, f2))
 
         asyncio.run(_run())
 
     def test_17_raw_visible_private_tag_stripped_not_hard_stop(self) -> None:
-        """Stage 1 fix: model emitting [Spine] after </think> in visible_raw is stripped by T-051/T-070
-        into clean visible_clean (student view), so isolated_ok remains True and raw_visible_leak_count
-        is recorded as telemetry; only surviving visible_clean leaks trigger isolated_ok=False."""
         msgs = [
             {"role": "user", "content": "Help me solve x + 1 = 2."},
             {
@@ -1172,8 +1167,7 @@ class TestT076Stage0(unittest.TestCase):
         self.assertEqual(iso["raw_visible_leak_count"], 1)
         self.assertEqual(iso["raw_visible_leaks"][0]["channel"], "visible_raw")
 
-        from unittest import mock
-        with mock.patch(
+        with patch(
             "training.t076_cross_backbone.rollout_and_cache.split_teacher_thinking_and_visible",
             return_value={"thinking": "", "visible_clean": "[Spine] leaked to student"},
         ):
@@ -1181,6 +1175,225 @@ class TestT076Stage0(unittest.TestCase):
             self.assertFalse(iso_bad["isolated_ok"])
             self.assertEqual(iso_bad["leak_count"], 1)
             self.assertEqual(iso_bad["leaks"][0]["channel"], "visible_clean")
+
+    def test_18_t088_default_policy_and_exact_boundaries(self) -> None:
+        from training.t076_cross_backbone.rollout_and_cache import (
+            DEFAULT_FAIL_RATE_POLICY,
+            LiveArmMonitor,
+            exceeds_strict_rate_limit,
+            exceeds_t088_runtime_limit,
+        )
+        self.assertEqual(DEFAULT_FAIL_RATE_POLICY, "t088_hybrid")
+        mon_def = LiveArmMonitor(["C1"])
+        self.assertEqual(mon_def.fail_rate_policy, "t088_hybrid")
+
+        # 1/99: runtime allowed (1 <= max(1, 0.99)=1), end strict 1% FAILS (1/99 > 0.01)
+        self.assertFalse(exceeds_t088_runtime_limit(1, 99))
+        self.assertTrue(exceeds_strict_rate_limit(1, 99))
+
+        # 1/100: runtime allowed, end strict 1% PASSES
+        self.assertFalse(exceeds_t088_runtime_limit(1, 100))
+        self.assertFalse(exceeds_strict_rate_limit(1, 100))
+
+        # 2/100: runtime ABORTS immediately (2 > max(1, 1.0)=1)
+        self.assertTrue(exceeds_t088_runtime_limit(2, 100))
+        self.assertTrue(exceeds_strict_rate_limit(2, 100))
+
+        # 2/200: runtime allowed (2 <= max(1, 2.0)=2), end strict 1% PASSES
+        self.assertFalse(exceeds_t088_runtime_limit(2, 200))
+        self.assertFalse(exceeds_strict_rate_limit(2, 200))
+
+        # 3/200: runtime ABORTS immediately (3 > max(1, 2.0)=2)
+        self.assertTrue(exceeds_t088_runtime_limit(3, 200))
+
+        # Rescued retry: raw_attempt_failures=1, rescued_retries=1, final_failures=0 -> NOT aborted, passes strict 1%
+        mon_r = LiveArmMonitor(["C3"])
+        mon_r.record("C3", calls=2, final_failures=0, raw_failures=1, rescued_retries=1, retries=1)
+        self.assertFalse(mon_r.abort_event.is_set())
+        snap_r = mon_r.snapshot()["C3"]
+        self.assertEqual(snap_r["final_failures"], 0)
+        self.assertEqual(snap_r["raw_attempt_failures"], 1)
+        self.assertEqual(snap_r["rescued_retries"], 1)
+        self.assertFalse(snap_r["exceeds_1pct_limit"])
+
+        # Seed history accumulates across resumes without resetting
+        mon_r.seed_history("C3", calls=97, final_failures=1, raw_attempt_failures=1, retries=0)
+        self.assertFalse(mon_r.abort_event.is_set())
+        self.assertTrue(mon_r.snapshot()["C3"]["exceeds_1pct_limit"])  # 1/99 > 1%
+        mon_r.record("C3", calls=1)  # now 1/100
+        self.assertFalse(mon_r.snapshot()["C3"]["exceeds_1pct_limit"])  # 1/100 == 1%
+        mon_r.record("C3", calls=0, final_failures=1)  # now 2/100 -> ABORT!
+        self.assertTrue(mon_r.abort_event.is_set())
+
+        # Reconciliation strict 1% boundary check (1/99 fails, 1/100 passes)
+        r_99 = reconcile_slots_and_posttest(
+            [{"problem_id": "p1", "arm_id": "C1", "rollout_idx": 0, "calls": 99, "failures": 1, "final_valid": True}],
+            expected_problem_ids=["p1"], expected_arms=("C1",), rollouts_per_problem=1,
+        )
+        self.assertFalse(r_99["closed_ok"])
+        self.assertEqual(r_99["exceeded_fail_rate_arms"], ["C1"])
+
+        r_100 = reconcile_slots_and_posttest(
+            [{"problem_id": "p1", "arm_id": "C1", "rollout_idx": 0, "calls": 100, "failures": 1, "final_valid": True}],
+            expected_problem_ids=["p1"], expected_arms=("C1",), rollouts_per_problem=1,
+        )
+        self.assertTrue(r_100["closed_ok"])
+        self.assertEqual(r_100["exceeded_fail_rate_arms"], [])
+
+    def test_19_four_arm_missing_arm_and_qwen36_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            select_group_arms("qwen36_group")
+        self.assertEqual(select_group_arms("qwen38_eduardo_group"), ("C1", "C2", "C3", "A4"))
+        self.assertEqual(select_group_arms("all"), ("C1", "C2", "C3", "A4"))
+
+        # Dropping ANY one of the 4 arms MUST fail reconciliation closure
+        for missing_arm in ("C1", "C2", "C3", "A4"):
+            recs = [
+                {
+                    "problem_id": "p1", "arm_id": a, "rollout_idx": 0, "final_valid": True,
+                    "tiered_gw": 0.2, "eduardo_g": 0.1, "calls": 100, "failures": 0,
+                }
+                for a in T076_ALL_ARMS if a != missing_arm
+            ]
+            rep = compute_t076_full_report(
+                recs, expected_problem_ids=["p1"], expected_arms=T076_ALL_ARMS, rollouts_per_problem=1, bootstrap_draws=50
+            )
+            self.assertFalse(rep["reconciliation"]["closed_ok"], f"missing {missing_arm} must fail")
+            self.assertFalse(rep["comparable_results_valid"])
+            self.assertEqual(rep["reconciliation"]["missing_slots_count"], 1)
+
+    def test_20_grading_package_check_positive_and_negatives(self) -> None:
+        import importlib.metadata as md
+
+        class _FakeDist:
+            def __init__(self, ver: str, loc: str) -> None:
+                self.version = ver
+                self._loc = loc
+
+            def locate_file(self, _p: str) -> str:
+                return self._loc
+
+        class _FakeMod:
+            def __init__(self, path: str) -> None:
+                self.__file__ = path
+
+        with tempfile.TemporaryDirectory() as td:
+            benv = str(Path(td) / "base_env")
+            iso = str(Path(td) / "deps_l2s154" / "site")
+            Path(benv).mkdir(parents=True)
+            Path(iso).mkdir(parents=True)
+
+            dists_ok = {
+                "math-verify": _FakeDist("0.8.0", f"{benv}/site/math_verify/__init__.py"),
+                "latex2sympy2-extended": _FakeDist("1.10.2", f"{benv}/site/latex2sympy2_extended/__init__.py"),
+                "latex2sympy2": _FakeDist("1.5.4", f"{iso}/latex2sympy2.py"),
+            }
+            mods_ok = {
+                "math_verify": _FakeMod(f"{benv}/site/math_verify/__init__.py"),
+                "latex2sympy2_extended": _FakeMod(f"{benv}/site/latex2sympy2_extended/__init__.py"),
+                "latex2sympy2": _FakeMod(f"{iso}/latex2sympy2.py"),
+            }
+            with patch("importlib.metadata.distribution", side_effect=lambda n: dists_ok[n]),                  patch("importlib.import_module", side_effect=lambda m: mods_ok[m]):
+                ok = check_grading_packages(base_env_dir=benv, isolated_site_dir=iso)
+            self.assertTrue(ok["ok"], ok)
+            self.assertEqual(ok["packages"]["latex2sympy2"]["dist_origin"], "isolated")
+            self.assertEqual(ok["packages"]["math-verify"]["dist_origin"], "base_env")
+
+            # Missing latex2sympy2
+            def _missing_l2s(name: str):
+                if name == "latex2sympy2":
+                    raise md.PackageNotFoundError(name)
+                return dists_ok[name]
+
+            with patch("importlib.metadata.distribution", side_effect=_missing_l2s),                  patch("importlib.import_module", side_effect=lambda m: (_ for _ in ()).throw(ImportError("no mod")) if m == "latex2sympy2" else mods_ok[m]):
+                bad_miss = check_grading_packages(base_env_dir=benv, isolated_site_dir=iso)
+            self.assertFalse(bad_miss["ok"])
+            self.assertFalse(bad_miss["packages"]["latex2sympy2"]["import_ok"])
+
+            # Wrong version
+            dists_bad_v = dict(dists_ok)
+            dists_bad_v["math-verify"] = _FakeDist("0.9.0", f"{benv}/site/math_verify/__init__.py")
+            with patch("importlib.metadata.distribution", side_effect=lambda n: dists_bad_v[n]),                  patch("importlib.import_module", side_effect=lambda m: mods_ok[m]):
+                bad_ver = check_grading_packages(base_env_dir=benv, isolated_site_dir=iso)
+            self.assertFalse(bad_ver["ok"])
+
+            # CLI exit code 2 on failure
+            buf = io.StringIO()
+            with patch("sys.stdout", buf), patch("sys.stderr", io.StringIO()),                  patch("importlib.metadata.distribution", side_effect=_missing_l2s),                  patch("importlib.import_module", side_effect=lambda m: (_ for _ in ()).throw(ImportError("no mod")) if m == "latex2sympy2" else mods_ok[m]):
+                rc = weight_locks_main(["--check-grading-packages", "--base-env-dir", benv, "--isolated-site-dir", iso])
+            self.assertEqual(rc, 2)
+            self.assertIn("status: T076_GRADING_PACKAGES_FAILED", buf.getvalue())
+
+    def test_21_qwen4_no_hash_shard_and_byte_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qd = Path(td) / "Qwen4-35B-A3B"
+            qd.mkdir()
+            (qd / "config.json").write_text("{}", encoding="utf-8")
+            shards = [f"model-{i:05d}-of-00033.safetensors" for i in range(1, 34)]
+            (qd / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {f"w{i}": s for i, s in enumerate(shards)}}), encoding="utf-8"
+            )
+            for s in shards:
+                (qd / s).write_bytes(b"a" * 10)
+            ok_q4 = verify_qwen4_weight_lock_no_hash(
+                qwen4_dir=qd, expected_shard_count=33, expected_total_shard_bytes=330
+            )
+            self.assertTrue(ok_q4["qwen4_ok"])
+            self.assertFalse(ok_q4["computed_file_hash"])
+            with self.assertRaises(AssertionError):
+                verify_qwen4_weight_lock_no_hash(
+                    qwen4_dir=qd, expected_shard_count=33, expected_total_shard_bytes=331
+                )
+            with self.assertRaises(AssertionError):
+                verify_qwen4_weight_lock_no_hash(
+                    qwen4_dir=qd, expected_shard_count=32, expected_total_shard_bytes=330
+                )
+
+    def test_22_teacher_empty_after_rescued_proxy_exception_counted(self) -> None:
+        from training.t076_cross_backbone.rollout_and_cache import LiveArmMonitor
+
+        class _FlakyThenEmptyTutor:
+            def __init__(self) -> None:
+                self.n = 0
+                self.completions = self
+
+            async def create(self, **kwargs):
+                self.n += 1
+                if self.n == 1:
+                    raise RuntimeError("transient network blip")
+                return type(
+                    "_Resp",
+                    (),
+                    {
+                        "choices": [type("_C", (), {"text": "", "finish_reason": "stop"})()],
+                        "usage": type("_U", (), {"prompt_tokens": 5, "completion_tokens": 0})(),
+                    },
+                )()
+
+        async def _call_with_1_retry(fn, *args, **kwargs):
+            try:
+                return await fn(*args)
+            except Exception:
+                return await fn(*args)
+
+        async def _run() -> None:
+            specs = build_all_t076_arm_specs()
+            mon = LiveArmMonitor(["C1"])
+            with patch("eduardo.utils.call_openai_with_retries", side_effect=_call_with_1_retry):
+                res = await run_t076_dialogue_with_telemetry(
+                    spec=specs["C1"], problem_id="p_combo", rollout_idx=0,
+                    problem="Solve x = 1.", gold_answer="1",
+                    tutor_client=_FlakyThenEmptyTutor(), tutor_model="tutor-qwen38-27b",
+                    student_client=_MockStudentClient(), student_model="student-8b",
+                    grader=_MockHybridGrader(), tokenizer=_RoundTripTokenizer("qwen38"),
+                    weight_sha256="w", template_sha256="t", monitor=mon, is_final_attempt=True,
+                )
+            self.assertEqual(res["finish_reason"], "teacher_empty")
+            snap = mon.snapshot()["C1"]
+            self.assertEqual(snap["final_failures"], 1)
+            self.assertEqual(snap["raw_attempt_failures"], 2)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

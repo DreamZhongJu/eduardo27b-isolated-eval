@@ -19,6 +19,7 @@ Key guarantees (Rework 2):
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 import hashlib
 import json
 import time
@@ -47,61 +48,121 @@ class AbortDueToFailRateError(RuntimeError):
     """Raised immediately before dispatching a new request once any arm exceeds 1% fail rate."""
 
 
+DEFAULT_FAIL_RATE_POLICY = "t088_hybrid"
+
+
+def exceeds_t088_runtime_limit(final_failures: int, calls: int, max_fail_rate: float = MAX_TECH_FAIL_RATE) -> bool:
+    """T-088 runtime rule (Inbox #9): abort when final_failures > max(1, calls * 1%)."""
+    rate_dec = Decimal(str(max_fail_rate))
+    limit = max(Decimal(1), Decimal(int(calls)) * rate_dec)
+    return Decimal(int(final_failures)) > limit
+
+
+def exceeds_strict_rate_limit(final_failures: int, calls: int, max_fail_rate: float = MAX_TECH_FAIL_RATE) -> bool:
+    """T-088 end-of-stage rule (Inbox #9): strict final_failures / calls <= 1%."""
+    if int(calls) <= 0:
+        return int(final_failures) > 0
+    rate_dec = Decimal(str(max_fail_rate))
+    return Decimal(int(final_failures)) > Decimal(int(calls)) * rate_dec
+
+
 class LiveArmMonitor:
-    """Per-request cumulative call/failure/retry tracker with instant >1% abort trigger."""
+    """Per-arm cumulative tracker using T-088 stop-report rule (default per T-076 Inbox #9).
+
+    - During run: abort immediately when an arm's `final_failures > max(1, calls * 1%)`.
+    - End of stage: strict check `final_failures <= calls * 1%` (enforced by reconciliation).
+    - Retried-and-succeeded transient errors are tracked in `rescued_retries` and `raw_attempt_failures`,
+      NOT counted in `final_failures`.
+    - All counters accumulate across resumes and are never reset to zero.
+    """
 
     def __init__(self, arms: Sequence[str], max_fail_rate: float = MAX_TECH_FAIL_RATE) -> None:
+        self.fail_rate_policy = DEFAULT_FAIL_RATE_POLICY
         self.max_fail_rate = float(max_fail_rate)
         self.calls: dict[str, int] = {str(a): 0 for a in arms}
-        self.failures: dict[str, int] = {str(a): 0 for a in arms}
+        self.final_failures: dict[str, int] = {str(a): 0 for a in arms}
+        self.raw_attempt_failures: dict[str, int] = {str(a): 0 for a in arms}
+        self.rescued_retries: dict[str, int] = {str(a): 0 for a in arms}
         self.retries: dict[str, int] = {str(a): 0 for a in arms}
         self.abort_event = asyncio.Event()
         self.abort_reason: Optional[str] = None
 
-    def seed_history(self, arm_id: str, *, calls: int, failures: int, retries: int) -> None:
-        a = str(arm_id)
-        self.calls[a] = self.calls.get(a, 0) + int(calls)
-        self.failures[a] = self.failures.get(a, 0) + int(failures)
-        self.retries[a] = self.retries.get(a, 0) + int(retries)
-        c = self.calls[a]
-        f = self.failures[a]
-        if c > 0 and (f / c) > self.max_fail_rate and not self.abort_event.is_set():
+    def _check_runtime_trigger(self, arm_id: str) -> None:
+        c = self.calls[arm_id]
+        ff = self.final_failures[arm_id]
+        if exceeds_t088_runtime_limit(ff, c, self.max_fail_rate) and not self.abort_event.is_set():
+            limit = max(Decimal(1), Decimal(c) * Decimal(str(self.max_fail_rate)))
             self.abort_reason = (
-                f"HARD STOP: Arm {a} exceeded {self.max_fail_rate:.2%} tech failure rate "
-                f"({f}/{c} = {f / c:.4%})"
+                f"HARD STOP: Arm {arm_id} exceeded T-088 runtime limit "
+                f"final_failures={ff} > max(1, {c}*{self.max_fail_rate})={limit}"
             )
             self.abort_event.set()
+
+    def seed_history(
+        self,
+        arm_id: str,
+        *,
+        calls: int = 0,
+        final_failures: Optional[int] = None,
+        failures: Optional[int] = None,
+        raw_attempt_failures: int = 0,
+        rescued_retries: int = 0,
+        retries: int = 0,
+    ) -> None:
+        a = str(arm_id)
+        ff = int(final_failures if final_failures is not None else (failures or 0))
+        rf = max(int(raw_attempt_failures), ff)
+        self.calls[a] = self.calls.get(a, 0) + int(calls)
+        self.final_failures[a] = self.final_failures.get(a, 0) + ff
+        self.raw_attempt_failures[a] = self.raw_attempt_failures.get(a, 0) + rf
+        self.rescued_retries[a] = self.rescued_retries.get(a, 0) + int(rescued_retries)
+        self.retries[a] = self.retries.get(a, 0) + int(retries)
+        self._check_runtime_trigger(a)
 
     def check_not_aborted(self) -> None:
         if self.abort_event.is_set():
-            raise AbortDueToFailRateError(self.abort_reason or "aborted due to >1% fail rate")
+            raise AbortDueToFailRateError(self.abort_reason or "aborted due to T-088 fail rate limit")
 
-    def record(self, arm_id: str, *, calls: int = 0, failures: int = 0, retries: int = 0) -> None:
+    def record(
+        self,
+        arm_id: str,
+        *,
+        calls: int = 0,
+        final_failures: Optional[int] = None,
+        failures: Optional[int] = None,
+        raw_failures: Optional[int] = None,
+        rescued_retries: int = 0,
+        retries: int = 0,
+    ) -> None:
         a = str(arm_id)
+        ff = int(final_failures if final_failures is not None else (failures or 0))
+        rf = ff if raw_failures is None else int(raw_failures)
         self.calls[a] = self.calls.get(a, 0) + int(calls)
-        self.failures[a] = self.failures.get(a, 0) + int(failures)
+        self.final_failures[a] = self.final_failures.get(a, 0) + ff
+        self.raw_attempt_failures[a] = self.raw_attempt_failures.get(a, 0) + rf
+        self.rescued_retries[a] = self.rescued_retries.get(a, 0) + int(rescued_retries)
         self.retries[a] = self.retries.get(a, 0) + int(retries)
-        c = self.calls[a]
-        f = self.failures[a]
-        if c > 0 and (f / c) > self.max_fail_rate and not self.abort_event.is_set():
-            self.abort_reason = (
-                f"HARD STOP: Arm {a} exceeded {self.max_fail_rate:.2%} tech failure rate "
-                f"({f}/{c} = {f / c:.4%})"
-            )
-            self.abort_event.set()
+        self._check_runtime_trigger(a)
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for a in sorted(self.calls.keys()):
             c = self.calls[a]
-            f = self.failures[a]
-            rate = (f / c) if c > 0 else 0.0
+            ff = self.final_failures[a]
+            rate = (ff / c) if c > 0 else 0.0
+            rt_limit = float(max(Decimal(1), Decimal(c) * Decimal(str(self.max_fail_rate))))
             out[a] = {
+                "fail_rate_policy": self.fail_rate_policy,
                 "calls": c,
-                "failures": f,
+                "failures": ff,
+                "final_failures": ff,
+                "raw_attempt_failures": self.raw_attempt_failures.get(a, 0),
+                "rescued_retries": self.rescued_retries.get(a, 0),
                 "retries": self.retries.get(a, 0),
                 "fail_rate": round(rate, 6),
-                "exceeds_1pct_limit": rate > self.max_fail_rate,
+                "runtime_limit": rt_limit,
+                "exceeds_runtime_limit": exceeds_t088_runtime_limit(ff, c, self.max_fail_rate),
+                "exceeds_1pct_limit": exceeds_strict_rate_limit(ff, c, self.max_fail_rate),
             }
         return out
 
@@ -472,7 +533,7 @@ class _TelemetryCompletionsProxy:
             self.calls_count += n_req
             self.exception_failures += n_req
             if self._monitor is not None and self._arm_id and self._report_to_monitor:
-                self._monitor.record(self._arm_id, calls=n_req, failures=n_req)
+                self._monitor.record(self._arm_id, calls=n_req, raw_failures=n_req)
             raise
         dt = time.monotonic() - t0
 
@@ -682,6 +743,7 @@ async def run_t076_dialogue_with_telemetry(
     student_semaphore: Optional[asyncio.Semaphore] = None,
     monitor: Optional[LiveArmMonitor] = None,
     run_version: str = T076_RUN_VERSION,
+    is_final_attempt: bool = True,
 ) -> dict[str, Any]:
     """Run one T-076 dialogue via T-070's verified rollout + per-request monitoring & telemetry."""
     if monitor is not None:
@@ -751,7 +813,7 @@ async def run_t076_dialogue_with_telemetry(
                 self.calls += c_inc
                 self.failures += f_inc
                 if monitor is not None:
-                    monitor.record(spec.arm_id, calls=c_inc, failures=f_inc)
+                    monitor.record(spec.arm_id, calls=c_inc, final_failures=f_inc)
             self.turn_outcomes.append((turn_num, (is_ok and not tech_fail), tech_fail))
             return g
 
@@ -789,10 +851,23 @@ async def run_t076_dialogue_with_telemetry(
     ) + g_proxy.calls
     exact_failures = int(dialogue_tech_fail) + g_proxy.failures
     proxy_exc_failures = t_proxy.proxy_exception_failures() + s_proxy.proxy_exception_failures()
-    if dialogue_tech_fail and proxy_exc_failures == 0 and monitor is not None:
-        # e.g. teacher_empty: request succeeded without exception so proxy recorded calls=1, failures=0;
-        # credit 1 technical failure to LiveArmMonitor without double-counting exceptions.
-        monitor.record(spec.arm_id, calls=0, failures=1)
+    non_exc_dialogue_fail = dialogue_tech_fail and (
+        roll.get("finish_reason") == "teacher_empty" or proxy_exc_failures == 0
+    )
+    if monitor is not None:
+        if dialogue_tech_fail:
+            if is_final_attempt:
+                monitor.record(
+                    spec.arm_id,
+                    calls=0,
+                    final_failures=1,
+                    raw_failures=(1 if non_exc_dialogue_fail else 0),
+                )
+            elif non_exc_dialogue_fail:
+                monitor.record(spec.arm_id, calls=0, raw_failures=1)
+        elif proxy_exc_failures > 0:
+            # Transient proxy exception occurred inside call_openai_with_retries but dialogue succeeded
+            monitor.record(spec.arm_id, calls=0, rescued_retries=proxy_exc_failures)
     # If any dialogue grader turn had a technical failure before a confirmed solve, mark ever_solved/solved_turn missing (None)
     failed_turns = [t for t, _ok, tf in g_proxy.turn_outcomes if tf]
     first_valid_solve = next((t for t, ok, tf in g_proxy.turn_outcomes if ok and not tf), None)
@@ -822,7 +897,9 @@ async def run_t076_dialogue_with_telemetry(
         **roll,
         "messages": messages,
         "calls": exact_calls,
-        "failures": exact_failures,
+        "failures": (exact_failures if is_final_attempt else g_proxy.failures),
+        "raw_attempt_failures": proxy_exc_failures + int(non_exc_dialogue_fail) + g_proxy.failures,
+        "rescued_retries": (proxy_exc_failures if (not dialogue_tech_fail and proxy_exc_failures > 0) else 0),
         "ever_solved": ever_solved_out,
         "solved_turn": solved_turn_out,
         "dialogue_grader_tech_failed": bool(failed_turns),
@@ -916,10 +993,14 @@ async def run_t076_posttest_standard_with_samples(
 
         missing_sidxs = [s for s in range(int(student_posttest_k)) if s not in sample_map]
         var_calls = 0
-        var_failures = 0
+        var_raw_failures = 0
+        var_final_failures = 0
+        var_rescued = 0
         var_retries = 0
+        prev_failed_sidxs: set[int] = set()
 
         for attempt in range(int(max_sample_retries) + 1):
+            is_last_att = (attempt == int(max_sample_retries))
             if not missing_sidxs:
                 break
             if monitor is not None:
@@ -942,13 +1023,18 @@ async def run_t076_posttest_standard_with_samples(
                 semaphore=student_semaphore,
             )
             var_calls += int(res["total_attempts"])
-            var_failures += int(res["failed_attempts"])
+            var_raw_failures += int(res["failed_attempts"])
 
             responses = list(res["responses"])
             next_missing: list[int] = []
             for pos, s_idx in enumerate(missing_sidxs):
                 if pos >= len(responses) or responses[pos] is None:
                     # Student generation failed for this sample -> mark tech_failed, NEVER mark wrong
+                    prev_failed_sidxs.add(s_idx)
+                    if is_last_att:
+                        var_final_failures += 1
+                        if monitor is not None and arm_id:
+                            monitor.record(arm_id, calls=0, final_failures=1, raw_failures=0)
                     sample_map[s_idx] = {
                         "sample_idx": s_idx,
                         "correct": None,
@@ -981,9 +1067,17 @@ async def run_t076_posttest_standard_with_samples(
                 if used_llm or tech_fail:
                     var_calls += 1
                     if tech_fail:
-                        var_failures += 1
+                        var_raw_failures += 1
                     if monitor is not None and arm_id:
-                        monitor.record(arm_id, calls=1, failures=(1 if tech_fail else 0))
+                        if tech_fail:
+                            monitor.record(
+                                arm_id,
+                                calls=1,
+                                raw_failures=1,
+                                final_failures=(1 if is_last_att else 0),
+                            )
+                        else:
+                            monitor.record(arm_id, calls=1)
                     if judge_telemetry_sink is not None:
                         judge_telemetry_sink.append(
                             {
@@ -1000,6 +1094,9 @@ async def run_t076_posttest_standard_with_samples(
 
                 if tech_fail:
                     # Technical failure MUST NEVER be counted as wrong (correct=None, not False)
+                    prev_failed_sidxs.add(s_idx)
+                    if is_last_att:
+                        var_final_failures += 1
                     sample_map[s_idx] = {
                         "sample_idx": s_idx,
                         "correct": None,
@@ -1009,6 +1106,11 @@ async def run_t076_posttest_standard_with_samples(
                     }
                     next_missing.append(s_idx)
                 else:
+                    if s_idx in prev_failed_sidxs:
+                        var_rescued += 1
+                        prev_failed_sidxs.discard(s_idx)
+                        if monitor is not None and arm_id:
+                            monitor.record(arm_id, calls=0, rescued_retries=1)
                     sample_map[s_idx] = {
                         "sample_idx": s_idx,
                         "correct": is_ok,
@@ -1020,7 +1122,14 @@ async def run_t076_posttest_standard_with_samples(
             missing_sidxs = next_missing
 
         posttest_samples[hw_key] = [sample_map[s] for s in sorted(sample_map.keys())]
-        return {"calls": var_calls, "failures": var_failures, "retries": var_retries}
+        return {
+            "calls": var_calls,
+            "failures": var_final_failures,
+            "final_failures": var_final_failures,
+            "raw_attempt_failures": var_raw_failures,
+            "rescued_retries": var_rescued,
+            "retries": var_retries,
+        }
 
     tasks = [_eval_one(i, v, "sb") for i, v in enumerate(sb_vars)]
     if auth_var is not None:
@@ -1028,14 +1137,19 @@ async def run_t076_posttest_standard_with_samples(
     var_stats = list(await asyncio.gather(*tasks))
 
     total_calls = sum(x["calls"] for x in var_stats)
-    total_failures = sum(x["failures"] for x in var_stats)
+    total_final_failures = sum(x["final_failures"] for x in var_stats)
+    total_raw_failures = sum(x["raw_attempt_failures"] for x in var_stats)
+    total_rescued = sum(x["rescued_retries"] for x in var_stats)
     total_retries = sum(x["retries"] for x in var_stats)
 
     scored = compute_scores_from_posttest_samples(prob, posttest_samples, k_samples=student_posttest_k)
     return {
         "mode": "standard",
         "calls": total_calls,
-        "failures": total_failures,
+        "failures": total_final_failures,
+        "final_failures": total_final_failures,
+        "raw_attempt_failures": total_raw_failures,
+        "rescued_retries": total_rescued,
         "retries": total_retries,
         "tech_failed": (not scored["all_posttest_complete"]),
         "posttest_samples": posttest_samples,

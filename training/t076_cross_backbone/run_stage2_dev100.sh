@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # T-076 Stage 2 full Dev-100 runner on Pro 5000 (8 GPUs, bf16, Agnes 0, local Qwen4 judge).
-# Scope: 100 Dev-100 problems x 7 arms x 4 rollouts = 2,800 rollouts, 124,544 posttest samples.
+# 4-arm single-group only: 100 Dev-100 problems x 4 arms (C1,C2,C3,A4) x 4 rollouts = 1,600 rollouts,
+# 71,168 planned posttest samples.
 # Guard: Requires explicit CONFIRM_STAGE1_PASSED=1 (stage gate; never auto-starts).
+# Zero file hashing (12-26 rule); T-088 fail-rate policy default (Inbox #9).
 
 if [[ "${CONFIRM_STAGE1_PASSED:-0}" != "1" ]]; then
   echo "HARD STOP: Stage 2 requires explicit CONFIRM_STAGE1_PASSED=1 after Stage 1 review." >&2
@@ -13,24 +15,19 @@ fi
 BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"
 RUN_DIR="${RUN_DIR:-${BASE}/runs/t076_cross_backbone_v1/stage2_dev100}"
 QWEN38_DIR="${QWEN38_DIR:-/dev/shm/zhujie_a_group/weights/Qwen3.8-27B}"
-QWEN36_DIR="${QWEN36_DIR:-${BASE}/weights/Qwen3.6-27B}"
 EDUARDO_DIR="${EDUARDO_DIR:-${BASE}/weights/Eduardo-27b-3bbf17e}"
 QWEN4_DIR="${QWEN4_DIR:-${BASE}/weights/Qwen4-35B-A3B}"
 STUDENT_DIR="${STUDENT_DIR:-${BASE}/weights/Meta-Llama-3.1-8B-Instruct}"
+T076_L2S_SITE="${T076_L2S_SITE:-${BASE}/runs/t076_cross_backbone_v1/deps_l2s154/site}"
+RECORDED_PRETEST_SHA256="${RECORDED_PRETEST_SHA256:-}"
 CONCURRENCY="${CONCURRENCY:-16}"
 CODE_ROOT="$(pwd)"
-
-if [[ -z "${EXPECTED_PRETEST_SHA256:-}" ]]; then
-  echo "HARD STOP: EXPECTED_PRETEST_SHA256 must be explicitly set to the confirmed 64-hex frozen pretest SHA-256." >&2
-  exit 2
-fi
-
 
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VISIBLE_DEVICES || true
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
-export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL"
+export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL:${T076_L2S_SITE}"
 export TMPDIR="${BASE}/tmp"
 export HF_HOME="${BASE}/cache/hf"
 export HF_HUB_DISABLE_TELEMETRY=1
@@ -53,7 +50,6 @@ mkdir -p "${RUN_DIR}/logs"
 chmod 700 "${RUN_DIR}"
 
 PIDS=()
-TUTOR_PIDS=()
 kill_pids() {
   for pid in "$@"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
@@ -68,7 +64,7 @@ kill_pids() {
   done
 }
 cleanup() {
-  kill_pids "${TUTOR_PIDS[@]:-}" "${PIDS[@]:-}"
+  kill_pids "${PIDS[@]:-}"
   sleep 3
   echo -n "gpus_after_release: "
   nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | tr '\n' '|' | sed 's/|$//'
@@ -115,10 +111,21 @@ wait_url() {
 
 echo "[t076_stage2_dev100] start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t076_cross_backbone.test_t076_stage0
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
-  --base "${BASE}" --qwen38-dir "${QWEN38_DIR}" --qwen36-dir "${QWEN36_DIR}" \
-  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" --verify-lfs-sha256 --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
+  --check-grading-packages \
+  --base-env-dir "${ENV_DIR}" \
+  --isolated-site-dir "${T076_L2S_SITE}"
+
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.t076_cross_backbone.test_t076_stage0
+PRETEST_ARGS=()
+if [[ -n "${RECORDED_PRETEST_SHA256}" ]]; then
+  PRETEST_ARGS+=(--recorded-pretest-sha256 "${RECORDED_PRETEST_SHA256}")
+fi
+CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
+  --base "${BASE}" --qwen38-dir "${QWEN38_DIR}" \
+  --eduardo-dir "${EDUARDO_DIR}" --qwen4-dir "${QWEN4_DIR}" \
+  --base-env-dir "${ENV_DIR}" --isolated-site-dir "${T076_L2S_SITE}" \
+  "${PRETEST_ARGS[@]}" \
   --out-json "${RUN_DIR}/stage2_weight_locks.json"
 
 FREE_LINE="$("${PY_EXE}" -B "${CODE_ROOT}/training/cs_bsp_t051/runner.py" --mode check-gpus-only --base "${BASE}" --run-dir "${RUN_DIR}")"
@@ -129,7 +136,7 @@ if [[ "${#G[@]}" -lt 8 ]]; then
   exit 3
 fi
 
-read -r P_Q38 P_EDU P_Q36_0 P_Q36_1 P_4 P_S0 P_S1 <<< "$(pick_ports 7)"
+read -r P_Q38 P_EDU P_4 P_S0 P_S1 <<< "$(pick_ports 5)"
 
 EXTRA_Q4=()
 if "${QWEN4_PY}" -B -m vllm.entrypoints.openai.api_server --help 2>&1 | grep -q -- "--language-model-only"; then
@@ -161,14 +168,14 @@ setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" "${PY_EXE}" -B -m vllm.entrypo
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
   --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
   > "${RUN_DIR}/logs/vllm_qwen38.log" 2>&1 < /dev/null &
-PID_Q38=$!; TUTOR_PIDS+=("${PID_Q38}")
+PID_Q38=$!; PIDS+=("${PID_Q38}")
 
 setsid env CUDA_VISIBLE_DEVICES="${G[2]},${G[3]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
   --model "${EDUARDO_DIR}" --served-model-name tutor-eduardo-27b --host 127.0.0.1 --port "${P_EDU}" \
   --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
   --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
   > "${RUN_DIR}/logs/vllm_eduardo.log" 2>&1 < /dev/null &
-PID_EDU=$!; TUTOR_PIDS+=("${PID_EDU}")
+PID_EDU=$!; PIDS+=("${PID_EDU}")
 
 wait_url "http://127.0.0.1:${P_4}/v1/models" 900 "${PID_4}" qwen4
 for i in 0 1; do wait_url "http://127.0.0.1:${SPORTS[$i]}/v1/models" 900 "${SPIDS[$i]}" "student${i}"; done
@@ -177,40 +184,12 @@ wait_url "http://127.0.0.1:${P_EDU}/v1/models" 900 "${PID_EDU}" eduardo
 
 "${PY_EXE}" -B -m training.t076_cross_backbone.runner \
   --mode full --group qwen38_eduardo_group --confirm-stage1-passed \
-  --base "${BASE}" --run-dir "${RUN_DIR}" --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
-  --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" --qwen36-dir "${QWEN36_DIR}" \
+  --base "${BASE}" --run-dir "${RUN_DIR}" \
+  --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" \
+  --base-env-dir "${ENV_DIR}" --isolated-site-dir "${T076_L2S_SITE}" \
+  "${PRETEST_ARGS[@]}" \
   --qwen38-api-bases "http://127.0.0.1:${P_Q38}/v1" \
   --eduardo-api-bases "http://127.0.0.1:${P_EDU}/v1" \
-  --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
-  --qwen4-api-base "http://127.0.0.1:${P_4}/v1" \
-  --concurrency "${CONCURRENCY}"
-
-kill_pids "${TUTOR_PIDS[@]}"
-TUTOR_PIDS=()
-sleep 5
-
-setsid env CUDA_VISIBLE_DEVICES="${G[0]},${G[1]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
-  --model "${QWEN36_DIR}" --served-model-name tutor-qwen36-27b --host 127.0.0.1 --port "${P_Q36_0}" \
-  --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
-  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
-  > "${RUN_DIR}/logs/vllm_qwen36_0.log" 2>&1 < /dev/null &
-PID_Q36_0=$!; TUTOR_PIDS+=("${PID_Q36_0}")
-
-setsid env CUDA_VISIBLE_DEVICES="${G[2]},${G[3]}" "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server \
-  --model "${QWEN36_DIR}" --served-model-name tutor-qwen36-27b --host 127.0.0.1 --port "${P_Q36_1}" \
-  --dtype bfloat16 --gpu-memory-utilization 0.90 --max-model-len 32768 --max-num-seqs 256 \
-  --tensor-parallel-size 2 --enable-chunked-prefill --enable-prefix-caching \
-  > "${RUN_DIR}/logs/vllm_qwen36_1.log" 2>&1 < /dev/null &
-PID_Q36_1=$!; TUTOR_PIDS+=("${PID_Q36_1}")
-
-wait_url "http://127.0.0.1:${P_Q36_0}/v1/models" 900 "${PID_Q36_0}" qwen36_0
-wait_url "http://127.0.0.1:${P_Q36_1}/v1/models" 900 "${PID_Q36_1}" qwen36_1
-
-"${PY_EXE}" -B -m training.t076_cross_backbone.runner \
-  --mode full --group qwen36_group --confirm-stage1-passed \
-  --base "${BASE}" --run-dir "${RUN_DIR}" --expected-pretest-sha256 "${EXPECTED_PRETEST_SHA256}" \
-  --qwen38-dir "${QWEN38_DIR}" --eduardo-dir "${EDUARDO_DIR}" --qwen36-dir "${QWEN36_DIR}" \
-  --qwen36-api-bases "http://127.0.0.1:${P_Q36_0}/v1,http://127.0.0.1:${P_Q36_1}/v1" \
   --student-api-bases "http://127.0.0.1:${P_S0}/v1,http://127.0.0.1:${P_S1}/v1" \
   --qwen4-api-base "http://127.0.0.1:${P_4}/v1" \
   --concurrency "${CONCURRENCY}"
