@@ -64,6 +64,11 @@ class TestItem131Unit(unittest.TestCase):
             "/data/runs/t074_grpo27b_v1/x",
             "/data/runs/t090_closed_book_v1/x",
             "/data/runs/t080_student_family/x",
+            "/data/runs/t074_other/x",
+            "/data/runs/t081_other/x",
+            "/data/runs/author-494/x",
+            "/data/runs/selfbuilt_499/x",
+            "/data/runs/selfbuilt-499/x",
         ):
             with self.assertRaises(PermissionError):
                 assert_no_forbidden_path(bad)
@@ -324,11 +329,39 @@ class TestItem131Unit(unittest.TestCase):
             out_json = Path(td) / "syn" / "item131_step1_summary.json"
             self.assertTrue(out_json.is_file())
             doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["ruler_interpretation"], "post_hoc_length_cap_sensitivity")
             self.assertIn("zero_point", doc)
             self.assertIn("contrasts_ordinary_acc", doc)
             self.assertIn("length_stats", doc)
+            self.assertIn("finish_reason_counts", doc["length_stats"][ARM_SFT])
+            self.assertGreater(sum(doc["length_stats"][ARM_SFT]["finish_reason_counts"].values()), 0)
             self.assertIn("high_pretest_cross_half", doc)
             self.assertTrue((Path(td) / "syn" / "locked_registry.json").is_file())
+
+    def test_smoke_resume_missing_summary_and_partial_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "syn"
+            rc1 = runner_main(["--mode", "synthetic", "--run-dir", str(rdir), "--synthetic-problems", "6", "--n-boot", "100"])
+            self.assertEqual(rc1, 0)
+            s_path = rdir / "smoke" / "smoke_summary.json"
+            s1 = json.loads(s_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(s1["arm_metrics"]), 5)
+            orig_tot = int(round(sum(v["attempts"] for v in s1["arm_metrics"].values())))
+
+            # Partial resume: delete one smoke arm file -> merged per-arm attempts must stay == orig_tot
+            (rdir / "smoke" / "example_only.jsonl").unlink()
+            rc2 = runner_main(["--mode", "synthetic", "--run-dir", str(rdir), "--synthetic-problems", "6", "--n-boot", "100", "--retry-failed-only"])
+            self.assertEqual(rc2, 0)
+            s2 = json.loads(s_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(s2["arm_metrics"]), 5)
+            merged_tot = int(round(sum(v["attempts"] for v in s2["arm_metrics"].values())))
+            self.assertEqual(merged_tot, orig_tot)
+
+            # Missing smoke_summary.json with cached smoke files -> MUST hard stop rc=4 (no max(1,0) fabrication)
+            s_path.unlink()
+            rc3 = runner_main(["--mode", "synthetic", "--run-dir", str(rdir), "--synthetic-problems", "6", "--n-boot", "100", "--retry-failed-only"])
+            self.assertEqual(rc3, 4)
+            self.assertFalse(s_path.exists())
 
 
 if __name__ == "__main__":

@@ -192,12 +192,18 @@ def _is_slot_complete(rec: Optional[Mapping[str, Any]], *, expected_k_per_item: 
         return False
     sb_list = rec.get("selfbuilt_variants_results") or []
     for vr in sb_list:
+        tl = vr.get("tok_lens")
+        if not isinstance(tl, list) or len(tl) != expected_k_per_item:
+            return False
         for r in LENGTH_RULERS:
             arr = (vr.get("correct_by_ruler") or {}).get(str(r))
             if not isinstance(arr, list) or len(arr) != expected_k_per_item:
                 return False
     ar = rec.get("author_variant_result")
     if ar is not None:
+        tl = ar.get("tok_lens")
+        if not isinstance(tl, list) or len(tl) != expected_k_per_item:
+            return False
         for r in LENGTH_RULERS:
             arr = (ar.get("correct_by_ruler") or {}).get(str(r))
             if not isinstance(arr, list) or len(arr) != expected_k_per_item:
@@ -311,6 +317,7 @@ async def _eval_one_variant(
     n_gt_800 = 0
     n_gt_1024 = 0
     n_hit_2048 = 0
+    finish_reason_counts: dict[str, int] = {}
     grader_calls = 0
     grader_failures = 0
     unique_grades = 0
@@ -322,6 +329,8 @@ async def _eval_one_variant(
             n_gt_1024 += 1
         if gr["hit_2048"]:
             n_hit_2048 += 1
+        fr_key = str(gr["finish_reason"]) if gr["finish_reason"] is not None else "none"
+        finish_reason_counts[fr_key] = finish_reason_counts.get(fr_key, 0) + 1
         grader_calls += int(gr["grader_calls"])
         grader_failures += int(gr["grader_failures"])
         unique_grades += int(gr["unique_grades"])
@@ -344,6 +353,7 @@ async def _eval_one_variant(
         "n_gt_800": n_gt_800,
         "n_gt_1024": n_gt_1024,
         "n_hit_2048": n_hit_2048,
+        "finish_reason_counts": finish_reason_counts,
         "no_boxed_by_ruler": no_boxed_by_ruler,
         "correct_by_ruler": correct_by_ruler,
     }
@@ -679,6 +689,7 @@ def _emit_summary_receipt(
         ("arms_completed", ",".join(arms_completed) if arms_completed else "none"),
     ]
     if isinstance(summary, Mapping):
+        kv.append(("ruler_interpretation", summary.get("ruler_interpretation", "post_hoc_length_cap_sensitivity")))
         kv.append(("gate_verdict", summary.get("gate_verdict", "NA")))
         zp = summary.get("zero_point") or {}
         for rk in ("800", "1024", "2048"):
@@ -697,12 +708,14 @@ def _emit_summary_receipt(
             if arm in ls:
                 fg = ls[arm].get("frac_gt_800")
                 fg10 = ls[arm].get("frac_gt_1024")
+                frc = ls[arm].get("finish_reason_counts") or {}
+                fr_str = ",".join(f"{k}={frc[k]}" for k in sorted(frc)) if frc else "none"
                 kv.append(
                     (
                         f"len_{arm}",
-                        f"gt800={fg:.4f},gt1024={fg10:.4f},mean={ls[arm].get('mean_tok_len', 0.0):.1f}"
+                        f"gt800={fg:.4f},gt1024={fg10:.4f},mean={ls[arm].get('mean_tok_len', 0.0):.1f},finish_reason={fr_str}"
                         if (fg is not None and fg10 is not None)
-                        else "NA",
+                        else f"NA,finish_reason={fr_str}",
                     )
                 )
     _print_summary(kv)
@@ -724,35 +737,43 @@ async def _async_main(args: argparse.Namespace) -> int:
         attach_info = {"ok": True, "matched_selfbuilt": 0, "matched_author": 0, "missing_count": 0}
         tokenizer: Any = WhitespaceSyntheticTokenizer()
     else:
-        assert_no_forbidden_path(args.val_parquet)
-        assert_no_forbidden_path(args.pretest_ckpt)
-        assert_no_forbidden_path(args.t053_stage3_jsonl)
-        assert_no_forbidden_path(args.t053_stage1_jsonl)
+        base_dir = Path(args.base)
+        val_parquet = Path(args.val_parquet) if args.val_parquet else (base_dir / "data" / "routeA_t026" / "val.parquet")
+        author_lookup = Path(args.author_lookup) if args.author_lookup else (base_dir / "runs" / "t051_cs_bsp_dev100_v1" / "author_transfer_lookup.json")
+        pretest_ckpt = Path(args.pretest_ckpt) if args.pretest_ckpt else (base_dir / "runs" / "t051_cs_bsp_dev100_v1" / "pretest" / "pretest_ckpt.jsonl")
+        t053_stage3_jsonl = Path(args.t053_stage3_jsonl) if args.t053_stage3_jsonl else (base_dir / "runs" / "t053_cs_bsp_27b_v1" / "stage3_eval" / "transcripts" / "dev100_27b_eval.jsonl")
+        t053_stage1_jsonl = Path(args.t053_stage1_jsonl) if args.t053_stage1_jsonl else (base_dir / "runs" / "t053_cs_bsp_27b_v1" / "stage1_eval" / "transcripts" / "dev100_27b_eval.jsonl")
+        student_dir = Path(args.student_dir) if args.student_dir else (base_dir / "weights" / "Meta-Llama-3.1-8B-Instruct")
+
+        assert_no_forbidden_path(val_parquet)
+        assert_no_forbidden_path(pretest_ckpt)
+        assert_no_forbidden_path(t053_stage3_jsonl)
+        assert_no_forbidden_path(t053_stage1_jsonl)
         loaded = load_dev100_problems_no_hash(
-            val_parquet=args.val_parquet,
-            base_dir=args.base,
-            author_lookup_path=args.author_lookup,
+            val_parquet=val_parquet,
+            base_dir=base_dir,
+            author_lookup_path=author_lookup,
             num_problems=100,
             seed=42,
         )
         problems = loaded["problems"]
-        pretest_map = load_pretest_ckpt_readonly(args.pretest_ckpt)
+        pretest_map = load_pretest_ckpt_readonly(pretest_ckpt)
         attach_info = attach_pretest_reference(problems, pretest_map)
         allowed_sids = {str(p["source_id"]) for p in problems}
         dialogues_by_arm = _load_transcripts_by_arm(
-            t053_stage3_jsonl=args.t053_stage3_jsonl,
-            t053_stage1_jsonl=args.t053_stage1_jsonl,
+            t053_stage3_jsonl=t053_stage3_jsonl,
+            t053_stage1_jsonl=t053_stage1_jsonl,
             allowed_source_ids=allowed_sids,
         )
-        if args.student_dir and Path(args.student_dir).exists():
+        if student_dir.exists():
             from transformers import AutoTokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(str(args.student_dir), trust_remote_code=False)
+            tokenizer = AutoTokenizer.from_pretrained(str(student_dir), trust_remote_code=False)
             tokenizer.tokenizer_kind = "hf_llama_8b"
         elif args.mode == "pregpu-gate":
             tokenizer = None
         else:
-            raise FileNotFoundError(f"Live mode requires real student tokenizer at --student-dir: {args.student_dir}")
+            raise FileNotFoundError(f"Live mode requires real student tokenizer at --student-dir: {student_dir}")
 
     # Step 1: Pre-GPU gate
     gate = run_pregpu_gate(
@@ -818,11 +839,31 @@ async def _async_main(args: argparse.Namespace) -> int:
             semaphore=asyncio.Semaphore(24),
         )
 
-    # Step 2: 3-problem smoke across all 5 arms
+    # Step 2: 3-problem smoke across all 5 arms (strict per-arm timing & resume safety)
     smoke_probs = sorted(problems, key=lambda x: str(x["source_id"]))[:SMOKE_NUM_PROBLEMS]
     smoke_dir = run_dir / "smoke"
     smoke_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prev_smoke_summary_path = smoke_dir / "smoke_summary.json"
+    prev_arm_metrics: dict[str, dict[str, float]] = {}
+    prev_budget: Optional[dict[str, Any]] = None
+    if prev_smoke_summary_path.is_file():
+        try:
+            prev_doc = json.loads(prev_smoke_summary_path.read_text(encoding="utf-8"))
+            if isinstance(prev_doc.get("arm_metrics"), Mapping):
+                for ak, av in prev_doc["arm_metrics"].items():
+                    if isinstance(av, Mapping) and "attempts" in av and "wall_seconds" in av:
+                        prev_arm_metrics[str(ak)] = {
+                            "attempts": float(av["attempts"]),
+                            "wall_seconds": float(av["wall_seconds"]),
+                        }
+            if isinstance(prev_doc.get("budget"), Mapping):
+                prev_budget = dict(prev_doc["budget"])
+        except Exception:
+            prev_arm_metrics = {}
+            prev_budget = None
+
     smoke_totals = {"calls": 0, "failures": 0, "student_attempts": 0}
+    fresh_arm_metrics: dict[str, dict[str, float]] = {}
     smoke_t0 = time.monotonic()
     smoke_ok = True
     for arm in ALL_ARMS_ORDER:
@@ -845,6 +886,11 @@ async def _async_main(args: argparse.Namespace) -> int:
             require_author_module=require_author_module,
             run_totals=smoke_totals,
         )
+        if int(res["phase_student_attempts"]) > 0:
+            fresh_arm_metrics[arm] = {
+                "attempts": float(res["phase_student_attempts"]),
+                "wall_seconds": float(res["wall_seconds"]),
+            }
         if not res["ok"]:
             smoke_ok = False
             break
@@ -853,36 +899,90 @@ async def _async_main(args: argparse.Namespace) -> int:
     run_totals["failures"] += smoke_totals["failures"]
     run_totals["student_attempts"] += smoke_totals["student_attempts"]
 
-    prev_smoke_summary_path = smoke_dir / "smoke_summary.json"
-    if smoke_totals["student_attempts"] == 0 and prev_smoke_summary_path.is_file():
-        prev_smoke = json.loads(prev_smoke_summary_path.read_text(encoding="utf-8"))
-        budget = dict(prev_smoke["budget"])
-        print(f"smoke_status: {'ITEM131_SMOKE_PASSED' if smoke_ok else 'ITEM131_SMOKE_FAILED'} (reused_from_checkpoint)")
-    else:
-        budget = decide_example_only_budget(
-            smoke_attempts=max(1, smoke_totals["student_attempts"]),
-            smoke_seconds=max(0.1, smoke_wall),
-            max_hours=MAX_TRIAL_HOURS,
-        )
-        print(f"smoke_status: {'ITEM131_SMOKE_PASSED' if smoke_ok else 'ITEM131_SMOKE_FAILED'}")
-        print(f"smoke_attempts: {smoke_totals['student_attempts']} | smoke_wall_s: {smoke_wall:.2f} | smoke_failures: {smoke_totals['failures']}")
-        _write_json_0600(
-            prev_smoke_summary_path,
-            {"smoke_ok": smoke_ok, "smoke_totals": smoke_totals, "smoke_wall_seconds": smoke_wall, "budget": budget},
-        )
-    print(f"budget_decision: {budget['action']} | projected_h_buffered: {budget['projected_hours_buffered']}")
+    merged_arm_metrics = dict(prev_arm_metrics)
+    merged_arm_metrics.update(fresh_arm_metrics)
 
     if not smoke_ok:
+        # Save whatever complete arm timings we collected so a retry can stay accurate
+        if merged_arm_metrics:
+            _write_json_0600(
+                prev_smoke_summary_path,
+                {
+                    "smoke_ok": False,
+                    "smoke_totals": smoke_totals,
+                    "smoke_wall_seconds": smoke_wall,
+                    "arm_metrics": merged_arm_metrics,
+                    "budget": prev_budget,
+                },
+            )
+        print(f"smoke_status: ITEM131_SMOKE_FAILED")
+        print(f"smoke_attempts: {smoke_totals['student_attempts']} | smoke_wall_s: {smoke_wall:.2f} | smoke_failures: {smoke_totals['failures']}")
         _emit_summary_receipt(
             status="ITEM131_SMOKE_FAILED",
             rc=4,
             run_totals=run_totals,
             wall_s=time.monotonic() - t_start,
             smoke_passed=False,
-            budget_action=budget["action"],
+            budget_action="SMOKE_FAILED",
             arms_completed=[],
         )
         return 4
+
+    # Strict budget resolution: NEVER fabricate max(1, 0) or overwrite with a partial subset!
+    if len(fresh_arm_metrics) == len(ALL_ARMS_ORDER):
+        tot_att = int(round(sum(v["attempts"] for v in fresh_arm_metrics.values())))
+        tot_ws = sum(v["wall_seconds"] for v in fresh_arm_metrics.values())
+        budget = decide_example_only_budget(
+            smoke_attempts=tot_att,
+            smoke_seconds=max(0.001, tot_ws),
+            max_hours=MAX_TRIAL_HOURS,
+        )
+        print("smoke_status: ITEM131_SMOKE_PASSED")
+        print(f"smoke_attempts: {tot_att} | smoke_wall_s: {tot_ws:.2f} | smoke_failures: {smoke_totals['failures']}")
+        _write_json_0600(
+            prev_smoke_summary_path,
+            {
+                "smoke_ok": True,
+                "smoke_totals": smoke_totals,
+                "smoke_wall_seconds": tot_ws,
+                "arm_metrics": fresh_arm_metrics,
+                "budget": budget,
+            },
+        )
+    elif len(merged_arm_metrics) == len(ALL_ARMS_ORDER) and all(v["attempts"] > 0 for v in merged_arm_metrics.values()):
+        tot_att = int(round(sum(v["attempts"] for v in merged_arm_metrics.values())))
+        tot_ws = sum(v["wall_seconds"] for v in merged_arm_metrics.values())
+        budget = decide_example_only_budget(
+            smoke_attempts=tot_att,
+            smoke_seconds=max(0.001, tot_ws),
+            max_hours=MAX_TRIAL_HOURS,
+        )
+        mode_tag = "reused_from_checkpoint" if len(fresh_arm_metrics) == 0 else "merged_per_arm_resume"
+        print(f"smoke_status: ITEM131_SMOKE_PASSED ({mode_tag})")
+        print(f"smoke_attempts: {tot_att} | smoke_wall_s: {tot_ws:.2f} | smoke_failures: {smoke_totals['failures']}")
+        _write_json_0600(
+            prev_smoke_summary_path,
+            {
+                "smoke_ok": True,
+                "smoke_totals": smoke_totals,
+                "smoke_wall_seconds": tot_ws,
+                "arm_metrics": merged_arm_metrics,
+                "budget": budget,
+            },
+        )
+    else:
+        print("smoke_status: ITEM131_SMOKE_SUMMARY_MISSING_OR_PARTIAL")
+        _emit_summary_receipt(
+            status="ITEM131_SMOKE_SUMMARY_MISSING_ON_RESUME",
+            rc=4,
+            run_totals=run_totals,
+            wall_s=time.monotonic() - t_start,
+            smoke_passed=False,
+            budget_action="BLOCKED_MISSING_SMOKE_METRICS",
+            arms_completed=[],
+        )
+        return 4
+    print(f"budget_decision: {budget['action']} | projected_h_buffered: {budget['projected_hours_buffered']}")
 
     if args.mode == "smoke-only":
         _emit_summary_receipt(
@@ -988,12 +1088,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--mode", choices=("pregpu-gate", "smoke-only", "live", "synthetic"), required=True)
     ap.add_argument("--base", type=Path, default=Path(PRO5000_BASE))
     ap.add_argument("--run-dir", type=Path, default=Path(DEFAULT_RUN_DIR))
-    ap.add_argument("--val-parquet", type=Path, default=Path(DEFAULT_DEV100_VAL_PARQUET))
-    ap.add_argument("--author-lookup", type=Path, default=Path(DEFAULT_AUTHOR_LOOKUP_JSON))
-    ap.add_argument("--pretest-ckpt", type=Path, default=Path(DEFAULT_PRETEST_CKPT))
-    ap.add_argument("--t053-stage3-jsonl", type=Path, default=Path(DEFAULT_T053_STAGE3_JSONL))
-    ap.add_argument("--t053-stage1-jsonl", type=Path, default=Path(DEFAULT_T053_STAGE1_JSONL))
-    ap.add_argument("--student-dir", type=Path, default=Path(f"{PRO5000_BASE}/weights/Meta-Llama-3.1-8B-Instruct"))
+    ap.add_argument("--val-parquet", type=Path, default=None)
+    ap.add_argument("--author-lookup", type=Path, default=None)
+    ap.add_argument("--pretest-ckpt", type=Path, default=None)
+    ap.add_argument("--t053-stage3-jsonl", type=Path, default=None)
+    ap.add_argument("--t053-stage1-jsonl", type=Path, default=None)
+    ap.add_argument("--student-dir", type=Path, default=None)
     ap.add_argument("--student-api-bases", type=str, default="")
     ap.add_argument("--student-model-name", type=str, default="student-8b")
     ap.add_argument("--qwen4-api-base", type=str, default="")

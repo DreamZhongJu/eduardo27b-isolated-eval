@@ -370,6 +370,7 @@ def _length_stats_for_arm(slots: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     n_gt_800 = 0
     n_gt_1024 = 0
     n_hit_2048 = 0
+    finish_reason_counts: dict[str, int] = {}
     no_boxed: dict[str, int] = {str(r): 0 for r in LENGTH_RULERS}
     corr_sum: dict[str, int] = {str(r): 0 for r in LENGTH_RULERS}
 
@@ -380,6 +381,9 @@ def _length_stats_for_arm(slots: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         n_gt_800 += int(vr.get("n_gt_800", 0) or 0)
         n_gt_1024 += int(vr.get("n_gt_1024", 0) or 0)
         n_hit_2048 += int(vr.get("n_hit_2048", 0) or 0)
+        for fk, fv in (vr.get("finish_reason_counts") or {}).items():
+            ks = str(fk)
+            finish_reason_counts[ks] = finish_reason_counts.get(ks, 0) + int(fv or 0)
         nb_map = vr.get("no_boxed_by_ruler") or {}
         cb_map = vr.get("correct_by_ruler") or {}
         for r in LENGTH_RULERS:
@@ -404,6 +408,7 @@ def _length_stats_for_arm(slots: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "n_gt_800": n_gt_800,
         "n_gt_1024": n_gt_1024,
         "n_hit_2048": n_hit_2048,
+        "finish_reason_counts": dict(sorted(finish_reason_counts.items())),
         "mean_tok_len": (sum(tok_lens) / n) if n else None,
         "p50_tok_len": _percentile(tok_lens, 0.50) if n else None,
         "p90_tok_len": _percentile(tok_lens, 0.90) if n else None,
@@ -602,6 +607,11 @@ def compute_item131_summary(
     return {
         "arms_present": arms_present,
         "cross_batch_arms": list(CROSS_BATCH_ARMS),
+        "ruler_interpretation": "post_hoc_length_cap_sensitivity",
+        "ruler_equivalence_disclaimer": (
+            "All 800/1024 metrics are post-hoc truncations of single 2048-token generations; "
+            "they are NOT equivalent to re-generating with max_tokens=800 or max_tokens=1024."
+        ),
         "n_boot": int(n_boot),
         "seed": int(seed),
         "alpha": float(alpha),

@@ -154,6 +154,17 @@ print("student_weight_check:", json.dumps(verify_weight_dir_no_hash(Path("${STUD
 print("qwen4_weight_check:", json.dumps(verify_weight_dir_no_hash(Path("${QWEN4_DIR}"), label="qwen4_judge", expected_shard_count=RECORDED_QWEN4_SHARD_COUNT, expected_total_shard_bytes=RECORDED_QWEN4_TOTAL_SHARD_BYTES), sort_keys=True))
 PY
 
+CUDA_VISIBLE_DEVICES="" "${QWEN4_PY}" -B - <<PY
+import importlib.metadata as md, json
+qpkgs = {}
+for p in ("vllm", "torch", "transformers", "openai"):
+    try:
+        qpkgs[p] = md.version(p)
+    except md.PackageNotFoundError:
+        qpkgs[p] = "NOT_INSTALLED"
+print("qwen4_env_packages:", json.dumps(qpkgs, sort_keys=True))
+PY
+
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m unittest training.item131_scorecard_zero.test_item131
 
 CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.item131_scorecard_zero.step1_runner \
