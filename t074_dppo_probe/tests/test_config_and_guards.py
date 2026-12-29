@@ -28,7 +28,6 @@ from t074_dppo_probe.no_write_guard import (
     CheckpointSaveForbiddenError,
     ForbiddenPathError,
     assert_not_tmp_path,
-    build_colocate_zmq_handle,
     build_isolated_env,
     cleanup_ephemeral_dirs,
     detect_unauthorized_checkpoint_artifacts,
@@ -173,6 +172,7 @@ def test_req3_ban_tmp_zmq_both_ends_ray_tmp_core_dump_and_ckpt_trap(request):
             permitted_roots=(layout.run_dir, layout.raytmp),
             server_adapter_cls=FakeServerAdapter,
             worker_ext_cls=FakeWorkerExt,
+            require_verl=False,
         )
         assert patch_info["sender_patched"] is True
         assert patch_info["receiver_patched"] is True

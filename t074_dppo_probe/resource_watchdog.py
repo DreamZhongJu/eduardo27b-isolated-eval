@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -466,32 +465,52 @@ class OneHzResourceWatchdog:
             }
 
 
+def read_step_elapsed(marker_path: Path, *, clock_fn: Callable[[], float] = time.monotonic) -> float:
+    """Seconds since the running training step began, 0.0 between steps.
+
+    The trainer (inside Ray) writes the marker with CLOCK_MONOTONIC, which all processes of a host share.
+    """
+    try:
+        marker = json.loads(Path(marker_path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0.0
+    if marker.get("state") != "running":
+        return 0.0
+    return max(0.0, clock_fn() - float(marker["started_monotonic"]))
+
+
 def make_live_snapshot_collector(
     *,
     run_start_monotonic: float,
-    get_step_start_monotonic: Callable[[], float],
+    step_marker_path: Path,
     ephemeral_dirs: Sequence[Path],
     gpu_query_fn: Callable[[], dict[str, Any]] = query_gpu_state,
     mem_avail_fn: Callable[[], float] = read_mem_available_gib,
     quota_fn: Callable[[], dict[str, Any]] = query_personal_quota,
+    quota_interval_s: float = 10.0,
     tmp_root: Path = Path("/tmp"),
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> Callable[[], ResourceSnapshot]:
-    """Build a 1 Hz live ResourceSnapshot collector."""
+    """Build the 1 Hz collector. Only the quota query is refreshed less often (every ``quota_interval_s``)."""
+    quota_cache: dict[str, Any] = {}
+    # Sockets left in /tmp by somebody else's earlier run are not ours to stop on.
+    preexisting_sockets = set(detect_tmp_colocate_sockets(tmp_root))
+
     def _collect() -> ResourceSnapshot:
         now = clock_fn()
-        gpu = gpu_query_fn()
-        quota = quota_fn()
-        tmp_bytes = sum(measure_dir_bytes(d) for d in ephemeral_dirs)
+        if not quota_cache or now - quota_cache["at"] >= quota_interval_s:
+            quota_cache.update(at=now, value=quota_fn())
+        quota = quota_cache["value"]
         return ResourceSnapshot(
             elapsed_s=max(0.0, now - run_start_monotonic),
-            step_elapsed_s=max(0.0, now - get_step_start_monotonic()),
-            gpu_used_mib=dict(gpu["by_gpu_mib"]),
+            step_elapsed_s=read_step_elapsed(step_marker_path, clock_fn=clock_fn),
+            gpu_used_mib=dict(gpu_query_fn()["by_gpu_mib"]),
             mem_available_gib=float(mem_avail_fn()),
-            tmp_write_bytes=int(tmp_bytes),
+            tmp_write_bytes=int(sum(measure_dir_bytes(d) for d in ephemeral_dirs)),
             quota_used_gib=float(quota["quota_used_gib"]),
             quota_soft_gib=float(quota["quota_soft_gib"]),
             quota_over_soft=bool(quota["quota_over_soft"]),
-            unauthorized_tmp_sockets=detect_tmp_colocate_sockets(tmp_root),
+            unauthorized_tmp_sockets=[p for p in detect_tmp_colocate_sockets(tmp_root) if p not in preexisting_sockets],
         )
+
     return _collect

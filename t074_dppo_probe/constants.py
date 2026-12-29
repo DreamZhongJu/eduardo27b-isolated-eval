@@ -39,6 +39,7 @@ TRAIN_BATCH_SIZE = 4           # 4 problems/step
 ROLLOUT_N = 16                 # 16 lessons/problem -> 64 lessons/step
 PPO_MINI_BATCH_SIZE = 2        # 2 minibatches of 2 problems/step (exercises old_log_prob path)
 PPO_MICRO_BATCH_PER_GPU = 1
+LESSONS_PER_MINIBATCH = PPO_MINI_BATCH_SIZE * ROLLOUT_N  # 32
 MAX_STEPS = 2                  # At most 2 steps (128 lessons, 4 optimizer updates)
 NUM_STUDENT_ATTEMPTS = 16      # Up to 16 masked post-test attempts per lesson
 MAX_PROMPT_LENGTH = 2048
@@ -97,9 +98,13 @@ MIN_EFFECTIVE_CPU_THREADS = 8
 DEFAULT_STUDENT_GPU_UTIL = 0.72
 DEFAULT_JUDGE_GPU_UTIL = 0.72
 MAX_SYNC_PROBE_COORDS_PER_TENSOR = 64
-MAX_SYNC_PROBE_LAYERS = 8
+SYNC_PROBE_NORM_TENSORS = 4            # mismatch check only (norms do not cross bf16 ticks at lr=1e-6)
+SYNC_PROBE_LINEAR_TENSORS = 4          # mismatch check + proof of change
+SYNC_PROBE_WINDOW_PER_TENSOR = 4096    # scanned in-process; at most 64 values per tensor leave a process
 
 # Required runtime env vars for EduardoRL/veRL OmegaConf ${oc.env:...} resolution
+LAUNCH_APPROVAL_PHRASE = "T074-INBOX34-LEAD-APPROVED"  # required by run_probe --launch-approval
+
 REQUIRED_RUNTIME_ENV_VARS = (
     "EDUARDO_RECIPE_DIR",
     "WORK_DIR",
@@ -118,13 +123,13 @@ STATE_4X_POW2_ALL_GRAD_GIB = 495.24                           # 2*145.7060 + 2*1
 STATE_4X_POW2_TEXT_ONLY_GIB = 489.21                          # 145.7060 + 143.1097 + 2*100.1954
 SYNC_PEAK_REVISED_RANGE_GIB = (32.2, 38.5)                    # With receiver-side clone (matches 32-39)
 
-# Seven required timing segments
+# Six wall-clock phases. Judge/grading streams inside ``gen`` (veRL agent reward loop, use_rm=False), so it
+# has no wall-clock phase of its own and is reported separately under ``inline_grading``.
 TIMING_PHASES = (
     "gen",
-    "judge_grade",
     "old_log_prob",
     "fwd_bwd",
     "cpu_adamw",
     "update_weights",
-    "release",
+    "release",  # measured by the external orchestrator
 )

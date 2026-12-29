@@ -1,4 +1,4 @@
-"""Deterministic whitelist packager for t074_dppo_probe/dist/t074-dppo-probe-v3.zip.
+"""Deterministic whitelist packager for t074_dppo_probe/dist/t074-dppo-probe-v4.zip.
 
 Whitelist-only: packs source code, tests, and README inside ``t074_dppo_probe/``.
 Strictly excludes caches, dist/, logs, datasets, raw transcripts, weights, and credentials.
@@ -9,29 +9,52 @@ import json
 import zipfile
 from pathlib import Path
 
-PACKAGE_NAME = "t074-dppo-probe-v3.zip"
-FIXED_ZIP_DATE = (2026, 12, 29, 0, 0, 0)
+PACKAGE_NAME = "t074-dppo-probe-v4.zip"
+FIXED_ZIP_DATE = (2026, 12, 30, 0, 0, 0)
 
 WHITELIST_REL_PATHS = (
     "__init__.py",
     "README.md",
-    "constants.py",
-    "no_write_guard.py",
-    "cpu_numa.py",
-    "sanitize_guard.py",
-    "dataset_pool.py",
-    "config_builder.py",
-    "verification_probes.py",
-    "resource_watchdog.py",
-    "probe_trainer_entry.py",
-    "run_probe.py",
     "build_package.py",
+    "config_builder.py",
+    "constants.py",
+    "cpu_numa.py",
+    "dataset_pool.py",
+    "dist_utils.py",
+    "eduardo_hooks.py",
+    "launch_orchestrator.py",
+    "no_write_guard.py",
+    "probe_trainer_entry.py",
+    "resource_watchdog.py",
+    "run_probe.py",
+    "sanitize_guard.py",
+    "serving_proxy.py",
+    "task_runner.py",
+    "trainer_launch.py",
+    "verification_probes.py",
+    "weight_probe.py",
+    "worker_probes.py",
     "tests/__init__.py",
+    "tests/conftest.py",
+    "tests/launch_fixture.py",
+    "tests/qwen35_27b_names.py",
+    "tests/stubs/flash_attn/__init__.py",
+    "tests/stubs/flash_attn/bert_padding.py",
+    "tests/stubs/sitecustomize.py",
+    "tests/stubs/toy_cluster.py",
+    "tests/stubs/vllm-0.19.1.dist-info/METADATA",
+    "tests/stubs/vllm/__init__.py",
+    "tests/stubs/vllm/entrypoints/__init__.py",
+    "tests/stubs/vllm/entrypoints/openai/__init__.py",
+    "tests/stubs/vllm/entrypoints/openai/api_server.py",
     "tests/test_config_and_guards.py",
+    "tests/test_failure_paths.py",
+    "tests/test_four_rank_actor.py",
+    "tests/test_launch_e2e.py",
     "tests/test_probes_and_watchdog.py",
-    "tests/test_e2e_synthetic.py",
     "tests/test_real_interface_contracts.py",
-    "tests/test_v3_repairs.py",
+    "tests/test_verl_ray_contracts.py",
+    "tests/test_weight_probe.py",
 )
 
 

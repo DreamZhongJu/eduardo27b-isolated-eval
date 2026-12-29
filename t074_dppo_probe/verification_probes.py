@@ -1,19 +1,16 @@
 """Requirement 5 & 7: True-update verification, independent grad-norm check before first clip,
-CPU AdamW moment checks, post-sync rollout loaded-weight verification (counts only, ZERO weight values),
+CPU AdamW moment checks,
 and exact pinned-memory / sync-peak recomputation helpers.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
 from .constants import (
     CLIP_NORM_ATOL,
     CLIP_NORM_RTOL,
     GIB,
-    MAX_SYNC_PROBE_COORDS_PER_TENSOR,
-    MAX_SYNC_PROBE_LAYERS,
 )
 
 
@@ -26,22 +23,21 @@ class ProbeStopError(RuntimeError):
         self.framework_failed = framework_failed
         self.details = details or {}
 
-    @staticmethod
-    def _rebuild(cls: type["ProbeStopError"], reason_code: str, message: str, framework_failed: bool, details: dict[str, Any]):
-        # Ray serializes worker exceptions before they reach the driver.  Do
-        # not invoke subclass constructors because their signatures differ.
-        obj = cls.__new__(cls)
-        RuntimeError.__init__(obj, message)
-        obj.reason_code = reason_code
-        obj.framework_failed = framework_failed
-        obj.details = dict(details or {})
-        return obj
-
     def __reduce__(self):
+        # The default rebuilds with cls(*self.args) and fails for these signatures once Ray pickles the error.
         return (
-            ProbeStopError._rebuild,
-            (type(self), self.reason_code, str(self), bool(self.framework_failed), dict(self.details)),
+            _rebuild_probe_error,
+            (type(self), str(self), self.reason_code, self.framework_failed, dict(self.details)),
         )
+
+
+def _rebuild_probe_error(cls, message, reason_code, framework_failed, details):
+    exc = cls.__new__(cls)
+    RuntimeError.__init__(exc, message)
+    exc.reason_code = reason_code
+    exc.framework_failed = framework_failed
+    exc.details = details
+    return exc
 
 
 class ZeroAdvantageStop(ProbeStopError):
@@ -68,46 +64,6 @@ class WeightSyncVerificationError(ProbeStopError):
     """Raised when rollout loaded weights mismatch training weights or exhibit zero changed elements."""
 
 
-def map_rollout_parameter_name(name: str, *, direction: str = "either") -> str:
-    """Map the vLLM 0.19.1/Qwen checkpoint prefix to the HF/veRL prefix.
-
-    TP workers expose ``language_model.model.*`` while the FSDP actor exposes
-    ``model.language_model.*``.  Keeping this conversion explicit prevents a
-    silent 0/8 sampled-probe match.  ``direction='to_rollout'`` performs the
-    inverse mapping and all other values normalize to the HF spelling.
-    """
-    value = str(name)
-    hf = "model.language_model."
-    rollout = "language_model.model."
-    if direction == "to_rollout" and value.startswith(hf):
-        return rollout + value[len(hf):]
-    if direction != "to_rollout" and value.startswith(rollout):
-        return hf + value[len(rollout):]
-    return value
-
-
-def resolve_parameter_name_mapping(
-    rollout_names: Sequence[str], training_names: Sequence[str], *, minimum_hits: int = 1
-) -> dict[str, str]:
-    """Return rollout-name -> training-name matches and fail closed on no hits."""
-    train = {str(n) for n in training_names}
-    mapping: dict[str, str] = {}
-    for raw in rollout_names:
-        r = str(raw)
-        candidates = (r, map_rollout_parameter_name(r))
-        for candidate in candidates:
-            if candidate in train:
-                mapping[r] = candidate
-                break
-    if len(mapping) < int(minimum_hits):
-        raise WeightSyncVerificationError(
-            "missing_sync_probe_tensor",
-            f"Parameter-name mapping matched {len(mapping)} tensors, required at least {minimum_hits}.",
-            details={"rollout_count": len(tuple(rollout_names)), "training_count": len(train)},
-        )
-    return mapping
-
-
 def _is_vision_param(name: str) -> bool:
     low = name.lower()
     return ("visual" in low) or ("vision" in low)
@@ -119,174 +75,133 @@ def _is_lora_param(name: str) -> bool:
 
 
 def inspect_model_parameters(named_parameters: Sequence[tuple[str, Any]]) -> dict[str, int]:
-    """Count total, trainable, and grad-bearing parameters, separating vision tower and asserting zero LoRA."""
-    total_params = 0
-    trainable_params = 0
-    trainable_lang_params = 0
-    trainable_vision_params = 0
-    grad_bearing_params = 0
-    grad_bearing_lang_params = 0
-    grad_bearing_vision_params = 0
-    lora_params = 0
-    nonfinite_grad_tensors = 0
+    """Count total, trainable and grad-bearing parameters, vision tower separated, zero LoRA asserted.
 
-    for name, p in named_parameters:
-        n = int(p.numel())
-        total_params += n
-        if _is_lora_param(name):
-            lora_params += n
-        is_vis = _is_vision_param(name)
-        if getattr(p, "requires_grad", False):
-            trainable_params += n
-            if is_vis:
-                trainable_vision_params += n
-            else:
-                trainable_lang_params += n
+    Per-tensor "has a nonzero / non-finite gradient" flags come from local shards and are reduced with MAX, so
+    every rank sees the same global verdict and all ranks raise together.
+    """
+    import torch
+
+    from .dist_utils import local_shard, reduce_vector
+
+    rows = list(named_parameters)
+    nonzero, nonfinite = [], []
+    for _name, p in rows:
         grad = getattr(p, "grad", None)
-        if grad is not None:
-            import torch
-            if not bool(torch.isfinite(grad).all().item()):
-                nonfinite_grad_tensors += 1
-            elif bool((grad.abs() > 0).any().item()):
-                grad_bearing_params += n
-                if is_vis:
-                    grad_bearing_vision_params += n
-                else:
-                    grad_bearing_lang_params += n
+        local = None if grad is None else local_shard(grad.detach())
+        if local is None or local.numel() == 0:
+            nonzero.append(0.0)
+            nonfinite.append(0.0)
+            continue
+        finite = bool(torch.isfinite(local).all().item())
+        nonfinite.append(0.0 if finite else 1.0)
+        nonzero.append(1.0 if bool(torch.count_nonzero(local).item()) else 0.0)
+    flags = reduce_vector([*nonzero, *nonfinite], op="max")
+    nonzero, nonfinite = flags[: len(rows)], flags[len(rows):]
 
-    if lora_params > 0:
+    out = dict.fromkeys(
+        ("total_params", "trainable_params", "trainable_lang_params", "trainable_vision_params",
+         "grad_bearing_params", "grad_bearing_lang_params", "grad_bearing_vision_params", "lora_params"), 0)
+    for (name, p), has_grad in zip(rows, nonzero):
+        n = int(p.numel())
+        side = "vision" if _is_vision_param(name) else "lang"
+        out["total_params"] += n
+        out["lora_params"] += n if _is_lora_param(name) else 0
+        if getattr(p, "requires_grad", False):
+            out["trainable_params"] += n
+            out[f"trainable_{side}_params"] += n
+        if has_grad:
+            out["grad_bearing_params"] += n
+            out[f"grad_bearing_{side}_params"] += n
+
+    if out["lora_params"] > 0:
         raise ProbeStopError(
             "forbidden_lora_detected",
-            f"Full-parameter probe detected {lora_params} LoRA parameters (strictly forbidden).",
-            details={"lora_params": lora_params},
+            f"Full-parameter probe detected {out['lora_params']} LoRA parameters (strictly forbidden).",
+            details={"lora_params": out["lora_params"]},
         )
-    if nonfinite_grad_tensors > 0:
+    bad = int(sum(nonfinite))
+    if bad > 0:
         raise NonFiniteOrSkippedUpdateError(
             "nonfinite_grad",
-            f"Detected {nonfinite_grad_tensors} parameter tensors with non-finite gradients.",
-            details={"nonfinite_grad_tensors": nonfinite_grad_tensors},
+            f"Detected {bad} parameter tensors with non-finite gradients.",
+            details={"nonfinite_grad_tensors": bad},
         )
-
-    return {
-        "total_params": total_params,
-        "trainable_params": trainable_params,
-        "trainable_lang_params": trainable_lang_params,
-        "trainable_vision_params": trainable_vision_params,
-        "grad_bearing_params": grad_bearing_params,
-        "grad_bearing_lang_params": grad_bearing_lang_params,
-        "grad_bearing_vision_params": grad_bearing_vision_params,
-        "lora_params": lora_params,
-    }
+    return out
 
 
-def check_minibatch_advantages(advantages: Any, *, step: int, minibatch_idx: int) -> dict[str, Any]:
-    """Verify minibatch advantages are finite and non-zero; all-zero raises ZeroAdvantageStop ('没验到')."""
-    import torch
-
-    adv = advantages if isinstance(advantages, torch.Tensor) else torch.as_tensor(advantages, dtype=torch.float64)
-    if adv.numel() == 0:
-        raise ProbeStopError("empty_advantages", f"Empty advantage tensor at step={step} mb={minibatch_idx}")
-    if not bool(torch.isfinite(adv).all().item()):
-        raise NonFiniteOrSkippedUpdateError(
-            "nonfinite_advantages", f"Non-finite advantage values at step={step} mb={minibatch_idx}"
-        )
-    max_abs = float(adv.abs().max().item())
-    nonzero_count = int((adv.abs() > 0).sum().item())
-    if nonzero_count == 0 or max_abs == 0.0:
-        raise ZeroAdvantageStop(minibatch_idx=minibatch_idx, step=step)
-    return {
-        "step": step,
-        "minibatch_idx": minibatch_idx,
-        "advantage_elements": int(adv.numel()),
-        "nonzero_advantage_elements": nonzero_count,
-        "max_abs_advantage": max_abs,
-    }
-
-
-def check_minibatch_advantages_global(
-    advantages: Any, *, step: int, minibatch_idx: int, all_reduce_count_fn: Optional[Any] = None
-) -> dict[str, Any]:
-    """Check a minibatch after aggregating non-zero counts across FSDP ranks.
-
-    A rank may own only identical-reward examples while another rank has the
-    non-zero examples.  The old local check incorrectly stopped that valid
-    minibatch.  The count reduction is deliberately separate from the tensor
-    value check and works with injected collectives in CPU contract tests.
-    """
-    import torch
-    adv = advantages if isinstance(advantages, torch.Tensor) else torch.as_tensor(advantages)
-    if adv.numel() == 0:
-        raise ProbeStopError("empty_advantages", f"Empty advantage tensor at step={step} mb={minibatch_idx}")
-    if not bool(torch.isfinite(adv).all().item()):
-        raise NonFiniteOrSkippedUpdateError("nonfinite_advantages", f"Non-finite advantage values at step={step} mb={minibatch_idx}")
-    local_count = int((adv.abs() > 0).sum().item())
-    global_count = int(all_reduce_count_fn(local_count)) if all_reduce_count_fn is not None else local_count
-    if all_reduce_count_fn is None and torch.distributed.is_available() and torch.distributed.is_initialized():
-        count = torch.tensor([local_count], dtype=torch.long, device=adv.device)
-        torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
-        global_count = int(count.item())
-    if global_count == 0:
-        raise ZeroAdvantageStop(minibatch_idx=minibatch_idx, step=step)
-    return {
-        "step": step,
-        "minibatch_idx": minibatch_idx,
-        "advantage_elements": int(adv.numel()),
-        "local_nonzero_advantage_elements": local_count,
-        "global_nonzero_advantage_elements": global_count,
-        "max_abs_advantage": float(adv.abs().max().item()),
-    }
-
-
-def independent_grad_l2_norm_fp64(
-    parameters: Sequence[Any],
+def check_minibatch_advantages(
+    advantages: Any,
     *,
-    all_reduce_sum_fn: Optional[Any] = None,
-    use_dist_all_reduce: bool = True,
-    dist_group: Any = None,
-) -> float:
-    """Independent FP64 global L2 gradient norm recomputation (run BEFORE first clipping).
+    step: int,
+    rank_minibatch_size: int,
+    expected_lessons: int,
+) -> list[dict[str, Any]]:
+    """Check every minibatch BEFORE any backward, on counts summed over all ranks.
 
-    Under distributed FSDP2, each rank computes the local FP64 sum of squared gradients across
-    its local DTensor shards and sums across ranks via ``torch.distributed.all_reduce(..., SUM)``
-    (or injected ``all_reduce_sum_fn``) BEFORE taking ``math.sqrt``.
+    One rank may legitimately hold only lessons of a problem whose 16 rewards are identical, so a local
+    all-zero shard proves nothing. Only a minibatch that is zero on every rank raises ``ZeroAdvantageStop``.
     """
     import torch
+
+    from .dist_utils import reduce_vector
+
+    adv = advantages.detach() if isinstance(advantages, torch.Tensor) else torch.as_tensor(advantages)
+    chunks = list(adv.split(int(rank_minibatch_size)))
+    local: list[float] = []
+    for chunk in chunks:
+        local += [
+            float(torch.count_nonzero(chunk).item()),
+            float(chunk.shape[0]),
+            float((~torch.isfinite(chunk)).sum().item()),
+        ]
+    # The reduction itself needs equal vector lengths, so agree on the minibatch count first.
+    n_max = int(reduce_vector([len(chunks)], op="max")[0])
+    n_min = -int(reduce_vector([-len(chunks)], op="max")[0])
+    if n_max != n_min or n_max == 0:
+        raise ProbeStopError("minibatch_geometry_mismatch", f"Ranks disagree on minibatch count: {n_min}..{n_max}")
+    total = reduce_vector(local, op="sum")
+
+    out = []
+    for i in range(n_max):
+        nonzero, lessons, nonfinite = (int(x) for x in total[3 * i: 3 * i + 3])
+        if nonfinite:
+            raise NonFiniteOrSkippedUpdateError(
+                "nonfinite_advantages", f"{nonfinite} non-finite advantages at step={step} mb={i}")
+        if lessons != int(expected_lessons):
+            raise ProbeStopError(
+                "minibatch_geometry_mismatch",
+                f"step={step} mb={i} holds {lessons} lessons over all ranks, expected {expected_lessons}")
+        out.append({"step": step, "minibatch_idx": i, "lessons": lessons, "nonzero_advantage_elements": nonzero})
+    for rec in out:
+        if rec["nonzero_advantage_elements"] == 0:
+            raise ZeroAdvantageStop(minibatch_idx=rec["minibatch_idx"], step=step)
+    return out
+
+
+def independent_grad_l2_norm_fp64(parameters: Sequence[Any]) -> float:
+    """Independent FP64 global L2 gradient norm (run BEFORE the first clipping).
+
+    Sums squared local shards and reduces with SUM. NaN survives the sum, so a non-finite shard on one rank
+    yields NaN on every rank.
+    """
+    import torch
+
+    from .dist_utils import local_shard, reduce_vector
 
     sq_sum = 0.0
-    local_nonfinite = False
     for p in parameters:
         g = getattr(p, "grad", None)
         if g is None:
             continue
-        local_g = g.to_local() if hasattr(g, "to_local") else g
-        local_f64 = local_g.detach().to(dtype=torch.float64)
-        if not bool(torch.isfinite(local_f64).all().item()):
-            local_nonfinite = True
-            sq_sum = float("nan")
-            break
-        sq_sum += float((local_f64 * local_f64).sum().item())
-
-    if all_reduce_sum_fn is not None:
-        sq_sum = float(all_reduce_sum_fn(float("nan") if local_nonfinite else sq_sum))
-    elif (
-        use_dist_all_reduce
-        and hasattr(torch, "distributed")
-        and torch.distributed.is_available()
-        and torch.distributed.is_initialized()
-    ):
-        backend = ""
-        try:
-            backend = str(torch.distributed.get_backend(dist_group)).lower()
-        except Exception:
-            backend = ""
-        dev = torch.device("cuda", torch.cuda.current_device()) if (backend == "nccl" and torch.cuda.is_available()) else torch.device("cpu")
-        t = torch.tensor([float("nan") if local_nonfinite else sq_sum], dtype=torch.float64, device=dev)
-        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM, group=dist_group)
-        sq_sum = float(t.item())
-
-    if local_nonfinite or not math.isfinite(sq_sum) or sq_sum < 0.0:
-        return float("nan")
-    return math.sqrt(sq_sum)
+        if any(pl.is_replicate() for pl in getattr(g, "placements", ())):
+            raise ProbeStopError("replicated_grad_placement", "FSDP2 gradients are expected to be sharded")
+        local = local_shard(g.detach()).to(dtype=torch.float64)
+        sq_sum += float((local * local).sum().item())
+    if not math.isfinite(sq_sum):
+        sq_sum = float("nan")
+    total = reduce_vector([sq_sum], op="sum")[0]
+    return math.sqrt(total) if math.isfinite(total) else float("nan")
 
 
 def verify_first_clip_grad_norm(
@@ -472,354 +387,6 @@ def verify_cpu_adamw_update(
         "changed_bf16_elements": changed_bf16_elements,
         "bf16_note": "At lr=1e-6, most BF16-cast weights remain unchanged (normal; FP32 delta is authoritative).",
     }
-
-
-def select_probe_layer_names(
-    param_names: Sequence[str],
-    *,
-    max_layers: int = MAX_SYNC_PROBE_LAYERS,
-) -> list[str]:
-    """Deterministically pick <= max_layers fixed layers for O(1)-memory post-sync verification.
-
-    Prefers non-fused replicated 1D norm layers (e.g. ``input_layernorm``, ``post_attention_layernorm``,
-    ``norm``) when available so TP=4 vLLM workers share identical parameter shapes with FSDP2,
-    falling back to evenly spaced language-model layers for small/synthetic models.
-    """
-    names = [n for n in sorted(set(str(x) for x in param_names)) if not _is_vision_param(n)]
-    if not names:
-        names = sorted(set(str(x) for x in param_names))
-    if not names:
-        return []
-    cap = max(1, int(max_layers))
-    norm_like = [
-        n for n in names
-        if any(tok in n.lower() for tok in ("input_layernorm", "post_attention_layernorm", ".norm.weight", "layernorm"))
-    ]
-    # Norm layers are useful for exact equality but often do not cross a BF16
-    # quantum at lr=1e-6. Prefer ordinary linear layers for the change probe.
-    linear_like = [n for n in names if any(tok in n.lower() for tok in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"))]
-    pool = linear_like or names
-    if len(pool) <= cap:
-        return list(pool)
-    # Deterministic evenly spaced indices including first and last
-    picked_idx = sorted({round(i * (len(pool) - 1) / (cap - 1)) for i in range(cap)})
-    return [pool[i] for i in picked_idx]
-
-
-def build_fixed_probe_coords(
-    numel_by_name: Mapping[str, int],
-    *,
-    max_layers: int = MAX_SYNC_PROBE_LAYERS,
-    max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
-) -> dict[str, list[int]]:
-    """Build deterministic fixed <=64 flat indices per selected layer (O(1) memory, zero full-model scan)."""
-    cap_coords = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
-    selected_layers = select_probe_layer_names(list(numel_by_name.keys()), max_layers=max_layers)
-    coords: dict[str, list[int]] = {}
-    for name in selected_layers:
-        n = int(numel_by_name[name])
-        if n <= 0:
-            continue
-        if n <= cap_coords:
-            coords[name] = list(range(n))
-        else:
-            step = max(1, n // cap_coords)
-            idxs = [i * step for i in range(cap_coords) if i * step < n]
-            coords[name] = sorted(set(idxs))[:cap_coords]
-    return coords
-
-
-def read_sampled_tensor_slices(
-    weights_by_name: Mapping[str, Any],
-    probe_coords: Mapping[str, Sequence[int]],
-    *,
-    target_dtype: Any = None,
-    max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
-) -> dict[str, Any]:
-    """Read ONLY <=64 flat coordinates per selected layer onto CPU (NEVER clones full tensors/models)."""
-    import torch
-
-    cap = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
-    samples: dict[str, Any] = {}
-    for name, idxs in sorted(probe_coords.items()):
-        if not idxs or name not in weights_by_name:
-            continue
-        if len(idxs) > cap:
-            raise ValueError(f"Refusing > {cap} probe coords ({len(idxs)}) for {name!r} to prevent bulk cloning")
-        t = weights_by_name[name].detach()
-        if hasattr(t, "full_tensor"):
-            # veRL FSDP2 requires materializing on the owning device first.
-            # This stays O(1) because only the bounded probe slice is read.
-            if hasattr(t, "to"):
-                try:
-                    t = t.to(device=getattr(t, "device", None) or "cpu")
-                except Exception:
-                    pass
-            t = t.full_tensor()
-        elif hasattr(t, "to_local"):
-            t = t.to_local()
-        flat = t.reshape(-1)
-        valid = [int(i) for i in idxs if 0 <= int(i) < int(flat.numel())]
-        if not valid:
-            continue
-        idx_t = torch.tensor(valid, dtype=torch.long, device=flat.device)
-        sliced = flat.index_select(0, idx_t).to(device="cpu")
-        if target_dtype is not None:
-            sliced = sliced.to(dtype=target_dtype)
-        samples[name] = sliced.contiguous()
-    return samples
-
-
-def decode_rpc_sampled_weights(rpc_payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Decode in-memory sampled CPU tensors returned by ``T074vLLMColocateWorkerExtension.t074_read_sampled_weights``."""
-    import torch
-
-    dtype_map = {
-        "torch.bfloat16": torch.bfloat16,
-        "torch.float16": torch.float16,
-        "torch.float32": torch.float32,
-        "torch.float64": torch.float64,
-    }
-    tensors_in = rpc_payload.get("tensors") or {}
-    decoded: dict[str, Any] = {}
-    for name, info in tensors_in.items():
-        dt_str = str(info["dtype"])
-        if dt_str not in dtype_map:
-            raise WeightSyncVerificationError("unsupported_sampled_dtype", f"Unsupported rollout weight dtype: {dt_str}")
-        dt = dtype_map[dt_str]
-        raw_bytes = bytes.fromhex(str(info["raw_bytes_hex"]))
-        u8 = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
-        decoded[str(name)] = u8.view(dt).clone()
-    return decoded
-
-
-def verify_rollout_sampled_slices(
-    *,
-    training_post_samples: Mapping[str, Any],
-    rollout_pre_samples: Mapping[str, Any],
-    rollout_post_samples: Mapping[str, Any],
-    rollout_probs_diff: Optional[Mapping[str, float]] = None,
-) -> dict[str, Any]:
-    """Elementwise verification on O(1)-memory sampled slices (<=64 elems/layer, zero full-model clone).
-
-    Asserts ``mismatched_elements == 0`` and ``changed_elements > 0``, returning COUNTS ONLY.
-    """
-    import torch
-
-    checked_tensors = 0
-    changed_tensors = 0
-    checked_elements = 0
-    mismatched_elements = 0
-    changed_elements = 0
-
-    for name in sorted(rollout_post_samples.keys()):
-        if name not in training_post_samples or name not in rollout_pre_samples:
-            raise WeightSyncVerificationError(
-                "missing_sync_probe_tensor",
-                f"Missing sampled tensor {name!r} during post-sync rollout loaded-weight check.",
-                details={"missing_tensor": name},
-            )
-        r_post = rollout_post_samples[name].detach().reshape(-1).to(device="cpu")
-        r_pre = rollout_pre_samples[name].detach().reshape(-1).to(device="cpu")
-        t_post = training_post_samples[name].detach().reshape(-1).to(device="cpu", dtype=r_post.dtype)
-        if int(r_post.numel()) == 0 or r_post.shape != t_post.shape or r_post.shape != r_pre.shape:
-            raise WeightSyncVerificationError(
-                "sync_probe_shape_mismatch",
-                f"Sampled slice shape mismatch for {name!r}: r_post={tuple(r_post.shape)}, "
-                f"r_pre={tuple(r_pre.shape)}, t_post={tuple(t_post.shape)}",
-            )
-        if not (bool(torch.isfinite(r_post).all().item()) and bool(torch.isfinite(t_post).all().item())):
-            raise WeightSyncVerificationError(
-                "nonfinite_synced_weights", f"Non-finite synced weight detected in sampled slice {name!r}."
-            )
-        checked_tensors += 1
-        checked_elements += int(r_post.numel())
-        mismatches = int((r_post != t_post).sum().item())
-        changes = int((r_post != r_pre).sum().item())
-        mismatched_elements += mismatches
-        changed_elements += changes
-        if changes > 0:
-            changed_tensors += 1
-
-    if checked_elements == 0:
-        raise WeightSyncVerificationError("empty_sync_probe", "Zero elements checked during rollout weight sync probe.")
-    if mismatched_elements > 0:
-        raise WeightSyncVerificationError(
-            "weight_sync_mismatch",
-            f"Rollout loaded weights mismatched training weights: {mismatched_elements}/{checked_elements} elements.",
-            details={
-                "checked_tensors": checked_tensors,
-                "checked_elements": checked_elements,
-                "mismatched_elements": mismatched_elements,
-                "changed_elements": changed_elements,
-            },
-        )
-    if changed_elements == 0:
-        raise WeightSyncVerificationError(
-            "weight_sync_zero_change",
-            f"Rollout loaded weights had 0 changed elements out of {checked_elements} checked elements.",
-            details={
-                "checked_tensors": checked_tensors,
-                "checked_elements": checked_elements,
-                "mismatched_elements": mismatched_elements,
-                "changed_elements": changed_elements,
-            },
-        )
-
-    out: dict[str, Any] = {
-        "checked_tensors": checked_tensors,
-        "changed_tensors": changed_tensors,
-        "checked_elements": checked_elements,
-        "mismatched_elements": mismatched_elements,
-        "changed_elements": changed_elements,
-        "loaded_verified": True,
-        "sampled_only_no_full_clone": True,
-        "raw_weight_values_exported": False,
-    }
-    if rollout_probs_diff is not None:
-        out["rollout_probs_diff_auxiliary"] = {
-            k: float(v) for k, v in rollout_probs_diff.items() if math.isfinite(float(v))
-        }
-    return out
-
-
-def select_sync_probe_coordinates(
-    pre_weights_by_name: Mapping[str, Any],
-    post_weights_by_name: Mapping[str, Any],
-    *,
-    rollout_dtype: Any = None,
-    max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
-    max_scan_window: int = 4096,
-) -> dict[str, list[int]]:
-    """Select deterministic flat coordinates (<=64/layer) for post-sync rollout verification.
-
-    Scans at most a bounded prefix window (``max_scan_window``) per tensor — NEVER clones
-    or casts full 27B tensors — prioritizing coordinates that crossed a ``rollout_dtype`` ULP.
-    """
-    import torch
-
-    dtype = rollout_dtype if rollout_dtype is not None else torch.bfloat16
-    cap = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
-    coords: dict[str, list[int]] = {}
-    for name in sorted(post_weights_by_name.keys()):
-        if name not in pre_weights_by_name:
-            continue
-        b_flat = pre_weights_by_name[name].detach().reshape(-1)
-        a_flat = post_weights_by_name[name].detach().reshape(-1)
-        n = min(int(b_flat.numel()), int(a_flat.numel()), int(max_scan_window))
-        if n == 0:
-            continue
-        before = b_flat[:n].to(device="cpu", dtype=dtype)
-        after = a_flat[:n].to(device="cpu", dtype=dtype)
-        changed_idx = torch.nonzero(before != after, as_tuple=False).reshape(-1).tolist()
-        picked = list(changed_idx[:cap])
-        if len(picked) < min(cap, n):
-            picked_set = set(picked)
-            for i in range(n):
-                if i not in picked_set:
-                    picked.append(i)
-                    picked_set.add(i)
-                    if len(picked) >= min(cap, n):
-                        break
-        coords[name] = sorted(picked)
-    return coords
-
-
-def verify_rollout_loaded_weights(
-    *,
-    training_weights_post: Mapping[str, Any],
-    rollout_loaded_weights_pre: Mapping[str, Any],
-    rollout_loaded_weights_post: Mapping[str, Any],
-    probe_coords: Mapping[str, Sequence[int]],
-    rollout_probs_diff: Optional[Mapping[str, float]] = None,
-) -> dict[str, Any]:
-    """Compare rollout-side ACTUAL loaded weights vs training weights cast to the exact same dtype.
-
-    Hard acceptance rules (Inbox #34):
-      - ``mismatched_elements == 0``
-      - ``changed_elements > 0`` (relative to pre-sync rollout loaded weights)
-      - Report COUNTS ONLY (strictly ZERO weight values exported!).
-      - ``rollout_probs_diff`` is auxiliary only and NEVER substitutes for elementwise verification.
-    """
-    import torch
-
-    checked_tensors = 0
-    changed_tensors = 0
-    checked_elements = 0
-    mismatched_elements = 0
-    changed_elements = 0
-
-    for name, idxs in sorted(probe_coords.items()):
-        if not idxs:
-            continue
-        if name not in training_weights_post or name not in rollout_loaded_weights_post or name not in rollout_loaded_weights_pre:
-            raise WeightSyncVerificationError(
-                "missing_sync_probe_tensor",
-                f"Missing tensor {name!r} during post-sync rollout loaded-weight check.",
-                details={"missing_tensor": name},
-            )
-        r_post_full = rollout_loaded_weights_post[name].detach().reshape(-1).to(device="cpu")
-        r_pre_full = rollout_loaded_weights_pre[name].detach().reshape(-1).to(device="cpu")
-        t_post_full = training_weights_post[name].detach().reshape(-1).to(device="cpu", dtype=r_post_full.dtype)
-
-        idx_t = torch.tensor(list(idxs), dtype=torch.long)
-        r_post = r_post_full[idx_t]
-        r_pre = r_pre_full[idx_t]
-        t_post = t_post_full[idx_t]
-
-        if not (bool(torch.isfinite(r_post).all().item()) and bool(torch.isfinite(t_post).all().item())):
-            raise WeightSyncVerificationError(
-                "nonfinite_synced_weights", f"Non-finite synced weight detected in tensor {name!r}."
-            )
-
-        checked_tensors += 1
-        checked_elements += int(idx_t.numel())
-        mismatches = int((r_post != t_post).sum().item())
-        changes = int((r_post != r_pre).sum().item())
-        mismatched_elements += mismatches
-        changed_elements += changes
-        if changes > 0:
-            changed_tensors += 1
-
-    if checked_elements == 0:
-        raise WeightSyncVerificationError("empty_sync_probe", "Zero elements checked during rollout weight sync probe.")
-    if mismatched_elements > 0:
-        raise WeightSyncVerificationError(
-            "weight_sync_mismatch",
-            f"Rollout loaded weights mismatched training weights: {mismatched_elements}/{checked_elements} elements.",
-            details={
-                "checked_tensors": checked_tensors,
-                "checked_elements": checked_elements,
-                "mismatched_elements": mismatched_elements,
-                "changed_elements": changed_elements,
-            },
-        )
-    if changed_elements == 0:
-        raise WeightSyncVerificationError(
-            "weight_sync_zero_change",
-            f"Rollout loaded weights had 0 changed elements out of {checked_elements} checked elements.",
-            details={
-                "checked_tensors": checked_tensors,
-                "checked_elements": checked_elements,
-                "mismatched_elements": mismatched_elements,
-                "changed_elements": changed_elements,
-            },
-        )
-
-    out: dict[str, Any] = {
-        "checked_tensors": checked_tensors,
-        "changed_tensors": changed_tensors,
-        "checked_elements": checked_elements,
-        "mismatched_elements": mismatched_elements,
-        "changed_elements": changed_elements,
-        "loaded_verified": True,
-        "raw_weight_values_exported": False,
-    }
-    if rollout_probs_diff is not None:
-        out["rollout_probs_diff_auxiliary"] = {
-            k: float(v) for k, v in rollout_probs_diff.items() if math.isfinite(float(v))
-        }
-    return out
 
 
 # ---------------------------------------------------------------------------

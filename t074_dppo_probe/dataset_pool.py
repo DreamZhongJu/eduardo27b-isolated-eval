@@ -353,31 +353,3 @@ def build_train_and_placeholder_val_rows(
         for r in val_subset
     ]
     return train_rows, val_rows
-
-
-def write_train_only_probe_parquet(
-    train_rows: Sequence[Mapping[str, Any]],
-    val_rows: Sequence[Mapping[str, Any]],
-    *,
-    train_path: Path,
-    val_path: Path,
-) -> tuple[Path, Path]:
-    """Write the selected training pool and train-only validation placeholder.
-
-    The real veRL ``TaskRunner`` consumes parquet paths.  This helper is the
-    only writer in the package and accepts rows already selected from the
-    approved training pool, so it cannot accidentally read Dev/Test data.
-    """
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-    train_path = Path(train_path)
-    val_path = Path(val_path)
-    assert_training_pool_path(train_path, label="train_probe_parquet")
-    assert_training_pool_path(val_path, label="val_train_placeholder_parquet")
-    if not train_rows or not val_rows:
-        raise ValueError("train and placeholder validation rows must both be non-empty")
-    train_path.parent.mkdir(parents=True, exist_ok=True)
-    val_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.Table.from_pylist([dict(r) for r in train_rows]), train_path)
-    pq.write_table(pa.Table.from_pylist([dict(r) for r in val_rows]), val_path)
-    return train_path, val_path

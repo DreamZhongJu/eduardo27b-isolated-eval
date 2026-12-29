@@ -1,12 +1,8 @@
-"""Unit tests covering Audit Requirements 5 & 7: parameter accounting, clip norm verification,
-zero-advantage stop, CPU AdamW moments, rollout loaded-weight check, all watchdog stop thresholds,
-read-only EduardoRL version check, and pinned-memory / sync-peak recomputation.
+"""Single-process units: parameter accounting, clip norm, advantages, CPU AdamW, watchdog thresholds, quota and
+nvidia-smi parsers, read-only EduardoRL version check, pinned-memory and sync-peak recomputation.
 """
 from __future__ import annotations
 
-import json
-import math
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -37,7 +33,6 @@ from t074_dppo_probe.verification_probes import (
     GradClipVerificationError,
     NonFiniteOrSkippedUpdateError,
     ProbeStopError,
-    WeightSyncVerificationError,
     ZeroAdvantageStop,
     caching_host_allocator_round_bytes,
     check_minibatch_advantages,
@@ -45,11 +40,9 @@ from t074_dppo_probe.verification_probes import (
     estimate_weight_sync_peak_gib,
     independent_grad_l2_norm_fp64,
     inspect_model_parameters,
-    select_sync_probe_coordinates,
     snapshot_fp32_param_samples,
     verify_cpu_adamw_update,
     verify_first_clip_grad_norm,
-    verify_rollout_loaded_weights,
 )
 
 
@@ -86,17 +79,17 @@ def test_parameter_accounting_vision_separated_and_lora_rejected():
 
 
 def test_zero_advantage_stops_as_not_verified_without_framework_failure():
-    ok = check_minibatch_advantages([0.2, -0.2, 0.0, 0.1], step=1, minibatch_idx=0)
-    assert ok["nonzero_advantage_elements"] == 3
+    ok = check_minibatch_advantages([0.2, -0.2, 0.0, 0.1], step=1, rank_minibatch_size=2, expected_lessons=2)
+    assert [m["nonzero_advantage_elements"] for m in ok] == [2, 1]
 
     with pytest.raises(ZeroAdvantageStop) as exc_info:
-        check_minibatch_advantages([0.0, 0.0, 0.0, 0.0], step=1, minibatch_idx=1)
+        check_minibatch_advantages([0.1, 0.1, 0.0, 0.0], step=1, rank_minibatch_size=2, expected_lessons=2)
     assert exc_info.value.reason_code == "not_verified_zero_advantage"
     assert exc_info.value.framework_failed is False
     assert "没验到" in str(exc_info.value)
 
     with pytest.raises(NonFiniteOrSkippedUpdateError):
-        check_minibatch_advantages([0.1, float("inf")], step=1, minibatch_idx=0)
+        check_minibatch_advantages([0.1, float("inf")], step=1, rank_minibatch_size=2, expected_lessons=2)
 
 
 def test_first_clip_independent_norm_pass_and_mismatch_stop():
@@ -158,52 +151,6 @@ def test_cpu_adamw_moments_fp32_delta_and_skipped_update_detection():
     with pytest.raises(ProbeStopError) as exc_dev:
         verify_cpu_adamw_update(optimizer=bad_opt, named_parameters=named, pre_snapshot=pre_snap, expected_step_count=1)
     assert exc_dev.value.reason_code == "adamw_moment_not_on_cpu"
-
-
-def test_rollout_loaded_weight_verification_counts_only_and_failures():
-    # Construct weights near 0 so lr=1e-6 flips BF16 values deterministically
-    pre_train = {"lm_head.weight": torch.linspace(-1e-4, 1e-4, 64, dtype=torch.float32)}
-    post_train = {"lm_head.weight": pre_train["lm_head.weight"] + 5e-5}
-    pre_rollout = {"lm_head.weight": pre_train["lm_head.weight"].to(torch.bfloat16)}
-    post_rollout_ok = {"lm_head.weight": post_train["lm_head.weight"].to(torch.bfloat16)}
-
-    coords = select_sync_probe_coordinates(pre_train, post_train, rollout_dtype=torch.bfloat16, max_coords_per_tensor=32)
-    res = verify_rollout_loaded_weights(
-        training_weights_post=post_train,
-        rollout_loaded_weights_pre=pre_rollout,
-        rollout_loaded_weights_post=post_rollout_ok,
-        probe_coords=coords,
-        rollout_probs_diff={"mean": 1e-4, "max": 2e-4},
-    )
-    assert res["mismatched_elements"] == 0
-    assert res["changed_elements"] > 0
-    assert res["loaded_verified"] is True
-    assert res["raw_weight_values_exported"] is False
-    # Ensure no tensor dump keys exist in JSON summary
-    serialized = json.dumps(res)
-    assert "values" not in serialized or "raw_weight_values_exported" in serialized
-
-    # Mismatch on rollout side -> hard stop
-    post_rollout_bad = {"lm_head.weight": post_rollout_ok["lm_head.weight"].clone()}
-    post_rollout_bad["lm_head.weight"][coords["lm_head.weight"][0]] += 1.0
-    with pytest.raises(WeightSyncVerificationError) as exc_mm:
-        verify_rollout_loaded_weights(
-            training_weights_post=post_train,
-            rollout_loaded_weights_pre=pre_rollout,
-            rollout_loaded_weights_post=post_rollout_bad,
-            probe_coords=coords,
-        )
-    assert exc_mm.value.reason_code == "weight_sync_mismatch"
-
-    # Zero change (rollout kept stale pre_rollout weights equal to post_train) -> hard stop
-    with pytest.raises(WeightSyncVerificationError) as exc_zc:
-        verify_rollout_loaded_weights(
-            training_weights_post=pre_train,
-            rollout_loaded_weights_pre=pre_rollout,
-            rollout_loaded_weights_post=pre_rollout,
-            probe_coords=coords,
-        )
-    assert exc_zc.value.reason_code == "weight_sync_zero_change"
 
 
 def _healthy_snapshot(**overrides) -> ResourceSnapshot:

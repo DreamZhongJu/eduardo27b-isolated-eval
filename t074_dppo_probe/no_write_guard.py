@@ -6,18 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-try:
-    import resource
-except ModuleNotFoundError:  # pragma: no cover - Windows cu04-side dry checks
-    class _ResourceCompat:
-        RLIMIT_CORE = 4
-        @staticmethod
-        def getrlimit(_kind):
-            return (0, 0)
-        @staticmethod
-        def setrlimit(_kind, _limits):
-            return None
-    resource = _ResourceCompat()
+import resource
 import secrets
 import shutil
 import socket
@@ -36,14 +25,6 @@ from .constants import (
 
 RAY_SOCK_SUFFIX = "/session_2099-12-31_23-59-59_999999_4194304/sockets/plasma_store"
 FORBIDDEN_TMP_ROOTS = (Path("/tmp"), Path("/var/tmp"))
-
-
-def _map_training_name_to_rollout(name: str) -> str:
-    """Translate HF/veRL checkpoint names to vLLM's Qwen prefix."""
-    prefix = "model.language_model."
-    if str(name).startswith(prefix):
-        return "language_model.model." + str(name)[len(prefix):]
-    return str(name)
 
 
 class CheckpointSaveForbiddenError(RuntimeError):
@@ -161,6 +142,9 @@ def select_zmq_dir(run_dir: Path, raytmp: Path, *, permitted_roots: Sequence[Pat
     raise ForbiddenPathError(f"Neither {run_dir}/z nor {raytmp}/z fits {AF_UNIX_MAX_BYTES}-byte AF_UNIX limit")
 
 
+SPILL_FORBIDDEN_DIR = "ray_spill_forbidden"
+
+
 @dataclass(frozen=True)
 class IsolatedRunLayout:
     """All permitted directories for a single zero-checkpoint probe run."""
@@ -180,6 +164,14 @@ class IsolatedRunLayout:
     conversations_dir: Path
     queue_metrics_dir: Path
     spill_forbidden_dir: Path
+
+    def ephemeral_roots(self) -> tuple[Path, ...]:
+        """Scratch directories without nested duplicates (zmq/tmp may live inside raytmp)."""
+        roots: list[Path] = []
+        for d in (self.raytmp, self.cache_dir, self.tmp_dir, self.zmq_dir):
+            if not any(d == r or r in d.parents for r in roots):
+                roots.append(d)
+        return tuple(roots)
 
     def all_managed_dirs(self) -> tuple[Path, ...]:
         return (
@@ -215,11 +207,16 @@ def prepare_isolated_layout(
     permitted_roots = tuple(dict.fromkeys([rdir, raytmp, *(Path(p).resolve(strict=False) for p in permitted_ray_parents)]))
     zmq_dir = select_zmq_dir(rdir, raytmp, permitted_roots=permitted_roots)
 
+    # Python multiprocessing puts AF_UNIX sockets at $TMPDIR/pymp-xxxxxxxx/listener-xxxxxxxx (32 extra bytes).
+    tmp_dir = rdir / "tmp"
+    if len(str(tmp_dir).encode("utf-8")) + 32 > AF_UNIX_MAX_BYTES:
+        tmp_dir = raytmp / "t"
+
     layout = IsolatedRunLayout(
         run_dir=rdir,
         raytmp=raytmp,
         zmq_dir=zmq_dir,
-        tmp_dir=rdir / "tmp",
+        tmp_dir=tmp_dir,
         cache_dir=rdir / "cache",
         triton_cache_dir=rdir / "cache" / "triton",
         inductor_cache_dir=rdir / "cache" / "inductor",
@@ -230,7 +227,7 @@ def prepare_isolated_layout(
         logs_dir=rdir / "logs",
         conversations_dir=rdir / "conversations",
         queue_metrics_dir=rdir / "queue-metrics",
-        spill_forbidden_dir=rdir / "ray_spill_forbidden",
+        spill_forbidden_dir=rdir / SPILL_FORBIDDEN_DIR,
     )
     if create_dirs:
         for d in layout.all_managed_dirs():
@@ -330,6 +327,7 @@ def build_isolated_env(
             "HF_HOME": str(layout.hf_home),
             "VLLM_CACHE_ROOT": str(layout.vllm_cache_root),
             "XDG_CACHE_HOME": str(layout.xdg_cache_home),
+            "VLLM_RPC_BASE_PATH": str(layout.raytmp),
             "HYDRA_FULL_ERROR": "1",
             "EDUARDO_CONV_DIR": str(layout.conversations_dir),
             "EDU_QUEUE_METRICS_DIR": str(layout.queue_metrics_dir),
@@ -338,6 +336,9 @@ def build_isolated_env(
             "T074_TARGET_CPU_THREADS": str(int(cpu_threads)),
             "T074_MIN_CPU_THREADS": str(int(MIN_EFFECTIVE_CPU_THREADS)),
             "T074_STRICT_CPU_THREADS": "1",
+            "T074_REQUIRE_VERL": "1",
+            "T074_REQUIRE_EDUARDO": "1",
+            "PYTORCH_NVML_BASED_CUDA_CHECK": "1",
             "OMP_NUM_THREADS": str(int(cpu_threads)),
             "MKL_NUM_THREADS": str(int(cpu_threads)),
             "OPENBLAS_NUM_THREADS": str(int(cpu_threads)),
@@ -394,8 +395,8 @@ class T074vLLMColocateWorkerExtension(_VLLM_EXT_BASE):  # type: ignore[misc,vali
     ensures every spawned vLLM worker process:
       1. Enforces ``RLIMIT_CORE = (0, 0)`` inside the child process.
       2. Binds/connects its ZMQ colocate receiver socket to ``T074_ZMQ_DIR`` (NEVER ``/tmp``).
-      3. Exposes read-only sampled weight readback RPC ``t074_read_sampled_weights`` (<=64 indices/layer,
-         zero full-model clone) and ``t074_list_rollout_param_metadata``.
+      3. Exposes read-only weight-probe RPCs (``t074_rollout_metadata``, ``t074_stash_window``,
+         ``t074_read_selected``): at most 64 values per tensor leave the process, nothing is cloned whole.
     """
 
     def _ensure_t074_subprocess_guards(self) -> tuple[int, int]:
@@ -426,101 +427,70 @@ class T074vLLMColocateWorkerExtension(_VLLM_EXT_BASE):  # type: ignore[misc,vali
         self._ensure_t074_subprocess_guards()
         return super().update_weights_from_ipc(*args, **kwargs)
 
-    def t074_list_rollout_param_metadata(
-        self,
-        candidate_names: Optional[Sequence[str]] = None,
-    ) -> dict[str, dict[str, Any]]:
-        """Return shape/numel/dtype metadata for loaded rollout parameters (zero tensor copy)."""
-        self._ensure_t074_subprocess_guards()
-        cand_set = set(candidate_names) if candidate_names is not None else None
-        model = self.model_runner.model
-        meta: dict[str, dict[str, Any]] = {}
-        for name, p in model.named_parameters():
-            if cand_set is not None and name not in cand_set and _map_training_name_to_rollout(name) not in cand_set:
-                continue
-            meta[name] = {
-                "shape": list(p.shape),
-                "numel": int(p.numel()),
-                "dtype": str(p.dtype),
-            }
-        return meta
-
-    def t074_read_sampled_weights(
-        self,
-        probe_coords: Mapping[str, Sequence[int]],
-        max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
-    ) -> dict[str, Any]:
-        """Read ONLY <=64 sampled flat coordinates per requested layer from loaded vLLM weights.
-
-        NEVER clones full tensors or full models. Returned raw bytes are strictly for in-memory
-        elementwise equality comparison against training weights and must NEVER be written to logs/JSON.
-        """
-        import torch
-
+    def t074_rollout_metadata(self) -> dict[str, Any]:
+        """Names and shapes of this TP rank's loaded parameters (no values)."""
         rlimit_core = self._ensure_t074_subprocess_guards()
-        cap = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
-        wanted = {str(k): [int(i) for i in v] for k, v in probe_coords.items() if v}
-        for name, idxs in wanted.items():
-            if len(idxs) > cap:
-                raise ValueError(
-                    f"t074_read_sampled_weights refused {len(idxs)} coords > cap {cap} for {name!r} "
-                    "(full-model clone / bulk readback strictly forbidden)"
-                )
-
-        model = self.model_runner.model
-        tensors_out: dict[str, dict[str, Any]] = {}
-        for name, p in model.named_parameters():
-            requested_name = name if name in wanted else _map_training_name_to_rollout(name)
-            if requested_name not in wanted:
-                continue
-            idxs = wanted[requested_name]
-            flat = p.detach().reshape(-1)
-            numel = int(flat.numel())
-            valid_idxs = [i for i in idxs if 0 <= i < numel]
-            if not valid_idxs:
-                continue
-            idx_t = torch.tensor(valid_idxs, dtype=torch.long, device=flat.device)
-            # Gather ONLY <=64 scalar elements onto CPU (O(1) memory, zero full-tensor clone)
-            sampled = flat.index_select(0, idx_t).to(device="cpu").contiguous()
-            raw_hex = sampled.view(torch.uint8).numpy().tobytes().hex()
-            # Preserve the requested rollout key so the driver compares the
-            # mapped training tensor under the same name.
-            tensors_out[requested_name] = {
-                "dtype": str(sampled.dtype),
-                "numel": numel,
-                "indices": valid_idxs,
-                "raw_bytes_hex": raw_hex,
-            }
-
         return {
+            "rank": int(self.rank),
             "pid": os.getpid(),
             "rlimit_core": list(rlimit_core),
-            "checked_tensor_count": len(tensors_out),
-            "tensors": tensors_out,
+            "shapes": {n: list(p.shape) for n, p in self.model_runner.model.named_parameters()},
         }
+
+    def _t074_read(self, plan: Mapping[str, Any]) -> dict[str, tuple[list[int], Any]]:
+        import torch
+
+        from .weight_probe import rank_view, take_flat
+
+        view = rank_view(plan, int(self.rank))
+        out: dict[str, tuple[list[int], Any]] = {}
+        for name, p in self.model_runner.model.named_parameters():
+            if name in view:
+                if p.dtype != torch.bfloat16:
+                    raise RuntimeError(f"probe expects bf16 rollout weights, {name} is {p.dtype}")
+                out[name] = (view[name]["coords"], take_flat(p, view[name]["local"]))
+        return out
+
+    def t074_stash_window(self, plan: Mapping[str, Any]) -> dict[str, Any]:
+        """Keep the pre-sync window inside this process. Must run while the engine is awake: level-2 sleep
+        discards the weights. Returns counts only."""
+        self._t074_window = self._t074_read(plan)
+        return {"rank": int(self.rank), "stashed": sum(len(c) for c, _ in self._t074_window.values())}
+
+    def t074_read_selected(self, plan: Mapping[str, Any]) -> dict[str, Any]:
+        """Current and stashed values at <=64 coordinates per tensor, for in-memory comparison only."""
+        import torch
+
+        from .weight_probe import encode
+
+        for entry in plan["tensors"]:
+            if len(entry["coords"]) > MAX_SYNC_PROBE_COORDS_PER_TENSOR:
+                raise ValueError(f"refusing {len(entry['coords'])} coordinates for {entry['hf_name']}")
+        current, stashed = {}, {}
+        window = getattr(self, "_t074_window", {})
+        for name, (coords, values) in self._t074_read(plan).items():
+            current[name] = encode(values)
+            if name in window:
+                position = {c: i for i, c in enumerate(window[name][0])}
+                stashed[name] = encode(window[name][1][torch.tensor([position[c] for c in coords], dtype=torch.long)])
+        return {"rank": int(self.rank), "current": current, "stashed": stashed}
 
 
 def patch_verl_collective_rpc_return(
     *,
     http_server_cls: Any = None,
-    require_verl: bool = False,
+    require_verl: bool = True,
 ) -> bool:
-    """Patch the real veRL ``vLLMHttpServer.collective_rpc`` so it RETURNS the RPC result.
+    """Make ``vLLMHttpServer.collective_rpc`` return its result (veRL 0.7.1 awaits it and drops the value).
 
-    In stock ``verl/workers/rollout/vllm_rollout/vllm_async_server.py:191-203``, ``collective_rpc``
-    awaits ``self.engine.collective_rpc(...)`` without returning its result, which would drop
-    sampled weight readback responses.
+    Without this patch every weight-probe RPC would come back as ``None``, so failure is fatal by default.
     """
     if http_server_cls is None:
         try:
-            from verl.workers.rollout.vllm_rollout.vllm_async_server import (
-                vLLMHttpServer as http_server_cls,
-            )
+            from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer as http_server_cls
         except Exception as exc:
             if require_verl:
-                raise RuntimeError(
-                    f"Failed to import verl vLLMHttpServer for collective_rpc return patch: {exc}"
-                ) from exc
+                raise RuntimeError(f"Fail-closed: cannot import veRL vLLMHttpServer: {exc}") from exc
             return False
 
     orig = getattr(http_server_cls, "collective_rpc", None)
@@ -623,10 +593,8 @@ def patch_verl_zmq_both_ends(
             worker_ext_cls._get_zmq_handle = _patched_get_zmq_handle
         patched["receiver_patched"] = True
 
-    # 3. Ensure the real vLLMHttpServer.collective_rpc returns RPC values for sampled weight readback
-    patched["collective_rpc_return_patched"] = patch_verl_collective_rpc_return(
-        require_verl=require_verl
-    )
+    # 3. vLLMHttpServer.collective_rpc must return RPC values for the weight probe
+    patched["collective_rpc_return_patched"] = patch_verl_collective_rpc_return(require_verl=require_verl)
 
     return patched
 
@@ -642,6 +610,7 @@ def install_checkpoint_save_traps(
     trainer_cls: Any = None,
     fsdp_ckpt_cls: Any = None,
     base_ckpt_cls: Any = None,
+    require_verl: bool = False,
 ) -> dict[str, bool]:
     """Wrap/override checkpoint-saving methods so ANY call raises CheckpointSaveForbiddenError."""
     status = {"trainer_trapped": False, "fsdp_ckpt_trapped": False, "base_ckpt_trapped": False}
@@ -673,6 +642,8 @@ def install_checkpoint_save_traps(
         base_ckpt_cls.save_checkpoint = _forbid_checkpoint_save
         status["base_ckpt_trapped"] = True
 
+    if require_verl and not all(status.values()):
+        raise RuntimeError(f"Fail-closed: checkpoint-save traps not fully installed: {status}")
     return status
 
 
@@ -731,20 +702,20 @@ def detect_tmp_colocate_sockets(tmp_root: Path = Path("/tmp")) -> list[str]:
 
 
 def cleanup_ephemeral_dirs(layout: IsolatedRunLayout) -> dict[str, Any]:
-    """Clean ephemeral scratch (raytmp, zmq_dir, tmp_dir, caches) while preserving logs/metrics/conversations."""
-    pre_cleanup_bytes = {
-        "tmp_bytes": measure_dir_bytes(layout.tmp_dir),
-        "cache_bytes": measure_dir_bytes(layout.cache_dir),
-        "raytmp_bytes": measure_dir_bytes(layout.raytmp),
-        "zmq_bytes": measure_dir_bytes(layout.zmq_dir),
-    }
+    """Record then remove scratch (raytmp, zmq, tmp, caches); logs, metrics and conversations stay.
+
+    Only call this after Ray and all services are closed: raytmp holds live sockets while they run.
+    """
+    roots = layout.ephemeral_roots()
+    pre_cleanup_bytes = {str(r): measure_dir_bytes(r) for r in roots}
     pre_cleanup_bytes["total_ephemeral_bytes"] = sum(pre_cleanup_bytes.values())
 
     cleaned: list[str] = []
-    for target in (layout.raytmp, layout.zmq_dir, layout.tmp_dir, layout.cache_dir):
+    for target in roots:
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
-            cleaned.append(str(target))
+            if not target.exists():
+                cleaned.append(str(target))
 
     if layout.spill_forbidden_dir.exists():
         try:
@@ -755,12 +726,7 @@ def cleanup_ephemeral_dirs(layout: IsolatedRunLayout) -> dict[str, Any]:
     else:
         spill_files = []
 
-    post_cleanup_bytes = (
-        measure_dir_bytes(layout.tmp_dir)
-        + measure_dir_bytes(layout.cache_dir)
-        + measure_dir_bytes(layout.raytmp)
-        + measure_dir_bytes(layout.zmq_dir)
-    )
+    post_cleanup_bytes = sum(measure_dir_bytes(r) for r in roots)
     return {
         "pre_cleanup": pre_cleanup_bytes,
         "post_cleanup_ephemeral_bytes": post_cleanup_bytes,
@@ -768,6 +734,26 @@ def cleanup_ephemeral_dirs(layout: IsolatedRunLayout) -> dict[str, Any]:
         "spill_files_detected": [str(p) for p in spill_files],
         "unauthorized_checkpoints": detect_unauthorized_checkpoint_artifacts(layout.run_dir),
     }
+
+
+def assert_cuda_driver_untouched() -> Optional[int]:
+    """Stop if importing veRL in the setup hook already initialised the CUDA driver.
+
+    Ray assigns ``CUDA_VISIBLE_DEVICES`` after the setup hook runs. A driver initialised earlier keeps the old
+    device list, and all four training workers would silently land on the same GPU. ``cuDeviceGetCount``
+    returns CUDA_ERROR_NOT_INITIALIZED (3) without touching a GPU while the driver is still untouched.
+    """
+    import ctypes
+
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        return None
+    count = ctypes.c_int(0)
+    rc = int(lib.cuDeviceGetCount(ctypes.byref(count)))
+    if rc == 0:
+        raise RuntimeError("Fail-closed: CUDA driver was initialised before Ray assigned a GPU to this worker")
+    return rc
 
 
 def _append_worker_cpu_numa_record(
@@ -818,7 +804,7 @@ def install_worker_guards(
 
     1. Disables core dumps (RLIMIT_CORE = 0).
     2. Patches BOTH ends of veRL vLLM colocate ZMQ sockets to T074_ZMQ_DIR (fail-closed when require_verl).
-    3. Patches ``vLLMHttpServerBase.collective_rpc`` to return sampled weight RPC values.
+    3. Patches ``vLLMHttpServer.collective_rpc`` to return sampled weight RPC values.
     4. Installs checkpoint-save hard-fail traps.
     5. Installs EduardoRL visible-text sanitization & student unclosed-tag STOP hooks in worker processes.
     6. Installs DataParallelPPOActor & ActorRolloutRefWorker runtime probes (first-clip FP64 all_reduce,
@@ -828,11 +814,8 @@ def install_worker_guards(
        ``<logs_dir>/worker_cpu_numa.jsonl``.
     """
     from .cpu_numa import apply_and_record_cpu_threads
-    from .probe_trainer_entry import (
-        install_dp_actor_probes,
-        install_eduardo_payload_hooks,
-        install_fsdp_worker_probes,
-    )
+    from .eduardo_hooks import install_eduardo_payload_hooks
+    from .worker_probes import install_dp_actor_probes, install_fsdp_worker_probes
 
     rlimit_core = disable_core_dumps()
     req_verl = (
@@ -843,7 +826,7 @@ def install_worker_guards(
     req_eduardo = (
         bool(require_eduardo)
         if require_eduardo is not None
-        else (os.environ.get("T074_REQUIRE_EDUARDO", "1").strip().lower() in ("1", "true", "yes"))
+        else (os.environ.get("T074_REQUIRE_EDUARDO", "1").strip().lower() not in ("0", "false", "no"))
     )
 
     zmq_dir_env = os.environ.get("T074_ZMQ_DIR", "").strip()
@@ -862,7 +845,7 @@ def install_worker_guards(
         if zmq_dir_env
         else {"skipped": "T074_ZMQ_DIR_unset"}
     )
-    ckpt_info = install_checkpoint_save_traps()
+    ckpt_info = install_checkpoint_save_traps(require_verl=req_verl)
     eduardo_hooks = install_eduardo_payload_hooks(
         interaction_cls=interaction_cls,
         reward_module=reward_module,
@@ -872,6 +855,8 @@ def install_worker_guards(
     )
     actor_probes = install_dp_actor_probes(dp_actor_cls=dp_actor_cls, require_verl=req_verl)
     worker_probes = install_fsdp_worker_probes(worker_cls=fsdp_worker_cls, require_verl=req_verl)
+
+    assert_cuda_driver_untouched()
 
     target_threads = int(os.environ.get("T074_TARGET_CPU_THREADS", "32"))
     min_threads = int(os.environ.get("T074_MIN_CPU_THREADS", str(MIN_EFFECTIVE_CPU_THREADS)))
