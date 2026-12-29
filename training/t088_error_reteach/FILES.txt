@@ -1,0 +1,6 @@
+translate_review_zh.py
+interactive_review_zh.py
+start_translate_review_zh.sh
+progress_translate_review_zh.sh
+FILES.txt
+RELEASE_README.md
