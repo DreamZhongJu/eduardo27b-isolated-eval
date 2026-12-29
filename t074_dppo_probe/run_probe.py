@@ -1,0 +1,472 @@
+"""CLI entrypoint and zero-GPU preflight (--check-only) for T-074 Inbox #34 full-param DPPO probe."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+from .config_builder import (
+    assert_resolved_probe_config,
+    assert_rollout_topology,
+    build_probe_overrides,
+    build_serving_specs,
+)
+from .constants import (
+    A7_LANG_PARAMS,
+    A7_TOTAL_PARAMS,
+    A7_VISION_PARAMS,
+    CLIP_NORM_ATOL,
+    CLIP_NORM_RTOL,
+    DEFAULT_A7_MERGED_DIR,
+    DEFAULT_CPU_THREADS_PER_WORKER,
+    DEFAULT_EDUARDORL_DIR,
+    DEFAULT_POOL_IDS_REL,
+    DEFAULT_PRO5000_BASE,
+    DEFAULT_QWEN4_JUDGE_DIR,
+    DEFAULT_STUDENT_LLAMA_DIR,
+    DEFAULT_T023_MEASURED_REL,
+    EDUARDORL_FROZEN_COMMIT,
+    GPU_MEM_STOP_MIB,
+    HARD_LIMIT_S,
+    MAX_STEPS,
+    MEM_AVAILABLE_MIN_GIB,
+    PPO_MINI_BATCH_SIZE,
+    QUOTA_SOFT_LIMIT_GIB,
+    RAY_OBJECT_STORE_BYTES,
+    RELEASE_DEADLINE_S,
+    ROLLOUT_N,
+    STATE_4X_POW2_ALL_GRAD_GIB,
+    STATE_4X_POW2_TEXT_ONLY_GIB,
+    STEP_DURATION_STOP_S,
+    SYNC_PEAK_REVISED_RANGE_GIB,
+    T017_FROZEN_COMMIT,
+    TMP_WRITE_STOP_GIB,
+    TRAIN_BATCH_SIZE,
+    TUTOR_GPUS,
+    TUTOR_REPLICAS,
+    TUTOR_TP,
+)
+from .cpu_numa import apply_and_record_cpu_threads
+from .dataset_pool import ForbiddenDatasetError, assert_training_pool_path
+from .no_write_guard import (
+    CheckpointSaveForbiddenError,
+    ForbiddenPathError,
+    assert_not_tmp_path,
+    build_colocate_zmq_handle,
+    build_isolated_env,
+    cleanup_ephemeral_dirs,
+    disable_core_dumps,
+    install_checkpoint_save_traps,
+    prepare_isolated_layout,
+)
+from .resource_watchdog import (
+    assert_all_8_gpus_empty,
+    check_eduardorl_version_readonly,
+    query_gpu_state,
+    query_personal_quota,
+    read_mem_available_gib,
+)
+from .sanitize_guard import (
+    PrivateTagLeakError,
+    StudentUnclosedTagStopError,
+    prepare_judge_payload,
+    prepare_student_payload,
+)
+
+
+def _overrides_to_nested_dict(overrides: Sequence[str]) -> dict[str, Any]:
+    """Parse Hydra key=value override list into a nested dict for pure-CPU preflight validation."""
+    root: dict[str, Any] = {}
+    for item in overrides:
+        if "=" not in item:
+            continue
+        raw_k, raw_v = item.split("=", 1)
+        key = raw_k.lstrip("+")
+        val: Any
+        low = raw_v.lower()
+        if low == "true":
+            val = True
+        elif low == "false":
+            val = False
+        elif low == "null":
+            val = None
+        elif raw_v == "''" or raw_v == '""':
+            val = ""
+        elif raw_v.startswith("[") and raw_v.endswith("]"):
+            inner = raw_v[1:-1].strip()
+            if not inner:
+                val = []
+            else:
+                parts = [p.strip().strip("'\"") for p in inner.split(",")]
+                parsed_list: list[Any] = []
+                for p in parts:
+                    try:
+                        parsed_list.append(float(p) if ("." in p or "e" in p.lower()) else int(p))
+                    except ValueError:
+                        parsed_list.append(p)
+                val = parsed_list
+        else:
+            try:
+                val = int(raw_v)
+            except ValueError:
+                try:
+                    val = float(raw_v)
+                except ValueError:
+                    val = raw_v
+        cur = root
+        parts_k = key.split(".")
+        for seg in parts_k[:-1]:
+            nxt = cur.get(seg)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                cur[seg] = nxt
+            cur = nxt
+        cur[parts_k[-1]] = val
+    return root
+
+
+def run_zero_gpu_preflight(
+    *,
+    work_root: Path,
+    base_dir: Path = DEFAULT_PRO5000_BASE,
+    a7_model_dir: Path = DEFAULT_A7_MERGED_DIR,
+    judge_model_dir: Path = DEFAULT_QWEN4_JUDGE_DIR,
+    student_model_dir: Path = DEFAULT_STUDENT_LLAMA_DIR,
+    eduardorl_dir: Path = DEFAULT_EDUARDORL_DIR,
+    mode: str = "cu04-dryrun",
+    cpu_threads_per_worker: int = DEFAULT_CPU_THREADS_PER_WORKER,
+    total_steps: int = MAX_STEPS,
+) -> tuple[int, dict[str, Any]]:
+    """Run zero-GPU preflight verification (--check-only).
+
+    Modes:
+      - ``cu04-dryrun``: Pure CPU, 0 GPU, 0 Pro 5000 access. Verifies all local guards, config locks,
+        /tmp ban, core dump = 0, CPU thread override, checkpoint trap, sanitizer/unclosed-tag stop,
+        and explicitly lists Pro 5000 live checks as ``pending_pro5000_live``.
+      - ``pro5000-live``: Runs ALL local checks PLUS live Pro 5000 read-only checks (8 GPUs empty,
+        MemAvailable >= 96 GiB, personal /data quota not over soft limit, asset existence, and
+        read-only EduardoRL version check without auto-switching).
+    """
+    if mode not in ("cu04-dryrun", "pro5000-live"):
+        raise ValueError(f"Unsupported preflight mode: {mode!r}")
+
+    report: dict[str, Any] = {
+        "mode": mode,
+        "gpu_used": 0,
+        "model_calls": 0,
+        "frozen_refs": {
+            "t017_commit": T017_FROZEN_COMMIT,
+            "eduardorl_commit": EDUARDORL_FROZEN_COMMIT,
+        },
+        "locked_thresholds": {
+            "gpu_mem_stop_mib": GPU_MEM_STOP_MIB,
+            "mem_available_min_gib": MEM_AVAILABLE_MIN_GIB,
+            "tmp_write_stop_gib": TMP_WRITE_STOP_GIB,
+            "quota_soft_limit_gib": QUOTA_SOFT_LIMIT_GIB,
+            "step_duration_stop_min": STEP_DURATION_STOP_S // 60,
+            "release_deadline_min": RELEASE_DEADLINE_S // 60,
+            "hard_limit_min": HARD_LIMIT_S // 60,
+            "clip_norm_rtol": CLIP_NORM_RTOL,
+            "clip_norm_atol": CLIP_NORM_ATOL,
+            "ray_object_store_bytes": RAY_OBJECT_STORE_BYTES,
+        },
+        "recomputed_budgets": {
+            "a7_total_params": A7_TOTAL_PARAMS,
+            "a7_lang_params": A7_LANG_PARAMS,
+            "a7_vision_params": A7_VISION_PARAMS,
+            "state_4x_pow2_all_grad_gib": STATE_4X_POW2_ALL_GRAD_GIB,
+            "state_4x_pow2_text_only_gib": STATE_4X_POW2_TEXT_ONLY_GIB,
+            "sync_peak_revised_gib_range": list(SYNC_PEAK_REVISED_RANGE_GIB),
+        },
+        "checks": {},
+        "pro5000_live_pending": [],
+        "failures": [],
+    }
+
+    wroot = Path(work_root).resolve(strict=False)
+    assert_not_tmp_path(wroot, label="work_root")
+    probe_dir = wroot / "preflight_scratch"
+    layout = prepare_isolated_layout(probe_dir, permitted_ray_parents=(wroot, wroot.parent), create_dirs=True)
+
+    try:
+        # 1. Core dump disabled
+        rlimit = disable_core_dumps()
+        report["checks"]["rlimit_core_zero"] = {"passed": rlimit == (0, 0), "value": list(rlimit)}
+
+        # 2. Isolated non-/tmp env + ZMQ both-end handle validation
+        env = build_isolated_env(layout, cpu_threads=cpu_threads_per_worker)
+        zmq_sender = build_colocate_zmq_handle(layout.zmq_dir, "GPU-preflight-uuid-0", permitted_roots=(layout.run_dir, layout.raytmp))
+        zmq_receiver = build_colocate_zmq_handle(layout.zmq_dir, "GPU-preflight-uuid-0", permitted_roots=(layout.run_dir, layout.raytmp))
+        tmp_rejected = False
+        try:
+            assert_not_tmp_path(Path("/tmp/rl-colocate-zmq-test.sock"), label="tmp_probe")
+        except ForbiddenPathError:
+            tmp_rejected = True
+        report["checks"]["no_tmp_and_zmq_both_ends"] = {
+            "passed": (zmq_sender == zmq_receiver) and (not zmq_sender.startswith("ipc:///tmp")) and tmp_rejected,
+            "zmq_handle_bytes": len(zmq_sender.removeprefix("ipc://").encode("utf-8")),
+            "eduardo_conv_dir_not_devnull": env["EDUARDO_CONV_DIR"] != "/dev/null",
+            "tmp_fallback_rejected": tmp_rejected,
+        }
+
+        # 3. Config override construction & resolved-config assertions
+        train_pq = layout.run_dir / "data" / "train_probe.parquet"
+        val_pq = layout.run_dir / "data" / "val_train_placeholder.parquet"
+        interaction_cfg = eduardorl_dir / "eduardo" / "configs" / "eduardo_interaction_config.yaml"
+        overrides = build_probe_overrides(
+            layout=layout,
+            a7_model_dir=a7_model_dir,
+            train_parquet=train_pq,
+            val_placeholder_parquet=val_pq,
+            interaction_config_path=interaction_cfg,
+            student_model_name="Meta-Llama-3.1-8B-Instruct",
+            total_steps=total_steps,
+            cpu_threads_per_worker=cpu_threads_per_worker,
+        )
+        resolved = _overrides_to_nested_dict(overrides)
+        cfg_summary = assert_resolved_probe_config(resolved, permitted_roots=(layout.run_dir, layout.raytmp))
+        topo_summary = assert_rollout_topology(TUTOR_REPLICAS, TUTOR_TP, len(TUTOR_GPUS))
+        report["checks"]["resolved_config_and_topology"] = {
+            "passed": True,
+            "override_count": len(overrides),
+            "summary": cfg_summary,
+            "topology": topo_summary,
+        }
+
+        # 4. Serving plan (4+2+2: Qwen4 no-thinking TP=2, 2x Llama-8B TP=1)
+        serving = build_serving_specs(
+            pro5000_fast_py=base_dir / "envs" / "pro5000-fast" / "bin" / "python",
+            qwen4_py=base_dir / "envs" / "vllm-qwen4" / "bin" / "python",
+            student_model_dir=student_model_dir,
+            judge_model_dir=judge_model_dir,
+            student_ports=(18101, 18102),
+            judge_port=18103,
+        )
+        report["checks"]["serving_layout_4_2_2"] = {
+            "passed": serving["layout"] == {"tutor_gpus": [0, 1, 2, 3], "judge_gpus": [4, 5], "student_gpus": [6, 7]},
+            "judge_has_language_model_only": "--language-model-only" in serving["judge"]["cmd"],
+            "judge_thinking_disabled": serving["judge"]["request_extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}},
+            "student_replicas": len(serving["students"]),
+        }
+
+        # 5. Checkpoint trap hard-fail self-check
+        class _DummyTrainer:
+            def _save_checkpoint(self):
+                return "should_not_run"
+
+        class _DummyCkptMgr:
+            def save_checkpoint(self):
+                return "should_not_run"
+
+        install_checkpoint_save_traps(trainer_cls=_DummyTrainer, fsdp_ckpt_cls=_DummyCkptMgr)
+        trapped_trainer = False
+        trapped_mgr = False
+        try:
+            _DummyTrainer()._save_checkpoint()
+        except CheckpointSaveForbiddenError:
+            trapped_trainer = True
+        try:
+            _DummyCkptMgr().save_checkpoint()
+        except CheckpointSaveForbiddenError:
+            trapped_mgr = True
+        report["checks"]["checkpoint_save_trap"] = {
+            "passed": trapped_trainer and trapped_mgr,
+            "trainer_trapped": trapped_trainer,
+            "fsdp_ckpt_mgr_trapped": trapped_mgr,
+        }
+
+        # 6. CPU threads & NUMA check (simulate Ray single-thread override in isolated env copy)
+        sim_env = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+        cpu_info = apply_and_record_cpu_threads(
+            target_threads=cpu_threads_per_worker,
+            environ=sim_env,
+            strict=False,
+        )
+        report["checks"]["cpu_threads_and_numa"] = {
+            "passed": cpu_info["ray_forced_single_thread_detected"] and cpu_info["effective_omp_num_threads"] == cpu_info["effective_target_threads"],
+            "ray_forced_single_thread_detected": cpu_info["ray_forced_single_thread_detected"],
+            "effective_target_threads": cpu_info["effective_target_threads"],
+            "effective_torch_num_threads": cpu_info["effective_torch_num_threads"],
+            "numa_node_count": cpu_info["numa"]["numa_node_count"],
+        }
+
+        # 7. Dataset Dev/Test guard + Visible-text sanitizer & student unclosed-tag immediate STOP self-check
+        dev_blocked = False
+        try:
+            assert_training_pool_path(Path("/data/dev100.jsonl"))
+        except ForbiddenDatasetError:
+            dev_blocked = True
+
+        clean_msgs = [
+            {"role": "assistant", "content": "<think>private reasoning</think>Try factoring first."},
+            {"role": "user", "content": "[Plan] I will factor x^2 - 1."},
+        ]
+        s_pay = prepare_student_payload("You are a student.", clean_msgs)
+        j_pay = prepare_judge_payload(clean_msgs)
+        student_unclosed_stopped = False
+        try:
+            prepare_judge_payload([{"role": "user", "content": "Wait <cs_bsp_memory>unclosed"}])
+        except StudentUnclosedTagStopError:
+            student_unclosed_stopped = True
+        teacher_leak_stopped = False
+        try:
+            prepare_judge_payload([{"role": "assistant", "content": "Look at [State] hidden inline."}])
+        except PrivateTagLeakError:
+            teacher_leak_stopped = True
+
+        report["checks"]["data_and_sanitize_guards"] = {
+            "passed": dev_blocked and student_unclosed_stopped and teacher_leak_stopped and len(s_pay) == 3 and len(j_pay) == 2,
+            "dev_test_path_blocked": dev_blocked,
+            "student_unclosed_tag_immediate_stop": student_unclosed_stopped,
+            "teacher_private_tag_leak_blocked": teacher_leak_stopped,
+        }
+
+        # 8. Live Pro 5000 hardware / asset / EduardoRL read-only checks
+        if mode == "cu04-dryrun":
+            report["pro5000_live_pending"] = [
+                "8_gpus_empty_and_no_compute_apps",
+                "host_mem_available_ge_96gib",
+                "personal_data_quota_under_300gib_soft_limit",
+                "a7_qwen4_llama_assets_present",
+                "eduardorl_readonly_version_match_no_autoswitch",
+                "real_fsdp2_cpu_offload_27b_forward_backward_peak_vram_and_ram",
+                "real_27b_cpu_adamw_moments_and_fp32_delta",
+                "real_vllm_tp4_weight_sync_peak_and_loaded_weight_match",
+                "real_step2_rollout_uses_step1_weights_within_105m",
+            ]
+        else:
+            # Live Pro 5000 read-only checks
+            try:
+                gpu_state = query_gpu_state()
+                gpu_ok = assert_all_8_gpus_empty(gpu_state, context="pro5000-live-preflight")
+                report["checks"]["live_8_gpus_empty"] = {"passed": True, **gpu_ok}
+            except Exception as exc:
+                report["checks"]["live_8_gpus_empty"] = {"passed": False, "error": str(exc)}
+                report["failures"].append("live_8_gpus_empty")
+
+            try:
+                mem_gib = read_mem_available_gib()
+                ok_mem = mem_gib >= MEM_AVAILABLE_MIN_GIB
+                report["checks"]["live_mem_available"] = {"passed": ok_mem, "mem_available_gib": round(mem_gib, 2)}
+                if not ok_mem:
+                    report["failures"].append("live_mem_available")
+            except Exception as exc:
+                report["checks"]["live_mem_available"] = {"passed": False, "error": str(exc)}
+                report["failures"].append("live_mem_available")
+
+            try:
+                quota = query_personal_quota()
+                ok_q = (not quota["quota_over_soft"]) and (quota["quota_used_gib"] < QUOTA_SOFT_LIMIT_GIB)
+                report["checks"]["live_personal_quota"] = {"passed": ok_q, **quota}
+                if not ok_q:
+                    report["failures"].append("live_personal_quota")
+            except Exception as exc:
+                report["checks"]["live_personal_quota"] = {"passed": False, "error": str(exc)}
+                report["failures"].append("live_personal_quota")
+
+            edu_ver = check_eduardorl_version_readonly(eduardorl_dir)
+            report["checks"]["live_eduardorl_readonly_version"] = {"passed": bool(edu_ver["ok"]), **edu_ver}
+            if not edu_ver["ok"]:
+                report["failures"].append("live_eduardorl_readonly_version")
+
+            assets = {
+                "a7_merged_dir": a7_model_dir.is_dir(),
+                "judge_qwen4_dir": judge_model_dir.is_dir(),
+                "student_llama_dir": student_model_dir.is_dir(),
+                "pool_ids_jsonl": (base_dir / DEFAULT_POOL_IDS_REL).is_file(),
+                "t023_measured_jsonl": (base_dir / DEFAULT_T023_MEASURED_REL).is_file(),
+            }
+            assets_ok = all(assets.values())
+            report["checks"]["live_assets_present"] = {"passed": assets_ok, **assets}
+            if not assets_ok:
+                report["failures"].append("live_assets_present")
+
+        for name, detail in report["checks"].items():
+            if not detail.get("passed", False) and name not in report["failures"]:
+                report["failures"].append(name)
+
+    finally:
+        cleanup = cleanup_ephemeral_dirs(layout)
+        report["cleanup"] = cleanup
+        # Remove empty preflight_scratch dir after confirming 0 unauthorized checkpoints
+        try:
+            import shutil
+            if probe_dir.exists():
+                shutil.rmtree(probe_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+    all_passed = len(report["failures"]) == 0
+    report["status"] = "preflight_passed" if all_passed else "preflight_failed"
+    rc = 0 if all_passed else 2
+    report["rc"] = rc
+    return rc, report
+
+
+def format_machine_summary(report: Mapping[str, Any]) -> str:
+    """Fixed key: value summary block per Worker Notice #13."""
+    lines = [
+        f"status: {report.get('status', 'unknown')}",
+        f"rc: {report.get('rc', 1)}",
+        f"calls: {report.get('model_calls', 0)}",
+        f"failures: {len(report.get('failures', []))}",
+        f"mode: {report.get('mode', 'unknown')}",
+        f"checks_passed: {sum(1 for v in report.get('checks', {}).values() if v.get('passed'))}/{len(report.get('checks', {}))}",
+        f"unauthorized_checkpoints: {len(report.get('cleanup', {}).get('unauthorized_checkpoints', []))}",
+        f"pro5000_live_pending_count: {len(report.get('pro5000_live_pending', []))}",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="T-074 Inbox #34 27B full-parameter DPPO probe CLI")
+    parser.add_argument("--check-only", action="store_true", help="Run zero-GPU preflight checks and exit")
+    parser.add_argument("--mode", choices=("cu04-dryrun", "pro5000-live"), default="cu04-dryrun")
+    parser.add_argument("--work-root", type=Path, default=None, help="Permitted non-/tmp directory for preflight scratch")
+    parser.add_argument("--base", type=Path, default=DEFAULT_PRO5000_BASE)
+    parser.add_argument("--a7-model", type=Path, default=DEFAULT_A7_MERGED_DIR)
+    parser.add_argument("--judge-model", type=Path, default=DEFAULT_QWEN4_JUDGE_DIR)
+    parser.add_argument("--student-model", type=Path, default=DEFAULT_STUDENT_LLAMA_DIR)
+    parser.add_argument("--eduardorl-dir", type=Path, default=DEFAULT_EDUARDORL_DIR)
+    parser.add_argument("--cpu-threads", type=int, default=DEFAULT_CPU_THREADS_PER_WORKER)
+    parser.add_argument("--total-steps", type=int, default=MAX_STEPS)
+    parser.add_argument("--json-out", type=Path, default=None)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if not args.check_only:
+        print(
+            "STOP: Live GPU launch is NOT authorized until code-diff review passes and lead assigns 8 GPUs. "
+            "Use --check-only for zero-GPU preflight.",
+            file=sys.stderr,
+        )
+        print("status: launch_blocked_awaiting_approval\nrc: 3\ncalls: 0\nfailures: 0")
+        return 3
+
+    work_root = args.work_root if args.work_root is not None else Path.cwd()
+    rc, report = run_zero_gpu_preflight(
+        work_root=work_root,
+        base_dir=args.base,
+        a7_model_dir=args.a7_model,
+        judge_model_dir=args.judge_model,
+        student_model_dir=args.student_model,
+        eduardorl_dir=args.eduardorl_dir,
+        mode=args.mode,
+        cpu_threads_per_worker=args.cpu_threads,
+        total_steps=args.total_steps,
+    )
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print("--- MACHINE SUMMARY ---")
+    print(format_machine_summary(report))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
