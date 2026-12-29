@@ -564,14 +564,24 @@ class ProbeProcessOrchestrator:
         self._stop_reason: Optional[str] = None
         self._watchdog: Any = None
         self._step_start_monotonic = time.monotonic()
+        self._step_start_file = self.layout.run_dir / "t074_step_start.monotonic"
 
     def mark_step_start(self, when: Optional[float] = None) -> float:
         """Publish the current trainer step start for the external watchdog."""
         self._step_start_monotonic = time.monotonic() if when is None else float(when)
+        self._step_start_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._step_start_file.with_suffix(".tmp")
+        tmp.write_text(f"{self._step_start_monotonic:.9f}\n", encoding="ascii")
+        tmp.replace(self._step_start_file)
         return self._step_start_monotonic
 
     def current_step_start_monotonic(self) -> float:
-        """Read a trainer-provided step clock when available, else the last mark."""
+        """Read the trainer's current step timestamp, then process fallback, then memory."""
+        try:
+            if self._step_start_file.is_file():
+                return float(self._step_start_file.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            pass
         proc = self._trainer_proc
         getter = getattr(proc, "get_step_start_monotonic", None) if proc is not None else None
         if callable(getter):
@@ -606,9 +616,10 @@ class ProbeProcessOrchestrator:
         self._trainer_proc = proc
         return proc
 
-    def stop_process_group(self, reason: str) -> None:
-        """Terminate trainer and services before any filesystem cleanup."""
-        self._stop_reason = str(reason)
+    def stop_process_group(self, reason: Optional[str] = None) -> None:
+        """Terminate trainer and services before cleanup, recording only real stop reasons."""
+        if reason is not None:
+            self._stop_reason = str(reason)
         proc = self._trainer_proc
         if proc is not None:
             try:
@@ -664,7 +675,9 @@ class ProbeProcessOrchestrator:
             # emptiness third, and only then remove the permitted run tree.
             outcome["watchdog_summary"] = self.stop_external_watchdog()
             if self._trainer_proc is not None:
-                self.stop_process_group(outcome.get("error") or "normal_completion")
+                # Normal completion still terminates the handle but must not
+                # fabricate a stop reason. Watchdog/exception paths pass one.
+                self.stop_process_group(outcome.get("error") if outcome["status"] == "exception" else None)
             else:
                 outcome["service_release"] = self.release_all_services()
             if callable(self._verify_post_release_gpu_fn):

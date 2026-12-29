@@ -1199,6 +1199,7 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
             run_t0 = clock_fn()
             step_start_holder = [run_t0]
             external_step_start_hook = getattr(self, "t074_step_start_hook", None)
+            external_step_start_file = None
             release_deadline_s = float(getattr(self, "t074_release_deadline_s", RELEASE_DEADLINE_S))
             release_margin_s = float(getattr(self, "t074_release_margin_s", RELEASE_SAFETY_MARGIN_S))
             require_verl = bool(getattr(self, "t074_require_verl", True))
@@ -1206,6 +1207,20 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
             cfg_dict = self._t074_get_config_dict()
             layout = self._t074_build_layout_from_config(cfg_dict)
             permitted_roots = (layout.run_dir, layout.raytmp)
+            external_step_start_file = layout.run_dir / "t074_step_start.monotonic"
+
+            def _publish_step_start(value: float) -> None:
+                try:
+                    external_step_start_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = external_step_start_file.with_suffix(".tmp")
+                    tmp.write_text(f"{float(value):.9f}\n", encoding="ascii")
+                    tmp.replace(external_step_start_file)
+                except OSError:
+                    pass
+                if callable(external_step_start_hook):
+                    external_step_start_hook(float(value))
+
+            _publish_step_start(run_t0)
 
             summary: dict[str, Any] = {
                 "status": "initializing",
@@ -1337,8 +1352,7 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                     def _hooked_gen(gen_batch):
                         _check_wd()
                         step_start_holder[0] = clock_fn()
-                        if callable(external_step_start_hook):
-                            external_step_start_hook(step_start_holder[0])
+                        _publish_step_start(step_start_holder[0])
                         step_num = int(getattr(self, "global_steps", 0))
                         current_step_rec.clear()
                         current_step_rec.update({"step": step_num, "timings_s": {p: 0.0 for p in TIMING_PHASES}})

@@ -121,10 +121,29 @@ def test_v3_launch_wrapper_cleanup_registration_watchdog_and_release_receipt(mon
         )
         assert calls["runner"] == "fake-runner"
         assert outcome["status"] == "ok"
+        assert outcome["stop_reason"] is None
         assert proc.terminated is True
+        assert orch._trainer_proc is proc
+        assert float(orch._step_start_file.read_text(encoding="ascii")) == 123.25
         receipt = outcome["post_release_gpu_check"]
         assert receipt["all_empty"] is True
         assert receipt["verified"] is True
         assert receipt["expected_gpu_count"] == 8
+
+        proc2 = _Proc()
+        orch2 = ProbeProcessOrchestrator(
+            layout=layout,
+            verify_post_release_gpu_fn=lambda: {
+                "by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0
+            },
+        )
+        orch2.register_trainer_process(proc2)
+        stopped = orch2.run_with_cleanup(
+            lambda _orch: (_ for _ in ()).throw(RuntimeError("step_duration_exceeded"))
+        )
+        assert proc2.terminated is True
+        assert stopped["status"] == "exception"
+        assert "step_duration_exceeded" in stopped["stop_reason"]
+        assert stopped["post_release_gpu_check"]["all_empty"] is True
     finally:
         shutil.rmtree(root, ignore_errors=True)
