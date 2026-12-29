@@ -144,6 +144,30 @@ class TrainerProcessHandle:
                 pass
         self._process.kill()
 
+    def remaining_processes(self) -> list[int]:
+        """Return non-zombie processes left in this trainer's process group."""
+        if self.process_group_id is None or os.name == "nt":
+            return []
+        remaining: list[int] = []
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                if os.getpgid(pid) != self.process_group_id:
+                    continue
+                stat = (entry / "stat").read_text(encoding="ascii")
+                close = stat.rfind(")")
+                state = stat[close + 2] if close >= 0 and len(stat) > close + 2 else "?"
+                if state != "Z":
+                    remaining.append(pid)
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                continue
+        return sorted(set(remaining))
+
 
 def spawn_trainer_process(
     command: Sequence[str],
@@ -254,7 +278,10 @@ def launch_approved_probe(
         if spawned_external:
             while trainer_process.poll() is None:
                 time.sleep(0.2)
-            return {"trainer_pid": getattr(trainer_process, "pid", None), "trainer_returncode": trainer_process.poll(), "launcher": "external_subprocess"}
+            returncode = trainer_process.poll()
+            if returncode != 0:
+                raise RuntimeError(f"T-074 trainer child exited nonzero: rc={returncode}")
+            return {"trainer_pid": getattr(trainer_process, "pid", None), "trainer_returncode": returncode, "launcher": "external_subprocess"}
         return run_ppo_fn(config, task_runner_class=runner_cls)
 
     return orchestrator.run_with_cleanup(_run)
@@ -665,6 +692,7 @@ class ProbeProcessOrchestrator:
         self._trainer_proc: Any = None
         self._stop_reason: Optional[str] = None
         self._watchdog: Any = None
+        self._cleanup_error: Optional[str] = None
         self._step_start_monotonic = time.monotonic()
         self._step_start_file = self.layout.run_dir / "t074_step_start.monotonic"
 
@@ -741,6 +769,21 @@ class ProbeProcessOrchestrator:
                         proc.kill()
                 except Exception:
                     pass
+        remaining = getattr(proc, "remaining_processes", None) if proc is not None else None
+        if callable(remaining):
+            left = remaining()
+            if left:
+                try:
+                    kill_tree = getattr(proc, "kill_tree", None)
+                    if callable(kill_tree):
+                        kill_tree()
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+                left = remaining()
+            if left:
+                self._cleanup_error = f"trainer process group residuals: {left}"
         self.release_all_services()
 
     def start_service(self, cmd: Sequence[str], *, env: Mapping[str, str], name: str) -> Any:
@@ -790,6 +833,9 @@ class ProbeProcessOrchestrator:
                 self.stop_process_group(outcome.get("error") if outcome["status"] == "exception" else None)
             else:
                 outcome["service_release"] = self.release_all_services()
+            if self._cleanup_error is not None:
+                outcome["status"] = "exception"
+                outcome["error"] = self._cleanup_error
             if callable(self._verify_post_release_gpu_fn):
                 try:
                     receipt = assert_all_8_gpus_empty(
@@ -822,9 +868,56 @@ class ProbeProcessOrchestrator:
         return outcome
 
 
+
+def run_approved_cli_launch(args: argparse.Namespace) -> int:
+    """Run the explicitly approved real launch path with adapter and services."""
+    if not args.trainer_command:
+        print("approved launch requires --trainer-command", file=sys.stderr)
+        return 2
+    work_root = args.work_root if args.work_root is not None else Path.cwd()
+    layout = prepare_isolated_layout(work_root / "t074_approved_launch", permitted_ray_parents=(work_root, work_root.parent))
+    env = build_isolated_env(
+        layout,
+        package_root=Path(__file__).resolve().parent.parent,
+        eduardorl_dir=args.eduardorl_dir,
+        work_dir=layout.run_dir,
+        student_api_base="http://127.0.0.1:18101/v1",
+        judge_api_base="http://127.0.0.1:18103/v1",
+        require_runtime_vars=True,
+    )
+    # Install the adapter in the parent before the child imports veRL/Ray.
+    from . import probe_trainer_entry
+    probe_trainer_entry.install_real_verl_entrypoint(require_verl=True)
+    orchestrator = ProbeProcessOrchestrator(layout=layout, verify_post_release_gpu_fn=query_gpu_state)
+    serving = build_serving_specs(
+        pro5000_fast_py=args.base / "envs" / "pro5000-fast" / "bin" / "python",
+        qwen4_py=args.base / "envs" / "vllm-qwen4" / "bin" / "python",
+        student_model_dir=args.student_model,
+        judge_model_dir=args.judge_model,
+        student_ports=(18101, 18102), judge_port=18103,
+    )
+    for spec in [*serving["students"], serving["judge"]]:
+        service_env = dict(env)
+        service_env.update({str(k): str(v) for k, v in spec.get("extra_env", {}).items()})
+        orchestrator.start_service(spec["cmd"], env=service_env, name=str(spec["name"]))
+    config = {"t074_trainer_command": list(args.trainer_command)}
+    outcome = launch_approved_probe(
+        config=config,
+        layout=layout,
+        allow_approved_launch=True,
+        orchestrator=orchestrator,
+        trainer_command=args.trainer_command,
+        trainer_env=env,
+        trainer_cwd=work_root,
+    )
+    print(json.dumps(outcome, ensure_ascii=False, indent=2, default=str))
+    return 0 if outcome.get("status") == "ok" else 2
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="T-074 Inbox #34 27B full-parameter DPPO probe CLI")
     parser.add_argument("--check-only", action="store_true", help="Run zero-GPU preflight checks and exit")
+    parser.add_argument("--approved-launch", action="store_true", help="Run the explicitly approved real child-process launch")
+    parser.add_argument("--trainer-command", nargs="+", help="Approved child trainer command, executed outside this CLI process")
     parser.add_argument("--mode", choices=("cu04-dryrun", "pro5000-live"), default="cu04-dryrun")
     parser.add_argument("--work-root", type=Path, default=None, help="Permitted non-/tmp directory for preflight scratch")
     parser.add_argument("--base", type=Path, default=DEFAULT_PRO5000_BASE)
@@ -836,6 +929,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--total-steps", type=int, default=MAX_STEPS)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.approved_launch:
+        return run_approved_cli_launch(args)
 
     if not args.check_only:
         print(

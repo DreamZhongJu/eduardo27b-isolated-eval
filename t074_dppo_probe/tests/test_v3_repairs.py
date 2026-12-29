@@ -13,7 +13,7 @@ import pytest
 
 from t074_dppo_probe.no_write_guard import prepare_isolated_layout
 from t074_dppo_probe.resource_watchdog import ResourceSnapshot, WatchdogLimits
-from t074_dppo_probe.run_probe import ProbeProcessOrchestrator, launch_approved_probe
+from t074_dppo_probe.run_probe import ProbeProcessOrchestrator, launch_approved_probe, run_approved_cli_launch
 from t074_dppo_probe.verification_probes import (
     ZeroAdvantageStop,
     check_minibatch_advantages_global,
@@ -429,3 +429,129 @@ def test_v3_launch_rejects_dead_or_unconfirmed_trainer_handle():
                 )
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+
+def test_v3_approved_cli_installs_adapter_starts_services_and_spawns_trainer(monkeypatch, tmp_path):
+    import sys
+    from argparse import Namespace
+    import t074_dppo_probe.run_probe as run_probe
+
+    import shutil
+    root = Path.home() / "tmp" / "t074_cli_real_entry"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    calls = {"adapter": 0, "services": []}
+    monkeypatch.setattr("t074_dppo_probe.probe_trainer_entry.install_real_verl_entrypoint", lambda **kwargs: calls.__setitem__("adapter", calls["adapter"] + 1))
+    monkeypatch.setattr(run_probe, "build_isolated_env", lambda *args, **kwargs: {"T074_TEST": "1"})
+    monkeypatch.setattr(run_probe, "build_serving_specs", lambda **kwargs: {
+        "students": [{"name": "student_0", "cmd": [sys.executable, "-c", "pass"], "extra_env": {}}],
+        "judge": {"name": "judge_qwen4", "cmd": [sys.executable, "-c", "pass"], "extra_env": {}},
+    })
+    monkeypatch.setattr(run_probe, "query_gpu_state", lambda: {"by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0})
+    monkeypatch.setattr(
+        run_probe,
+        "make_live_snapshot_collector",
+        lambda **kwargs: (lambda: ResourceSnapshot(
+            elapsed_s=0.0, step_elapsed_s=0.0, gpu_used_mib={},
+            mem_available_gib=128.0, tmp_write_bytes=0, quota_used_gib=0.0,
+            quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
+        )),
+    )
+    original_start_service = ProbeProcessOrchestrator.start_service
+    monkeypatch.setattr(
+        ProbeProcessOrchestrator,
+        "start_service",
+        lambda self, cmd, *, env, name: calls["services"].append(name),
+    )
+    args = Namespace(
+        trainer_command=[sys.executable, "-c", "import time; time.sleep(0.1)"],
+        work_root=root,
+        base=root,
+        a7_model=root,
+        judge_model=root,
+        student_model=root,
+        eduardorl_dir=root,
+    )
+    try:
+        rc = run_approved_cli_launch(args)
+        assert rc == 0
+        assert calls["adapter"] == 1
+        assert calls["services"] == ["student_0", "judge_qwen4"]
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v3_nonzero_trainer_exit_is_failure_and_sigterm_ignore_is_killed(tmp_path):
+    import sys
+    import time
+
+    import shutil
+    root = Path.home() / "tmp" / "t074_nonzero_exit"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+    collector = lambda: ResourceSnapshot(
+        elapsed_s=2.0, step_elapsed_s=2.0, gpu_used_mib={},
+        mem_available_gib=128.0, tmp_write_bytes=0, quota_used_gib=0.0,
+        quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
+    )
+    failure = launch_approved_probe(
+        config={}, layout=layout, allow_approved_launch=True,
+        trainer_command=[sys.executable, "-c", "import time; time.sleep(0.1); raise SystemExit(5)"],
+        watchdog_collector=collector,
+        verify_post_release_gpu_fn=lambda: {"by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0},
+    )
+    assert failure["status"] == "exception"
+    assert "nonzero" in failure["error"]
+
+    root2 = Path.home() / "tmp" / "t074_sigterm_ignore"
+    shutil.rmtree(root2, ignore_errors=True)
+    root2.mkdir(parents=True)
+    layout2 = prepare_isolated_layout(root2 / "run", permitted_ray_parents=(root2, root2.parent))
+    started = time.monotonic()
+    killed = launch_approved_probe(
+        config={}, layout=layout2, allow_approved_launch=True,
+        trainer_command=[
+            sys.executable, "-c",
+            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        ],
+        watchdog_collector=collector,
+        watchdog_limits=WatchdogLimits(step_duration_stop_s=0.1, release_deadline_s=9999.0, hard_limit_s=99999.0),
+        verify_post_release_gpu_fn=lambda: {"by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0},
+    )
+    assert time.monotonic() - started < 20.0
+    assert killed["status"] == "exception"
+    assert killed["stop_reason"].startswith("step_duration_exceeded:")
+    assert "nonzero" in killed["error"]
+
+
+def test_v3_residual_process_group_never_reports_ok(tmp_path):
+    from t074_dppo_probe.run_probe import TrainerProcessHandle
+
+    import shutil
+    root = Path.home() / "tmp" / "t074_residual_group"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+
+    class _Proc:
+        pid = 1
+        def poll(self): return None
+        def terminate(self): return None
+        def kill(self): return None
+        def wait(self, timeout=None): return 0
+
+    class _Residual(TrainerProcessHandle):
+        def remaining_processes(self): return [99999]
+
+    handle = _Residual(_Proc(), ["trainer"], process_group_id=None)
+    orch = ProbeProcessOrchestrator(
+        layout=layout,
+        verify_post_release_gpu_fn=lambda: {"by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0},
+    )
+    orch.register_trainer_process(handle)
+    outcome = orch.run_with_cleanup(lambda _orch: {"done": True})
+    assert outcome["status"] == "exception"
+    assert "residuals" in outcome["error"]
+    shutil.rmtree(root, ignore_errors=True)
