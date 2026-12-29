@@ -43,6 +43,19 @@ ENV_DIR="${BASE}/envs/pro5000-fast"
 [[ -d "${ENV_DIR}" ]] || ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
 python3 -I -S -B "${CODE_ROOT}/training/t076_cross_backbone/path_guards.py" \
   "${BASE}" "${ENV_DIR}" "${T076_L2S_SITE}" "${RUN_DIR}"
+
+# vLLM binds its IPC sockets under TMPDIR ("/" + 36-char uuid; the kernel limit is 107), so keep it short.
+# Always BASE/tmp: an inherited TMPDIR is ignored. Refuse before anything is created.
+export TMPDIR="${BASE}/tmp"
+if (( ${#TMPDIR} > 70 )); then
+  echo "HARD STOP: TMPDIR is ${#TMPDIR} characters, limit 70 (vLLM IPC socket path): ${TMPDIR}" >&2
+  exit 2
+fi
+if [[ -L "${TMPDIR}" ]] || [[ -e "${TMPDIR}" && ! -d "${TMPDIR}" ]]; then
+  echo "HARD STOP: TMPDIR must be a real directory, not a link or file: ${TMPDIR}" >&2
+  exit 2
+fi
+
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL:${T076_L2S_SITE}"
 PY_EXE="${ENV_DIR}/bin/python"
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
@@ -56,7 +69,6 @@ if [[ -d "${RUN_DIR}" ]]; then
   CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.runner \
     --check-history-only --base "${BASE}" --mode smoke --run-dir "${RUN_DIR}"
 fi
-export TMPDIR="${RUN_DIR}/tmp"
 mkdir -p "${RUN_DIR}/logs" "${TMPDIR}"
 chmod 700 "${RUN_DIR}"
 

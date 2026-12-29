@@ -2148,6 +2148,88 @@ class TestT076V9(unittest.TestCase):
             self.assertFalse((old / "new").exists())
             self.assertEqual((old / "kept").read_text(), "kept")
 
+    def test_38_launchers_use_short_tmpdir_and_refuse_long_or_linked(self) -> None:
+        from training.t076_cross_backbone.path_guards import ENV, SITE
+
+        here = Path(__file__).resolve().parent
+        self.assertEqual(len("/data/users/zhujie/bzhang/a_group_pro5000/tmp"), 45)
+
+        def launch(script, tmp_len, tmp_kind=None):
+            """Run the real launcher under a BASE whose BASE/tmp is exactly tmp_len characters long."""
+            with tempfile.TemporaryDirectory(dir="/tmp") as td:
+                td = os.path.realpath(td)
+                pad = tmp_len - len(td) - len("//tmp")
+                self.assertGreater(pad, 0)
+                base = Path(td) / ("b" * pad)
+                tmp = base / "tmp"
+                self.assertEqual(len(str(tmp)), tmp_len)
+                (base / SITE).mkdir(parents=True)
+                bindir = base / ENV / "bin"
+                bindir.mkdir(parents=True)
+                # The launcher puts this bin first on PATH: nothing real (GPU query, service) can run.
+                for name, body in (("python", 'echo "$TMPDIR" >> "$BASE/python_calls"; exit 99'),
+                                   ("setsid", 'echo x >> "$BASE/service_started"'),
+                                   ("nvidia-smi", "exit 0"), ("sleep", "exit 0")):
+                    (bindir / name).write_text(f"#!/bin/sh\n{body}\n")
+                    (bindir / name).chmod(0o700)
+                old = (base / SITE).parents[1]
+                if tmp_kind == "link_v1":
+                    tmp.symlink_to(old)
+                elif tmp_kind == "link_dangling":
+                    tmp.symlink_to(old / "new")
+                elif tmp_kind == "link_dir":
+                    (base / "other").mkdir()
+                    tmp.symlink_to(base / "other")
+                elif tmp_kind == "file":
+                    tmp.write_text("kept")
+                elif tmp_kind == "dir":
+                    tmp.mkdir()
+                run = base / RUN_ROOT / "run"
+                if tmp_kind != "dir":
+                    run.parent.mkdir(parents=True)
+                if tmp_kind == "link_v1" or tmp_len > 70:
+                    run.mkdir()  # an existing run must keep its mode and must not reach the history check
+                    run.chmod(0o755)
+
+                def state():
+                    return {p: (p.lstat().st_mode, p.lstat().st_ctime_ns) for p in [base, *base.rglob("*")]}
+
+                before = state()
+                proc = subprocess.run(
+                    ["bash", str(here / script)], cwd=here.parents[1], capture_output=True, text=True,
+                    env={"PATH": os.environ["PATH"], "BASE": str(base), "RUN_DIR": str(run),
+                         "CONFIRM_STAGE1_PASSED": "1", "TMPDIR": str(run / "tmp")},
+                )
+                self.assertFalse((base / "service_started").exists())
+                if proc.returncode == 2:
+                    self.assertEqual(state(), before, proc.stderr)
+                else:
+                    # Past the gate: every process inherits BASE/tmp, not the inherited RUN_DIR/tmp.
+                    self.assertEqual((base / "python_calls").read_text(), f"{tmp}\n")
+                    self.assertTrue(tmp.is_dir() and (run / "logs").is_dir())
+                    self.assertFalse((run / "tmp").exists())
+                return proc
+
+        for script in ("run_stage1_smoke.sh", "run_stage2_dev100.sh"):
+            text = (here / script).read_text(encoding="utf-8")
+            self.assertIn('BASE="${BASE:-/data/users/zhujie/bzhang/a_group_pro5000}"', text)
+            self.assertEqual([x for x in text.splitlines() if "TMPDIR=" in x], ['export TMPDIR="${BASE}/tmp"'])
+            for tmp_len, kind in ((45, None), (45, "dir"), (70, None)):
+                with self.subTest(script=script, tmp_len=tmp_len, kind=kind):
+                    proc = launch(script, tmp_len, kind)
+                    self.assertEqual(proc.returncode, 99, proc.stderr)
+                    self.assertNotIn("HARD STOP", proc.stderr)
+            for tmp_len in (71, 123, 124):
+                with self.subTest(script=script, tmp_len=tmp_len):
+                    proc = launch(script, tmp_len)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn(f"TMPDIR is {tmp_len} characters, limit 70", proc.stderr)
+            for kind in ("link_v1", "link_dangling", "link_dir", "file"):
+                with self.subTest(script=script, kind=kind):
+                    proc = launch(script, 45, kind)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("TMPDIR must be a real directory", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
