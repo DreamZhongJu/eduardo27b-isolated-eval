@@ -22,7 +22,8 @@ if ! printf '%s\n' "${RESERVED_OTHER_GIB}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; the
   exit 2
 fi
 
-unset PYTHONPATH PRO5000_BASE PRO5000_SHM PRO5000_ENV_DIR PRO5000_QWEN4_ENV_DIR PRO5000_PY
+unset PYTHONPATH
+for v in $(compgen -e PRO5000_ || true); do unset "$v"; done
 for v in $(compgen -e T090_ || true); do unset "$v"; done
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
 export PYTHONDONTWRITEBYTECODE=1
@@ -256,13 +257,15 @@ for k in ("selection", "train_half_A", "train_half_B"):
         print(f"ERROR: resume_prep_summary_mismatch field={k}")
         raise SystemExit(2)
 
-sa = {str(json.loads(ln)["source_id"]) for ln in ex_a_p.read_text(encoding="utf-8").splitlines() if ln.strip()}
-sb = {str(json.loads(ln)["source_id"]) for ln in ex_b_p.read_text(encoding="utf-8").splitlines() if ln.strip()}
+rows_a = [ln for ln in ex_a_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+rows_b = [ln for ln in ex_b_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+sa = {str(json.loads(ln)["source_id"]) for ln in rows_a}
+sb = {str(json.loads(ln)["source_id"]) for ln in rows_b}
 shared = len(sa & sb)
-if shared != 0 or len(sa) != 100 or len(sb) != 100:
-    print(f"ERROR: resume_half_overlap_failed shared={shared} probs_A={len(sa)} probs_B={len(sb)}")
+if shared != 0 or len(sa) != 100 or len(sb) != 100 or len(rows_a) != 200 or len(rows_b) != 200:
+    print(f"ERROR: resume_half_overlap_failed shared={shared} probs_A={len(sa)} probs_B={len(sb)} dlg_A={len(rows_a)} dlg_B={len(rows_b)}")
     raise SystemExit(2)
-print(f"resume_prep_match_check: ok=True shared_source_ids={shared} probs_A={len(sa)} probs_B={len(sb)}")
+print(f"resume_prep_match_check: ok=True shared_source_ids={shared} probs_A={len(sa)} probs_B={len(sb)} dlg_A={len(rows_a)} dlg_B={len(rows_b)}")
 PY
 MATCH_RC=$?
 if [ "${MATCH_RC}" -ne 0 ]; then

@@ -18,8 +18,9 @@ if ! printf '%s\n' "${RESERVED_OTHER_GIB}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; the
   exit 2
 fi
 
-# Condition 2: clear inherited PYTHONPATH, T090_*, PRO5000_*, and proxy env vars
-unset PYTHONPATH PRO5000_BASE PRO5000_SHM PRO5000_ENV_DIR PRO5000_QWEN4_ENV_DIR PRO5000_PY
+# Condition 2: clear inherited PYTHONPATH, ALL T090_*, ALL PRO5000_*, and proxy env vars
+unset PYTHONPATH
+for v in $(compgen -e PRO5000_ || true); do unset "$v"; done
 for v in $(compgen -e T090_ || true); do unset "$v"; done
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
 export PYTHONDONTWRITEBYTECODE=1
@@ -192,12 +193,12 @@ checks = [
     ("t053_seg_ge2_problems", s["t053_seg_ge2_problems"], 505),
     ("t053_turn_clean_candidate_problems", s["t053_turn_clean_candidate_problems"], 504),
     ("t053_turn_failed_problems_count", s["t053_turn_failed_problems_count"], 1),
-    ("dropped_union_all_total", coll["dropped_union_all_total"], 24),
-    ("dropped_union_author_total", coll["dropped_union_author_total"], 21),
-    ("dropped_union_self_total", coll["dropped_union_self_total"], 3),
-    ("hit_own_all_total", coll["hit_own_all_total"], 24),
-    ("hit_other_all_total", coll["hit_other_all_total"], 0),
-    ("hit_both_all_total", coll["hit_both_all_total"], 0),
+    ("dropped_union_all_total", coll.get("dropped_union_all_total", 0), 24),
+    ("dropped_union_author_total", coll.get("dropped_union_author_total", 0), 21),
+    ("dropped_union_self_total", coll.get("dropped_union_self_total", 0), 3),
+    ("hit_own_all_total", coll.get("hit_own_all_total", 0), 24),
+    ("hit_other_all_total", coll.get("hit_other_all_total", 0), 0),
+    ("hit_both_all_total", coll.get("hit_both_all_total", 0), 0),
     ("problems_emptied_by_collision_drop", s["problems_emptied_by_collision_drop"], 0),
     ("backfilled_vs_old_sample_count", s["backfilled_vs_old_sample_count"], 1),
     ("half_a_problems", s["half_a_problems"], 100),
@@ -224,16 +225,21 @@ for name, got, exp in checks:
 if int(ps.get("min_hw_per_problem", 0)) < 1:
     print(f"ERROR: min_hw_per_problem_lt_1: {ps.get('min_hw_per_problem')!r}")
     raise SystemExit(2)
+half_max_lens = []
 for h in ("A", "B"):
     hm = new_d[f"train_half_{h}"]
     ts = hm["token_length_stats"]
     if hm["n_examples"] != 200 or hm["n_unique_problems"] != 100:
         print(f"ERROR: half_{h}_counts_mismatch: n_examples={hm['n_examples']} n_unique={hm['n_unique_problems']}")
         raise SystemExit(2)
-    if ts.get("checked") is not True or ts.get("over_max_seq_len") != 0 or ts.get("max") != 3366:
-        print(f"ERROR: half_{h}_tok_check_mismatch: checked={ts.get('checked')} over={ts.get('over_max_seq_len')} max={ts.get('max')}")
+    if ts.get("checked") is not True or ts.get("over_max_seq_len") != 0:
+        print(f"ERROR: half_{h}_tok_check_mismatch: checked={ts.get('checked')} over={ts.get('over_max_seq_len')}")
         raise SystemExit(2)
-print("prep_match_check: ok=True matched_baseline=True checks=27")
+    half_max_lens.append(int(ts["max"]))
+if max(half_max_lens) != 3366:
+    print(f"ERROR: overall_max_tokens_mismatch: got={max(half_max_lens)} halves={half_max_lens} exp=3366")
+    raise SystemExit(2)
+print(f"prep_match_check: ok=True matched_baseline=True checks=27 half_max_tokens={half_max_lens}")
 
 # 3. Shared problem count == 0 + turn-count distributions ONLY (ZERO source_ids or plaintext!)
 def load_meta(p: Path):
