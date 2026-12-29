@@ -329,24 +329,16 @@ if [ "${GR_RC}" -ne 0 ]; then
   exit "${GR_RC}"
 fi
 
-# Condition 5b: 0-GPU env check under SAME LD_LIBRARY_PATH/PYTHONPATH (vLLM --help, curl, nvidia-smi)
-if ! CUDA_VISIBLE_DEVICES="" LD_LIBRARY_PATH="${ENV_DIR}/lib" PYTHONPATH="${SITE_DIR}:${SRC_DIR}:${EDU_REPO}" \
-  "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server --help >/dev/null; then
-  echo "ERROR: vllm_api_server_help_failed"
-  echo "stage1_rc=2"
-  exit 2
-fi
-if ! command -v curl >/dev/null 2>&1 || ! curl --version >/dev/null; then
-  echo "ERROR: curl_check_failed"
-  echo "stage1_rc=2"
-  exit 2
-fi
-if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null; then
-  echo "ERROR: nvidia_smi_check_failed"
-  echo "stage1_rc=2"
-  exit 2
-fi
-echo "env_selftest: ok=True vllm_help_rc=0 curl_ok=True nvidia_smi_ok=True ld_lib_path=${ENV_DIR}/lib"
+# Condition 5b: 0-GPU env check -- ALL 3 (vLLM --help, curl, nvidia-smi) run in the SAME env subshell
+(
+  export CUDA_VISIBLE_DEVICES=""
+  export LD_LIBRARY_PATH="${ENV_DIR}/lib"
+  export PYTHONPATH="${SITE_DIR}:${SRC_DIR}:${EDU_REPO}"
+  "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server --help >/dev/null || { echo "ERROR: vllm_api_server_help_failed"; exit 2; }
+  command -v curl >/dev/null 2>&1 && curl --version >/dev/null || { echo "ERROR: curl_check_failed"; exit 2; }
+  command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null || { echo "ERROR: nvidia_smi_check_failed"; exit 2; }
+) || { echo "stage1_rc=2"; exit 2; }
+echo "env_selftest: ok=True vllm_help_rc=0 curl_ok=True nvidia_smi_ok=True same_env=True ld_lib_path=${ENV_DIR}/lib"
 
 # Condition 6: confirm >= 6 free GPUs (< 500 MiB and no compute processes)
 FREE_GPUS=()
