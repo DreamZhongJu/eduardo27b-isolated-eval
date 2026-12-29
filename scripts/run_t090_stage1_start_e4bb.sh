@@ -18,8 +18,8 @@ if ! printf '%s\n' "${RESERVED_OTHER_GIB}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; the
   exit 2
 fi
 
-# Condition 2: clear inherited PYTHONPATH, ALL T090_*, ALL PRO5000_*, and proxy env vars
-unset PYTHONPATH
+# Condition 2: clear inherited PYTHONPATH, LD_LIBRARY_PATH, ALL T090_*, ALL PRO5000_*, and proxy env vars
+unset PYTHONPATH LD_LIBRARY_PATH
 for v in $(compgen -e PRO5000_ || true); do unset "$v"; done
 for v in $(compgen -e T090_ || true); do unset "$v"; done
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
@@ -31,16 +31,19 @@ BASE="/data/users/zhujie/bzhang/a_group_pro5000"
 ENV_DIR="${BASE}/envs/pro5000-fast"
 QWEN4_ENV_DIR="${BASE}/envs/vllm-qwen4"
 PY_EXE="${ENV_DIR}/bin/python"
-RUN_DIR="${BASE}/runs/t090_closed_book_v1"
+OLD_BASE_RUN_DIR="${BASE}/runs/t090_closed_book_v1"
+OLD_SITE_DIR="${OLD_BASE_RUN_DIR}/deps_l2s154/site"
+BASE_SUMMARY="${OLD_BASE_RUN_DIR}/prepared/prep_summary.json"
+RUN_DIR="${BASE}/runs/t090_closed_book_v2"
 SITE_DIR="${RUN_DIR}/deps_l2s154/site"
-BASE_SUMMARY="${RUN_DIR}/prepared/prep_summary.json"
-SRC_DIR="${BASE}/runs/t090_stage1_src_e4bb3b4e"
-PREFLIGHT_DIR="${BASE}/runs/t090_stage1_preflight_e4bb3b4e"
+SRC_DIR="${BASE}/runs/t090_stage1_v2_src_e4bb3b4e"
+PREFLIGHT_DIR="${BASE}/runs/t090_stage1_v2_preflight_e4bb3b4e"
 EDU_REPO="${BASE}/source/EduardoRL"
 STAGE1_LOG="${RUN_DIR}/logs/stage1_wrapper_first.log"
 
 echo "stage1_mode=first"
 echo "commit=${COMMIT}"
+echo "old_base_run_dir=${OLD_BASE_RUN_DIR}"
 echo "run_dir=${RUN_DIR}"
 echo "src_dir=${SRC_DIR}"
 echo "preflight_dir=${PREFLIGHT_DIR}"
@@ -96,9 +99,9 @@ END {
 }
 ' || { echo "stage1_rc=2"; exit 2; }
 
-# Pre-checks on existing stage-0 outputs
-if [ ! -d "${SITE_DIR}" ]; then
-  echo "ERROR: isolated_site_missing=${SITE_DIR}"
+# Pre-checks on existing stage-0 outputs (OLD_BASE_RUN_DIR stays untouched)
+if [ ! -d "${OLD_SITE_DIR}" ]; then
+  echo "ERROR: isolated_site_missing=${OLD_SITE_DIR}"
   echo "stage1_rc=2"
   exit 2
 fi
@@ -112,6 +115,11 @@ if [ ! -s "${EDU_REPO}/eduardo/configs/prompts/student_prompt.txt" ]; then
   echo "stage1_rc=2"
   exit 2
 fi
+if [ -e "${RUN_DIR}" ]; then
+  echo "ERROR: run_dir_already_exists=${RUN_DIR}"
+  echo "stage1_rc=2"
+  exit 2
+fi
 if [ -e "${SRC_DIR}" ]; then
   echo "ERROR: src_dir_already_exists=${SRC_DIR}"
   echo "stage1_rc=2"
@@ -122,6 +130,11 @@ if [ -e "${PREFLIGHT_DIR}" ]; then
   echo "stage1_rc=2"
   exit 2
 fi
+
+# Copy ONLY the isolated grading site into fresh RUN_DIR (OLD_BASE_RUN_DIR untouched; ep1 re-trains fresh)
+mkdir -p "${RUN_DIR}/deps_l2s154" || { echo "ERROR: mkdir_run_deps_failed=${RUN_DIR}"; echo "stage1_rc=2"; exit 2; }
+cp -a "${OLD_SITE_DIR}" "${SITE_DIR}" || { echo "ERROR: copy_site_failed=${SITE_DIR}"; echo "stage1_rc=2"; exit 2; }
+echo "copied_grading_site: ok=True from=${OLD_SITE_DIR} to=${SITE_DIR}"
 
 # Condition 1: download pinned e4bb3b4e into fresh SRC_DIR and cd into it
 mkdir -p "${SRC_DIR}" || { echo "ERROR: mkdir_src_failed=${SRC_DIR}"; echo "stage1_rc=2"; exit 2; }
@@ -316,6 +329,25 @@ if [ "${GR_RC}" -ne 0 ]; then
   exit "${GR_RC}"
 fi
 
+# Condition 5b: 0-GPU env check under SAME LD_LIBRARY_PATH/PYTHONPATH (vLLM --help, curl, nvidia-smi)
+if ! CUDA_VISIBLE_DEVICES="" LD_LIBRARY_PATH="${ENV_DIR}/lib" PYTHONPATH="${SITE_DIR}:${SRC_DIR}:${EDU_REPO}" \
+  "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server --help >/dev/null; then
+  echo "ERROR: vllm_api_server_help_failed"
+  echo "stage1_rc=2"
+  exit 2
+fi
+if ! command -v curl >/dev/null 2>&1 || ! curl --version >/dev/null; then
+  echo "ERROR: curl_check_failed"
+  echo "stage1_rc=2"
+  exit 2
+fi
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null; then
+  echo "ERROR: nvidia_smi_check_failed"
+  echo "stage1_rc=2"
+  exit 2
+fi
+echo "env_selftest: ok=True vllm_help_rc=0 curl_ok=True nvidia_smi_ok=True ld_lib_path=${ENV_DIR}/lib"
+
 # Condition 6: confirm >= 6 free GPUs (< 500 MiB and no compute processes)
 FREE_GPUS=()
 mapfile -t BUSY_BUS < <(nvidia-smi --query-compute-apps=gpu_bus_id --format=csv,noheader,nounits 2>/dev/null | sed 's/ //g' || true)
@@ -345,7 +377,7 @@ if [ -e "${STAGE1_LOG}" ]; then
   exit 2
 fi
 echo "stage1_launch_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) limit_sec=7200"
-timeout -s TERM -k 60 7200 bash "${SRC_DIR}/scripts/run_stage1.sh" --confirm-stage1-approved 2>&1 | tee "${STAGE1_LOG}"
+T090_RUN_DIR="${RUN_DIR}" LD_LIBRARY_PATH="${ENV_DIR}/lib" timeout -s TERM -k 60 7200 bash "${SRC_DIR}/scripts/run_stage1.sh" --confirm-stage1-approved 2>&1 | tee "${STAGE1_LOG}"
 RUN_RC=${PIPESTATUS[0]}
 echo "stage1_end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) inner_rc=${RUN_RC}"
 

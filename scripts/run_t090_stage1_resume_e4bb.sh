@@ -22,7 +22,7 @@ if ! printf '%s\n' "${RESERVED_OTHER_GIB}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; the
   exit 2
 fi
 
-unset PYTHONPATH
+unset PYTHONPATH LD_LIBRARY_PATH
 for v in $(compgen -e PRO5000_ || true); do unset "$v"; done
 for v in $(compgen -e T090_ || true); do unset "$v"; done
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
@@ -34,10 +34,10 @@ BASE="/data/users/zhujie/bzhang/a_group_pro5000"
 ENV_DIR="${BASE}/envs/pro5000-fast"
 QWEN4_ENV_DIR="${BASE}/envs/vllm-qwen4"
 PY_EXE="${ENV_DIR}/bin/python"
-OLD_RUN_DIR="${BASE}/runs/t090_closed_book_v1"
-NEW_RUN_DIR="${BASE}/runs/t090_closed_book_v1_resume1"
-SRC_DIR="${BASE}/runs/t090_stage1_resume1_src_e4bb3b4e"
-PREFLIGHT_DIR="${BASE}/runs/t090_stage1_resume1_preflight_e4bb3b4e"
+OLD_RUN_DIR="${BASE}/runs/t090_closed_book_v2"
+NEW_RUN_DIR="${BASE}/runs/t090_closed_book_v2_resume1"
+SRC_DIR="${BASE}/runs/t090_stage1_v2_resume1_src_e4bb3b4e"
+PREFLIGHT_DIR="${BASE}/runs/t090_stage1_v2_resume1_preflight_e4bb3b4e"
 EDU_REPO="${BASE}/source/EduardoRL"
 OLD_SUMMARY="${OLD_RUN_DIR}/prepared/prep_summary.json"
 OLD_LEDGER="${OLD_RUN_DIR}/exam/exam_attempts_ledger.jsonl"
@@ -302,6 +302,25 @@ if [ "${GR_RC}" -ne 0 ]; then
   exit "${GR_RC}"
 fi
 
+# 6b. 0-GPU env check under SAME LD_LIBRARY_PATH/PYTHONPATH (vLLM --help, curl, nvidia-smi)
+if ! CUDA_VISIBLE_DEVICES="" LD_LIBRARY_PATH="${ENV_DIR}/lib" PYTHONPATH="${NEW_SITE_DIR}:${SRC_DIR}:${EDU_REPO}" \
+  "${PY_EXE}" -B -m vllm.entrypoints.openai.api_server --help >/dev/null; then
+  echo "ERROR: vllm_api_server_help_failed"
+  echo "resume_rc=2"
+  exit 2
+fi
+if ! command -v curl >/dev/null 2>&1 || ! curl --version >/dev/null; then
+  echo "ERROR: curl_check_failed"
+  echo "resume_rc=2"
+  exit 2
+fi
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null; then
+  echo "ERROR: nvidia_smi_check_failed"
+  echo "resume_rc=2"
+  exit 2
+fi
+echo "env_selftest: ok=True vllm_help_rc=0 curl_ok=True nvidia_smi_ok=True ld_lib_path=${ENV_DIR}/lib"
+
 # 7. Confirm >= 6 free GPUs
 FREE_GPUS=()
 mapfile -t BUSY_BUS < <(nvidia-smi --query-compute-apps=gpu_bus_id --format=csv,noheader,nounits 2>/dev/null | sed 's/ //g' || true)
@@ -327,7 +346,7 @@ echo "gpu_preflight: ok=True free_count=${#FREE_GPUS[@]} free_indices=${FREE_GPU
 mkdir -p "${NEW_RUN_DIR}/logs" || { echo "ERROR: mkdir_logs_failed"; echo "resume_rc=2"; exit 2; }
 RESUME_LOG="${NEW_RUN_DIR}/logs/stage1_wrapper_resume1.log"
 echo "resume_launch_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) limit_sec=7200"
-T090_RUN_DIR="${NEW_RUN_DIR}" timeout -s TERM -k 60 7200 bash "${SRC_DIR}/scripts/run_stage1.sh" --confirm-stage1-approved 2>&1 | tee "${RESUME_LOG}"
+T090_RUN_DIR="${NEW_RUN_DIR}" LD_LIBRARY_PATH="${ENV_DIR}/lib" timeout -s TERM -k 60 7200 bash "${SRC_DIR}/scripts/run_stage1.sh" --confirm-stage1-approved 2>&1 | tee "${RESUME_LOG}"
 RUN_RC=${PIPESTATUS[0]}
 echo "resume_end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) inner_rc=${RUN_RC}"
 
