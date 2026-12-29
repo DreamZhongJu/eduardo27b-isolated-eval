@@ -99,6 +99,7 @@ from training.t076_cross_backbone.rollout_and_cache import (
     validate_cached_slot,
     verify_served_model_identity,
 )
+from training.t076_cross_backbone.path_guards import RUN_ROOT
 from training.t076_cross_backbone.runner import (
     build_interleaved_schedule,
     execute_group_run,
@@ -596,12 +597,12 @@ class TestT076Stage0(unittest.TestCase):
 
         async def _run_e2e() -> None:
             with tempfile.TemporaryDirectory() as td:
-                run_dir = Path(td) / "stage1_smoke"
+                run_dir = Path(td) / RUN_ROOT / "stage1_smoke"
                 tcs, scs = self._g1_clients()
                 gr = _MockHybridGrader(trigger_llm_on_wrong=True)
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=4, student_concurrency=4, bootstrap_draws=200,
@@ -623,7 +624,7 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertAlmostEqual(rec0["eduardo_g"], ref["author_transfer_g"], places=9)
 
                 r1_again = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=4, student_concurrency=4, bootstrap_draws=200,
@@ -653,11 +654,11 @@ class TestT076Stage0(unittest.TestCase):
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
-                run_dir = Path(td) / "sub_1pct_test"
+                run_dir = Path(td) / RUN_ROOT / "sub_1pct_test"
                 tcs, scs = self._g1_clients()
 
                 r_fail = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_SingleSampleFailGrader(fail_active=True),
@@ -682,7 +683,7 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertGreater(prior_total_failures, 0)
 
                 r_recov = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_SingleSampleFailGrader(fail_active=False),
@@ -699,7 +700,7 @@ class TestT076Stage0(unittest.TestCase):
                 )
 
                 r_restart = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_SingleSampleFailGrader(fail_active=False),
@@ -721,12 +722,12 @@ class TestT076Stage0(unittest.TestCase):
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
-                run_dir = Path(td) / "tamper_test"
+                run_dir = Path(td) / RUN_ROOT / "tamper_test"
                 tcs, scs = self._g1_clients()
                 gr = _MockHybridGrader(trigger_llm_on_wrong=False, fail_problem_substr="Author transfer 44", fail_first_n_on_substr=1)
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=gr,
@@ -740,7 +741,7 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertEqual(sum(v["raw_attempt_failures"] for v in mon1.values()), 1)
 
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_MockHybridGrader(trigger_llm_on_wrong=False),
@@ -762,7 +763,7 @@ class TestT076Stage0(unittest.TestCase):
                 jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
                 r_gw = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_MockHybridGrader(trigger_llm_on_wrong=False),
@@ -781,7 +782,7 @@ class TestT076Stage0(unittest.TestCase):
                 jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
                 r_bit = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_MockHybridGrader(trigger_llm_on_wrong=False),
@@ -801,7 +802,7 @@ class TestT076Stage0(unittest.TestCase):
                 gr = _MockHybridGrader(fail_all_llm=True)
                 tcs, scs = self._g1_clients()
                 res = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=Path(td) / "abort_live",
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=Path(td) / RUN_ROOT / "abort_live",
                     problems=probs, rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks,
                     template_probes=probes, tutor_clients_by_model=tcs,
                     student_clients=scs, student_model_name="student-8b",
@@ -912,12 +913,12 @@ class TestT076Stage0(unittest.TestCase):
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
-                run_dir = Path(td) / "dlg_grader_abort"
+                run_dir = Path(td) / RUN_ROOT / "dlg_grader_abort"
                 tcs, scs = self._g1_clients()
                 gr = _DialogueOnlyFailGrader()
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=12, student_concurrency=12, max_retries_per_slot=2, bootstrap_draws=100,
@@ -930,7 +931,7 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertGreater(f1, 0)
 
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=12, student_concurrency=12, max_retries_per_slot=2, bootstrap_draws=100,
@@ -985,11 +986,11 @@ class TestT076Stage0(unittest.TestCase):
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
-                run_dir = Path(td) / "incomplete_tamper"
+                run_dir = Path(td) / RUN_ROOT / "incomplete_tamper"
                 tcs, scs = self._g1_clients()
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_Sub1PctFailGrader(True),
@@ -1012,7 +1013,7 @@ class TestT076Stage0(unittest.TestCase):
                 jsonl_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=_Sub1PctFailGrader(False),
@@ -1033,12 +1034,12 @@ class TestT076Stage0(unittest.TestCase):
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
-                run_dir = Path(td) / "dup_valid_test"
+                run_dir = Path(td) / RUN_ROOT / "dup_valid_test"
                 tcs, scs = self._g1_clients()
                 gr = _MockHybridGrader(trigger_llm_on_wrong=False)
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=gr,
@@ -1053,7 +1054,7 @@ class TestT076Stage0(unittest.TestCase):
                 jsonl_p.write_text(raw_with_dup, encoding="utf-8")
 
                 r_dup = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs,
                     student_model_name="student-8b", grader=gr,
@@ -1105,12 +1106,12 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertTrue(snap["exceeds_1pct_limit"])
 
             with tempfile.TemporaryDirectory() as td:
-                run_dir = Path(td) / "teacher_empty_e2e"
+                run_dir = Path(td) / RUN_ROOT / "teacher_empty_e2e"
                 tcs, scs = self._g1_clients(tutor_cycle=[("", "stop")])
                 gr = _MockHybridGrader()
 
                 r1 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
@@ -1122,7 +1123,7 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertGreater(f1, 0)
 
                 r2 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
@@ -1138,7 +1139,7 @@ class TestT076Stage0(unittest.TestCase):
                 self.assertIsNotNone(r2["report"]["abort_reason"])
                 # Third restart after runtime abort matches r2 exactly (0 new calls)
                 r3 = await execute_group_run(
-                    mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
+                    base=Path(td), mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=probs,
                     rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
                     tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
                     grader=gr, concurrency=1, student_concurrency=1, max_retries_per_slot=2, bootstrap_draws=100,
@@ -1424,7 +1425,7 @@ class TestT076V9(unittest.TestCase):
         wlocks, toks, probes = self._setup()
         tcs, scs = clients
         return await execute_group_run(
-            mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=_make_synthetic_dev_problems(3),
+            base=run_dir.parents[2], mode="smoke", group="qwen38_eduardo_group", run_dir=run_dir, problems=_make_synthetic_dev_problems(3),
             rollouts_per_prob=1, tokenizers=toks, weight_locks=wlocks, template_probes=probes,
             tutor_clients_by_model=tcs, student_clients=scs, student_model_name="student-8b",
             grader=grader, **{"concurrency": 4, "student_concurrency": 4, "bootstrap_draws": 50, **kw},
@@ -1503,7 +1504,7 @@ class TestT076V9(unittest.TestCase):
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
-                rd = Path(td) / "judge"
+                rd = Path(td) / RUN_ROOT / "judge"
                 clients, gr = self._clients(), _Grader()
                 r1 = await self._group(rd, gr, clients)
                 rec = r1["report"]["reconciliation"]
@@ -1614,7 +1615,7 @@ class TestT076V9(unittest.TestCase):
     def test_28_failure_history_survives_exception_and_corruption_stops(self) -> None:
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
-                rd = Path(td) / "hist"
+                rd = Path(td) / RUN_ROOT / "hist"
                 slots, hist = self._slots_and_history(rd)
                 clients = self._clients()
 
@@ -1675,7 +1676,7 @@ class TestT076V9(unittest.TestCase):
 
     def test_28b_zero_slots_history_must_survive_restart(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            rd = Path(td) / "first"
+            rd = Path(td) / RUN_ROOT / "first"
             clients = self._clients(tutor_cycle=[("plan</think>\n\n[Spine] 1) read", "stop")])
             tutor = clients[0]["qwen38_27b"][0]
             slots, hist = self._slots_and_history(rd)
@@ -1697,7 +1698,7 @@ class TestT076V9(unittest.TestCase):
                 self.assertEqual(cm.exception.status, "T076_HARD_STOP_MONITOR_HISTORY_CORRUPT")
                 self.assertEqual({p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}, before)
             with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
-                self.assertEqual(runner_main(["--check-history-only", "--mode", "smoke", "--run-dir", str(rd)]), 2)
+                self.assertEqual(runner_main(["--check-history-only", "--base", td, "--mode", "smoke", "--run-dir", str(rd)]), 2)
             slots.unlink()
             with self.assertRaises(T076HardStop):
                 run()  # summary alone, as in v9
@@ -1718,6 +1719,15 @@ class TestT076V9(unittest.TestCase):
                 write_json_atomic(p, {"v": 2})
             self.assertEqual(json.loads(p.read_text()), {"v": 1})
             self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(p.parent.iterdir()), [p])
+            for target in (p, p.with_name("absent")):
+                link = p.with_name("unsafe")
+                link.symlink_to(target)
+                with self.assertRaises(ValueError):
+                    write_json_atomic(link, {"v": 3})
+                link.unlink()
+            self.assertEqual(json.loads(p.read_text()), {"v": 1})
+            self.assertFalse((p.parent / "absent").exists())
         mon, seen = LiveArmMonitor(["C1"]), []
         mon.persist = lambda: seen.append(mon.final_failures["C1"])
         mon.record("C1", calls=100)
@@ -1753,6 +1763,7 @@ class TestT076V9(unittest.TestCase):
                 self.assertIn("status: T076_PRETEST_EVIDENCE_MODE_NOT_SELECTED", buf.getvalue())
 
             items = sorted((ckpt.parent / "items").iterdir())
+            self.assertEqual([p.name for p in items], [f"{i:024x}.json" for i in range(278)])
             doc = json.loads(items[0].read_text())
             flipped = json.loads(json.dumps(doc))
             r0 = flipped["responses"][0]
@@ -1826,7 +1837,7 @@ class TestT076V9(unittest.TestCase):
                         patch.object(locks, "verify_all_model_locks") as models, \
                         patch("sys.stdout", buf), patch("sys.stderr", buf):
                     rc = weight_locks_main(["--base", td, "--pretest-evidence-mode", "raw_and_report",
-                                            "--out-json", str(base / "receipt.json")])
+                                            "--out-json", str(base / RUN_ROOT / "receipt.json")])
                 self.assertEqual(rc, 2)
                 self.assertIn("ckpt_bad_rows", buf.getvalue())
                 self.assertNotRegex(buf.getvalue(), "SENTINEL|Traceback")
@@ -1938,10 +1949,10 @@ class TestT076V9(unittest.TestCase):
             fake.write_text("#!/bin/sh\nexit 99\n")
             fake.chmod(0o700)
             (base / "alias").symlink_to(old)
-            fresh = base / "fresh"
-            fresh.mkdir()
+            fresh = base / RUN_ROOT / "fresh"
+            fresh.mkdir(parents=True)
             (fresh / "logs").symlink_to(old)
-            log_file = base / "log_file"
+            log_file = base / RUN_ROOT / "log_file"
             (log_file / "logs").mkdir(parents=True)
             (log_file / "logs" / "vllm_qwen4.log").symlink_to(old / "target")
             other = Path(td) / "elsewhere" / SITE
@@ -1954,7 +1965,7 @@ class TestT076V9(unittest.TestCase):
             scripts = sorted(here.glob("run_stage*.sh"))
             self.assertEqual(len(scripts), 3)
             for script in scripts:
-                for path in (old, old / "new", base / "alias" / "new", fresh, log_file, base / "other_site"):
+                for path in (old, old / "new", base / "alias" / "new", fresh, log_file, base / RUN_ROOT / "other_site"):
                     wrong_site = path.name == "other_site"
                     site = other if wrong_site else base / SITE
                     before = state()
@@ -1997,6 +2008,106 @@ class TestT076V9(unittest.TestCase):
                 reject(base / ENV, base / SITE)
                 p.unlink()
                 saved.rename(p)
+
+    def test_36_static_package_checks_precede_every_import_in_both_entries(self) -> None:
+        from training.t076_cross_backbone.path_guards import ENV, SITE
+        from training.t076_cross_backbone.synthetic_pro5000 import write_fake_dist
+
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as td:
+            for fault in ("wrong_version", "missing_metadata", "outside", "missing_module", "valid"):
+                base = Path(td) / fault
+                site, iso = base / ENV / "site-packages", base / SITE
+                sentinel = base / "imported"
+                for home, dist, name, version in (
+                    (site, "math-verify", "math_verify", "0.8.0"),
+                    (site, "latex2sympy2-extended", "latex2sympy2_extended", "1.10.2"),
+                    (iso, "latex2sympy2", "latex2sympy2", "1.5.3" if fault == "wrong_version" else "1.5.4"),
+                ):
+                    write_fake_dist(home, dist, name, version)
+                    module = home / f"{name}.py"
+                    module.write_text(f"with open({str(sentinel)!r}, 'a') as f: f.write('x')\n")
+                # Fail the LAST package. Even the first two modules must remain unexecuted.
+                if fault == "missing_metadata":
+                    (iso / "latex2sympy2-1.5.4.dist-info" / "METADATA").unlink()
+                elif fault == "outside":
+                    module.rename(base / "outside.py")
+                    module.symlink_to(base / "outside.py")
+                elif fault == "missing_module":
+                    module.unlink()
+                for entry, args in (
+                    ("weight_locks", ["--check-grading-packages"]),
+                    ("runner", ["--mode", "smoke", "--run-dir", str(base / RUN_ROOT / "case"),
+                                "--pretest-evidence-mode", "raw_and_report"]),
+                ):
+                    if fault == "valid" and entry == "runner":
+                        continue
+                    with self.subTest(fault=fault, entry=entry):
+                        proc = subprocess.run(
+                            [sys.executable, "-B", "-m", f"training.t076_cross_backbone.{entry}",
+                             "--base", str(base), *args], cwd=repo, capture_output=True, text=True,
+                            env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (site, iso, repo)))},
+                        )
+                        if fault == "valid":
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            self.assertEqual(sentinel.read_text(), "xxx")
+                        else:
+                            self.assertEqual(proc.returncode, 2, proc.stderr)
+                            self.assertIn("T076_GRADING_PACKAGES_FAILED", proc.stdout)
+                            self.assertFalse(sentinel.exists(), proc.stdout)
+
+    def test_37_reject_links_and_outside_runs_before_history_and_launch(self) -> None:
+        from training.t076_cross_backbone.path_guards import ENV, SITE
+
+        here = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / SITE).mkdir(parents=True)
+            (base / ENV / "bin").mkdir(parents=True)
+            fake = base / ENV / "bin/python"
+            fake.write_text("#!/bin/sh\nexit 99\n")
+            fake.chmod(0o700)
+            rd = base / RUN_ROOT / "run"
+            (rd / "transcripts").mkdir(parents=True)
+            old = (base / SITE).parents[1]
+            (old / "kept").write_text("kept")
+            other = base / "runs/other_r1"
+
+            def state():
+                return {p: (p.lstat().st_mode, p.lstat().st_ctime_ns) for p in [base, *base.rglob("*")]}
+
+            def reject(run, mode):
+                before = state()
+                with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                    rc = runner_main(["--mode", mode, "--base", td, "--run-dir", str(run), "--check-history-only"])
+                self.assertEqual(rc, 2)
+                script = "run_stage1_smoke.sh" if mode == "smoke" else "run_stage2_dev100.sh"
+                proc = subprocess.run(
+                    ["bash", str(here / script)], cwd=here.parents[1], text=True, capture_output=True,
+                    env={"PATH": os.environ["PATH"], "BASE": td, "RUN_DIR": str(run), "CONFIRM_STAGE1_PASSED": "1"},
+                )
+                self.assertEqual(proc.returncode, 2, (run, proc.stderr))
+                self.assertEqual(state(), before)
+
+            for mode in ("smoke", "full"):
+                reject(other, mode)
+                stem = f"t076_{mode}_qwen38_eduardo_group_"
+                for folder, name in ((rd, "summary.json"), (rd, "monitor_history.json"),
+                                     (rd / "transcripts", "slots.jsonl")):
+                    for suffix in ("", ".tmp"):
+                        link = folder / (stem + name + suffix)
+                        for target in (old / "kept", old / "new"):
+                            link.symlink_to(target)
+                            reject(rd, mode)
+                            link.unlink()
+                for sub in ("logs", "tmp", "transcripts"):
+                    run = base / RUN_ROOT / f"link_{mode}_{sub}"
+                    run.mkdir()
+                    (run / sub).symlink_to(other)
+                    reject(run, mode)
+            self.assertFalse(other.exists())
+            self.assertFalse((old / "new").exists())
+            self.assertEqual((old / "kept").read_text(), "kept")
 
 
 if __name__ == "__main__":

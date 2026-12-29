@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -217,7 +216,7 @@ def write_dev100(base: Path) -> None:
     items_dir.mkdir()
     lines: list[str] = []
     llm_left = 2936
-    for r in recs:
+    for serial, r in enumerate(recs):
         n = r["n"]
         p_tilde = (n + 0.5) / 17.0
         b = math.log((1.0 - p_tilde) / p_tilde)
@@ -231,7 +230,7 @@ def write_dev100(base: Path) -> None:
         lines.append(json.dumps({**common, "old_n_correct": round(r["old"] * 16), "student_calls": 16, "student_failed": 0,
                                  "grader_llm_calls": llm, "grader_llm_unknown": 0, "grader_tech_failed": 0},
                                 separators=(",", ":")))
-        name = hashlib.sha256(f"{r['source_id']}|{r['variant_id']}".encode()).hexdigest()[:24]
+        name = f"{serial:024x}"
         (items_dir / f"{name}.json").write_text(json.dumps({**common, "responses": [
             {"idx": k, "text": "synthetic", "status": "correct" if k < n else "incorrect", "correct": int(k < n)}
             for k in range(16)]}), encoding="utf-8")

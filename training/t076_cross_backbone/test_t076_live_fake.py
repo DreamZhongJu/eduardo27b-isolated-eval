@@ -213,6 +213,34 @@ class TestLiveGates(_LiveCase):
         self.assertEqual(sum(svc.model_calls.values()), 0)
         self.assertEqual(self.rows(rd), [])
 
+    def test_unsafe_outputs_never_reach_services(self) -> None:
+        rd = self.run_dir("unsafe")
+        rd.mkdir(parents=True)
+        old = self.tree["legacy"]
+        outside = self.base / "runs" / "other_r1"
+
+        def state():
+            return {p: p.lstat().st_ctime_ns for p in [self.base, *self.base.rglob("*")]}
+
+        with FakeServices() as svc:
+            def refused(run):
+                before = state()
+                rc, f, out = self.run_live(svc, run)
+                self.assertEqual(rc, 2, out[-1000:])
+                self.assertIn(f["status"], ("T076_HARD_STOP_LEGACY_RUN_DIR", "T076_HARD_STOP_INVALID_PATH"))
+                self.assertEqual(state(), before)
+                self.assertFalse(svc.model_calls)
+
+            refused(outside)
+            for suffix in ("summary.json.tmp", "monitor_history.json.tmp"):
+                link = rd / f"t076_smoke_qwen38_eduardo_group_{suffix}"
+                for target in (old / "stage1_smoke" / "kept_00.txt", old / "absent"):
+                    link.symlink_to(target)
+                    refused(rd)
+                    link.unlink()
+            self.assertFalse(outside.exists())
+            self.assertFalse((old / "absent").exists())
+
     def test_bad_pretest_never_echoes_ids_or_values(self) -> None:
         path = dev100_data_paths(self.base)["pretest_ckpt"]
         raw = path.read_bytes().replace(b"syn000", b"SENTINEL_ID", 1)
@@ -321,6 +349,11 @@ class TestLiveLeakC1(_LeakCase):
             self.assertEqual(self.rows(rd), [])
             self.assertEqual(svc.model_calls, {"tutor": 1})
             self.assertTrue(self.doc(rd, "summary")["private_tag_incidents"])
+            before = {p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}
+            rc, f, out = self.run_live(svc, rd, [*MODE, "--group", "all"], concurrency=1)
+            self.assertEqual((rc, f["status"]), (2, "T076_HARD_STOP_PRIVATE_TAG_LEAK"), out[-1000:])
+            self.assertEqual({p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}, before)
+            self.assertEqual(svc.model_calls, {"tutor": 1})
             data = self.doc(rd, "monitor_history")
             for content in (None, json.dumps({**data, "incidents": []}).encode()):
                 with replaced_file(path, content):
@@ -480,6 +513,19 @@ class TestLiveCorruptHistory(_LiveCase):
             for h in zeroed["arms"].values():
                 h["calls"] = 0
             before = Counter(svc.model_calls)
+            summary = rd / "t076_smoke_qwen38_eduardo_group_summary.json"
+            impossible_stop = {**self.doc(rd, "summary"), "abort_kind": "tech_fail_rate", "abort_reason": "rate"}
+            impossible_rescue = json.loads(good)
+            arm = impossible_rescue["arms"]["C1"]
+            self.assertEqual(arm["raw_attempt_failures"], 0)
+            arm["rescued_retries"] = arm["rescued_by_kind"]["dialogue_request"] = 1
+            for target, bad in ((summary, impossible_stop), (path, impossible_rescue)):
+                with replaced_file(target, json.dumps(bad).encode()):
+                    state = {p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}
+                    rc, f, out = self.run_live(svc, rd)
+                    self.assertEqual((rc, f["status"]), (2, "T076_HARD_STOP_MONITOR_HISTORY_CORRUPT"), out[-1000:])
+                    self.assertEqual(svc.model_calls, before)
+                    self.assertEqual({p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}, state)
             for content in ("", good[: len(good) // 2], "{}", json.dumps(zeroed), None):
                 path.unlink() if content is None else path.write_text(content)
                 rc, f, out = self.run_live(svc, rd)

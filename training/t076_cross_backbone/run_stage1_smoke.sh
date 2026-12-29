@@ -32,7 +32,6 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CUDA_VIS
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
-export TMPDIR="${BASE}/tmp"
 export HF_HOME="${BASE}/cache/hf"
 export HF_HUB_DISABLE_TELEMETRY=1
 export TRITON_CACHE_DIR="${BASE}/cache/triton"
@@ -43,7 +42,7 @@ export XDG_CACHE_HOME="${BASE}/cache/xdg"
 ENV_DIR="${BASE}/envs/pro5000-fast"
 [[ -d "${ENV_DIR}" ]] || ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
 python3 -I -S -B "${CODE_ROOT}/training/t076_cross_backbone/path_guards.py" \
-  "${BASE}" "${ENV_DIR}" "${T076_L2S_SITE}" "${RUN_DIR}" "stage1_weight_locks.json"
+  "${BASE}" "${ENV_DIR}" "${T076_L2S_SITE}" "${RUN_DIR}"
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL:${T076_L2S_SITE}"
 PY_EXE="${ENV_DIR}/bin/python"
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
@@ -55,9 +54,10 @@ QWEN4_PY="${QWEN4_ENV_DIR}/bin/python"
 
 if [[ -d "${RUN_DIR}" ]]; then
   CUDA_VISIBLE_DEVICES="" "${PY_EXE}" -B -m training.t076_cross_backbone.runner \
-    --check-history-only --mode smoke --run-dir "${RUN_DIR}"
+    --check-history-only --base "${BASE}" --mode smoke --run-dir "${RUN_DIR}"
 fi
-mkdir -p "${RUN_DIR}/logs"
+export TMPDIR="${RUN_DIR}/tmp"
+mkdir -p "${RUN_DIR}/logs" "${TMPDIR}"
 chmod 700 "${RUN_DIR}"
 
 PIDS=()

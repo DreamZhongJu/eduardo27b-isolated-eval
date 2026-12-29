@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import importlib.metadata as importlib_metadata
 import json
 import os
@@ -43,7 +44,9 @@ from training.t076_cross_backbone.arm_configs import (
     T076_DEFAULT_MODEL_PATHS,
     T076_RUN_ROOT,
 )
-from training.t076_cross_backbone.path_guards import CONDA, ENV, SITE, grading_path_errors, is_legacy
+from training.t076_cross_backbone.path_guards import (
+    CONDA, ENV, SITE, atomic_text, grading_path_errors, is_legacy, output_error,
+)
 from training.t076_cross_backbone.pretest_evidence import (
     FROZEN_VAL_BYTES,
     PRETEST_CKPT_REL,
@@ -80,6 +83,12 @@ class T076HardStop(RuntimeError):
     def __init__(self, status: str, detail: str) -> None:
         super().__init__(f"HARD STOP: {detail}")
         self.status = status
+
+
+def assert_output_tree(base: Path, run: Path) -> None:
+    status = output_error(base, run)
+    if status:
+        raise T076HardStop(status, "refusing to write outside the real v9 output tree or through symlinks")
 
 
 def assert_not_legacy_run_dir(path: Path) -> None:
@@ -158,44 +167,50 @@ def check_grading_packages(
 
     results: dict[str, dict[str, Any]] = {}
     try:
+        # Only inspect top-level specs here. No package code until all three pass.
         for dist_name, mod_name, expected_ver, required_origin in REQUIRED_GRADING_PACKAGES:
             ver: Optional[str] = None
             dist_path: Optional[str] = None
             mod_file: Optional[str] = None
-            import_ok = False
             err: Optional[str] = None
             try:
                 dist = importlib_metadata.distribution(dist_name)
-                ver = str(dist.version)
                 dist_path = str(dist.locate_file(""))
+                metadata_dir = getattr(dist, "_path", None)
+                if metadata_dir is not None and not _inside(str(Path(metadata_dir) / "METADATA"), dist_path):
+                    raise ValueError("distribution metadata outside site")
+                ver = str(dist.version)
             except importlib_metadata.PackageNotFoundError:
                 err = "package_not_found"
             except Exception as exc:
                 err = f"metadata_error:{type(exc).__name__}"
 
+            locations = ()
             try:
-                mod = importlib.import_module(mod_name)
-                import_ok = True
-                mod_file = getattr(mod, "__file__", None)
+                spec = importlib.util.find_spec(mod_name)
+                if spec is not None:
+                    mod_file = spec.origin
+                    locations = tuple(spec.submodule_search_locations or ())
             except Exception as exc:
-                imp = f"import_error:{type(exc).__name__}"
-                err = imp if err is None else f"{err};{imp}"
+                err = f"spec_error:{type(exc).__name__}"
 
             dist_origin = _classify_origin(dist_path, base_env_dir, isolated_site_dir)
             mod_origin = _classify_origin(mod_file, base_env_dir, isolated_site_dir)
             version_ok = (ver == expected_ver)
-            origin_ok = (dist_origin == required_origin and mod_origin == required_origin)
-            pkg_ok = bool(version_ok and import_ok and origin_ok)
-            if not pkg_ok:
+            origin_ok = (
+                dist_origin == required_origin and mod_origin == required_origin
+                and all(_classify_origin(p, base_env_dir, isolated_site_dir) == required_origin for p in locations)
+            )
+            if not (version_ok and origin_ok and err is None):
                 errors.append(
-                    f"{dist_name}:expected={expected_ver}@{required_origin},got={ver},import_ok={import_ok},"
+                    f"{dist_name}:expected={expected_ver}@{required_origin},got={ver},import_ok=False,"
                     f"dist_origin={dist_origin},mod_origin={mod_origin},err={err}"
                 )
             results[dist_name] = {
                 "expected_version": expected_ver,
                 "version": ver,
                 "version_ok": version_ok,
-                "import_ok": import_ok,
+                "import_ok": False,
                 "required_origin": required_origin,
                 "dist_origin": dist_origin,
                 "mod_origin": mod_origin,
@@ -203,9 +218,25 @@ def check_grading_packages(
                 "dist_path": dist_path,
                 "import_path": mod_file,
                 "import_realpath": os.path.realpath(mod_file) if mod_file else None,
-                "ok": pkg_ok,
+                "ok": False,
                 "err": err,
             }
+        if not errors:
+            for dist_name, mod_name, _, required_origin in REQUIRED_GRADING_PACKAGES:
+                info = results[dist_name]
+                try:
+                    mod = importlib.import_module(mod_name)
+                    actual = getattr(mod, "__file__", None)
+                    if (not actual or os.path.realpath(actual) != info["import_realpath"]
+                            or _classify_origin(actual, base_env_dir, isolated_site_dir) != required_origin
+                            or any(_classify_origin(p, base_env_dir, isolated_site_dir) != required_origin
+                                   for p in getattr(mod, "__path__", ()))):
+                        raise ValueError("import origin mismatch")
+                    info.update(import_ok=True, ok=True, import_path=actual)
+                except Exception as exc:
+                    info["err"] = f"import_error:{type(exc).__name__}"
+                    errors.append(f"{dist_name}:{info['err']}")
+                    break
     finally:
         if added_sys_path and isolated_site_dir in sys.path:
             sys.path.remove(isolated_site_dir)
@@ -1095,7 +1126,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         out_p = Path(args.out_json)
         try:
-            assert_not_legacy_run_dir(out_p)
+            assert_output_tree(Path(args.base), out_p.parent)
         except T076HardStop as exc:
             return refuse(exc.status, str(exc))
 
@@ -1143,9 +1174,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "model_locks": locks,
         "hard_errors": hard_errors,
     }
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.chmod(out_p, 0o600)
+    try:
+        assert_output_tree(base, out_p.parent)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with atomic_text(out_p) as f:
+            f.write(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
+    except (T076HardStop, OSError, ValueError, RuntimeError) as exc:
+        return refuse("T076_PRECHECK_FAILED", f"receipt: {type(exc).__name__}")
 
     print(f"status: {status}")
     print(f"rc: {rc}")

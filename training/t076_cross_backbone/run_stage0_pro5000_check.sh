@@ -31,7 +31,7 @@ if [[ ! -d "${ENV_DIR}" ]]; then
   ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
 fi
 python3 -I -S -B "${CODE_ROOT}/training/t076_cross_backbone/path_guards.py" \
-  "${BASE}" "${ENV_DIR}" "${T076_L2S_SITE}" "${RUN_DIR}" "stage0_precheck_receipt.json"
+  "${BASE}" "${ENV_DIR}" "${T076_L2S_SITE}" "${RUN_DIR}"
 export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL${T076_L2S_SITE:+:${T076_L2S_SITE}}"
 PY_EXE="${ENV_DIR}/bin/python"
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

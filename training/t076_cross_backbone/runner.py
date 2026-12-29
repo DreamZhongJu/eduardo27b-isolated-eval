@@ -29,10 +29,7 @@ from training.t070_csbsp_supplement.arm_configs import (
     PRO5000_BASE,
     assert_no_forbidden_stage01_path,
 )
-from training.t070_csbsp_supplement.stage1_runner import (
-    _append_jsonl_0600,
-    _write_jsonl_0600_atomic,
-)
+from training.t076_cross_backbone.path_guards import atomic_text
 from training.t076_cross_backbone.arm_configs import (
     T076_ALL_ARMS,
     T076_DEFAULT_MODEL_PATHS,
@@ -67,7 +64,7 @@ from training.t076_cross_backbone.stats import compute_t076_full_report
 from training.t076_cross_backbone.pretest_evidence import is_valid_evidence_mode
 from training.t076_cross_backbone.weight_locks import (
     T076HardStop,
-    assert_not_legacy_run_dir,
+    assert_output_tree,
     check_grading_packages,
     dev100_data_paths,
     print_dev100_manifest,
@@ -105,19 +102,49 @@ def _utc_now() -> str:
 
 
 def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    """temp file + fsync + replace + directory fsync, 0600."""
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    with atomic_text(path) as f:
         f.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+
+
+def _append_jsonl_0600(path: Path, payload: Mapping[str, Any]) -> None:
+    # The empty marker must already exist. Never recreate or follow a replaced slot file.
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def _write_jsonl_0600_atomic(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
+    with atomic_text(path) as f:
+        for row in records:
+            f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def _valid_monitor_snapshot(arms, hist, incidents, kind, reason) -> bool:
+    """Apply identical invariants to history and the last completed summary."""
+    if not (
+        kind in (None, ABORT_PRIVATE_TAG, ABORT_FAIL_RATE, ABORT_INTERNAL_ERROR)
+        and (reason is None if kind is None else isinstance(reason, str) and bool(reason.strip()))
+        and isinstance(incidents, list) and bool(incidents) == (kind == ABORT_PRIVATE_TAG)
+        and set(hist) == set(arms)
+        and all(i["kind"] == ABORT_PRIVATE_TAG and i["arm_id"] in hist
+                and i["stage"] in ("student_interaction", "student_posttest", "post_dialogue_view", "student_posttest_build")
+                and isinstance(i["tags"], list) and type(i["message_index"]) is int for i in incidents)
+    ):
+        return False
+    check = LiveArmMonitor(arms)
+    for arm, h in hist.items():
+        values = [h[k] for k in (*_HISTORY_COUNTERS, "failures")] + [h["rescued_by_kind"][k] for k in RESCUE_KINDS]
+        if not all(type(v) is int and v >= 0 for v in values):
+            return False
+        if (h["final_failures"] > h["calls"]
+                or h["rescued_retries"] != sum(h["rescued_by_kind"].values())
+                or h["rescued_retries"] + h["final_failures"] > h["raw_attempt_failures"]):
+            return False
+        check.seed_history(arm, rescued_by_kind=h["rescued_by_kind"], **{k: h[k] for k in _HISTORY_COUNTERS})
+    if hist != check.snapshot() or (kind is None and check.abort_kind is not None):
+        return False
+    # In-flight calls may have increased the denominator, but a rate trip always took >1 failure.
+    return kind != ABORT_FAIL_RATE or any(h["final_failures"] > 1 for h in hist.values())
 
 
 def load_monitor_history(
@@ -153,41 +180,19 @@ def load_monitor_history(
         kind, reason = doc["abort_kind"], doc["abort_reason"]
         ok = (
             head == {"schema": MONITOR_HISTORY_SCHEMA, "run_version": T076_RUN_VERSION, "mode": mode, "group": group}
-            and kind in (None, ABORT_PRIVATE_TAG, ABORT_FAIL_RATE, ABORT_INTERNAL_ERROR)
-            and (reason is None if kind is None else isinstance(reason, str) and bool(reason.strip()))
-            and isinstance(incidents, list) and bool(incidents) == (kind == ABORT_PRIVATE_TAG)
-            and set(hist) == set(arms)
-            and all(i["kind"] == ABORT_PRIVATE_TAG and i["arm_id"] in hist
-                    and i["stage"] in ("student_interaction", "student_posttest", "post_dialogue_view", "student_posttest_build")
-                    and isinstance(i["tags"], list) and type(i["message_index"]) is int for i in incidents)
+            and _valid_monitor_snapshot(arms, hist, incidents, kind, reason)
         )
-        # Recompute derived fields with the same policy as the writer, including the failures alias.
-        check = LiveArmMonitor(arms)
-        for arm, h in hist.items():
-            values = [h[k] for k in (*_HISTORY_COUNTERS, "failures")] + [h["rescued_by_kind"][k] for k in RESCUE_KINDS]
-            if not all(type(v) is int and v >= 0 for v in values):
-                raise corrupt("invalid counter")
-            ok = ok and h["final_failures"] <= min(h["calls"], h["raw_attempt_failures"])
-            ok = ok and h["rescued_retries"] == sum(h["rescued_by_kind"].values())
-            check.seed_history(arm, rescued_by_kind=h["rescued_by_kind"], **{k: h[k] for k in _HISTORY_COUNTERS})
-        ok = ok and hist == check.snapshot()
-        if kind is None:
-            ok = ok and check.abort_kind is None
-        if kind == ABORT_FAIL_RATE:
-            # In-flight calls may have increased the denominator since the trip.
-            ok = ok and any(h["final_failures"] > 1 for h in hist.values())
         if summary.exists():
             # A previous summary can predate a crash on resume. Its counters are lower bounds.
             prior = read(summary)
             old = prior["live_arm_monitor"]
             leaks = prior["private_tag_incidents"]
             ok = ok and prior["mode"] == mode and prior["group"] == group and set(old) == set(arms)
-            ok = ok and prior["abort_kind"] in (None, ABORT_PRIVATE_TAG, ABORT_FAIL_RATE, ABORT_INTERNAL_ERROR)
-            ok = ok and bool(leaks) == (prior["abort_kind"] == ABORT_PRIVATE_TAG)
+            ok = ok and _valid_monitor_snapshot(arms, old, leaks, prior["abort_kind"], prior["abort_reason"])
             ok = ok and incidents[:len(leaks)] == leaks
-            ok = ok and all(type(old[a][k]) is int and 0 <= old[a][k] <= hist[a][k]
-                            for a in arms for k in _HISTORY_COUNTERS)
-            ok = ok and all(old[a]["failures"] == old[a]["final_failures"] for a in arms)
+            ok = ok and all(old[a][k] <= hist[a][k] for a in arms for k in _HISTORY_COUNTERS)
+            ok = ok and all(old[a]["rescued_by_kind"][k] <= hist[a]["rescued_by_kind"][k]
+                            for a in arms for k in RESCUE_KINDS)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, ArithmeticError) as exc:
         raise corrupt(type(exc).__name__) from None
     if not ok:
@@ -200,7 +205,7 @@ def load_monitor_history(
 def _repair_unterminated_last_line(path: Path) -> None:
     """After a hard kill the last JSONL line may lack its newline; end it so that the next append stays separate."""
     if path.is_file() and path.stat().st_size > 0:
-        with path.open("rb+") as f:
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), "rb+") as f:
             f.seek(-1, os.SEEK_END)
             if f.read(1) != b"\n":
                 f.write(b"\n")
@@ -336,12 +341,14 @@ def select_group_arms(group: str) -> tuple[str, ...]:
     )
 
 
-def _run_history(run_dir: Path, mode: str, group: str) -> tuple[Path, Path, dict[str, Any]]:
+def _run_history(base: Path, run_dir: Path, mode: str, group: str) -> tuple[Path, Path, dict[str, Any]]:
     """Shared with the launchers so a bad restart cannot overwrite logs or receipts."""
+    assert_output_tree(base, run_dir)
     transcript_dir = run_dir / "transcripts"
-    assert_not_legacy_run_dir(transcript_dir)
+    # Never split a run across two sets of evidence for the same four arms.
+    if any(run_dir.glob(f"t076_{mode}_all_*")) or any(transcript_dir.glob(f"t076_{mode}_all_*")):
+        raise T076HardStop(STATUS_HISTORY_CORRUPT, "ambiguous legacy group alias records")
     slots_jsonl = transcript_dir / f"t076_{mode}_{group}_slots.jsonl"
-    assert_not_legacy_run_dir(slots_jsonl)
     monitor_hist_path = run_dir / f"t076_{mode}_{group}_monitor_history.json"
     history = load_monitor_history(
         monitor_hist_path, mode=mode, group=group, arms=select_group_arms(group), slots_exist=os.path.lexists(slots_jsonl),
@@ -354,6 +361,7 @@ async def execute_group_run(
     mode: str,
     group: str,
     run_dir: Path,
+    base: Path,
     problems: Sequence[Mapping[str, Any]],
     rollouts_per_prob: int,
     tokenizers: Mapping[str, Any],
@@ -374,9 +382,9 @@ async def execute_group_run(
     """Core executable entry for Stage 1 smoke & Stage 2 full (shared by live Pro 5000 & synthetic E2E)."""
     specs = build_all_t076_arm_specs()
     target_arms = select_group_arms(group)
+    group = "qwen38_eduardo_group"
     assert_no_forbidden_stage01_path(run_dir)
-    assert_not_legacy_run_dir(run_dir)
-    slots_jsonl, monitor_hist_path, history = _run_history(run_dir, mode, group)
+    slots_jsonl, monitor_hist_path, history = _run_history(base, run_dir, mode, group)
     transcript_dir = slots_jsonl.parent
 
     prob_by_id = {str(p["source_id"]): p for p in problems}
@@ -439,6 +447,7 @@ async def execute_group_run(
         monitor.seed_history(a, rescued_by_kind=h["rescued_by_kind"], **{k: h[k] for k in _HISTORY_COUNTERS})
     if verify_routes is not None:
         verify_routes()
+    assert_output_tree(base, run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(run_dir, 0o700)
     transcript_dir.mkdir(parents=True, exist_ok=True)
@@ -803,7 +812,7 @@ async def _run_live(args: argparse.Namespace) -> int:
 
     # 1. Run directory and explicit pretest evidence mode
     assert_no_forbidden_stage01_path(run_dir)
-    assert_not_legacy_run_dir(run_dir)
+    assert_output_tree(base, run_dir)
     if not is_valid_evidence_mode(args.pretest_evidence_mode):
         raise T076HardStop(
             "T076_PRETEST_EVIDENCE_MODE_NOT_SELECTED",
@@ -900,6 +909,7 @@ async def _run_live(args: argparse.Namespace) -> int:
             mode=args.mode,
             group=args.group,
             run_dir=run_dir,
+            base=base,
             problems=selected_problems,
             rollouts_per_prob=rollouts_per_prob,
             tokenizers=tokenizers,
@@ -994,7 +1004,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--confirm-stage1-passed", action="store_true")
     parser.add_argument("--check-history-only", action="store_true")
     args = parser.parse_args(argv)
+    if args.group == "all":
+        args.group = "qwen38_eduardo_group"
 
+    if args.check_history_only and args.mode == "dry-run":
+        parser.error("--check-history-only requires a run mode")
     if args.mode == "dry-run":
         manifest = export_t076_locked_manifest()
         budget = estimate_t076_budget()
@@ -1013,7 +1027,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.check_history_only:
-            _run_history(Path(args.run_dir), args.mode, args.group)
+            _run_history(Path(args.base), Path(args.run_dir), args.mode, args.group)
             return 0
         return asyncio.run(_run_live(args))
     except T076HardStop as exc:
