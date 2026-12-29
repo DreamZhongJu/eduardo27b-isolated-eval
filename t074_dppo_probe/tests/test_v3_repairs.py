@@ -11,6 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from t074_dppo_probe.no_write_guard import prepare_isolated_layout
+from t074_dppo_probe.resource_watchdog import ResourceSnapshot
+from t074_dppo_probe.run_probe import ProbeProcessOrchestrator, launch_approved_probe
 from t074_dppo_probe.verification_probes import (
     ZeroAdvantageStop,
     check_minibatch_advantages_global,
@@ -64,3 +67,55 @@ def test_v3_real_verl_http_server_class_name_is_used():
     assert "class vLLMHttpServer" in text
     assert "class vLLMHttpServerBase" not in text
 
+
+def test_v3_launch_wrapper_cleanup_registration_watchdog_and_release_receipt(monkeypatch):
+    import shutil
+
+    root = Path.home() / "tmp" / "t074_v3_launch_contract"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+
+    class _Proc:
+        pid = 4321
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            raise AssertionError("already exited fake trainer must not terminate")
+
+        def wait(self, timeout=None):
+            return 0
+
+    calls = {}
+    monkeypatch.setattr("t074_dppo_probe.run_probe.build_real_t074_task_runner", lambda require_verl=True: "fake-runner")
+    def _run_ppo(config, *, task_runner_class):
+        calls["runner"] = task_runner_class
+        return {"ran": True}
+
+    collector = lambda: ResourceSnapshot(
+        elapsed_s=0.0, step_elapsed_s=0.0, gpu_used_mib={},
+        mem_available_gib=128.0, tmp_write_bytes=0, quota_used_gib=0.0,
+        quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
+    )
+    try:
+        orch = ProbeProcessOrchestrator(
+            layout=layout,
+            verify_post_release_gpu_fn=lambda: {
+                "by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0
+            },
+        )
+        outcome = launch_approved_probe(
+            config={}, layout=layout, allow_approved_launch=True,
+            orchestrator=orch, trainer_process=_Proc(), watchdog_collector=collector,
+            run_ppo_fn=_run_ppo,
+        )
+        assert calls["runner"] == "fake-runner"
+        assert outcome["status"] == "ok"
+        receipt = outcome["post_release_gpu_check"]
+        assert receipt["all_empty"] is True
+        assert receipt["verified"] is True
+        assert receipt["expected_gpu_count"] == 8
+    finally:
+        shutil.rmtree(root, ignore_errors=True)

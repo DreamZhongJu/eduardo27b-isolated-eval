@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -68,6 +69,7 @@ from .no_write_guard import (
 from .resource_watchdog import (
     OneHzResourceWatchdog,
     WatchdogLimits,
+    make_live_snapshot_collector,
     assert_all_8_gpus_empty,
     check_eduardorl_version_readonly,
     query_gpu_state,
@@ -95,22 +97,64 @@ def build_real_t074_task_runner(*, require_verl: bool = True) -> Any:
     return TaskRunner
 
 
-def launch_approved_probe(*, config: Any, layout: Any, allow_approved_launch: bool = False) -> Any:
-    """Launch the real veRL TaskRunner only after the external approval gate.
+def launch_approved_probe(
+    *,
+    config: Any,
+    layout: Any,
+    allow_approved_launch: bool = False,
+    orchestrator: Optional["ProbeProcessOrchestrator"] = None,
+    trainer_process: Any = None,
+    watchdog_collector: Any = None,
+    watchdog_limits: Optional[WatchdogLimits] = None,
+    run_ppo_fn: Any = None,
+    verify_post_release_gpu_fn: Any = None,
+) -> Any:
+    """Launch veRL only after approval, with external cleanup and watchdog ownership.
 
-    This function is intentionally unreachable from the default CLI.  It
-    exists so the eventual Mac-terminal launch uses the same real TaskRunner,
-    external watchdog, and release ordering validated in the package.
+    ``trainer_process`` is the process handle created by the approved terminal
+    wrapper.  It is registered before ``run_ppo`` starts so an external watchdog
+    breach terminates the trainer before services and run directories are cleaned.
+    ``run_ppo_fn`` and ``watchdog_collector`` are injectable for zero-GPU contract
+    tests.
     """
     if not allow_approved_launch:
         raise PermissionError("T-074 launch requires explicit approved-launch flag")
-    from verl.trainer.main_ppo import run_ppo
+    using_default_run_ppo = run_ppo_fn is None
+    if using_default_run_ppo:
+        from verl.trainer.main_ppo import run_ppo as run_ppo_fn
     runner_cls = build_real_t074_task_runner(require_verl=True)
-    orchestrator = ProbeProcessOrchestrator(layout=layout)
-    # run_ppo internally creates the Ray remote TaskRunner.  The adapter's fit
-    # delegates release to this orchestrator via config-bound hooks.
-    config.t074_external_orchestrator = orchestrator
-    return run_ppo(config, task_runner_class=runner_cls)
+    orchestrator = orchestrator or ProbeProcessOrchestrator(
+        layout=layout, verify_post_release_gpu_fn=verify_post_release_gpu_fn
+    )
+    if trainer_process is None:
+        if isinstance(config, Mapping):
+            trainer_process = config.get("t074_trainer_process")
+        else:
+            trainer_process = getattr(config, "t074_trainer_process", None)
+    # Real launches get an external 1 Hz collector.  Contract tests inject a
+    # collector and therefore do not touch nvidia-smi or any GPU.
+    if watchdog_collector is None and using_default_run_ppo:
+        run_t0 = time.monotonic()
+        watchdog_collector = make_live_snapshot_collector(
+            run_start_monotonic=run_t0,
+            get_step_start_monotonic=lambda: run_t0,
+            ephemeral_dirs=(layout.tmp_dir, layout.cache_dir, layout.raytmp, layout.zmq_dir),
+            clock_fn=time.monotonic,
+        )
+    try:
+        config.t074_external_orchestrator = orchestrator
+    except Exception:
+        if isinstance(config, dict):
+            config["t074_external_orchestrator"] = orchestrator
+
+    def _run(orch: "ProbeProcessOrchestrator") -> Any:
+        if trainer_process is not None:
+            orch.register_trainer_process(trainer_process)
+        if watchdog_collector is not None:
+            orch.start_external_watchdog(watchdog_collector, limits=watchdog_limits)
+        return run_ppo_fn(config, task_runner_class=runner_cls)
+
+    return orchestrator.run_with_cleanup(_run)
 
 
 def _overrides_to_nested_dict(overrides: Sequence[str]) -> dict[str, Any]:
@@ -522,7 +566,7 @@ class ProbeProcessOrchestrator:
     def start_external_watchdog(self, collector: Any, *, limits: Optional[WatchdogLimits] = None) -> None:
         """Run the 1 Hz stop monitor outside Ray actors and kill on first breach."""
         self._watchdog = OneHzResourceWatchdog(
-            collector=collector,
+            sample_fn=collector,
             limits=limits or WatchdogLimits(),
             on_stop=lambda code, message: self.stop_process_group(f"{code}: {message}"),
         )
@@ -604,11 +648,31 @@ class ProbeProcessOrchestrator:
                 outcome["service_release"] = self.release_all_services()
             if callable(self._verify_post_release_gpu_fn):
                 try:
-                    outcome["post_release_gpu_check"] = assert_all_8_gpus_empty(
+                    receipt = assert_all_8_gpus_empty(
                         self._verify_post_release_gpu_fn(), context="orchestrator_post_release"
                     )
+                    outcome["post_release_gpu_check"] = {
+                        **receipt,
+                        "verified": True,
+                        "expected_gpu_count": 8,
+                    }
                 except Exception as exc:
-                    outcome["post_release_gpu_check"] = {"all_empty": False, "error": str(exc)}
+                    outcome["post_release_gpu_check"] = {
+                        "all_empty": False,
+                        "verified": True,
+                        "expected_gpu_count": 8,
+                        "error": str(exc),
+                    }
+            else:
+                # Keep a stable machine-readable receipt when a caller only
+                # performs the zero-GPU contract path.  Never claim empty GPUs
+                # without an injected live verifier.
+                outcome["post_release_gpu_check"] = {
+                    "all_empty": False,
+                    "verified": False,
+                    "expected_gpu_count": 8,
+                    "reason": "verifier_not_configured",
+                }
             outcome["cleanup"] = cleanup_ephemeral_dirs(self.layout)
             outcome["stop_reason"] = self._stop_reason
         return outcome
