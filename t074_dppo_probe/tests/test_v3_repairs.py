@@ -304,3 +304,128 @@ def test_v3_watchdog_stop_reason_wins_over_later_runtime_error():
         assert outcome["stop_reason"] == "step_duration_exceeded: watchdog"
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+
+def test_v3_real_entry_spawns_child_and_never_calls_sync_run_ppo():
+    import shutil
+    import sys
+
+    root = Path.home() / "tmp" / "t074_v3_spawn_entry"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+    zero_gpu = lambda: {"by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0}
+    collector = lambda: ResourceSnapshot(
+        elapsed_s=0.0, step_elapsed_s=0.0, gpu_used_mib={},
+        mem_available_gib=128.0, tmp_write_bytes=0, quota_used_gib=0.0,
+        quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
+    )
+    try:
+        outcome = launch_approved_probe(
+            config={}, layout=layout, allow_approved_launch=True,
+            trainer_command=[sys.executable, "-c", "import time; time.sleep(0.2)"],
+            watchdog_collector=collector,
+            verify_post_release_gpu_fn=zero_gpu,
+        )
+        assert outcome["status"] == "ok"
+        assert outcome["body_result"]["launcher"] == "external_subprocess"
+        assert isinstance(outcome["body_result"]["trainer_pid"], int)
+        assert outcome["body_result"]["trainer_returncode"] == 0
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v3_watchdog_terminates_spawned_trainer_process_group_and_child():
+    import os
+    import shutil
+    import sys
+    import time
+
+    from t074_dppo_probe.run_probe import spawn_trainer_process
+
+    root = Path.home() / "tmp" / "t074_v3_spawn_tree"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+    child_pid_file = root / "child.pid"
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import pathlib, subprocess, sys, time; "
+            "child=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); time.sleep(60)"
+        ),
+        str(child_pid_file),
+    ]
+    handle = spawn_trainer_process(command)
+    orch = ProbeProcessOrchestrator(
+        layout=layout,
+        verify_post_release_gpu_fn=lambda: {
+            "by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0
+        },
+    )
+    orch.register_trainer_process(handle)
+    try:
+        deadline = time.monotonic() + 2.0
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert child_pid_file.exists()
+        child_pid = int(child_pid_file.read_text(encoding="ascii"))
+        collector = lambda: ResourceSnapshot(
+            elapsed_s=2.0, step_elapsed_s=2.0, gpu_used_mib={},
+            mem_available_gib=128.0, tmp_write_bytes=0, quota_used_gib=0.0,
+            quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
+        )
+        orch.start_external_watchdog(
+            collector,
+            limits=WatchdogLimits(step_duration_stop_s=1.0, release_deadline_s=9999.0, hard_limit_s=99999.0),
+        )
+        deadline = time.monotonic() + 3.0
+        while handle.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert handle.poll() is not None
+        assert orch._stop_reason.startswith("step_duration_exceeded:")
+        deadline = time.monotonic() + 2.0
+        while Path(f"/proc/{child_pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not Path(f"/proc/{child_pid}").exists()
+    finally:
+        orch.stop_external_watchdog()
+        if handle.poll() is None:
+            handle.kill_tree()
+            handle.wait(timeout=5.0)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v3_launch_rejects_dead_or_unconfirmed_trainer_handle():
+    import shutil
+
+    root = Path.home() / "tmp" / "t074_v3_bad_handle"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+
+    class _Dead:
+        is_trainer_process = True
+
+        def poll(self):
+            return 7
+
+    class _Unconfirmed:
+        is_trainer_process = False
+
+        def poll(self):
+            return None
+
+    try:
+        for proc, message in ((_Dead(), "not an active"), (_Unconfirmed(), "not confirmed")):
+            with pytest.raises(RuntimeError, match=message):
+                launch_approved_probe(
+                    config={}, layout=layout, allow_approved_launch=True,
+                    trainer_process=proc,
+                    run_ppo_fn=lambda config, *, task_runner_class: {"ran": True},
+                )
+    finally:
+        shutil.rmtree(root, ignore_errors=True)

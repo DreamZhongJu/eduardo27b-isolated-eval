@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -97,6 +99,77 @@ def build_real_t074_task_runner(*, require_verl: bool = True) -> Any:
     return TaskRunner
 
 
+class TrainerProcessHandle:
+    """Managed external trainer process with a process-group termination boundary."""
+
+    is_trainer_process = True
+
+    def __init__(self, process: Any, command: Sequence[str], *, process_group_id: Optional[int] = None) -> None:
+        self._process = process
+        self.command = tuple(str(part) for part in command)
+        self.pid = getattr(process, "pid", None)
+        self.process_group_id = process_group_id
+
+    def poll(self) -> Any:
+        return self._process.poll()
+
+    def wait(self, timeout: Optional[float] = None) -> Any:
+        return self._process.wait(timeout=timeout)
+
+    def terminate(self) -> None:
+        self.terminate_tree()
+
+    def kill(self) -> None:
+        self.kill_tree()
+
+    def terminate_tree(self) -> None:
+        if self.poll() is not None:
+            return
+        if self.process_group_id is not None and os.name != "nt":
+            try:
+                os.killpg(self.process_group_id, signal.SIGTERM)
+                return
+            except (ProcessLookupError, OSError):
+                pass
+        self._process.terminate()
+
+    def kill_tree(self) -> None:
+        if self.poll() is not None:
+            return
+        if self.process_group_id is not None and os.name != "nt":
+            try:
+                os.killpg(self.process_group_id, signal.SIGKILL)
+                return
+            except (ProcessLookupError, OSError):
+                pass
+        self._process.kill()
+
+
+def spawn_trainer_process(
+    command: Sequence[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    cwd: Optional[Path] = None,
+) -> TrainerProcessHandle:
+    """Create the real trainer child before registering it with the watchdog."""
+    if not command:
+        raise RuntimeError("T-074 trainer command must not be empty")
+    popen_kwargs: dict[str, Any] = {"env": None if env is None else dict(env), "cwd": None if cwd is None else str(cwd)}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        process_group_id = None
+    else:
+        popen_kwargs["start_new_session"] = True
+        process_group_id = None
+    process = subprocess.Popen([str(part) for part in command], **popen_kwargs)
+    if os.name != "nt":
+        process_group_id = process.pid
+    handle = TrainerProcessHandle(process, command, process_group_id=process_group_id)
+    if handle.poll() is not None:
+        raise RuntimeError(f"T-074 trainer child exited before registration: rc={handle.poll()}")
+    return handle
+
+
 def launch_approved_probe(
     *,
     config: Any,
@@ -104,6 +177,9 @@ def launch_approved_probe(
     allow_approved_launch: bool = False,
     orchestrator: Optional["ProbeProcessOrchestrator"] = None,
     trainer_process: Any = None,
+    trainer_command: Optional[Sequence[str]] = None,
+    trainer_env: Optional[Mapping[str, str]] = None,
+    trainer_cwd: Optional[Path] = None,
     watchdog_collector: Any = None,
     watchdog_limits: Optional[WatchdogLimits] = None,
     run_ppo_fn: Any = None,
@@ -122,16 +198,32 @@ def launch_approved_probe(
     if trainer_process is None:
         if isinstance(config, Mapping):
             trainer_process = config.get("t074_trainer_process")
+            trainer_command = trainer_command or config.get("t074_trainer_command")
+            trainer_env = trainer_env or config.get("t074_trainer_env")
+            trainer_cwd = trainer_cwd or config.get("t074_trainer_cwd")
         else:
             trainer_process = getattr(config, "t074_trainer_process", None)
+            trainer_command = trainer_command or getattr(config, "t074_trainer_command", None)
+            trainer_env = trainer_env or getattr(config, "t074_trainer_env", None)
+            trainer_cwd = trainer_cwd or getattr(config, "t074_trainer_cwd", None)
+    spawned_external = trainer_process is None and trainer_command is not None
+    if spawned_external:
+        trainer_process = spawn_trainer_process(trainer_command, env=trainer_env, cwd=trainer_cwd)
     if trainer_process is None:
         raise RuntimeError(
-            "T-074 approved launch requires an active trainer_process handle for watchdog termination."
+            "T-074 approved launch requires an active trainer_process handle or trainer_command."
         )
+    poll_fn = getattr(trainer_process, "poll", None)
+    if not callable(poll_fn) or poll_fn() is not None:
+        raise RuntimeError("T-074 trainer_process handle is not an active training process")
+    if getattr(trainer_process, "is_trainer_process", True) is False:
+        raise RuntimeError("T-074 trainer_process handle is not confirmed as a training process")
     using_default_run_ppo = run_ppo_fn is None
-    if using_default_run_ppo:
+    if using_default_run_ppo and not spawned_external:
+        raise RuntimeError("T-074 real launch requires trainer_command so run_ppo runs in a child process")
+    runner_cls = None if spawned_external else build_real_t074_task_runner(require_verl=True)
+    if using_default_run_ppo and not spawned_external:
         from verl.trainer.main_ppo import run_ppo as run_ppo_fn
-    runner_cls = build_real_t074_task_runner(require_verl=True)
     if orchestrator is None:
         # The real launch always gets a live 8-GPU verifier. Contract tests may
         # inject their own orchestrator and verifier without touching hardware.
@@ -156,10 +248,13 @@ def launch_approved_probe(
             config["t074_external_orchestrator"] = orchestrator
 
     def _run(orch: "ProbeProcessOrchestrator") -> Any:
-        if trainer_process is not None:
-            orch.register_trainer_process(trainer_process)
+        orch.register_trainer_process(trainer_process)
         if watchdog_collector is not None:
             orch.start_external_watchdog(watchdog_collector, limits=watchdog_limits)
+        if spawned_external:
+            while trainer_process.poll() is None:
+                time.sleep(0.2)
+            return {"trainer_pid": getattr(trainer_process, "pid", None), "trainer_returncode": trainer_process.poll(), "launcher": "external_subprocess"}
         return run_ppo_fn(config, task_runner_class=runner_cls)
 
     return orchestrator.run_with_cleanup(_run)
@@ -631,11 +726,19 @@ class ProbeProcessOrchestrator:
         if proc is not None:
             try:
                 if proc.poll() is None:
-                    proc.terminate()
+                    terminate_tree = getattr(proc, "terminate_tree", None)
+                    if callable(terminate_tree):
+                        terminate_tree()
+                    else:
+                        proc.terminate()
                     proc.wait(timeout=10.0)
             except Exception:
                 try:
-                    proc.kill()
+                    kill_tree = getattr(proc, "kill_tree", None)
+                    if callable(kill_tree):
+                        kill_tree()
+                    else:
+                        proc.kill()
                 except Exception:
                     pass
         self.release_all_services()
