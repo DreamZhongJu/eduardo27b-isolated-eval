@@ -1,20 +1,38 @@
-"""T-090 data preparation, mandatory Inbox #4 own-orig drop, and student-perspective SFT builder.
+"""T-090 data preparation, T-053 turn-level 504 filter, Decision A full-candidate anti-collision,
+frozen rng.sample order, real-tokenizer 400-segment precheck, and student-perspective SFT builder.
 
 CRITICAL ROLE DIRECTION (do NOT invert!):
   In raw T-053 / T-052 ``train_synth_b1.jsonl``:
     - ``role == 'assistant'`` is the TEACHER  -> becomes ``role == 'user'`` (masked, labels=-100)
     - ``role == 'user'``      is the STUDENT  -> becomes ``role == 'assistant'`` (supervised ONLY for real replies, turn_idx >= 1)
 
-Mandatory filtering (Card v1 + Inbox #3/#4):
-  1. T-053 segment-level filter (+ optional turn-level empty-visible / >3800 token report explaining 505 vs 504).
+Round 1 rework (Audit T-090_阶段0.md Section 1 Items 3, 4, 5 & Owner Decision A):
+  1. T-053 segment-level filter (505) + REAL T-053 turn-level filter (split_turn + non-empty think/visible
+     + token limit <= 3800 using T-053's tokenizer or explicit qualified IDs list) -> MUST equal
+     ``expected_candidate_problems`` (504 in live mode; hard-stop on mismatch!).
   2. T-069 3-rule dedup (exact, NFKC+strip-LaTeX-space, char 5-gram Jaccard >= 4/5):
      - internal dedup inside paper_transfer and self_generated
      - cross-origin dedup dropping self_generated overlapping paper_transfer
-     - MANDATORY Inbox #4: drop ALL homework (both author & self_generated) matching its OWN original problem!
-  3. Deterministic seed=42 selection of 200 problems with backfill if own-orig drop empties a problem.
-  4. Sort by mean pretest homework accuracy, pair adjacent, seed=42 split into Half A (100) and Half B (100).
-  5. Cross-half collision check: drop any homework colliding with the OTHER half's original problems.
-  6. Original 200 examples kept separately for the original-example closed-book exam.
+  3. OWNER DECISION A (broader than original card — registered!):
+     Compare ALL surviving homework variants (self_generated & paper_transfer) against ALL 504
+     candidate original problems (own + other 503 candidates, including unselected ones!).
+     Report separately: hit_own_orig, hit_other_candidate_orig, hit_both_intersection, union dropped
+     (each homework counted once in union), by source (self_built / author) and by rule (exact/nfkc/jaccard5).
+  4. Walk FROZEN ``random.Random(seed).sample(sorted_seg_ge2_pool, len(sorted_seg_ge2_pool))`` order
+     (identical prefix to ``rng.sample(pool, 200)`` from audit_data.py@3e7c5236!), skipping any problem
+     that failed turn-level filter OR has 0 surviving homework after step 3, up to exactly ``sample_n`` (200).
+     No reshuffling! Report emptied and backfilled counts relative to the old 200-problem draw.
+  5. Sort the 200 problems by (mean_hw_pre, source_id), pair adjacent, split Half A (100) / Half B (100)
+     with ``random.Random(seed)``.
+  6. Post-split HARD ASSERTIONS (NO backfilling after split; hard-stop on any failure!):
+     - Half A == 100 problems, Half B == 100 problems; 200 dialogues each
+     - Half A original problems vs Half B original problems == 0 overlaps
+     - ALL homework vs ALL 200 selected original problems (own + same-half + other-half) == 0 overlaps
+     - Every selected problem has >= 1 surviving homework variant.
+  7. Pre-check ALL 400 student-perspective dialogues with real tokenizer (Item 5):
+     - No silent right truncation (any dialogue > max_seq_len=4096 hard-stops!)
+     - No silent skip (any dialogue with 0 student reply loss tokens hard-stops!)
+     - Exact 200 dialogues in Half A and 200 dialogues in Half B!
 """
 from __future__ import annotations
 
@@ -24,11 +42,14 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import (
     DEFAULT_DIALOGUES_PER_PROBLEM,
+    DEFAULT_EXPECTED_CANDIDATE_PROBLEMS,
     DEFAULT_HIGH_PRETEST_THRESHOLD,
+    DEFAULT_MAX_SEQ_LEN,
+    DEFAULT_MAX_TURN_TOKENS_T053,
     DEFAULT_SAMPLE_PROBLEMS,
     DEFAULT_SEED,
     FORBIDDEN_SUPERVISED_LOSS_TOKENS,
@@ -48,6 +69,9 @@ _WS_RE = re.compile(r"\s+")
 NGRAM_N = 5
 JACCARD_NUM = 4
 JACCARD_DEN = 5
+
+# Exact T-053 status-line regex (training/cs_bsp_t053/inventory_cli.py:23)
+_T053_STATUS_RE = re.compile(r"(?im)^[ \t]*\[(?:Spine|State|Phase|Plan)\][^\n]*(?:\n|$)")
 
 # Exact T-085 cleaning regexes
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -151,7 +175,6 @@ def _strip_controls_local(text: str, *, assume_thinking: bool) -> str:
     if "</think>" in s:
         s = s.rsplit("</think>", 1)[1]
     elif assume_thinking:
-        # Match T-085/T-053: tag-free text with assume_thinking=True is pure thinking -> empty
         return ""
     s = _PAIRED_PROTOCOL_BLOCK_RE.sub("", s)
     s = _CTRL_TAG_RE.sub("", s)
@@ -164,13 +187,9 @@ def _strip_controls_local(text: str, *, assume_thinking: bool) -> str:
 def clean_teacher_turn(raw: str, *, is_final_unseen: bool = False) -> str:
     """Clean a raw assistant (teacher) turn following T-085 rules."""
     source = str(raw or "")
-    # Remove closed <think>...</think> blocks first
     rest = _THINK_BLOCK_RE.sub("", source)
-    n_close = rest.count("</think>")
-    if n_close >= 1:
+    if rest.count("</think>") >= 1:
         source = "</think>" + rest.rsplit("</think>", 1)[1]
-    # Note: if raw had zero </think> and no <think>, assume_thinking=False preserves visible text;
-    # if raw had an orphan <think> without </think>, treat as pure thinking -> empty (matches T-085).
     has_think_tag = ("</think>" in str(raw or "")) or ("<think>" in str(raw or ""))
     vis = _strip_controls_local(source, assume_thinking=has_think_tag)
     vis = _PAIRED_PROTOCOL_BLOCK_RE.sub("", vis)
@@ -207,7 +226,7 @@ def is_opening_student_turn(text: str, turn_idx: int) -> bool:
     return str(text or "").lstrip().startswith(STUDENT_OPENING_PREFIX)
 
 
-# ── T-053 eligibility & 505 vs 504 turn-level check ──────────────────────────
+# ── T-053 segment + turn-level eligibility filter (Item 4: exact 504) ────────
 
 def eligible_t053_segment(rec: Mapping[str, Any]) -> bool:
     return (
@@ -220,38 +239,57 @@ def eligible_t053_segment(rec: Mapping[str, Any]) -> bool:
     )
 
 
-def _turn_level_check(
+def t053_split_turn(content: str) -> Tuple[Optional[str], Optional[str]]:
+    """Exact mirror of training/cs_bsp_t053/inventory_cli.py:split_turn."""
+    c = str(content or "")
+    if "</think>" not in c:
+        return None, None
+    think, vis = c.split("</think>", 1)
+    think = think.replace("<think>", "").strip()
+    vis = _T053_STATUS_RE.sub("", vis).strip()
+    return think, vis
+
+
+def check_t053_turn_level_segment(
     rec: Mapping[str, Any],
     *,
-    max_turn_tokens: int = 3800,
-    token_count_fn: Optional[Callable[[str], int]] = None,
+    max_turn_tokens: int = DEFAULT_MAX_TURN_TOKENS_T053,
+    t053_token_count_fn: Optional[Callable[[str], int]] = None,
 ) -> Tuple[bool, str]:
-    """Replicate T-053 turn-level check purely for 505 vs 504 reconciliation reporting."""
+    """Mirror T-053 turn-level filter (inventory_cli.py + lossless_state_tail.py build_sft_turn).
+
+    In live mode, ``t053_token_count_fn`` MUST come from T-053's original tokenizer (Qwen3.6-27B).
+    Rejects a segment if ANY assistant (teacher) turn:
+      - lacks '</think>' (``no_think_in_messages``)
+      - has empty visible text after stripping status lines (``empty_visible``)
+      - has empty think body (``empty_think``)
+      - has completion length > ``max_turn_tokens`` (``too_long``)
+    """
     msgs = [m for m in (rec.get("messages") or []) if str(m.get("role", "")) != "system"]
-    for idx, m in enumerate(msgs):
-        if str(m.get("role", "")) not in ("assistant", "teacher"):
-            continue
-        raw = str(m.get("content", ""))
-        vis = clean_teacher_turn(raw, is_final_unseen=(idx == len(msgs) - 1))
-        if not vis.strip():
+    asst_msgs = [m for m in msgs if str(m.get("role", "")) in ("assistant", "teacher")]
+    if not asst_msgs:
+        return False, "no_assistant"
+    for m in asst_msgs:
+        think, vis = t053_split_turn(str(m.get("content", "")))
+        if think is None:
+            return False, "no_think_in_messages"
+        if not (vis or "").strip():
             return False, "empty_visible"
-        if token_count_fn is not None:
-            if token_count_fn(raw) > max_turn_tokens:
-                return False, "turn_too_long"
+        if not (think or "").strip():
+            return False, "empty_think"
+        if t053_token_count_fn is not None:
+            completion = think.rstrip() + "\n</think>\n\n" + vis.strip()
+            if int(t053_token_count_fn(completion)) > int(max_turn_tokens):
+                return False, "too_long"
     return True, "ok"
 
 
-# ── Dedup + mandatory Inbox #4 own-orig drop + backfill + split half ─────────
+# ── T-069 intra-problem dedup + Decision A full-candidate anti-collision ─────
 
-def dedup_and_drop_own_orig(
+def dedup_within_problem_t069(
     variants: Sequence[Mapping[str, Any]],
-    orig_problem: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Counter]:
-    """Apply T-069 3-rule dedup AND mandatory Inbox #4 own-orig exclusion.
-
-    Returns ``(kept_self_generated, kept_paper_transfer, stats)``.
-    """
-    orig_key = prep_overlap_key(orig_problem)
+    """Apply T-069 3-rule dedup within one problem (internal + cross-origin)."""
     st: Counter = Counter()
     author_raw: List[Dict[str, Any]] = []
     self_raw: List[Dict[str, Any]] = []
@@ -284,50 +322,159 @@ def dedup_and_drop_own_orig(
         else:
             st["before_other_origin"] += 1
 
-    # 1. Internal dedup for paper_transfer
     author_deduped: List[Dict[str, Any]] = []
     for item in author_raw:
-        dup = next((overlap_reason(item["key"], p["key"]) for p in author_deduped if overlap_reason(item["key"], p["key"]) is not None), None)
+        dup = next(
+            (overlap_reason(item["key"], p["key"]) for p in author_deduped if overlap_reason(item["key"], p["key"]) is not None),
+            None,
+        )
         if dup is not None:
             st[f"author_internal_dup_{dup}"] += 1
             continue
         author_deduped.append(item)
 
-    # 2. Cross-origin & internal dedup for self_generated
     self_deduped: List[Dict[str, Any]] = []
     for item in self_raw:
-        cross = next((overlap_reason(item["key"], a["key"]) for a in author_deduped if overlap_reason(item["key"], a["key"]) is not None), None)
+        cross = next(
+            (overlap_reason(item["key"], a["key"]) for a in author_deduped if overlap_reason(item["key"], a["key"]) is not None),
+            None,
+        )
         if cross is not None:
             st[f"dropped_cross_origin_{cross}"] += 1
             continue
-        dup = next((overlap_reason(item["key"], p["key"]) for p in self_deduped if overlap_reason(item["key"], p["key"]) is not None), None)
+        dup = next(
+            (overlap_reason(item["key"], p["key"]) for p in self_deduped if overlap_reason(item["key"], p["key"]) is not None),
+            None,
+        )
         if dup is not None:
             st[f"self_internal_dup_{dup}"] += 1
             continue
         self_deduped.append(item)
 
-    # 3. MANDATORY Inbox #4: drop ALL homework matching its OWN original problem (not optional!)
-    author_kept: List[Dict[str, Any]] = []
-    for item in author_deduped:
-        hit = overlap_reason(item["key"], orig_key)
-        if hit is not None:
-            st[f"dropped_own_orig_author_{hit}"] += 1
-            st["dropped_own_orig_author_total"] += 1
-            st["dropped_own_orig_total"] += 1
-            continue
-        author_kept.append(item)
+    return self_deduped, author_deduped, st
 
-    self_kept: List[Dict[str, Any]] = []
-    for item in self_deduped:
-        hit = overlap_reason(item["key"], orig_key)
-        if hit is not None:
-            st[f"dropped_own_orig_self_{hit}"] += 1
-            st["dropped_own_orig_self_total"] += 1
-            st["dropped_own_orig_total"] += 1
-            continue
-        self_kept.append(item)
 
-    return self_kept, author_kept, st
+def filter_against_all_candidate_originals(
+    *,
+    sid: str,
+    self_hw: Sequence[Mapping[str, Any]],
+    author_hw: Sequence[Mapping[str, Any]],
+    candidate_orig_keys: Mapping[str, Tuple[str, str, FrozenSet[str]]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Counter]:
+    """OWNER DECISION A: drop ANY homework hitting ANY candidate original problem (own or other).
+
+    Counts each homework ONCE in union totals, and reports exact own / other / both intersection
+    broken down by origin (self_built / author) and matching rule (exact / nfkc / jaccard5).
+    """
+    st: Counter = Counter()
+    own_key = candidate_orig_keys[sid]
+    other_items = [(osid, okey) for osid, okey in candidate_orig_keys.items() if osid != sid]
+
+    def _filter_list(hw_list: Sequence[Mapping[str, Any]], label: str) -> List[Dict[str, Any]]:
+        kept: List[Dict[str, Any]] = []
+        for item in hw_list:
+            vk = item["key"]
+            own_hit = overlap_reason(vk, own_key)
+            other_hit: Optional[str] = None
+            for _, okey in other_items:
+                r = overlap_reason(vk, okey)
+                if r is not None:
+                    # Prefer strongest rule priority: exact > nfkc > jaccard5
+                    if other_hit is None or (
+                        {"exact": 0, "nfkc": 1, "jaccard5": 2}[r]
+                        < {"exact": 0, "nfkc": 1, "jaccard5": 2}[other_hit]
+                    ):
+                        other_hit = r
+                    if other_hit == "exact":
+                        break
+            if own_hit is not None:
+                st[f"hit_own_{label}_{own_hit}"] += 1
+                st[f"hit_own_{label}_total"] += 1
+                st["hit_own_all_total"] += 1
+            if other_hit is not None:
+                st[f"hit_other_{label}_{other_hit}"] += 1
+                st[f"hit_other_{label}_total"] += 1
+                st["hit_other_all_total"] += 1
+            if own_hit is not None and other_hit is not None:
+                st[f"hit_both_{label}_total"] += 1
+                st["hit_both_all_total"] += 1
+            if own_hit is not None or other_hit is not None:
+                st[f"dropped_union_{label}_total"] += 1
+                st["dropped_union_all_total"] += 1
+                continue
+            kept.append(dict(item))
+        return kept
+
+    new_self = _filter_list(self_hw, "self")
+    new_author = _filter_list(author_hw, "author")
+    return new_self, new_author, st
+
+
+def verify_post_split_invariants(
+    *,
+    half_a: Sequence[Mapping[str, Any]],
+    half_b: Sequence[Mapping[str, Any]],
+    sample_n: int,
+    dialogues_per_problem: int,
+) -> Dict[str, Any]:
+    """Post-split HARD ASSERTIONS (Inbox #6 / Decision A): stop immediately on any violation; no backfill."""
+    if sample_n % 2 != 0:
+        raise ValueError(f"sample_n must be even, got {sample_n}")
+    expected_per_half = sample_n // 2
+    if len(half_a) != expected_per_half or len(half_b) != expected_per_half:
+        raise AssertionError(
+            f"Half size mismatch: half_A={len(half_a)}, half_B={len(half_b)}, expected={expected_per_half}"
+        )
+    dlg_a = sum(len(p["dialogues"]) for p in half_a)
+    dlg_b = sum(len(p["dialogues"]) for p in half_b)
+    exp_dlg = expected_per_half * dialogues_per_problem
+    if dlg_a != exp_dlg or dlg_b != exp_dlg:
+        raise AssertionError(f"Dialogue count mismatch: half_A={dlg_a}, half_B={dlg_b}, expected={exp_dlg}")
+
+    # Zero duplicate source_ids across or within halves
+    sids_a = [str(p["source_id"]) for p in half_a]
+    sids_b = [str(p["source_id"]) for p in half_b]
+    if len(set(sids_a)) != expected_per_half or len(set(sids_b)) != expected_per_half or (set(sids_a) & set(sids_b)):
+        raise AssertionError("Duplicate or overlapping source_ids detected across Half A / Half B")
+
+    # Original-vs-original collision across halves MUST be 0
+    orig_a = [(str(p["source_id"]), prep_overlap_key(p["orig_problem"])) for p in half_a]
+    orig_b = [(str(p["source_id"]), prep_overlap_key(p["orig_problem"])) for p in half_b]
+    orig_cross_hits = 0
+    for sa, ka in orig_a:
+        for sb, kb in orig_b:
+            if overlap_reason(ka, kb) is not None:
+                orig_cross_hits += 1
+    if orig_cross_hits > 0:
+        raise AssertionError(
+            f"Post-split original-vs-original collision between Half A and Half B: {orig_cross_hits} pairs"
+        )
+
+    # ALL homework vs ALL 200 selected original problems (own + same-half + other-half) MUST be 0
+    all_selected_orig = orig_a + orig_b
+    hw_vs_orig_hits = 0
+    for p in list(half_a) + list(half_b):
+        hws = list(p["self_hw"]) + list(p["author_hw"])
+        if len(hws) < 1:
+            raise AssertionError(f"Problem {p['source_id']} has 0 surviving homework after split!")
+        for v in hws:
+            vk = prep_overlap_key(v["problem"])
+            for osid, ok in all_selected_orig:
+                if overlap_reason(vk, ok) is not None:
+                    hw_vs_orig_hits += 1
+    if hw_vs_orig_hits > 0:
+        raise AssertionError(f"Post-split homework-vs-selected-original collision: {hw_vs_orig_hits}")
+
+    return {
+        "ok": True,
+        "half_a_problems": len(half_a),
+        "half_b_problems": len(half_b),
+        "half_a_dialogues": dlg_a,
+        "half_b_dialogues": dlg_b,
+        "orig_vs_orig_cross_half": orig_cross_hits,
+        "hw_vs_all_selected_orig": hw_vs_orig_hits,
+        "min_hw_per_problem": min(len(p["self_hw"]) + len(p["author_hw"]) for p in list(half_a) + list(half_b)),
+    }
 
 
 def select_and_split_dataset(
@@ -339,16 +486,20 @@ def select_and_split_dataset(
     sample_n: int = DEFAULT_SAMPLE_PROBLEMS,
     dialogues_per_problem: int = DEFAULT_DIALOGUES_PER_PROBLEM,
     high_pretest_threshold: float = DEFAULT_HIGH_PRETEST_THRESHOLD,
-    token_count_fn: Optional[Callable[[str], int]] = None,
+    t053_token_count_fn: Optional[Callable[[str], int]] = None,
+    t053_qualified_segment_ids: Optional[Set[Tuple[str, int]]] = None,
+    expected_candidate_problems: Optional[int] = DEFAULT_EXPECTED_CANDIDATE_PROBLEMS,
+    enforce_turn_filter: bool = True,
+    max_turn_tokens_t053: int = DEFAULT_MAX_TURN_TOKENS_T053,
 ) -> Dict[str, Any]:
-    """Build the complete T-090 selected problem set, Half A / Half B split, and audit metadata."""
+    """Build T-090 selected problem set under Owner Decision A and Audit Section 1 Items 3-4."""
     assert_not_forbidden_path(synth_jsonl)
     assert_not_forbidden_path(t023_jsonl)
     if source_pretest_jsonl is not None:
         assert_not_forbidden_path(source_pretest_jsonl)
 
-    # 1. Load T-053 eligible segments
-    by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    # 1. Load T-053 segment-level eligible records (expected 505 problems with >=2 segs)
+    by_sid_seg: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     with synth_jsonl.open("r", encoding="utf-8") as f:
         for line in f:
             raw = line.strip()
@@ -356,27 +507,53 @@ def select_and_split_dataset(
                 continue
             rec = json.loads(raw)
             if eligible_t053_segment(rec):
-                by_sid[str(rec["source_id"])].append(rec)
+                by_sid_seg[str(rec["source_id"])].append(rec)
 
-    seg_ge2_sids = sorted(s for s, segs in by_sid.items() if len(segs) >= dialogues_per_problem)
+    seg_ge2_sids = sorted(s for s, segs in by_sid_seg.items() if len(segs) >= dialogues_per_problem)
 
-    # Reconcile 505 vs 504 (turn-level check telemetry only)
-    turn_reject_in_ge2: Counter = Counter()
-    turn_clean_ge2_sids: List[str] = []
+    # 2. REAL T-053 turn-level filter (Item 4: must drop failing segments, NOT just count them!)
+    turn_reject_reasons: Counter = Counter()
+    turn_clean_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    turn_failed_sids: List[str] = []
+
     for sid in seg_ge2_sids:
-        segs = sorted(by_sid[sid], key=lambda r: int(r.get("dialogue_idx", 0)))
-        ok_segs = []
+        segs = sorted(by_sid_seg[sid], key=lambda r: int(r.get("dialogue_idx", 0)))
+        if not enforce_turn_filter:
+            turn_clean_by_sid[sid] = segs[:dialogues_per_problem]
+            continue
+        ok_segs: List[Dict[str, Any]] = []
         for r in segs:
-            ok, reason = _turn_level_check(r, token_count_fn=token_count_fn)
-            if ok:
-                ok_segs.append(r)
+            d_idx = int(r.get("dialogue_idx", -1))
+            if t053_qualified_segment_ids is not None:
+                if (sid, d_idx) in t053_qualified_segment_ids:
+                    ok_segs.append(r)
+                else:
+                    turn_reject_reasons["not_in_t053_qualified_ids"] += 1
             else:
-                turn_reject_in_ge2[reason] += 1
+                ok, reason = check_t053_turn_level_segment(
+                    r,
+                    max_turn_tokens=max_turn_tokens_t053,
+                    t053_token_count_fn=t053_token_count_fn,
+                )
+                if ok:
+                    ok_segs.append(r)
+                else:
+                    turn_reject_reasons[reason] += 1
         if len(ok_segs) >= dialogues_per_problem:
-            turn_clean_ge2_sids.append(sid)
+            turn_clean_by_sid[sid] = ok_segs[:dialogues_per_problem]
+        else:
+            turn_failed_sids.append(sid)
 
-    # 2. Load T-023 train split ONLY
-    ge2_set = set(seg_ge2_sids)
+    candidate_sids = sorted(turn_clean_by_sid.keys())
+    if expected_candidate_problems is not None and len(candidate_sids) != int(expected_candidate_problems):
+        raise ValueError(
+            f"Candidate problem count after T-053 turn-level filter mismatch: "
+            f"got {len(candidate_sids)} != expected {expected_candidate_problems} "
+            f"(seg_ge2={len(seg_ge2_sids)}, turn_reject_reasons={dict(turn_reject_reasons)})"
+        )
+
+    # 3. Load T-023 train split ONLY for all seg_ge2_sids (needed for both candidates & old-sample diff)
+    seg_ge2_set = set(seg_ge2_sids)
     t023_by_sid: Dict[str, Dict[str, Any]] = {}
     with t023_jsonl.open("r", encoding="utf-8") as f:
         for line in f:
@@ -387,7 +564,7 @@ def select_and_split_dataset(
             if str(row.get("split", "")) != "train":
                 continue
             sid = str(row.get("source_id", ""))
-            if sid in ge2_set:
+            if sid in seg_ge2_set:
                 t023_by_sid[sid] = {
                     "source_id": sid,
                     "problem": str(row.get("source_problem") or row.get("problem") or ""),
@@ -395,7 +572,19 @@ def select_and_split_dataset(
                     "variants": row.get("variants") or [],
                 }
 
-    # 3. Optional source pretest map
+    # Build candidate original-problem overlap key map (ALL 504 candidates for Decision A!)
+    candidate_orig_keys: Dict[str, Tuple[str, str, FrozenSet[str]]] = {}
+    missing_candidates: List[str] = []
+    for sid in candidate_sids:
+        rec = t023_by_sid.get(sid)
+        if rec is None or not rec["problem"].strip() or not rec["answer"].strip():
+            missing_candidates.append(sid)
+        else:
+            candidate_orig_keys[sid] = prep_overlap_key(rec["problem"])
+    if missing_candidates:
+        raise ValueError(f"Candidate problems missing in T-023 train split: {len(missing_candidates)}")
+
+    # 4. Load optional source pretest map
     src_pre_map: Dict[str, float] = {}
     if source_pretest_jsonl is not None and source_pretest_jsonl.is_file():
         with source_pretest_jsonl.open("r", encoding="utf-8") as f:
@@ -405,7 +594,7 @@ def select_and_split_dataset(
                     continue
                 row = json.loads(raw)
                 sid = str(row.get("source_id", ""))
-                if sid not in ge2_set:
+                if sid not in seg_ge2_set:
                     continue
                 ns = int(row.get("n_scored", 0) or 0)
                 nc = row.get("n_correct")
@@ -414,66 +603,76 @@ def select_and_split_dataset(
                 if nc is not None and ns > 0:
                     src_pre_map[sid] = float(nc) / float(ns)
 
-    # 4. Apply T-069 dedup + MANDATORY Inbox #4 own-orig drop to every problem in the pool
-    dedup_stats: Counter = Counter()
-    pre_own_orig_has_hw: List[str] = []
-    pool_after_own_orig: Dict[str, Dict[str, Any]] = {}
-    emptied_by_own_orig_sids: List[str] = []
+    # 5. Apply T-069 dedup + Decision A full-candidate anti-collision to ALL 504 candidates
+    t069_dedup_stats: Counter = Counter()
+    collision_stats: Counter = Counter()
+    pool_after_collision: Dict[str, Dict[str, Any]] = {}
+    emptied_by_collision_sids: List[str] = []
 
-    for sid in seg_ge2_sids:
-        rec = t023_by_sid.get(sid)
-        if rec is None or not rec["problem"].strip() or not rec["answer"].strip():
-            dedup_stats["missing_or_incomplete_in_t023"] += 1
-            continue
-        self_kept, author_kept, st = dedup_and_drop_own_orig(rec["variants"], rec["problem"])
-        dedup_stats.update(st)
-        had_any_before_own_orig = (
-            st.get("before_origin_self_generated", 0) + st.get("before_origin_paper_transfer", 0)
-        ) > 0
-        if had_any_before_own_orig:
-            pre_own_orig_has_hw.append(sid)
+    for sid in candidate_sids:
+        rec = t023_by_sid[sid]
+        self_d, author_d, st_d = dedup_within_problem_t069(rec["variants"])
+        t069_dedup_stats.update(st_d)
+        had_any_after_t069 = bool(self_d or author_d)
+        self_kept, author_kept, st_c = filter_against_all_candidate_originals(
+            sid=sid,
+            self_hw=self_d,
+            author_hw=author_d,
+            candidate_orig_keys=candidate_orig_keys,
+        )
+        collision_stats.update(st_c)
         if not self_kept and not author_kept:
-            if had_any_before_own_orig:
-                emptied_by_own_orig_sids.append(sid)
-                dedup_stats["problems_emptied_by_own_orig_drop"] += 1
+            if had_any_after_t069:
+                emptied_by_collision_sids.append(sid)
+                collision_stats["problems_emptied_by_candidate_orig_drop"] += 1
             else:
-                dedup_stats["problems_zero_hw_before_own_orig_drop"] += 1
+                collision_stats["problems_zero_hw_before_candidate_orig_drop"] += 1
             continue
         all_hw = self_kept + author_kept
         p_vals = [v["p_pre"] for v in all_hw if v["p_pre"] is not None]
         mean_hw_pre = sum(p_vals) / len(p_vals) if p_vals else -1.0
-        segs_sorted = sorted(by_sid[sid], key=lambda r: int(r.get("dialogue_idx", 0)))[:dialogues_per_problem]
-        pool_after_own_orig[sid] = {
+        pool_after_collision[sid] = {
             "source_id": sid,
             "orig_problem": rec["problem"],
             "orig_answer": rec["answer"],
-            "orig_key": prep_overlap_key(rec["problem"]),
             "orig_pre": src_pre_map.get(sid),
             "orig_pre_ge90": (src_pre_map.get(sid) is not None and src_pre_map[sid] >= high_pretest_threshold),
             "self_hw": self_kept,
             "author_hw": author_kept,
             "mean_hw_pre": mean_hw_pre,
-            "dialogues": segs_sorted,
+            "dialogues": turn_clean_by_sid[sid],
         }
 
-    # 5. Same seed=42 order walk with explicit backfill count (Inbox #4 item 2)
-    rng = random.Random(seed)
-    order_candidates = list(pre_own_orig_has_hw)
-    rng.shuffle(order_candidates)
-    initial_window = order_candidates[:sample_n]
-    initial_emptied_and_skipped = sum(1 for sid in initial_window if sid not in pool_after_own_orig)
-    chosen_sids = [sid for sid in order_candidates if sid in pool_after_own_orig][:sample_n]
+    # 6. FROZEN rng.sample order on original seg_ge2 pool (matches audit_data.py@3e7c5236!)
+    # Python Random(seed).sample(sorted_pool, len(sorted_pool))[:sample_n] == Random(seed).sample(sorted_pool, sample_n)
+    frozen_order = random.Random(seed).sample(seg_ge2_sids, len(seg_ge2_sids))
+    old_window_200 = set(frozen_order[:sample_n])
+    chosen_sids = [sid for sid in frozen_order if sid in pool_after_collision][:sample_n]
     if len(chosen_sids) < sample_n:
         raise ValueError(
-            f"Insufficient problems after T-069 dedup + mandatory own-orig drop: "
+            f"Insufficient problems after T-053 turn filter + Decision A drop: "
             f"{len(chosen_sids)} < {sample_n}"
         )
+    chosen_set = set(chosen_sids)
+    skipped_from_old_window = sorted(old_window_200 - chosen_set)
+    backfilled_sids = sorted(chosen_set - old_window_200)
 
-    # Sort chosen by (mean_hw_pre, source_id), pair adjacent, seed=42 decide Half A vs Half B
-    chosen = [pool_after_own_orig[sid] for sid in chosen_sids]
+    # Also report how many own-orig collisions would have landed in old_window_200 (Audit Section 4 note)
+    old_window_own_orig_hits = 0
+    for sid in old_window_200:
+        rec = t023_by_sid.get(sid)
+        if rec is None:
+            continue
+        sd, ad, _ = dedup_within_problem_t069(rec["variants"])
+        ok = prep_overlap_key(rec["problem"])
+        for v in sd + ad:
+            if overlap_reason(v["key"], ok) is not None:
+                old_window_own_orig_hits += 1
+
+    # 7. Sort chosen 200 by (mean_hw_pre, source_id), pair adjacent, split with seed=42
+    chosen = [pool_after_collision[sid] for sid in chosen_sids]
     chosen.sort(key=lambda x: (x["mean_hw_pre"], x["source_id"]))
-
-    split_rng = rng  # Keep single deterministic RNG stream (seed=42)
+    split_rng = random.Random(seed)
     half_a: List[Dict[str, Any]] = []
     half_b: List[Dict[str, Any]] = []
     for i in range(0, sample_n, 2):
@@ -485,32 +684,9 @@ def select_and_split_dataset(
             half_a.append(p1)
             half_b.append(p0)
 
-    # 6. Cross-half collision drop (homework in half X vs original problem in half Y)
-    a_orig_keys = [p["orig_key"] for p in half_a]
-    b_orig_keys = [p["orig_key"] for p in half_b]
-    cross_stats: Counter = Counter()
-
-    def _filter_cross(mine: List[Dict[str, Any]], other_orig_keys: List[Tuple[str, str, FrozenSet[str]]], half_label: str) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
-        for p in mine:
-            new_self = []
-            new_author = []
-            for v in p["self_hw"]:
-                hit = next((overlap_reason(v["key"], ok) for ok in other_orig_keys if overlap_reason(v["key"], ok) is not None), None)
-                if hit is not None:
-                    cross_stats[f"cross_half_dropped_self_{hit}"] += 1
-                    cross_stats["cross_half_dropped_total"] += 1
-                else:
-                    new_self.append(v)
-            for v in p["author_hw"]:
-                hit = next((overlap_reason(v["key"], ok) for ok in other_orig_keys if overlap_reason(v["key"], ok) is not None), None)
-                if hit is not None:
-                    cross_stats[f"cross_half_dropped_author_{hit}"] += 1
-                    cross_stats["cross_half_dropped_total"] += 1
-                else:
-                    new_author.append(v)
-            if not new_self and not new_author:
-                cross_stats["problems_losing_all_hw_after_cross_drop"] += 1
+    def _strip_keys(items: Sequence[Mapping[str, Any]], half_label: str) -> List[Dict[str, Any]]:
+        out = []
+        for p in items:
             out.append(
                 {
                     "source_id": p["source_id"],
@@ -522,45 +698,39 @@ def select_and_split_dataset(
                     "mean_hw_pre": p["mean_hw_pre"],
                     "self_hw": [
                         {k: v[k] for k in ("variant_id", "origin", "generation_tier", "problem", "answer", "p_pre", "n_scored", "n_correct_hybrid")}
-                        for v in new_self
+                        for v in p["self_hw"]
                     ],
                     "author_hw": [
                         {k: v[k] for k in ("variant_id", "origin", "generation_tier", "problem", "answer", "p_pre", "n_scored", "n_correct_hybrid")}
-                        for v in new_author
+                        for v in p["author_hw"]
                     ],
                     "dialogues": p["dialogues"],
                 }
             )
         return out
 
-    half_a_final = _filter_cross(half_a, b_orig_keys, "A")
-    half_b_final = _filter_cross(half_b, a_orig_keys, "B")
+    half_a_final = _strip_keys(half_a, "A")
+    half_b_final = _strip_keys(half_b, "B")
     all_final = half_a_final + half_b_final
 
-    # Assert zero remaining own-orig or cross-half overlap (hard invariant!)
-    all_orig_by_half = {
-        "A": [prep_overlap_key(p["orig_problem"]) for p in half_a_final],
-        "B": [prep_overlap_key(p["orig_problem"]) for p in half_b_final],
-    }
-    for p in all_final:
-        own_k = prep_overlap_key(p["orig_problem"])
-        other_half = "B" if p["half"] == "A" else "A"
-        for v in p["self_hw"] + p["author_hw"]:
-            vk = prep_overlap_key(v["problem"])
-            if overlap_reason(vk, own_k) is not None:
-                raise AssertionError(f"Own-orig homework leaked past Inbox #4 drop: {p['source_id']} {v['variant_id']}")
-            for ok in all_orig_by_half[other_half]:
-                if overlap_reason(vk, ok) is not None:
-                    raise AssertionError(f"Cross-half homework leaked past filter: {p['source_id']} {v['variant_id']}")
+    # 8. Post-split HARD ASSERTIONS (NO backfilling after split!)
+    post_check = verify_post_split_invariants(
+        half_a=half_a_final,
+        half_b=half_b_final,
+        sample_n=sample_n,
+        dialogues_per_problem=dialogues_per_problem,
+    )
 
-    # Aggregate counts (zero plaintext!)
     hw_self_total = sum(len(p["self_hw"]) for p in all_final)
     hw_author_total = sum(len(p["author_hw"]) for p in all_final)
+    hw_self_a = sum(len(p["self_hw"]) for p in half_a_final)
+    hw_author_a = sum(len(p["author_hw"]) for p in half_a_final)
+    hw_self_b = sum(len(p["self_hw"]) for p in half_b_final)
+    hw_author_b = sum(len(p["author_hw"]) for p in half_b_final)
     hw_ge90_self = sum(1 for p in all_final for v in p["self_hw"] if v["p_pre"] is not None and v["p_pre"] >= high_pretest_threshold)
     hw_ge90_author = sum(1 for p in all_final for v in p["author_hw"] if v["p_pre"] is not None and v["p_pre"] >= high_pretest_threshold)
     orig_ge90_total = sum(1 for p in all_final if p["orig_pre_ge90"])
 
-    # Flat exam item list (homework + original, each tagged cleanly)
     exam_items: List[Dict[str, Any]] = []
     for p in sorted(all_final, key=lambda x: x["source_id"]):
         exam_items.append(
@@ -606,16 +776,23 @@ def select_and_split_dataset(
             )
 
     summary = {
+        "decision_mode": "A_all_candidate_originals_pre_draw",
+        "scope_note": "Broader than original card: homework compared against ALL candidate original problems (incl. unselected) before draw.",
         "seed": seed,
         "sample_n": sample_n,
+        "frozen_sample_method": "random.Random(seed).sample(sorted_seg_ge2_sids, len(sorted_seg_ge2_sids))",
         "t053_seg_ge2_problems": len(seg_ge2_sids),
-        "t053_turn_clean_ge2_problems": len(turn_clean_ge2_sids),
-        "t053_turn_reject_in_ge2": dict(sorted(turn_reject_in_ge2.items())),
-        "pool_after_own_orig_drop": len(pool_after_own_orig),
-        "problems_emptied_by_own_orig_drop": len(emptied_by_own_orig_sids),
-        "initial_200_backfilled_count": initial_emptied_and_skipped,
-        "dedup_stats": dict(sorted(dedup_stats.items())),
-        "cross_half_stats": dict(sorted(cross_stats.items())),
+        "t053_turn_clean_candidate_problems": len(candidate_sids),
+        "t053_turn_failed_problems_count": len(turn_failed_sids),
+        "t053_turn_reject_reasons": dict(sorted(turn_reject_reasons.items())),
+        "t069_dedup_stats": dict(sorted(t069_dedup_stats.items())),
+        "candidate_orig_collision_stats": dict(sorted(collision_stats.items())),
+        "pool_after_collision_drop": len(pool_after_collision),
+        "problems_emptied_by_collision_drop": len(emptied_by_collision_sids),
+        "old_window_200_own_orig_hw_hits": old_window_own_orig_hits,
+        "skipped_from_old_window_200_count": len(skipped_from_old_window),
+        "backfilled_vs_old_sample_count": len(backfilled_sids),
+        "post_split_check": post_check,
         "half_a_problems": len(half_a_final),
         "half_b_problems": len(half_b_final),
         "half_a_mean_hw_pre": round(sum(p["mean_hw_pre"] for p in half_a_final if p["mean_hw_pre"] >= 0) / max(1, sum(1 for p in half_a_final if p["mean_hw_pre"] >= 0)), 6),
@@ -623,13 +800,17 @@ def select_and_split_dataset(
         "hw_self_total": hw_self_total,
         "hw_author_total": hw_author_total,
         "hw_total": hw_self_total + hw_author_total,
+        "hw_by_half": {
+            "A": {"self_built": hw_self_a, "author": hw_author_a, "probs_with_self": sum(1 for p in half_a_final if p["self_hw"]), "probs_with_author": sum(1 for p in half_a_final if p["author_hw"])},
+            "B": {"self_built": hw_self_b, "author": hw_author_b, "probs_with_self": sum(1 for p in half_b_final if p["self_hw"]), "probs_with_author": sum(1 for p in half_b_final if p["author_hw"])},
+        },
         "orig_total": len(all_final),
         "orig_pre_ge90": orig_ge90_total,
         "hw_pre_ge90_self": hw_ge90_self,
         "hw_pre_ge90_author": hw_ge90_author,
         "hw_pre_ge90_total": hw_ge90_self + hw_ge90_author,
         "exam_items_total": len(exam_items),
-        "mandatory_own_orig_drop": True,
+        "official_exam_calls_7models_k16": 112 * (len(all_final) + hw_self_total + hw_author_total),
     }
     return {
         "half_A": half_a_final,
@@ -648,26 +829,13 @@ def convert_dialogue_to_student_view(
     student_system_prompt_tmpl: str = FALLBACK_STUDENT_SYSTEM_PROMPT,
     include_opening_loss: bool = False,
 ) -> Dict[str, Any]:
-    """Convert raw T-053 dialogue (assistant=teacher, user=student) to STUDENT perspective.
-
-    Output ``turns`` list elements:
-      ``{"role": "system"|"user"|"assistant", "content": str, "compute_loss": bool, "source_role": str}``
-    Guarantees:
-      - ALL raw ``assistant`` (teacher) turns become ``role='user'`` with ``compute_loss=False``.
-      - Raw ``user`` (student) turns become ``role='assistant'``; opening boilerplate turn (idx 0)
-        has ``compute_loss=include_opening_loss`` (default False); real replies have ``compute_loss=True``.
-      - Trailing homework requests and trailing teacher turns with no student reply are stripped.
-      - Private tags (<think>, </think>, <cs_bsp_memory>, <cs_bsp_protocol>, <end_of_conversation>)
-        are completely stripped and asserted absent.
-    """
+    """Convert raw T-053 dialogue (assistant=teacher, user=student) to STUDENT perspective."""
     non_sys = [m for m in raw_messages if str(m.get("role", "")) != "system"]
-    # Strip trailing homework requests
     stripped_hw = 0
     while non_sys and is_trailing_homework_request(str(non_sys[-1].get("content", ""))):
         non_sys.pop()
         stripped_hw += 1
 
-    # Determine final unseen teacher flags
     later_student = False
     final_unseen = [False] * len(non_sys)
     for i in range(len(non_sys) - 1, -1, -1):
@@ -700,7 +868,7 @@ def convert_dialogue_to_student_view(
                 {
                     "role": "user",
                     "content": cleaned,
-                    "compute_loss": False,  # NEVER compute loss on teacher turns!
+                    "compute_loss": False,
                     "source_role": "teacher",
                 }
             )
@@ -728,14 +896,12 @@ def convert_dialogue_to_student_view(
         else:
             raise ValueError(f"Unsupported role in raw dialogue: {raw_role!r}")
 
-    # Drop any trailing teacher ('user') turns that carry no following student reply
     dropped_trailing_teacher = 0
     while len(turns) > 1 and turns[-1]["role"] == "user":
         turns.pop()
         dropped_trailing_teacher += 1
         teacher_turns_kept -= 1
 
-    # Hard invariants
     for t in turns:
         if t["role"] in ("system", "user") and t["compute_loss"]:
             raise AssertionError("CRITICAL: Non-student turn marked compute_loss=True!")
@@ -760,13 +926,13 @@ def tokenize_student_example(
     student_view: Mapping[str, Any],
     tokenizer: Any,
     *,
-    max_seq_len: int = 4096,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    allow_truncation: bool = False,
 ) -> Dict[str, Any]:
     """Tokenize student-perspective turns with exact turn-level loss masking.
 
-    Builds exact prefix-difference spans via ``tokenizer.apply_chat_template`` when available,
-    so labels match the exact assistant token positions emitted by Llama-3.1-8B-Instruct's
-    chat template. System, teacher ('user'), opening boilerplate, and chat headers are ALL -100.
+    Item 5: ``allow_truncation`` defaults to ``False`` — any dialogue exceeding
+    ``max_seq_len`` raises ``ValueError`` instead of silently right-truncating student turns!
     """
     turns = list(student_view["turns"])
     messages = [{"role": t["role"], "content": t["content"]} for t in turns]
@@ -784,7 +950,6 @@ def tokenize_student_example(
             )
         )
         labels = [-100] * len(full_ids)
-        # Walk each turn; for compute_loss=True assistant turns, compute exact prefix length
         for i, t in enumerate(turns):
             if not t.get("compute_loss"):
                 continue
@@ -811,7 +976,6 @@ def tokenize_student_example(
             for pos in range(start, end):
                 labels[pos] = full_ids[pos]
     else:
-        # Fallback for simple fake tokenizers in unit tests: encode(text) -> list[int]
         full_ids = []
         labels = []
         for t in turns:
@@ -827,9 +991,14 @@ def tokenize_student_example(
                 labels.extend([-100] * (len(seg_ids) + len(sep_ids)))
 
     truncated = False
-    if len(full_ids) > max_seq_len:
-        full_ids = full_ids[:max_seq_len]
-        labels = labels[:max_seq_len]
+    if len(full_ids) > int(max_seq_len):
+        if not allow_truncation:
+            raise ValueError(
+                f"Student training dialogue exceeds max_seq_len={max_seq_len}: n_tokens={len(full_ids)} "
+                "(Item 5 hard stop: silent truncation disabled!)"
+            )
+        full_ids = full_ids[: int(max_seq_len)]
+        labels = labels[: int(max_seq_len)]
         truncated = True
 
     n_supervised = sum(1 for x in labels if x != -100)
@@ -861,11 +1030,8 @@ def verify_loss_mask_purity(
     decoded_sup = tokenizer.decode(sup_ids, skip_special_tokens=False)
     for t in student_view["turns"]:
         if t["source_role"] == "teacher" and len(t["content"]) >= 16:
-            # Check distinctive slice of teacher text does not appear in supervised tokens
             if t["content"] in decoded_sup:
                 raise AssertionError("CRITICAL: Teacher turn text leaked into supervised loss tokens!")
-    # Allow legitimate Llama-3.1 turn-end EOS (<|eot_id|>) in supervised assistant spans,
-    # while still forbidding all private thinking/protocol tags and chat role headers.
     assert_no_private_tags(
         decoded_sup,
         context="supervised_loss_tokens",
@@ -879,18 +1045,38 @@ def verify_loss_mask_purity(
     }
 
 
+def _pct_int(sorted_vals: Sequence[int], q: float) -> int:
+    if not sorted_vals:
+        return 0
+    idx = int(round((len(sorted_vals) - 1) * q))
+    return int(sorted_vals[max(0, min(len(sorted_vals) - 1, idx))])
+
+
 def build_training_examples_for_half(
     half_problems: Sequence[Mapping[str, Any]],
     *,
     student_system_prompt_tmpl: str = FALLBACK_STUDENT_SYSTEM_PROMPT,
     include_opening_loss: bool = False,
+    expected_examples: Optional[int] = None,
+    tokenizer: Any = None,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Build student-perspective training examples for one half.
+
+    Item 5: NEVER silently skips a dialogue with 0 student loss turns; when ``tokenizer`` is
+    provided, tokenizes ALL dialogues, checks loss-mask purity, and hard-stops on any > max_seq_len!
+    """
     examples: List[Dict[str, Any]] = []
     agg: Counter = Counter()
+    tok_lens: List[int] = []
+    sup_lens: List[int] = []
+    over_max = 0
+
     for p in half_problems:
         sid = str(p["source_id"])
         orig_prob = str(p["orig_problem"])
         for d in p["dialogues"]:
+            d_idx = int(d.get("dialogue_idx", -1))
             sv = convert_dialogue_to_student_view(
                 d.get("messages") or [],
                 original_problem=orig_prob,
@@ -898,20 +1084,57 @@ def build_training_examples_for_half(
                 include_opening_loss=include_opening_loss,
             )
             if sv["stats"]["student_loss_turns"] <= 0:
-                agg["skipped_zero_student_loss_turns"] += 1
-                continue
+                raise ValueError(
+                    f"Dialogue ({sid}, idx={d_idx}) has 0 supervised student reply turns "
+                    "(Item 5 hard stop: silent skip disabled!)"
+                )
+            if tokenizer is not None:
+                tk = tokenize_student_example(sv, tokenizer, max_seq_len=max_seq_len, allow_truncation=False)
+                verify_loss_mask_purity(sv, tk, tokenizer)
+                tok_lens.append(int(tk["n_tokens"]))
+                sup_lens.append(int(tk["n_supervised"]))
+                if tk["n_tokens"] > int(max_seq_len):
+                    over_max += 1
             agg.update(sv["stats"])
             examples.append(
                 {
                     "source_id": sid,
-                    "dialogue_idx": int(d.get("dialogue_idx", -1)),
+                    "dialogue_idx": d_idx,
                     "half": str(p["half"]),
                     "turns": sv["turns"],
                     "stats": sv["stats"],
                 }
             )
+
+    if expected_examples is not None and len(examples) != int(expected_examples):
+        raise ValueError(
+            f"Half training dialogue count mismatch: got {len(examples)} != expected {expected_examples}"
+        )
+
+    tok_lens_sorted = sorted(tok_lens)
+    sup_lens_sorted = sorted(sup_lens)
+    tok_stats = (
+        {
+            "checked": True,
+            "max_seq_len": int(max_seq_len),
+            "over_max_seq_len": over_max,
+            "min": tok_lens_sorted[0],
+            "p50": _pct_int(tok_lens_sorted, 0.50),
+            "p90": _pct_int(tok_lens_sorted, 0.90),
+            "max": tok_lens_sorted[-1],
+            "sup_min": sup_lens_sorted[0],
+            "sup_p50": _pct_int(sup_lens_sorted, 0.50),
+            "sup_max": sup_lens_sorted[-1],
+            "total_tokens": sum(tok_lens_sorted),
+            "total_supervised_tokens": sum(sup_lens_sorted),
+        }
+        if tok_lens_sorted
+        else {"checked": False}
+    )
+
     return examples, {
         "n_examples": len(examples),
         "n_unique_problems": len({e["source_id"] for e in examples}),
+        "token_length_stats": tok_stats,
         "stats": dict(sorted(agg.items())),
     }

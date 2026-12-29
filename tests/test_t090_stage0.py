@@ -26,7 +26,6 @@ from t090_closed_book.config import (
 )
 from t090_closed_book.data_prep import (
     convert_dialogue_to_student_view,
-    dedup_and_drop_own_orig,
     select_and_split_dataset,
     tokenize_student_example,
     verify_loss_mask_purity,
@@ -309,20 +308,21 @@ class TestT090Stage0(unittest.TestCase):
                 source_pretest_jsonl=pre_p,
                 seed=42,
                 sample_n=6,
+                expected_candidate_problems=9,
             )
             s = ds["summary"]
             self.assertEqual(s["t053_seg_ge2_problems"], 10)
-            self.assertEqual(s["t053_turn_clean_ge2_problems"], 9)
-            self.assertEqual(s["t053_turn_reject_in_ge2"]["empty_visible"], 1)
-            self.assertEqual(s["problems_emptied_by_own_orig_drop"], 2)
-            self.assertEqual(s["dedup_stats"]["dropped_own_orig_author_exact"], 2)
+            self.assertEqual(s["t053_turn_clean_candidate_problems"], 9)
+            self.assertEqual(s["t053_turn_reject_reasons"]["empty_visible"], 1)
+            self.assertEqual(s["problems_emptied_by_collision_drop"], 2)
+            self.assertEqual(s["candidate_orig_collision_stats"]["hit_own_author_exact"], 2)
             self.assertEqual(s["half_a_problems"], 3)
             self.assertEqual(s["half_b_problems"], 3)
-            self.assertTrue(s["mandatory_own_orig_drop"])
-            # No p00 or p01 may survive in either half
+            self.assertEqual(s["decision_mode"], "A_all_candidate_originals_pre_draw")
             chosen_ids = {p["source_id"] for p in (ds["half_A"] + ds["half_B"])}
             self.assertNotIn("p00", chosen_ids)
             self.assertNotIn("p01", chosen_ids)
+            self.assertNotIn("p09", chosen_ids)
 
     def test_closed_book_no_notes_and_wrong_student_detection(self) -> None:
         msgs = build_closed_book_messages("What is 2 + 2?")
@@ -482,6 +482,22 @@ class TestT090Stage0(unittest.TestCase):
                 "\n".join(json.dumps(it) for it in items[:2]) + "\n", encoding="utf-8"
             )
             for h in ("A", "B"):
+                sids_h = [f"s_{h}0", f"s_{h}1"]
+                ex_rows = [
+                    {
+                        "source_id": sid,
+                        "dialogue_idx": 0,
+                        "turns": [
+                            {"role": "system", "source_role": "system", "content": "you are a student", "compute_loss": False},
+                            {"role": "user", "source_role": "teacher", "content": f"prob {sid} step", "compute_loss": False},
+                            {"role": "assistant", "source_role": "student", "content": f"reply {sid} answer", "compute_loss": True},
+                        ],
+                    }
+                    for sid in sids_h
+                ]
+                (rd / "prepared" / f"train_examples_half_{h}.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in ex_rows) + "\n", encoding="utf-8"
+                )
                 ad_dir = rd / "adapters" / f"student-ep1-{h}"
                 ad_dir.mkdir(parents=True)
                 (ad_dir / "adapter_model.safetensors").write_bytes(b"1234")
@@ -493,7 +509,15 @@ class TestT090Stage0(unittest.TestCase):
                             "half": h,
                             "epochs": 1,
                             "lora_r": 16,
+                            "lora_alpha": 32,
+                            "lora_dropout": 0.0,
+                            "lr": 1e-4,
+                            "batch_size": 8,
+                            "max_seq_len": 4096,
+                            "save_dtype": "bfloat16",
                             "seed": 42,
+                            "source_ids": sorted(sids_h),
+                            "train_n_dialogues": len(ex_rows),
                             "adapter_bytes": 4,
                             "loss_decreased": True,
                         }
@@ -505,9 +529,18 @@ class TestT090Stage0(unittest.TestCase):
                 api_bases=["http://g0/v1", "http://g1/v1"],
                 min_tier=1,
                 lora_r=16,
+                lora_alpha=32,
+                lora_dropout=0.0,
+                lr=1e-4,
+                batch_size=8,
+                max_seq_len=4096,
+                save_dtype="bfloat16",
                 seed=42,
+                max_tokens=800,
+                tokenizer=_ChatTemplateTokenizer(),
                 fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
-                smoke_call_fn=lambda base, model, msgs, s: ("reasoning...", model),
+                smoke_call_fn=lambda base, model, msgs, s: ("reasoning...", model, "stop"),
+                nll_call_fn=lambda base, model, ids: ([None] + ([-1.5] if model == "student-base" else [-0.5]) * (len(ids) - 1), model),
             )
             self.assertTrue(sv["ok"])
             self.assertFalse(sv["gain_peeked"])
@@ -518,9 +551,18 @@ class TestT090Stage0(unittest.TestCase):
                     api_bases=["http://g0/v1", "http://g1/v1"],
                     min_tier=1,
                     lora_r=16,
+                    lora_alpha=32,
+                    lora_dropout=0.0,
+                    lr=1e-4,
+                    batch_size=8,
+                    max_seq_len=4096,
+                    save_dtype="bfloat16",
                     seed=42,
+                    max_tokens=800,
+                    tokenizer=_ChatTemplateTokenizer(),
                     fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
-                    smoke_call_fn=lambda base, model, msgs, s: ("   ", model),
+                    smoke_call_fn=lambda base, model, msgs, s: ("   ", model, "stop"),
+                    nll_call_fn=lambda base, model, ids: ([None] + ([-1.5] if model == "student-base" else [-0.5]) * (len(ids) - 1), model),
                 )
 
     def test_budget_estimator(self) -> None:
