@@ -213,6 +213,19 @@ class TestLiveGates(_LiveCase):
         self.assertEqual(sum(svc.model_calls.values()), 0)
         self.assertEqual(self.rows(rd), [])
 
+    def test_bad_pretest_never_echoes_ids_or_values(self) -> None:
+        path = dev100_data_paths(self.base)["pretest_ckpt"]
+        raw = path.read_bytes().replace(b"syn000", b"SENTINEL_ID", 1)
+        with FakeServices() as svc:
+            for val in (b"15", b'"SENTINEL_VALUE"'):
+                bad = raw.replace(b'"k_samples":16', b'"k_samples":' + val, 1)
+                self.assertNotEqual(bad, raw)
+                with replaced_file(path, bad):
+                    rc, f, out = self.run_live(svc, self.run_dir("bad_pretest"))
+                    self.assertEqual((rc, f["status"]), (2, "T076_HARD_STOP_PRETEST_OR_DATA"))
+                    self.assertNotRegex(out, "SENTINEL|Traceback")
+            self.assertFalse(svc.model_calls)
+
     def test_refusals(self) -> None:
         paths = dev100_data_paths(self.base)
         author = json.loads(paths["author_lookup"].read_text())
@@ -240,6 +253,14 @@ class TestLiveGates(_LiveCase):
                 old.write_text(json.dumps(author))  # the tempting old mapping must not be used
                 self.refuse(svc, data, "author mapping must cover exactly 100")
 
+            key = next(iter(author))
+            duplicate = "{" + json.dumps(key) + ":" + json.dumps(author[key]) + "," + json.dumps(author)[1:]
+            with replaced_file(paths["author_lookup"], duplicate.encode()):
+                self.refuse(svc, data, "author mapping invalid")
+            null_answer = {**author, key: {**author[key], "transfer_answer": None}}
+            with replaced_file(paths["author_lookup"], json.dumps(null_answer).encode()):
+                self.refuse(svc, data, "bad_entries=1")
+
             locks = "T076_HARD_STOP_WEIGHT_OR_TEMPLATE_LOCK"
             raw = tmpl.read_bytes()
             with replaced_file(tmpl, raw.replace(b"<think>\\n\\n</think>", b"<think>\\n \\n</think>")[: len(raw) - 3] + b"x#}"):
@@ -247,7 +268,7 @@ class TestLiveGates(_LiveCase):
 
             wrong_iso = self.base / "elsewhere" / "deps_l2s154" / "site"
             wrong_iso.mkdir(parents=True)
-            self.refuse(svc, "T076_GRADING_PACKAGES_FAILED", "isolated_site_dir must end with",
+            self.refuse(svc, "T076_GRADING_PACKAGES_FAILED", "isolated_site_dir must be the designated site",
                         [*MODE, "--isolated-site-dir", str(wrong_iso)])
             self.refuse(svc, "T076_HARD_STOP_LEGACY_RUN_DIR", "refusing to write",
                         [*MODE, "--run-dir", str(self.tree["legacy"] / "stage1_smoke")])
@@ -290,6 +311,24 @@ class _LeakCase(_LiveCase):
 
 class TestLiveLeakC1(_LeakCase):
     arm = "C1"
+
+    def test_zero_slots_missing_history_or_cleared_incidents_never_retry(self) -> None:
+        rd = self.run_dir("zero_slots")
+        path = rd / "t076_smoke_qwen38_eduardo_group_monitor_history.json"
+        with FakeServices(lambda role, info: ("text", f"plan</think>\n\n{self.visible}") if role == "tutor" else None) as svc:
+            rc, f, out = self.run_live(svc, rd, concurrency=1)
+            self.assertEqual((rc, f["status"]), (2, "T076_HARD_STOP_PRIVATE_TAG_LEAK"), out[-1000:])
+            self.assertEqual(self.rows(rd), [])
+            self.assertEqual(svc.model_calls, {"tutor": 1})
+            self.assertTrue(self.doc(rd, "summary")["private_tag_incidents"])
+            data = self.doc(rd, "monitor_history")
+            for content in (None, json.dumps({**data, "incidents": []}).encode()):
+                with replaced_file(path, content):
+                    before = {p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}
+                    rc, f, out = self.run_live(svc, rd, concurrency=1)
+                    self.assertEqual((rc, f["status"]), (2, "T076_HARD_STOP_MONITOR_HISTORY_CORRUPT"), out[-1000:])
+                    self.assertEqual({p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}, before)
+                    self.assertEqual(svc.model_calls, {"tutor": 1})
 
     def test_leak(self) -> None:
         self.check_leak()

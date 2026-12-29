@@ -25,12 +25,14 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 export CUDA_VISIBLE_DEVICES=""
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
-export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL${T076_L2S_SITE:+:${T076_L2S_SITE}}"
 
 ENV_DIR="${BASE}/envs/pro5000-fast"
 if [[ ! -d "${ENV_DIR}" ]]; then
   ENV_DIR="/data/users/zhujie/miniconda3/envs/pro5000-fast"
 fi
+python3 -I -S -B "${CODE_ROOT}/training/t076_cross_backbone/path_guards.py" \
+  "${BASE}" "${ENV_DIR}" "${T076_L2S_SITE}" "${RUN_DIR}" "stage0_precheck_receipt.json"
+export PYTHONPATH="${CODE_ROOT}:${CODE_ROOT}/training/a_group_pro5000:${BASE}/source/EduardoRL${T076_L2S_SITE:+:${T076_L2S_SITE}}"
 PY_EXE="${ENV_DIR}/bin/python"
 export LD_LIBRARY_PATH="${ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
@@ -47,7 +49,7 @@ fi
 
 echo "=== GRADING PACKAGES (ISOLATED SITE: ${T076_L2S_SITE}) ==="
 "${PY_EXE}" -B -m training.t076_cross_backbone.weight_locks \
-  --check-grading-packages \
+  --check-grading-packages --base "${BASE}" \
   --base-env-dir "${ENV_DIR}" \
   --isolated-site-dir "${T076_L2S_SITE}"
 

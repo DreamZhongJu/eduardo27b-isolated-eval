@@ -23,7 +23,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from training.t070_csbsp_supplement.arm_configs import (
     PRO5000_BASE,
@@ -45,6 +45,7 @@ from training.t076_cross_backbone.arm_configs import (
 )
 from training.t076_cross_backbone.gpu_budget import estimate_t076_budget
 from training.t076_cross_backbone.rollout_and_cache import (
+    ABORT_FAIL_RATE,
     ABORT_INTERNAL_ERROR,
     ABORT_PRIVATE_TAG,
     LiveArmMonitor,
@@ -69,10 +70,10 @@ from training.t076_cross_backbone.weight_locks import (
     assert_not_legacy_run_dir,
     check_grading_packages,
     dev100_data_paths,
-    load_locked_author_lookup,
     print_dev100_manifest,
     print_grading_packages,
     print_weight_lock,
+    unique_object,
     verify_all_model_locks,
     verify_dev100_pretest_manifest,
 )
@@ -134,27 +135,65 @@ def load_monitor_history(
             STATUS_HISTORY_CORRUPT, f"failure history {path.name} is not usable ({why}); file left untouched"
         )
 
+    summary = path.with_name(f"t076_{mode}_{group}_summary.json")
+    if path.is_symlink() or summary.is_symlink():
+        raise corrupt("symlink")
     if not path.exists():
-        if slots_exist:
-            raise corrupt("missing although slot records exist")
+        if slots_exist or summary.exists() or path.with_name(path.name + ".tmp").exists():
+            raise corrupt("missing despite prior run evidence")
         return {"arms": {}, "incidents": []}
+
+    def read(p: Path) -> dict[str, Any]:
+        return json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = read(path)
         head = {k: doc[k] for k in ("schema", "run_version", "mode", "group")}
         hist, incidents = doc["arms"], doc["incidents"]
+        kind, reason = doc["abort_kind"], doc["abort_reason"]
         ok = (
             head == {"schema": MONITOR_HISTORY_SCHEMA, "run_version": T076_RUN_VERSION, "mode": mode, "group": group}
-            and isinstance(incidents, list)
+            and kind in (None, ABORT_PRIVATE_TAG, ABORT_FAIL_RATE, ABORT_INTERNAL_ERROR)
+            and (reason is None if kind is None else isinstance(reason, str) and bool(reason.strip()))
+            and isinstance(incidents, list) and bool(incidents) == (kind == ABORT_PRIVATE_TAG)
             and set(hist) == set(arms)
+            and all(i["kind"] == ABORT_PRIVATE_TAG and i["arm_id"] in hist
+                    and i["stage"] in ("student_interaction", "student_posttest", "post_dialogue_view", "student_posttest_build")
+                    and isinstance(i["tags"], list) and type(i["message_index"]) is int for i in incidents)
         )
-        for h in hist.values():
-            values = [h[k] for k in _HISTORY_COUNTERS] + [h["rescued_by_kind"][k] for k in RESCUE_KINDS]
-            ok = ok and all(type(v) is int and v >= 0 for v in values)
-            ok = ok and h["final_failures"] <= h["raw_attempt_failures"]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        # Recompute derived fields with the same policy as the writer, including the failures alias.
+        check = LiveArmMonitor(arms)
+        for arm, h in hist.items():
+            values = [h[k] for k in (*_HISTORY_COUNTERS, "failures")] + [h["rescued_by_kind"][k] for k in RESCUE_KINDS]
+            if not all(type(v) is int and v >= 0 for v in values):
+                raise corrupt("invalid counter")
+            ok = ok and h["final_failures"] <= min(h["calls"], h["raw_attempt_failures"])
+            ok = ok and h["rescued_retries"] == sum(h["rescued_by_kind"].values())
+            check.seed_history(arm, rescued_by_kind=h["rescued_by_kind"], **{k: h[k] for k in _HISTORY_COUNTERS})
+        ok = ok and hist == check.snapshot()
+        if kind is None:
+            ok = ok and check.abort_kind is None
+        if kind == ABORT_FAIL_RATE:
+            # In-flight calls may have increased the denominator since the trip.
+            ok = ok and any(h["final_failures"] > 1 for h in hist.values())
+        if summary.exists():
+            # A previous summary can predate a crash on resume. Its counters are lower bounds.
+            prior = read(summary)
+            old = prior["live_arm_monitor"]
+            leaks = prior["private_tag_incidents"]
+            ok = ok and prior["mode"] == mode and prior["group"] == group and set(old) == set(arms)
+            ok = ok and prior["abort_kind"] in (None, ABORT_PRIVATE_TAG, ABORT_FAIL_RATE, ABORT_INTERNAL_ERROR)
+            ok = ok and bool(leaks) == (prior["abort_kind"] == ABORT_PRIVATE_TAG)
+            ok = ok and incidents[:len(leaks)] == leaks
+            ok = ok and all(type(old[a][k]) is int and 0 <= old[a][k] <= hist[a][k]
+                            for a in arms for k in _HISTORY_COUNTERS)
+            ok = ok and all(old[a]["failures"] == old[a]["final_failures"] for a in arms)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, ArithmeticError) as exc:
         raise corrupt(type(exc).__name__) from None
     if not ok:
-        raise corrupt("wrong header, arms or counters")
+        raise corrupt("inconsistent header, abort, incidents or counters")
+    if incidents:
+        raise T076HardStop("T076_HARD_STOP_PRIVATE_TAG_LEAK", f"private_tag_incidents: {len(incidents)}")
     return doc
 
 
@@ -297,6 +336,19 @@ def select_group_arms(group: str) -> tuple[str, ...]:
     )
 
 
+def _run_history(run_dir: Path, mode: str, group: str) -> tuple[Path, Path, dict[str, Any]]:
+    """Shared with the launchers so a bad restart cannot overwrite logs or receipts."""
+    transcript_dir = run_dir / "transcripts"
+    assert_not_legacy_run_dir(transcript_dir)
+    slots_jsonl = transcript_dir / f"t076_{mode}_{group}_slots.jsonl"
+    assert_not_legacy_run_dir(slots_jsonl)
+    monitor_hist_path = run_dir / f"t076_{mode}_{group}_monitor_history.json"
+    history = load_monitor_history(
+        monitor_hist_path, mode=mode, group=group, arms=select_group_arms(group), slots_exist=os.path.lexists(slots_jsonl),
+    )
+    return slots_jsonl, monitor_hist_path, history
+
+
 async def execute_group_run(
     *,
     mode: str,
@@ -317,17 +369,15 @@ async def execute_group_run(
     k_samples: int = 16,
     bootstrap_draws: int = 10_000,
     preflight: Optional[Mapping[str, Any]] = None,
+    verify_routes: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Core executable entry for Stage 1 smoke & Stage 2 full (shared by live Pro 5000 & synthetic E2E)."""
     specs = build_all_t076_arm_specs()
     target_arms = select_group_arms(group)
     assert_no_forbidden_stage01_path(run_dir)
     assert_not_legacy_run_dir(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(run_dir, 0o700)
-    transcript_dir = run_dir / "transcripts"
-    transcript_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(transcript_dir, 0o700)
+    slots_jsonl, monitor_hist_path, history = _run_history(run_dir, mode, group)
+    transcript_dir = slots_jsonl.parent
 
     prob_by_id = {str(p["source_id"]): p for p in problems}
     problem_ids = [str(p["source_id"]) for p in problems]
@@ -351,7 +401,6 @@ async def execute_group_run(
             run_version=T076_RUN_VERSION,
         )
 
-    slots_jsonl = transcript_dir / f"t076_{mode}_{group}_slots.jsonl"
     cache_state = load_cached_slots_state(
         slots_jsonl,
         expected_bindings=expected_bindings,
@@ -379,24 +428,29 @@ async def execute_group_run(
 
     # Seed the live monitor with ALL historical calls/failures/retries (never reset). The history file is
     # written before each slot row, so it can never hold less than the rows do.
-    monitor_hist_path = run_dir / f"t076_{mode}_{group}_monitor_history.json"
-    history = load_monitor_history(
-        monitor_hist_path, mode=mode, group=group, arms=target_arms,
-        slots_exist=slots_jsonl.is_file() and slots_jsonl.stat().st_size > 0,
-    )
     monitor = LiveArmMonitor(target_arms)
-    monitor.incidents.extend(history["incidents"])
     for a, h in history["arms"].items():
         landed = [r for r in [*fully_valid.values(), *partial_resumable.values()] if r["arm_id"] == a]
-        for key in ("calls", "final_failures"):
+        for key in _HISTORY_COUNTERS:
             if h[key] < sum(int(r[f"history_{key}"]) for r in landed):
                 raise T076HardStop(
                     STATUS_HISTORY_CORRUPT, f"failure history of arm {a} holds fewer {key} than its slot records"
                 )
         monitor.seed_history(a, rescued_by_kind=h["rescued_by_kind"], **{k: h[k] for k in _HISTORY_COUNTERS})
-    if monitor.incidents:
-        # A recorded leak is not cleared by a restart: someone has to look at it first.
-        monitor.trip(ABORT_PRIVATE_TAG, f"HARD STOP: private-tag incident on record: {monitor.incidents[0]}")
+    if verify_routes is not None:
+        verify_routes()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(run_dir, 0o700)
+    transcript_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(transcript_dir, 0o700)
+    if not slots_jsonl.exists():
+        # A zero-byte file is durable evidence of a start even if no slot ever lands.
+        slots_jsonl.touch(mode=0o600, exist_ok=False)
+        fd = os.open(transcript_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def persist_history() -> None:
         write_json_atomic(
@@ -618,7 +672,7 @@ async def execute_group_run(
             except Exception as exc:
                 # Unexpected error: stop dispatching everywhere, keep the history, report the first one
                 internal_errors.append(exc)
-                monitor.trip(ABORT_INTERNAL_ERROR, f"HARD STOP: unexpected {type(exc).__name__} in slot {dict(item)}")
+                monitor.trip(ABORT_INTERNAL_ERROR, f"HARD STOP: unexpected {type(exc).__name__} in slot")
 
     internal_errors: list[Exception] = []
     if duplicate_valid_count == 0 and not monitor.abort_event.is_set():
@@ -742,12 +796,6 @@ async def _run_live(args: argparse.Namespace) -> int:
     """Pro 5000 live entry. Every gate below raises T076HardStop before any model call."""
     from unittest.mock import patch as _mock_patch
 
-    from openai import AsyncOpenAI
-    from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
-    from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
-    from training.cs_bsp_t052.eval_dev100_4b import attach_t051_pretest_strict
-    from training.t049_test_sw.pretest import load_pretest_ckpt
-
     specs = build_all_t076_arm_specs()
     target_arms = select_group_arms(args.group)
     run_dir = Path(args.run_dir)
@@ -765,14 +813,22 @@ async def _run_live(args: argparse.Namespace) -> int:
         raise T076HardStop("T076_HARD_STOP_STAGE1_NOT_CONFIRMED", "full run requires --confirm-stage1-passed")
 
     # 2. Grading packages: versions and where they are really imported from
-    pkg_check = check_grading_packages(base_env_dir=args.base_env_dir, isolated_site_dir=args.isolated_site_dir)
+    pkg_check = check_grading_packages(base=base, base_env_dir=args.base_env_dir, isolated_site_dir=args.isolated_site_dir)
     print_grading_packages(pkg_check)
     if not pkg_check["ok"]:
         raise T076HardStop("T076_GRADING_PACKAGES_FAILED", f"grading packages: {pkg_check['errors']}")
 
+    from openai import AsyncOpenAI
+    from training.cs_bsp_t051.dataset_and_pretest import load_t051_dev100_dataset
+    from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
+    from training.cs_bsp_t052.eval_dev100_4b import attach_t051_pretest_strict
+    from training.t049_test_sw.pretest import load_pretest_ckpt
+
     # 3. Frozen data, pretest evidence, 178+100 keys, 100-problem author mapping
     pretest_path = Path(args.pretest_ckpt) if args.pretest_ckpt else dev100_data_paths(base)["pretest_ckpt"]
+    author_lookup: dict[str, dict[str, Any]] = {}
     manifest = verify_dev100_pretest_manifest(
+        author_lookup_out=author_lookup,
         base_dir=base,
         evidence_mode=args.pretest_evidence_mode,
         pretest_ckpt_path=pretest_path,
@@ -782,7 +838,7 @@ async def _run_live(args: argparse.Namespace) -> int:
     if not manifest["ok"]:
         raise T076HardStop("T076_HARD_STOP_PRETEST_OR_DATA", f"pretest/data checks: {manifest['errors'][:8]}")
     all_problems = _load_locked_dev100_problems(
-        base, run_dir, load_pretest_ckpt(pretest_path), load_t051_dev100_dataset, attach_t051_pretest_strict, _mock_patch
+        base, run_dir, author_lookup, load_pretest_ckpt(pretest_path), load_t051_dev100_dataset, attach_t051_pretest_strict, _mock_patch
     )
     if args.mode == "smoke":
         selected_problems = all_problems[:STAGE1_SMOKE_PROBLEM_COUNT]
@@ -817,11 +873,17 @@ async def _run_live(args: argparse.Namespace) -> int:
     for urls, served, what in routes:
         if not urls:
             raise T076HardStop("T076_HARD_STOP_SERVICE_ROUTING", f"missing API base for {what}")
-        for url in urls:
-            try:
-                verify_served_model_identity(url, served)
-            except Exception as exc:
-                raise T076HardStop("T076_HARD_STOP_SERVICE_ROUTING", f"{what}: {exc}") from None
+
+    def verify_routes() -> None:
+        # Defer even GET /models until history and landed slot counters agree.
+        for urls, served, what in routes:
+            for url in urls:
+                try:
+                    verify_served_model_identity(url, served)
+                except Exception as exc:
+                    raise T076HardStop(
+                        "T076_HARD_STOP_SERVICE_ROUTING", f"{what} routing mismatch: {type(exc).__name__}"
+                    ) from None
 
     def client(url: str, timeout_s: float) -> AsyncOpenAI:
         return AsyncOpenAI(base_url=url, api_key="EMPTY", max_retries=0, timeout=timeout_s)
@@ -849,6 +911,7 @@ async def _run_live(args: argparse.Namespace) -> int:
             grader=Qwen4HybridGrader(client=judge_client, model=args.qwen4_model_name),
             concurrency=int(args.concurrency),
             student_concurrency=int(args.student_concurrency),
+            verify_routes=verify_routes,
             preflight={"grading_packages": pkg_check, "dev100_manifest": manifest},
         )
     finally:
@@ -862,7 +925,8 @@ def _split_urls(raw: Optional[str]) -> list[str]:
 
 
 def _load_locked_dev100_problems(
-    base: Path, run_dir: Path, pretest_map: Mapping[Any, Any], load_dataset: Any, attach_pretest: Any, patch: Any
+    base: Path, run_dir: Path, author_lookup: Mapping[str, Any], pretest_map: Mapping[Any, Any],
+    load_dataset: Any, attach_pretest: Any, patch: Any,
 ) -> list[dict[str, Any]]:
     """Dev-100 problems from the locked inputs only.
 
@@ -870,7 +934,6 @@ def _load_locked_dev100_problems(
     hash the parquet; both are replaced here (locked mapping in, no file hashing per the 2026-12-26 rule).
     """
     paths = dev100_data_paths(base)
-    author_lookup = json.loads(paths["author_lookup"].read_text(encoding="utf-8"))
 
     def no_rebuild(*_a: Any, **_k: Any) -> Any:
         raise T076HardStop("T076_HARD_STOP_AUTHOR_LOOKUP", "rebuilding the author mapping is not allowed")
@@ -883,7 +946,8 @@ def _load_locked_dev100_problems(
             base=base, run_dir=run_dir, val_parquet=paths["val_parquet"], t023_jsonl=paths["t023_jsonl"],
             source_pretest_jsonl=paths["source_pretest_jsonl"], verify_sha256=False,
         )
-    load_locked_author_lookup(paths["author_lookup"], [p["source_id"] for p in ds["problems"]])
+    if set(author_lookup) != {str(p["source_id"]) for p in ds["problems"]}:
+        raise T076HardStop("T076_HARD_STOP_AUTHOR_LOOKUP", "author mapping source set mismatch")
     problems, _ = attach_pretest(ds["problems"], pretest_map)
     want = {(str(p["source_id"]), str(v["variant_id"])) for p in problems for v in p["selfbuilt_variants"]}
     want |= {(str(p["source_id"]), "author_transfer") for p in problems if p.get("author_variant")}
@@ -928,6 +992,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--student-concurrency", type=int, default=16)
     parser.add_argument("--confirm-stage1-passed", action="store_true")
+    parser.add_argument("--check-history-only", action="store_true")
     args = parser.parse_args(argv)
 
     if args.mode == "dry-run":
@@ -947,11 +1012,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     try:
+        if args.check_history_only:
+            _run_history(Path(args.run_dir), args.mode, args.group)
+            return 0
         return asyncio.run(_run_live(args))
     except T076HardStop as exc:
         status, detail = exc.status, str(exc)
     except Exception as exc:
-        status, detail = "T076_HARD_STOP_UNEXPECTED_ERROR", f"{type(exc).__name__}: {exc}"
+        status, detail = "T076_HARD_STOP_UNEXPECTED_ERROR", type(exc).__name__
     print(f"status: {status}")
     print("rc: 2")
     print(f"ERROR: {detail}", file=sys.stderr)

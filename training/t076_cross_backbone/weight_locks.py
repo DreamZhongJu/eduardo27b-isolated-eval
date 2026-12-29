@@ -40,13 +40,10 @@ from training.t070_csbsp_supplement.live_rollout import (
 )
 from training.t076_cross_backbone.arm_configs import (
     MODEL_LOCK_SPECS,
-    T076_BASE_ENV_NAME,
     T076_DEFAULT_MODEL_PATHS,
-    T076_L2S_SITE,
-    T076_L2S_SITE_PARTS,
-    T076_LEGACY_RUN_DIRNAME,
     T076_RUN_ROOT,
 )
+from training.t076_cross_backbone.path_guards import CONDA, ENV, SITE, grading_path_errors, is_legacy
 from training.t076_cross_backbone.pretest_evidence import (
     FROZEN_VAL_BYTES,
     PRETEST_CKPT_REL,
@@ -87,8 +84,12 @@ class T076HardStop(RuntimeError):
 
 def assert_not_legacy_run_dir(path: Path) -> None:
     """kit v9 never writes under runs/t076_cross_backbone_v1 (14 kept files from 2026-12-20)."""
-    if T076_LEGACY_RUN_DIRNAME in Path(os.path.abspath(path)).parts + Path(os.path.realpath(path)).parts:
-        raise T076HardStop("T076_HARD_STOP_LEGACY_RUN_DIR", f"refusing to write under {T076_LEGACY_RUN_DIRNAME}: {path}")
+    try:
+        if not is_legacy(path):
+            return
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise T076HardStop("T076_HARD_STOP_LEGACY_RUN_DIR", "refusing to write under legacy or unresolved path")
 
 
 # Confirmed expected provenance values for frozen Dev-100 pretest reuse
@@ -124,14 +125,9 @@ def _classify_origin(path_str: Optional[str], base_env_dir: Optional[str], isola
     return "other"
 
 
-def default_base_env_dir() -> str:
-    """Same lookup order as the launch scripts: $BASE/envs first, then the conda location."""
-    first = f"{PRO5000_BASE}/envs/{T076_BASE_ENV_NAME}"
-    return first if os.path.isdir(first) else f"/data/users/zhujie/miniconda3/envs/{T076_BASE_ENV_NAME}"
-
-
 def check_grading_packages(
     *,
+    base: Path = Path(PRO5000_BASE),
     base_env_dir: Optional[str] = None,
     isolated_site_dir: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -140,16 +136,18 @@ def check_grading_packages(
     math-verify and latex2sympy2-extended must come from the `pro5000-fast` env; latex2sympy2 must come
     from this task's already-installed `runs/t076_cross_backbone_v1/deps_l2s154/site`.
     """
-    base_env_dir = str(base_env_dir or default_base_env_dir())
-    isolated_site_dir = str(isolated_site_dir or T076_L2S_SITE)
-    errors: list[str] = []
-    if Path(base_env_dir).name != T076_BASE_ENV_NAME or not os.path.isdir(base_env_dir):
-        errors.append(f"base_env_dir must be an existing {T076_BASE_ENV_NAME} env: {base_env_dir}")
-    iso_path = Path(isolated_site_dir)
-    if tuple(iso_path.parts[-len(T076_L2S_SITE_PARTS):]) != T076_L2S_SITE_PARTS:
-        errors.append(f"isolated_site_dir must end with {'/'.join(T076_L2S_SITE_PARTS)}: {isolated_site_dir}")
-    if iso_path.is_symlink() or not iso_path.is_dir():
-        errors.append(f"isolated_site_dir missing or is a symlink: {isolated_site_dir}")
+    base = Path(base)
+    base_env_dir = str(base_env_dir or (base / ENV if (base / ENV).is_dir() else CONDA))
+    isolated_site_dir = str(isolated_site_dir or base / SITE)
+    try:
+        errors = grading_path_errors(base, Path(base_env_dir), Path(isolated_site_dir))
+    except (OSError, RuntimeError, ValueError):
+        errors = ["invalid grading path"]
+    if errors:
+        return {
+            "ok": False, "interpreter": sys.executable, "interpreter_prefix": sys.prefix,
+            "base_env_dir": base_env_dir, "isolated_site_dir": isolated_site_dir, "packages": {}, "errors": errors,
+        }
 
     added_sys_path = False
     if os.path.isdir(isolated_site_dir):
@@ -575,7 +573,7 @@ def _check_provenance_field(field: str, val: Any, errors: list[str], context: st
     allowed = EXPECTED_PRETEST_PROVENANCE[field]
     s_val = str(val).strip()
     if s_val not in allowed:
-        errors.append(f"provenance_mismatch:{context}:{field}={s_val!r} not in {allowed!r}")
+        errors.append(f"provenance_mismatch:{context}:{field}")
 
 
 def verify_frozen_pretest_ckpt(
@@ -617,13 +615,11 @@ def verify_frozen_pretest_ckpt(
     recorded_sha = _read_recorded_checksum(pretest_path)
     if recorded_expected_sha256 is not None:
         if not is_valid_sha256_hex(recorded_expected_sha256):
-            errors.append(f"invalid_recorded_pretest_sha256_format: {recorded_expected_sha256!r}")
+            errors.append("invalid_recorded_pretest_sha256_format")
         elif recorded_sha is None:
             errors.append("recorded_pretest_sha256_no_record: a value was given but none is recorded next to the file")
         elif recorded_sha != recorded_expected_sha256.strip().lower():
-            errors.append(
-                f"recorded_pretest_sha256_mismatch: sidecar={recorded_sha}, expected={recorded_expected_sha256}"
-            )
+            errors.append("recorded_pretest_sha256_mismatch")
 
     sibling_meta_path = pretest_path.parent / "pretest_meta.json"
     if sibling_meta_path.is_file():
@@ -633,7 +629,7 @@ def verify_frozen_pretest_ckpt(
                 for mf in EXPECTED_PRETEST_PROVENANCE:
                     _check_provenance_field(mf, smeta.get(mf), errors, "pretest_meta.json")
         except Exception as exc:
-            errors.append(f"invalid_pretest_meta_json: {exc}")
+            errors.append(f"invalid_pretest_meta_json: {type(exc).__name__}")
 
     seen_keys: set[tuple[str, str]] = set()
     dup_keys: list[list[str]] = []
@@ -653,8 +649,10 @@ def verify_frozen_pretest_ckpt(
             line_count += 1
             try:
                 rec = json.loads(raw)
+                if not isinstance(rec, dict):
+                    raise TypeError()
             except Exception as exc:
-                errors.append(f"invalid_json_line_{line_no}: {exc}")
+                errors.append(f"invalid_json_line_{line_no}: {type(exc).__name__}")
                 continue
             sid = str(rec.get("source_id", ""))
             vid = str(rec.get("variant_id", ""))
@@ -674,30 +672,20 @@ def verify_frozen_pretest_ckpt(
             else:
                 other_line_count += 1
 
-            k_val = rec.get("k_samples")
-            sc_val = rec.get("student_calls")
-            ns_val = rec.get("n_scored")
-            sf_val = rec.get("student_failed")
-            gtf_val = rec.get("grader_tech_failed")
-            gf_legacy = rec.get("grader_failures")
+            for field in ("k_samples", "student_calls", "n_scored"):
+                if type(rec.get(field)) is not int or rec[field] != expected_k_samples:
+                    bad_field_keys.append(field)
+            for field in ("student_failed", "grader_tech_failed", "grader_failures"):
+                if field == "grader_failures" and field not in rec:
+                    continue
+                if type(rec.get(field)) is not int or rec[field] != 0:
+                    failed_keys.append(field)
 
-            if k_val is None or int(k_val) != int(expected_k_samples):
-                bad_field_keys.append(f"{sid}::{vid}:k_samples={k_val}")
-            if sc_val is None or int(sc_val) != int(expected_k_samples):
-                bad_field_keys.append(f"{sid}::{vid}:student_calls={sc_val}")
-            if ns_val is None or int(ns_val) != int(expected_k_samples):
-                bad_field_keys.append(f"{sid}::{vid}:n_scored={ns_val}")
-            if sf_val is None or int(sf_val) != 0:
-                failed_keys.append(f"{sid}::{vid}:student_failed={sf_val}")
-            if gtf_val is None or int(gtf_val) != 0:
-                failed_keys.append(f"{sid}::{vid}:grader_tech_failed={gtf_val}")
-            if gf_legacy is not None and int(gf_legacy) != 0:
-                failed_keys.append(f"{sid}::{vid}:grader_failures={gf_legacy}")
-
-            if rec.get("n_correct") is not None and ns_val and int(ns_val) > 0 and rec.get("p_pre") is not None:
-                exp_p = float(rec["n_correct"]) / float(ns_val)
-                if abs(float(rec["p_pre"]) - exp_p) > 1e-6:
-                    bad_field_keys.append(f"{sid}::{vid}:p_pre_mismatch")
+            n, scored, prob = rec.get("n_correct"), rec.get("n_scored"), rec.get("p_pre")
+            if n is not None and prob is not None and type(scored) is int and scored == expected_k_samples:
+                if (type(n) is not int or not 0 <= n <= scored or type(prob) not in (int, float)
+                        or not 0 <= prob <= 1 or abs(prob - n / scored) > 1e-6):
+                    bad_field_keys.append("p_pre")
 
             for mk in EXPECTED_PRETEST_PROVENANCE:
                 if rec.get(mk) is not None:
@@ -705,7 +693,7 @@ def verify_frozen_pretest_ckpt(
                     _check_provenance_field(mk, rec.get(mk), errors, f"line_{line_no}")
 
     if dup_keys:
-        errors.append(f"duplicate_pretest_keys: {len(dup_keys)} (sample={dup_keys[:5]})")
+        errors.append(f"duplicate_pretest_keys: {len(dup_keys)}")
     if sb_count != int(expected_sb_keys):
         errors.append(f"selfbuilt_key_count_mismatch: got {sb_count}, expected {expected_sb_keys}")
     if auth_count != int(expected_auth_keys):
@@ -724,9 +712,9 @@ def verify_frozen_pretest_ckpt(
                 f"expected_key_set_mismatch: missing={len(exp_set - seen_keys)}, extra={len(seen_keys - exp_set)}"
             )
     if bad_field_keys:
-        errors.append(f"pretest_field_mismatch: {len(bad_field_keys)} (sample={bad_field_keys[:5]})")
+        errors.append(f"pretest_field_mismatch: {len(bad_field_keys)} fields={sorted(set(bad_field_keys))}")
     if failed_keys:
-        errors.append(f"pretest_tech_failures_present: {len(failed_keys)} (sample={failed_keys[:5]})")
+        errors.append(f"pretest_tech_failures_present: {len(failed_keys)} fields={sorted(set(failed_keys))}")
 
     return {
         "ok": len(errors) == 0,
@@ -789,29 +777,31 @@ def dev100_data_paths(base_dir: Path) -> dict[str, Path]:
     }
 
 
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
 def load_locked_author_lookup(lookup_path: Path, expected_source_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
     """T-051 author mapping, locked to exactly the 100 Dev problems. No older mapping, no training data."""
     want = {str(x) for x in expected_source_ids}
     path = Path(lookup_path)
-    if not path.is_file() or path.stat().st_size == 0:
-        raise T076HardStop("T076_HARD_STOP_AUTHOR_LOOKUP", f"author mapping missing (no fallback allowed): {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        raise T076HardStop("T076_HARD_STOP_AUTHOR_LOOKUP", f"author mapping is not valid JSON: {path}") from None
-    if not isinstance(data, dict):
-        raise T076HardStop("T076_HARD_STOP_AUTHOR_LOOKUP", f"author mapping is not an object: {path}")
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        if not isinstance(data, dict):
+            raise TypeError()
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        raise T076HardStop("T076_HARD_STOP_AUTHOR_LOOKUP", f"author mapping invalid: {type(exc).__name__}") from None
     bad = 0
     for ent in data.values():
-        try:
-            ok = (
-                str(ent["transfer_problem"]).strip() != ""
-                and str(ent["transfer_answer"]).strip() != ""
-                and 0.0 <= float(ent["pre_solve_rate_transfer_problem"]) <= 1.0
-            )
-        except (KeyError, TypeError, ValueError):
-            ok = False
-        bad += (not ok)
+        rate = ent.get("pre_solve_rate_transfer_problem") if isinstance(ent, dict) else None
+        if not (
+            type(rate) in (float, int) and 0 <= rate <= 1
+            and all(isinstance(ent.get(k), str) and ent[k].strip() for k in ("transfer_problem", "transfer_answer"))
+        ):
+            bad += 1
     if len(want) != EXPECTED_DEV100_PRETEST_AUTH_KEYS or set(data) != want or bad:
         raise T076HardStop(
             "T076_HARD_STOP_AUTHOR_LOOKUP",
@@ -827,6 +817,7 @@ def verify_dev100_pretest_manifest(
     evidence_mode: Optional[str] = None,
     pretest_ckpt_path: Optional[Path] = None,
     recorded_pretest_sha256: Optional[str] = None,
+    author_lookup_out: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Verify frozen Dev-100 data, author mapping, 178+100 pretest keys and pretest evidence (no hashing)."""
     from training.cs_bsp_t051.dataset_and_pretest import EXPECTED_SOURCE_PRETEST_SHA256
@@ -838,7 +829,13 @@ def verify_dev100_pretest_manifest(
     evidence = verify_pretest_evidence(
         evidence_mode, pretest_ckpt=pt_path, val_parquet=paths["val_parquet"], expected_ckpt=paths["pretest_ckpt"]
     )
-    errors: list[str] = list(evidence["errors"])
+    if not evidence["ok"]:
+        # Never reopen a rejected checkpoint (including symlinks refused by the evidence reader).
+        return {
+            "ok": False, "files": {}, "pretest_ckpt": {}, "pretest_evidence": evidence,
+            "author_lookup_entries": 0, "computed_file_hash": False, "errors": evidence["errors"],
+        }
+    errors: list[str] = []
     files_out: dict[str, Any] = {}
     for name, path, recorded_ref in (
         ("dev100_val_parquet", paths["val_parquet"], EXPECTED_T026_VAL_PARQUET_SHA256),
@@ -870,7 +867,7 @@ def verify_dev100_pretest_manifest(
 
     # Frozen problem list -> exact 178+100 key lock, and the 100-problem author mapping lock
     expected_keys: Optional[list[tuple[str, str]]] = None
-    author_entries = 0
+    author_lookup: dict[str, dict[str, Any]] = {}
     try:
         fz = read_frozen_dev100_keys(paths["val_parquet"])
         if (
@@ -885,7 +882,7 @@ def verify_dev100_pretest_manifest(
             )
         expected_keys = sorted(fz["all_keys"])
         try:
-            author_entries = len(load_locked_author_lookup(paths["author_lookup"], sorted(fz["source_ids"])))
+            author_lookup = load_locked_author_lookup(paths["author_lookup"], sorted(fz["source_ids"]))
         except T076HardStop as exc:
             errors.append(str(exc))
     except Exception as exc:
@@ -897,12 +894,15 @@ def verify_dev100_pretest_manifest(
         expected_keys=expected_keys,
     )
     errors.extend(pt_check["errors"])
+    if not errors and author_lookup_out is not None:
+        # Pass validated entries in memory only. Never include author content in the receipt.
+        author_lookup_out.update(author_lookup)
     return {
         "ok": len(errors) == 0,
         "files": files_out,
         "pretest_ckpt": pt_check,
         "pretest_evidence": evidence,
-        "author_lookup_entries": author_entries,
+        "author_lookup_entries": len(author_lookup),
         "computed_file_hash": False,
         "errors": errors,
     }
@@ -1087,8 +1087,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.verify_lfs_sha256:
         return refuse("T076_PRECHECK_FAILED", "--verify-lfs-sha256 is disabled per owner 2026-12-26 decision.")
 
-    pkg_res = check_grading_packages(base_env_dir=args.base_env_dir, isolated_site_dir=args.isolated_site_dir)
-    if args.check_grading_packages:
+    if not args.check_grading_packages:
+        if not is_valid_evidence_mode(args.pretest_evidence_mode):
+            return refuse(
+                "T076_PRETEST_EVIDENCE_MODE_NOT_SELECTED",
+                "--pretest-evidence-mode is required and must be raw_and_report (all three checks; Inbox #16)",
+            )
+        out_p = Path(args.out_json)
+        try:
+            assert_not_legacy_run_dir(out_p)
+        except T076HardStop as exc:
+            return refuse(exc.status, str(exc))
+
+    pkg_res = check_grading_packages(base=Path(args.base), base_env_dir=args.base_env_dir, isolated_site_dir=args.isolated_site_dir)
+    if args.check_grading_packages or not pkg_res["ok"]:
         rc = 0 if pkg_res["ok"] else 2
         print(f"status: {'T076_GRADING_PACKAGES_OK' if pkg_res['ok'] else 'T076_GRADING_PACKAGES_FAILED'}")
         print(f"rc: {rc}")
@@ -1097,33 +1109,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  ERROR: {e}", file=sys.stderr)
         return rc
 
-    if not is_valid_evidence_mode(args.pretest_evidence_mode):
-        return refuse(
-            "T076_PRETEST_EVIDENCE_MODE_NOT_SELECTED",
-            "--pretest-evidence-mode is required and must be raw_and_report (all three checks; Inbox #16)",
-        )
-    out_p = Path(args.out_json)
-    try:
-        assert_not_legacy_run_dir(out_p)
-    except T076HardStop as exc:
-        return refuse(exc.status, str(exc))
-
     base = Path(args.base)
-    hard_errors: list[str] = [f"grading_pkg:{e}" for e in pkg_res["errors"]]
-    manifest = verify_dev100_pretest_manifest(
-        base_dir=base,
-        evidence_mode=args.pretest_evidence_mode,
-        pretest_ckpt_path=(Path(args.pretest_ckpt) if args.pretest_ckpt else None),
-        recorded_pretest_sha256=args.recorded_pretest_sha256,
-    )
-    hard_errors.extend(manifest["errors"])
-    locks, _toks, lock_errors = verify_all_model_locks(
+    try:
+        manifest = verify_dev100_pretest_manifest(
+            base_dir=base,
+            evidence_mode=args.pretest_evidence_mode,
+            pretest_ckpt_path=(Path(args.pretest_ckpt) if args.pretest_ckpt else None),
+            recorded_pretest_sha256=args.recorded_pretest_sha256,
+        )
+    except Exception as exc:
+        return refuse("T076_PRECHECK_FAILED", f"pretest/data: {type(exc).__name__}")
+    if not manifest["ok"]:
+        print_dev100_manifest(manifest)
+        return refuse("T076_PRECHECK_FAILED", f"pretest/data errors: {len(manifest['errors'])}")
+    locks, _toks, hard_errors = verify_all_model_locks(
         qwen38_dir=Path(args.qwen38_dir),
         eduardo_dir=Path(args.eduardo_dir),
         qwen4_dir=Path(args.qwen4_dir),
         student_dir=Path(args.student_dir),
     )
-    hard_errors.extend(lock_errors)
 
     rc = 2 if hard_errors else 0
     status = "T076_PRECHECK_FAILED" if hard_errors else "T076_PRECHECK_OK"

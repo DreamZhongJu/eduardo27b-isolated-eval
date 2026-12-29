@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-import hashlib
 import io
 import json
 import os
@@ -410,7 +409,7 @@ def _write_synthetic_pretest_ckpt(
         )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return "c" * 64  # Synthetic recorded value, never a digest of the fixture.
 
 
 _STANDARD_TUTOR_CYCLE = [
@@ -533,6 +532,7 @@ class TestT076Stage0(unittest.TestCase):
             # 1) Valid T-051 pretest (no file hash computed!)
             pt = root / "pretest" / "pretest_ckpt.jsonl"
             pt_sha = _write_synthetic_pretest_ckpt(pt)
+            self.assertEqual(pt_sha, "c" * 64)
             # An expected value without any record next to the file is "no record" and must stop
             no_rec = verify_frozen_pretest_ckpt(pt, recorded_expected_sha256=pt_sha)
             self.assertFalse(no_rec["ok"])
@@ -1286,7 +1286,7 @@ class TestT076Stage0(unittest.TestCase):
                 repo = Path(__file__).resolve().parents[2]
                 p = subprocess.run(
                     [sys.executable, "-B", "-m", "training.t076_cross_backbone.weight_locks", "--check-grading-packages",
-                     "--base-env-dir", str(env), "--isolated-site-dir", str(iso)],
+                     "--base", str(case), "--base-env-dir", str(env), "--isolated-site-dir", str(iso)],
                     cwd=repo, capture_output=True, text=True,
                     env={**os.environ, "PYTHONPATH": ":".join(map(str, (site, homes["other"], iso, repo)))},
                 )
@@ -1302,9 +1302,9 @@ class TestT076Stage0(unittest.TestCase):
                 ("missing", {"l2s_home": "none"}, "latex2sympy2:expected=1.5.4@isolated,got=None"),
                 ("l2s_in_env", {"l2s_home": "env"}, "mod_origin=base_env"),
                 ("ext_elsewhere", {"ext_home": "other"}, "mod_origin=other"),
-                ("symlinked_site", {"link": True}, "missing or is a symlink"),
-                ("wrong_env", {"env_name": "another-env"}, "must be an existing pro5000-fast env"),
-                ("v9_site", {"iso_run": "t076_cross_backbone_v9"}, "isolated_site_dir must end with"),
+                ("symlinked_site", {"link": True}, "isolated_site_dir must be the designated site"),
+                ("wrong_env", {"env_name": "another-env"}, "base_env_dir must be the designated pro5000-fast"),
+                ("v9_site", {"iso_run": "t076_cross_backbone_v9"}, "isolated_site_dir must be the designated site"),
             ):
                 rc, out, _ = run(name, **kw)
                 self.assertEqual(rc, 2, f"{name}: {out}")
@@ -1673,6 +1673,41 @@ class TestT076V9(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_28b_zero_slots_history_must_survive_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td) / "first"
+            clients = self._clients(tutor_cycle=[("plan</think>\n\n[Spine] 1) read", "stop")])
+            tutor = clients[0]["qwen38_27b"][0]
+            slots, hist = self._slots_and_history(rd)
+            summary = rd / "t076_smoke_qwen38_eduardo_group_summary.json"
+
+            def run():
+                return asyncio.run(self._group(rd, _MockHybridGrader(), clients, concurrency=1))
+
+            self.assertEqual(run()["status"], "T076_HARD_STOP_PRIVATE_TAG_LEAK")
+            self.assertEqual(slots.read_bytes(), b"")
+            self.assertEqual(len(tutor.prompts_seen), 1)
+            saved = json.loads(hist.read_text())
+            for edit in ({"incidents": []}, {"abort_kind": None}, {"abort_kind": "wrong"},
+                         {"incidents": [], "abort_kind": None, "abort_reason": None}, None):
+                hist.unlink() if edit is None else hist.write_text(json.dumps({**saved, **edit}))
+                before = {p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}
+                with self.assertRaises(T076HardStop) as cm:
+                    run()
+                self.assertEqual(cm.exception.status, "T076_HARD_STOP_MONITOR_HISTORY_CORRUPT")
+                self.assertEqual({p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}, before)
+            with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                self.assertEqual(runner_main(["--check-history-only", "--mode", "smoke", "--run-dir", str(rd)]), 2)
+            slots.unlink()
+            with self.assertRaises(T076HardStop):
+                run()  # summary alone, as in v9
+            summary.unlink()
+            slots.touch()
+            with self.assertRaises(T076HardStop):
+                run()  # interrupted before summary
+            self.assertEqual(len(tutor.prompts_seen), 1)
+            self.assertFalse(clients[1][0].messages_seen)
+
     def test_29_history_write_is_atomic_and_follows_every_final_failure(self) -> None:
         from training.t076_cross_backbone.runner import write_json_atomic
 
@@ -1750,7 +1785,13 @@ class TestT076V9(unittest.TestCase):
             p = Path(td) / "author_transfer_lookup.json"
             p.write_text(json.dumps(good))
             self.assertEqual(len(load_locked_author_lookup(p, ids)), 100)
+            p.write_text('{"s0":' + json.dumps(good["s0"]) + "," + json.dumps(good)[1:])
+            with self.assertRaises(T076HardStop):
+                load_locked_author_lookup(p, ids)
             for bad in (
+                {**good, "s7": {**good["s7"], "transfer_answer": None}},
+                {**good, "s7": {**good["s7"], "transfer_problem": []}},
+                {**good, "s7": {**good["s7"], "pre_solve_rate_transfer_problem": True}},
                 {k: v for k, v in good.items() if k != "s7"}, {**good, "extra": good["s0"]},
                 {**good, "s7": {**good["s7"], "transfer_problem": " "}}, {**good, "s7": {"transfer_problem": "q"}}, [],
             ):
@@ -1761,6 +1802,36 @@ class TestT076V9(unittest.TestCase):
             p.unlink()
             with self.assertRaises(T076HardStop):
                 load_locked_author_lookup(p, ids)
+
+    def test_31b_rejected_evidence_not_reopened_or_echoed(self) -> None:
+        from training.t076_cross_backbone.synthetic_pro5000 import write_dev100
+        from training.t076_cross_backbone import weight_locks as locks
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            write_dev100(base)
+            paths = dev100_data_paths(base)
+            ckpt = paths["pretest_ckpt"]
+            raw = ckpt.read_bytes().replace(b"syn000", b"SENTINEL_ID", 1)
+            for value in (b"15", b'"SENTINEL_VALUE"'):
+                bad = raw.replace(b'"k_samples":16', b'"k_samples":' + value, 1)
+                self.assertNotEqual(raw, bad)
+                ckpt.write_bytes(bad)
+                check = verify_frozen_pretest_ckpt(ckpt)
+                self.assertFalse(check["ok"])
+                self.assertNotIn("SENTINEL", str(check["errors"]))
+                buf = io.StringIO()
+                with patch.object(locks, "check_grading_packages", return_value={"ok": True}), \
+                        patch.object(locks, "verify_frozen_pretest_ckpt") as reread, \
+                        patch.object(locks, "verify_all_model_locks") as models, \
+                        patch("sys.stdout", buf), patch("sys.stderr", buf):
+                    rc = weight_locks_main(["--base", td, "--pretest-evidence-mode", "raw_and_report",
+                                            "--out-json", str(base / "receipt.json")])
+                self.assertEqual(rc, 2)
+                self.assertIn("ckpt_bad_rows", buf.getvalue())
+                self.assertNotRegex(buf.getvalue(), "SENTINEL|Traceback")
+                reread.assert_not_called()
+                models.assert_not_called()
 
     # --- item 7
     def test_32_model_dirs_exact_names_bytes_fields_and_records(self) -> None:
@@ -1850,6 +1921,82 @@ class TestT076V9(unittest.TestCase):
             )
             self.assertEqual((p.returncode, p.stdout), (2, ""), name)
             self.assertIn("must be raw_and_report", p.stderr)
+
+    def test_34_launchers_refuse_before_writing_or_importing(self) -> None:
+        from training.t076_cross_backbone.path_guards import ENV, SITE
+        from training.t076_cross_backbone.synthetic_pro5000 import write_fake_dist
+
+        here = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base"
+            old = base / SITE.parts[0] / SITE.parts[1]
+            (base / SITE).mkdir(parents=True)
+            old.chmod(0o755)
+            (base / ENV / "bin").mkdir(parents=True)
+            # No launch beyond the guard can succeed, even if the guard regresses.
+            fake = base / ENV / "bin" / "python"
+            fake.write_text("#!/bin/sh\nexit 99\n")
+            fake.chmod(0o700)
+            (base / "alias").symlink_to(old)
+            fresh = base / "fresh"
+            fresh.mkdir()
+            (fresh / "logs").symlink_to(old)
+            log_file = base / "log_file"
+            (log_file / "logs").mkdir(parents=True)
+            (log_file / "logs" / "vllm_qwen4.log").symlink_to(old / "target")
+            other = Path(td) / "elsewhere" / SITE
+            write_fake_dist(other, "latex2sympy2", "latex2sympy2", "1.5.4")
+            env = {"BASE": str(base), "PATH": os.environ["PATH"], "CONFIRM_STAGE1_PASSED": "1"}
+
+            def state():
+                return {p: (p.lstat().st_mode, p.lstat().st_ctime_ns) for p in [base, *base.rglob("*")]}
+
+            scripts = sorted(here.glob("run_stage*.sh"))
+            self.assertEqual(len(scripts), 3)
+            for script in scripts:
+                for path in (old, old / "new", base / "alias" / "new", fresh, log_file, base / "other_site"):
+                    wrong_site = path.name == "other_site"
+                    site = other if wrong_site else base / SITE
+                    before = state()
+                    proc = subprocess.run(
+                        ["bash", str(script)], cwd=here.parents[1], capture_output=True, text=True,
+                        env={**env, "RUN_DIR": str(path), "T076_L2S_SITE": str(site)},
+                    )
+                    self.assertEqual(proc.returncode, 2, (script, path, proc.stderr))
+                    self.assertIn("GRADING_PACKAGES_FAILED" if wrong_site else "LEGACY_RUN_DIR", proc.stderr)
+                    self.assertEqual(state(), before, (script, path))
+
+    def test_35_grading_paths_anchored_at_base_before_import(self) -> None:
+        from training.t076_cross_backbone.path_guards import ENV, SITE, grading_path_errors
+        from training.t076_cross_backbone import weight_locks as locks
+
+        with tempfile.TemporaryDirectory() as td:
+            base, other = Path(td) / "base", Path(td) / "other"
+            for root in (base, other):
+                (root / SITE).mkdir(parents=True)
+                (root / ENV).mkdir(parents=True)
+            self.assertFalse(grading_path_errors(base, base / ENV, base / SITE))
+
+            def reject(env, site):
+                with patch.object(locks.importlib_metadata, "distribution") as metadata, \
+                        patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()), \
+                        patch.object(locks.importlib, "import_module") as imports:
+                    rc = weight_locks_main(["--base", str(base), "--check-grading-packages",
+                                            "--base-env-dir", str(env), "--isolated-site-dir", str(site)])
+                self.assertEqual(rc, 2)
+                imports.assert_not_called()
+                metadata.assert_not_called()
+
+            reject(other / ENV, base / SITE)
+            reject(base / ENV, other / SITE)
+            for rel in (ENV, SITE):
+                p = (base / rel).parent
+                saved = p.with_name(p.name + "_saved")
+                p.rename(saved)
+                p.symlink_to((other / rel).parent)
+                reject(base / ENV, base / SITE)
+                p.unlink()
+                saved.rename(p)
 
 
 if __name__ == "__main__":
