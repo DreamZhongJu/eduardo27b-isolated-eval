@@ -174,8 +174,8 @@ for ln in (old_rd / "exam" / "exam_attempts_ledger.jsonl").read_text(encoding="u
     fails += int(ev.get("n_failed", 0))
 
 limit = max(1.0, calls * 0.01)
-if calls <= 0 or fails <= 0 or fails > limit:
-    print(f"ERROR: resume_ledger_not_eligible calls={calls} failures={fails} stop_limit={limit:.2f}")
+if calls < 62496 or fails <= 0 or fails > limit:
+    print(f"ERROR: resume_ledger_not_eligible calls={calls} min_calls=62496 failures={fails} stop_limit={limit:.2f}")
     raise SystemExit(2)
 
 print(f"{calls} {fails} {limit:.2f}")
