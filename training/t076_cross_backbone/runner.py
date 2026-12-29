@@ -89,6 +89,8 @@ _PARTIAL_REUSABLE_REASONS = (
 TUTOR_TIMEOUT_S = 600.0
 STUDENT_TIMEOUT_S = 300.0
 JUDGE_TIMEOUT_S = 300.0
+# Match the T-051 Qwen4HybridGrader default without importing grading dependencies in history-only mode.
+JUDGE_MAX_ATTEMPTS = 3
 
 MONITOR_HISTORY_SCHEMA = "t076_monitor_history_v1"
 STATUS_HISTORY_CORRUPT = "T076_HARD_STOP_MONITOR_HISTORY_CORRUPT"
@@ -133,14 +135,19 @@ def _valid_monitor_snapshot(arms, hist, incidents, kind, reason) -> bool:
         return False
     check = LiveArmMonitor(arms)
     for arm, h in hist.items():
-        values = [h[k] for k in (*_HISTORY_COUNTERS, "failures")] + [h["rescued_by_kind"][k] for k in RESCUE_KINDS]
+        rescued = h["rescued_by_kind"]
+        values = [h[k] for k in (*_HISTORY_COUNTERS, "failures")] + [rescued[k] for k in RESCUE_KINDS]
         if not all(type(v) is int and v >= 0 for v in values):
             return False
         if (h["final_failures"] > h["calls"]
-                or h["rescued_retries"] != sum(h["rescued_by_kind"].values())
+                or h["rescued_retries"] != sum(rescued.values())
+                or (h["calls"] == 0 and h["rescued_retries"] != 0)
+                or rescued["dialogue_request"] + rescued["posttest_batch"] > h["calls"]
+                or rescued["judge_internal"] > (JUDGE_MAX_ATTEMPTS - 1) * h["calls"]
+                or rescued["dialogue_rerun"] + rescued["posttest_sample_retry"] > h["retries"]
                 or h["rescued_retries"] + h["final_failures"] > h["raw_attempt_failures"]):
             return False
-        check.seed_history(arm, rescued_by_kind=h["rescued_by_kind"], **{k: h[k] for k in _HISTORY_COUNTERS})
+        check.seed_history(arm, rescued_by_kind=rescued, **{k: h[k] for k in _HISTORY_COUNTERS})
     if hist != check.snapshot() or (kind is None and check.abort_kind is not None):
         return False
     # In-flight calls may have increased the denominator, but a rate trip always took >1 failure.
@@ -918,7 +925,7 @@ async def _run_live(args: argparse.Namespace) -> int:
             tutor_clients_by_model=tutor_clients,
             student_clients=student_clients,
             student_model_name=args.student_model_name,
-            grader=Qwen4HybridGrader(client=judge_client, model=args.qwen4_model_name),
+            grader=Qwen4HybridGrader(client=judge_client, model=args.qwen4_model_name, max_attempts=JUDGE_MAX_ATTEMPTS),
             concurrency=int(args.concurrency),
             student_concurrency=int(args.student_concurrency),
             verify_routes=verify_routes,

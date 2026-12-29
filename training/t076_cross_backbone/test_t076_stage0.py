@@ -1612,6 +1612,45 @@ class TestT076V9(unittest.TestCase):
         asyncio.run(_run())
 
     # --- item 4
+    def test_27b_rescue_bounds_in_history_and_previous_summary(self) -> None:
+        from inspect import signature
+        from training.cs_bsp_t051.qwen4_judges import Qwen4HybridGrader
+        from training.t076_cross_backbone import runner
+
+        limit = signature(Qwen4HybridGrader).parameters["max_attempts"].default - 1
+
+        def snapshot(calls, retries, **rescues):
+            mon = LiveArmMonitor(T076_GROUP1_ARMS)
+            total = sum(rescues.values())
+            mon.seed_history("C1", calls=calls, retries=retries, raw_attempt_failures=total,
+                             rescued_retries=total, rescued_by_kind=rescues)
+            return mon.snapshot()
+
+        # Each bad summary is below the corresponding valid history on every counter.
+        cases = (
+            (snapshot(1, 0, judge_internal=limit), snapshot(0, 0, judge_internal=limit)),
+            (snapshot(2, 0, judge_internal=limit + 1), snapshot(1, 0, judge_internal=limit + 1)),
+            (snapshot(2, 0, dialogue_request=1, posttest_batch=1),
+             snapshot(1, 0, dialogue_request=1, posttest_batch=1)),
+            (snapshot(3, 2, dialogue_rerun=1, posttest_sample_retry=1),
+             snapshot(3, 1, dialogue_rerun=1, posttest_sample_retry=1)),
+            (snapshot(1, 1, dialogue_rerun=1), snapshot(0, 1, dialogue_rerun=1)),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td) / RUN_ROOT / "bounds"
+            rd.mkdir(parents=True)
+            _, hist = self._slots_and_history(rd)
+            summary = rd / "t076_smoke_qwen38_eduardo_group_summary.json"
+            common = dict(mode="smoke", group="qwen38_eduardo_group", abort_kind=None, abort_reason=None)
+            args = ["--check-history-only", "--mode", "smoke", "--base", td, "--run-dir", str(rd)]
+            for valid, invalid in cases:
+                hist.write_text(json.dumps(dict(common, schema=runner.MONITOR_HISTORY_SCHEMA,
+                                                run_version=runner.T076_RUN_VERSION, incidents=[], arms=valid)))
+                for prior, expected in ((valid, 0), (invalid, 2)):
+                    summary.write_text(json.dumps(dict(common, private_tag_incidents=[], live_arm_monitor=prior)))
+                    with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                        self.assertEqual(runner_main(args), expected, prior["C1"])
+
     def test_28_failure_history_survives_exception_and_corruption_stops(self) -> None:
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:

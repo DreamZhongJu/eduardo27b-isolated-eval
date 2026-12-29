@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
+from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import tempfile
 import time
 from typing import Any, Optional
 import unittest
+from unittest.mock import patch
 
 from training.t076_cross_backbone.synthetic_pro5000 import (
     JUDGE,
@@ -113,6 +115,22 @@ class _LiveCase(unittest.TestCase):
     def doc(run_dir: Path, what: str) -> dict[str, Any]:
         return json.loads((run_dir / f"t076_smoke_qwen38_eduardo_group_{what}.json").read_text())
 
+    def assert_bad_rescue_stops(self, svc, rd, arm, calls, kind, count):
+        path = rd / "t076_smoke_qwen38_eduardo_group_monitor_history.json"
+        history = self.doc(rd, "monitor_history")
+        h = history["arms"][arm]
+        self.assertEqual((h["calls"], h["retries"], h["raw_attempt_failures"]), (calls, 0, 0))
+        h["raw_attempt_failures"] = h["rescued_retries"] = h["rescued_by_kind"][kind] = count
+        with self.subTest(arm=arm, calls=calls, kind=kind), replaced_file(path, json.dumps(history).encode()):
+            before = {p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}
+            # Every restart is a fresh subprocess. Count even the GET /models connections.
+            with patch.object(ThreadingHTTPServer, "process_request", autospec=True,
+                              side_effect=ThreadingHTTPServer.process_request) as requests:
+                rc, f, out = self.run_live(svc, rd, concurrency=1)
+            self.assertEqual((rc, f["status"]), (2, "T076_HARD_STOP_MONITOR_HISTORY_CORRUPT"), out[-1000:])
+            requests.assert_not_called()
+            self.assertEqual({p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}, before)
+
     def wait_rows_and_failure(self, p: subprocess.Popen, run_dir: Path, n: int) -> None:
         """Until `n` slots have landed AND one final failure is on disk (the judge needs 3 attempts for that)."""
         path = run_dir / "transcripts" / "t076_smoke_qwen38_eduardo_group_slots.jsonl"
@@ -196,6 +214,7 @@ class TestLiveHappyPath(_LiveCase):
             self.assert_closed(rd, rc2, f2, out2)
             self.assertEqual(svc.model_calls, before)
             self.assertEqual(f2["calls"], f["calls"])
+            self.assert_bad_rescue_stops(svc, rd, "C1", 258, "dialogue_rerun", 1)
             ports = svc.ports()
         for port in ports:
             with socket.socket() as sk:
@@ -354,6 +373,9 @@ class TestLiveLeakC1(_LeakCase):
             self.assertEqual((rc, f["status"]), (2, "T076_HARD_STOP_PRIVATE_TAG_LEAK"), out[-1000:])
             self.assertEqual({p: p.stat().st_ctime_ns for p in [rd, *rd.rglob("*")]}, before)
             self.assertEqual(svc.model_calls, {"tutor": 1})
+            self.assert_bad_rescue_stops(svc, rd, "C2", 0, "dialogue_request", 1)
+            self.assert_bad_rescue_stops(svc, rd, "C1", 1, "judge_internal", 3)
+            self.assert_bad_rescue_stops(svc, rd, "C1", 1, "dialogue_rerun", 1)
             data = self.doc(rd, "monitor_history")
             for content in (None, json.dumps({**data, "incidents": []}).encode()):
                 with replaced_file(path, content):
