@@ -541,6 +541,7 @@ class TestT090Stage0(unittest.TestCase):
                 fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
                 smoke_call_fn=lambda base, model, msgs, s: ("reasoning...", model, "stop"),
                 nll_call_fn=lambda base, model, ids: ([None] + ([-1.5] if model == "student-base" else [-0.5]) * (len(ids) - 1), model),
+                grader_fn=lambda sol, gold: {"acc": 0.0, "incorrect_format": 0 if "\\boxed" in sol else 1},
             )
             self.assertTrue(sv["ok"])
             self.assertFalse(sv["gain_peeked"])
@@ -563,6 +564,7 @@ class TestT090Stage0(unittest.TestCase):
                     fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
                     smoke_call_fn=lambda base, model, msgs, s: ("   ", model, "stop"),
                     nll_call_fn=lambda base, model, ids: ([None] + ([-1.5] if model == "student-base" else [-0.5]) * (len(ids) - 1), model),
+                    grader_fn=lambda sol, gold: {"acc": 0.0, "incorrect_format": 1},
                 )
 
     def test_budget_estimator(self) -> None:

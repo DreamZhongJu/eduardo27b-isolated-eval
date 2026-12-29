@@ -26,6 +26,7 @@ from .closed_book_eval import (
     _canonical_item_keys,
     build_closed_book_messages,
     check_response_model_identity,
+    make_rule_grader,
     run_closed_book_exam,
     verify_adapter_manifest_for_eval,
     verify_server_models,
@@ -507,15 +508,19 @@ def run_smoke_verify(
     smoke_call_fn: Optional[Any] = None,
     nll_call_fn: Optional[Any] = None,
     fetch_models_fn: Optional[Any] = None,
+    grader_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Audit Section 1 Item 6 strict smoke gate (NO gain peeking!).
+    """Audit Section 1 Item 6 strict smoke gate + Round 2 grader smoke check (NO gain/accuracy peeking!).
 
     Checks:
       1. Adapter manifests match ALL locked hyperparams AND exact half ``source_ids`` (no wrong half!).
       2. ``loss_decreased == True`` in manifest.
       3. Server exposes exact model IDs (``base`` + ``ep{min_tier}-A/B``).
       4. With formal ``max_tokens=800``, 100% of smoke replies are non-empty and match requested model.
-      5. Server-side aggregate mean NLL on the SAME batch of training text is strictly lower for
+      5. Real grading function runs cleanly on every smoke reply (no silent fallback; missing ``'acc'``
+         raises); reports ONLY ``grader_ok``, ``grader_calls``, ``missing_boxed``, ``truncated``
+         — NEVER accuracy, correctness, or gain!
+      6. Server-side aggregate mean NLL on the SAME batch of training text is strictly lower for
          each trained adapter than ``student-base`` (proves adapter truly took effect in vLLM!).
     """
     m_a = adapter_name(min_tier, "A")
@@ -579,28 +584,65 @@ def run_smoke_verify(
         return txt, getattr(resp, "model", None), fr
 
     caller = smoke_call_fn or _default_smoke_call
-    counts: Dict[str, Dict[str, int]] = {}
+    grader = grader_fn or make_rule_grader(allow_simple_fallback=False)
+    counts: Dict[str, Dict[str, Any]] = {}
     total_calls = 0
+    total_grader_calls = 0
+    total_missing_boxed = 0
+    total_truncated = 0
     for idx, m_name in enumerate(smoke_models):
         non_empty = 0
         min_len = None
+        m_grader_calls = 0
+        m_missing_boxed = 0
+        m_truncated = 0
         for j, it in enumerate(items):
             msgs = build_closed_book_messages(str(it["problem"]))
             api_base = api_bases[(idx + j) % len(api_bases)]
             raw_ret = caller(api_base, m_name, msgs, seed + idx * 13 + j)
             txt, ret_model = raw_ret[0], raw_ret[1]
+            fr = str(raw_ret[2]) if len(raw_ret) >= 3 else ""
             check_response_model_identity(m_name, ret_model)
             total_calls += 1
             ln_txt = len(str(txt).strip())
             if ln_txt > 0:
                 non_empty += 1
             min_len = ln_txt if min_len is None else min(min_len, ln_txt)
+            is_trunc = fr.lower() == "length"
+            if is_trunc:
+                m_truncated += 1
+                total_truncated += 1
+            # Round 2 Item 1: invoke real grader to catch broken grading before training 6 students.
+            # NEVER store, aggregate, print, or return accuracy / correctness / gain!
+            g_res = grader(str(txt), str(it["answer"]))
+            if not isinstance(g_res, Mapping) or "acc" not in g_res:
+                raise RuntimeError(
+                    f"SMOKE FAIL: grader result missing required 'acc' key for model={m_name}"
+                )
+            m_grader_calls += 1
+            total_grader_calls += 1
+            is_missing_box = (
+                bool(int(g_res["incorrect_format"]))
+                if "incorrect_format" in g_res
+                else ("\\boxed" not in str(txt))
+            )
+            if is_missing_box:
+                m_missing_boxed += 1
+                total_missing_boxed += 1
         # Item 6: ALL replies must be non-empty (100%!)
         if non_empty != len(items):
             raise RuntimeError(
                 f"SMOKE FAIL: model {m_name} produced empty reply ({non_empty}/{len(items)} non-empty)!"
             )
-        counts[m_name] = {"calls": len(items), "non_empty": non_empty, "min_chars": int(min_len or 0)}
+        counts[m_name] = {
+            "calls": len(items),
+            "non_empty": non_empty,
+            "min_chars": int(min_len or 0),
+            "grader_ok": True,
+            "grader_calls": m_grader_calls,
+            "missing_boxed": m_missing_boxed,
+            "truncated": m_truncated,
+        }
 
     # Item 6: server-side aggregate mean NLL check on SAME training text batch
     if tokenizer is None:
@@ -642,8 +684,13 @@ def run_smoke_verify(
         "max_tokens_used": int(max_tokens),
         "calls": total_calls,
         "models": counts,
+        "grader_ok": True,
+        "grader_calls": total_grader_calls,
+        "missing_boxed_total": total_missing_boxed,
+        "truncated_total": total_truncated,
         "nll_checks": nll_checks,
         "gain_peeked": False,
+        "accuracy_reported": False,
     }
 
 
@@ -887,6 +934,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"calls: {res['calls']}")
         print("failures: 0")
         print(f"gain_peeked: {res['gain_peeked']}")
+        print(f"accuracy_reported: {res['accuracy_reported']}")
+        print(f"smoke_grader_ok: {res['grader_ok']}")
+        print(f"smoke_grader_calls: {res['grader_calls']}")
+        print(f"smoke_missing_boxed_total: {res['missing_boxed_total']}")
+        print(f"smoke_truncated_total: {res['truncated_total']}")
         print(f"max_tokens_used: {res['max_tokens_used']}")
         print(f"smoke_models: {json.dumps(res['models'], sort_keys=True)}")
         print(f"smoke_nll_checks: {json.dumps(res['nll_checks'], sort_keys=True)}")

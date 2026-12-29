@@ -410,6 +410,7 @@ class TestT090Rework1(unittest.TestCase):
                 lp = -1.5 if model == BASE_MODEL_NAME else -0.6
                 return [None] + [lp] * (len(ids) - 1), model
 
+            _ok_grader = lambda sol, gold: {"acc": 0.0, "incorrect_format": 0 if "\\boxed" in sol else 1}
             res = run_smoke_verify(
                 run_dir=rd,
                 api_bases=["http://g0/v1", "http://g1/v1"],
@@ -427,6 +428,7 @@ class TestT090Rework1(unittest.TestCase):
                 fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
                 smoke_call_fn=_ok_call,
                 nll_call_fn=_ok_nll,
+                grader_fn=_ok_grader,
             )
             self.assertTrue(res["ok"])
             self.assertEqual(res["max_tokens_used"], 800)
@@ -442,7 +444,7 @@ class TestT090Rework1(unittest.TestCase):
                     run_dir=rd, api_bases=["http://g0/v1"], min_tier=1, lora_r=16, lora_alpha=32, lora_dropout=0.0,
                     lr=1e-4, batch_size=8, max_seq_len=4096, save_dtype="bfloat16", seed=42, max_tokens=800,
                     tokenizer=tok, fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
-                    smoke_call_fn=_one_empty, nll_call_fn=_ok_nll,
+                    smoke_call_fn=_one_empty, nll_call_fn=_ok_nll, grader_fn=_ok_grader,
                 )
 
             # Fail 2: adapter NLL >= base NLL (adapter inactive!) MUST fail!
@@ -453,7 +455,7 @@ class TestT090Rework1(unittest.TestCase):
                     run_dir=rd, api_bases=["http://g0/v1"], min_tier=1, lora_r=16, lora_alpha=32, lora_dropout=0.0,
                     lr=1e-4, batch_size=8, max_seq_len=4096, save_dtype="bfloat16", seed=42, max_tokens=800,
                     tokenizer=tok, fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
-                    smoke_call_fn=_ok_call, nll_call_fn=_bad_nll,
+                    smoke_call_fn=_ok_call, nll_call_fn=_bad_nll, grader_fn=_ok_grader,
                 )
 
     # ── Item 7: raw responses 0600, truncated counts as wrong, missing 'acc' hard-stops, 7-model telemetry ──
