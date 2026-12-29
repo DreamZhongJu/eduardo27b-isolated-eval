@@ -26,6 +26,7 @@ QRC=$?
 printf '%s\n' "${Q}"
 if [ "${QRC}" -ne 0 ]; then
   echo "ERROR: quota_rc=${QRC}"
+  echo "prep_rc=2"
   exit 2
 fi
 
@@ -41,6 +42,7 @@ function gib(v, n, u) {
   if (u == "T" || u == "t") return n * 1024
   return n / 1048576
 }
+{ sub(/^[ \t]+/, "") }
 /^\/[^ \t]+[ \t]*$/ { pend = $1; next }
 {
   if (pend != "") { line = pend " " $0; pend = "" } else { line = $0 }
@@ -64,18 +66,21 @@ END {
     exit 2
   }
 }
-' || exit 2
+' || { echo "prep_rc=2"; exit 2; }
 
 if [ ! -d "${SRC_DIR}" ] || [ ! -f "${SRC_DIR}/.t090_commit" ] || [ "$(cat "${SRC_DIR}/.t090_commit")" != "${COMMIT}" ]; then
   echo "ERROR: src_missing_or_commit_mismatch=${SRC_DIR}"
+  echo "prep_rc=2"
   exit 2
 fi
 if [ ! -d "${SITE_DIR}" ]; then
   echo "ERROR: isolated_site_missing=${SITE_DIR}"
+  echo "prep_rc=2"
   exit 2
 fi
 if [ ! -s "${EDU_REPO}/eduardo/configs/prompts/student_prompt.txt" ]; then
   echo "ERROR: student_prompt_missing=${EDU_REPO}/eduardo/configs/prompts/student_prompt.txt"
+  echo "prep_rc=2"
   exit 2
 fi
 

@@ -23,6 +23,7 @@ QRC=$?
 printf '%s\n' "${Q}"
 if [ "${QRC}" -ne 0 ]; then
   echo "ERROR: quota_rc=${QRC}"
+  echo "install_rc=2"
   exit 2
 fi
 
@@ -38,6 +39,7 @@ function gib(v, n, u) {
   if (u == "T" || u == "t") return n * 1024
   return n / 1048576
 }
+{ sub(/^[ \t]+/, "") }
 /^\/[^ \t]+[ \t]*$/ { pend = $1; next }
 {
   if (pend != "") { line = pend " " $0; pend = "" } else { line = $0 }
@@ -61,30 +63,34 @@ END {
     exit 2
   }
 }
-' || exit 2
+' || { echo "install_rc=2"; exit 2; }
 
 if [ -e "${SITE_DIR}" ]; then
   echo "ERROR: site_dir_already_exists=${SITE_DIR}"
+  echo "install_rc=2"
   exit 2
 fi
 if [ -e "${SRC_DIR}" ]; then
   echo "ERROR: src_dir_already_exists=${SRC_DIR}"
+  echo "install_rc=2"
   exit 2
 fi
 
-mkdir -p "${SRC_DIR}" || { echo "ERROR: mkdir_src_failed=${SRC_DIR}"; exit 2; }
+mkdir -p "${SRC_DIR}" || { echo "ERROR: mkdir_src_failed=${SRC_DIR}"; echo "install_rc=2"; exit 2; }
 if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
   "https://gh-proxy.org/https://github.com/DreamZhongJu/eduardo27b-isolated-eval/archive/${COMMIT}.tar.gz" \
   | tar -xzf - --strip-components=1 -C "${SRC_DIR}"; then
   echo "ERROR: download_or_extract_failed partial_dir_left=${SRC_DIR}"
+  echo "install_rc=2"
   exit 2
 fi
 
 if [ ! -f "${SRC_DIR}/scripts/install_l2s154_isolated.sh" ] || [ ! -f "${SRC_DIR}/t090_closed_book/stage1_runner.py" ]; then
   echo "ERROR: extracted_files_missing partial_dir_left=${SRC_DIR}"
+  echo "install_rc=2"
   exit 2
 fi
-printf '%s\n' "${COMMIT}" > "${SRC_DIR}/.t090_commit" || { echo "ERROR: write_commit_marker_failed"; exit 2; }
+printf '%s\n' "${COMMIT}" > "${SRC_DIR}/.t090_commit" || { echo "ERROR: write_commit_marker_failed"; echo "install_rc=2"; exit 2; }
 
 bash "${SRC_DIR}/scripts/install_l2s154_isolated.sh" --confirm-install
 INST_RC=$?
