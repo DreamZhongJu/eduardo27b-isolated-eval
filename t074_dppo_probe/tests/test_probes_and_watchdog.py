@@ -3,6 +3,7 @@ nvidia-smi parsers, read-only EduardoRL version check, pinned-memory and sync-pe
 """
 from __future__ import annotations
 
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -233,11 +234,11 @@ def test_req7_eduardorl_readonly_version_check_no_autoswitch(tmp_path):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("# stub\n", encoding="utf-8")
 
-    # No .git and no git binary -> head_unavailable_core_files_present, never auto-switches
+    # No .git and no git binary -> not verifiable, so it fails closed and never auto-switches
     r_nogit = check_eduardorl_version_readonly(repo, expected_commit="a" * 40, git_bin="")
     assert r_nogit["status"] == "head_unavailable_core_files_present"
     assert r_nogit["auto_switched"] is False
-    assert r_nogit["ok"] is True
+    assert r_nogit["ok"] is False
 
     # Detached .git/HEAD mismatch -> fails read-only check WITHOUT modifying HEAD
     (repo / ".git").mkdir()
@@ -253,6 +254,69 @@ def test_req7_eduardorl_readonly_version_check_no_autoswitch(tmp_path):
     r_ok = check_eduardorl_version_readonly(repo, expected_commit="a" * 40, git_bin="")
     assert r_ok["status"] == "matched"
     assert r_ok["ok"] is True
+
+
+def _fake_eduardorl(root):
+    for rel in ("reward_function.py", "eduardo_interaction.py", "eduardo_agent_loop.py", "metrics/correctness.py",
+                "configs/eduardo_base.yaml", "configs/user.yaml"):
+        p = root / "eduardo" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# fake content\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("case", ["no_git_command", "git_rc_-127", "git_missing_at_path", "git_times_out",
+                                  "real_git_no_repo", "head_not_text", "dangling_ref", "empty_ref"])
+def test_m2_unreadable_head_fails_closed(tmp_path, monkeypatch, case):
+    repo, git_bin = _fake_eduardorl(tmp_path / "EduardoRL"), "git"
+    if case == "no_git_command":
+        git_bin = None
+        monkeypatch.setattr("t074_dppo_probe.resource_watchdog.shutil.which", lambda _name: None)
+    elif case == "git_rc_-127":
+        monkeypatch.setattr("t074_dppo_probe.resource_watchdog.subprocess.run",
+                            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, -127, "", "git: not found"))
+    elif case == "git_missing_at_path":
+        git_bin = str(tmp_path / "no-such-git")
+    elif case == "git_times_out":
+        def slow(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+        monkeypatch.setattr("t074_dppo_probe.resource_watchdog.subprocess.run", slow)
+    elif case == "real_git_no_repo":
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    else:
+        git_bin = ""
+        (repo / ".git" / "refs").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_bytes(b"\xff\xfe" if case == "head_not_text" else b"ref: refs/main\n")
+        if case == "empty_ref":
+            (repo / ".git" / "refs" / "main").write_text("\n", encoding="utf-8")
+    r = check_eduardorl_version_readonly(repo, git_bin=git_bin)
+    assert r["ok"] is False and r["status"] == "head_unavailable_core_files_present"
+    assert r["observed_commit"] is None and r["auto_switched"] is False
+    assert "could not be read" in r["reason"]
+    if case == "git_rc_-127":
+        assert "rc=-127" in r["reason"]
+
+
+@pytest.mark.parametrize("source", ["git", "dot_git"])
+def test_m2_only_the_exact_frozen_head_passes(tmp_path, monkeypatch, source):
+    frozen = "e8c89b7293e65e632149571b16a1c2d4e33c77fe"
+    repo = _fake_eduardorl(tmp_path / "EduardoRL")
+    (repo / ".git").mkdir()
+
+    def check(head):
+        if source == "git":
+            monkeypatch.setattr("t074_dppo_probe.resource_watchdog.subprocess.run",
+                                lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, head + "\n", ""))
+            return check_eduardorl_version_readonly(repo, git_bin="git")
+        (repo / ".git" / "HEAD").write_text(head + "\n", encoding="utf-8")
+        return check_eduardorl_version_readonly(repo, git_bin="")
+
+    ok = check(frozen)
+    assert ok["ok"] is True and ok["status"] == "matched" and ok["reason"] is None
+    for other in ("b" * 40, frozen[:-1] + "0"):
+        bad = check(other)
+        assert bad["ok"] is False and bad["status"] == "commit_mismatch" and "differs" in bad["reason"]
 
 
 def test_req7_pinned_pow2_and_sync_peak_calculators():

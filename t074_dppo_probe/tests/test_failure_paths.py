@@ -295,6 +295,63 @@ def test_r11_children_that_outlive_a_crashed_trainer_are_killed(orchestrate, own
     assert time.monotonic() - t0 < 40  # killed, not waited for (the child sleeps 60 s)
 
 
+@pytest.mark.parametrize("stuck", ["trainer_late_exit", "trainer_never_reaped", "service_late_exit"])
+def test_m1_wait_timeout_after_sigkill_does_not_abort_the_release(orchestrate, monkeypatch, stuck):
+    """``wait(30)`` after SIGKILL times out: services are still closed, GPUs checked and the summary written."""
+    target = "student_0" if stuck.startswith("service") else "trainer"
+    real_spawn, real_verify = SmallOrchestrator._spawn, SmallOrchestrator._verify_gpus_empty
+    real_waits, gpu_checks, timed_out = [], [], []
+
+    def spawn(self, name, cmd, env):
+        managed = real_spawn(self, name, cmd, env)
+        if name == target:
+            proc = managed.proc
+            real_wait, real_poll = proc.wait, proc.poll
+            real_waits.append(real_wait)
+
+            def wait(timeout=None):
+                if timeout == 30:
+                    timed_out.append(name)
+                    raise subprocess.TimeoutExpired(proc.args, timeout)
+                return real_wait(timeout=timeout)
+
+            proc.wait = wait
+            if stuck == "trainer_never_reaped":
+                proc.poll = lambda: None if timed_out else real_poll()
+        return managed
+
+    def verify(self):
+        gpu_checks.append([m.proc.poll() is not None for m in self.services])
+        return real_verify(self)
+
+    monkeypatch.setattr(SmallOrchestrator, "_spawn", spawn)
+    monkeypatch.setattr(SmallOrchestrator, "_verify_gpus_empty", verify)
+    orch, rc, s = orchestrate(busy_gpu_after=1.0, code=STUBBORN)
+    for real_wait in real_waits:
+        real_wait(timeout=10)  # do not leave a zombie behind
+
+    names = [e["event"] for e in s["events"]]
+    role = "service" if target == "student_0" else "trainer"
+    event = next(e for e in s["events"] if e["event"] == f"{role}_wait_timeout_after_sigkill")
+    managed = orch.trainer if role == "trainer" else orch.services[0]
+    assert timed_out == [target] and (event["name"], event["pid"]) == (target, managed.proc.pid)
+    assert [n for n in names if n in ORDER] == ORDER
+    closed = [e["name"] for e in s["events"] if e["event"] == "closed"]
+    assert closed == [n for n in ("trainer", "student_0") if n != target]  # never claim the stuck one was closed
+    assert gpu_checks == [[True]]  # called once, after the service was gone
+    assert s["post_release_gpu_check"]["all_empty"] is True
+    assert find_run_processes(orch.run_id) == []
+
+    on_disk = json.loads((orch.layout.run_dir / "probe_summary.json").read_text(encoding="utf-8"))
+    assert on_disk == json.loads(json.dumps(s))
+    assert rc == 1 and on_disk["status"] == "stopped_gpu_mem_threshold_exceeded"
+    if stuck == "trainer_never_reaped":
+        assert s["remaining_processes"] == [orch.trainer.proc.pid] and s["released_cleanly"] is False
+        assert "still alive" in s["cleanup_summary"]["skipped"]
+    else:
+        assert s["remaining_processes"] == [] and s["released_cleanly"] is True
+
+
 def test_r11_hard_limit_kills_without_grace(orchestrate):
     t0 = time.monotonic()
     limits = WatchdogLimits(hard_limit_s=3, release_deadline_s=10**6)

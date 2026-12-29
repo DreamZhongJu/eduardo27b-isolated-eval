@@ -226,51 +226,65 @@ def check_eduardorl_version_readonly(
     missing_files = [rel for rel in required_rel_files if not (rdir / rel).is_file()]
 
     observed_head: Optional[str] = None
+    head_error = "git not found"
     method = "none"
     git_exe = git_bin if git_bin is not None else shutil.which("git")
     if git_exe:
-        proc = subprocess.run(
-            [git_exe, "-C", str(rdir), "rev-parse", "HEAD"],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            observed_head = proc.stdout.strip()
-            method = "git_rev_parse"
+        try:
+            proc = subprocess.run(
+                [git_exe, "-C", str(rdir), "rev-parse", "HEAD"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            head_error = f"git could not run: {type(exc).__name__}"
+        else:
+            head_error = f"git rev-parse HEAD rc={proc.returncode}"
+            if proc.returncode == 0 and proc.stdout.strip():
+                observed_head = proc.stdout.strip()
+                method = "git_rev_parse"
 
     # Read-only fallback directly reading .git/HEAD if git binary is absent
     if observed_head is None:
         dot_git = rdir / ".git"
-        head_file = dot_git / "HEAD" if dot_git.is_dir() else None
-        if head_file is not None and head_file.is_file():
-            raw = head_file.read_text(encoding="utf-8").strip()
-            if raw.startswith("ref: "):
-                ref_path = dot_git / raw[5:].strip()
-                if ref_path.is_file():
-                    observed_head = ref_path.read_text(encoding="utf-8").strip()
-                    method = "dot_git_ref_file"
-            elif re.fullmatch(r"[0-9a-fA-F]{40}", raw):
-                observed_head = raw
-                method = "dot_git_head_file"
+        try:
+            head_file = dot_git / "HEAD" if dot_git.is_dir() else None
+            if head_file is not None and head_file.is_file():
+                raw = head_file.read_text(encoding="utf-8").strip()
+                if raw.startswith("ref: "):
+                    ref_path = dot_git / raw[5:].strip()
+                    if ref_path.is_file():
+                        observed_head = ref_path.read_text(encoding="utf-8").strip() or None
+                        method = "dot_git_ref_file"
+                elif re.fullmatch(r"[0-9a-fA-F]{40}", raw):
+                    observed_head = raw
+                    method = "dot_git_head_file"
+            head_error += "; no usable HEAD in .git"
+        except (OSError, UnicodeDecodeError) as exc:
+            head_error += f"; .git unreadable: {type(exc).__name__}"
 
+    reason: Optional[str] = None
     if missing_files:
         status = "missing_core_files"
         ok = False
     elif observed_head is None:
         status = "head_unavailable_core_files_present"
-        ok = True  # Read-only note: core files present; HEAD cannot be verified without .git/git
+        ok = False  # fail closed: core files alone do not prove the frozen version
+        reason = f"EduardoRL HEAD could not be read, version not verified ({head_error})"
     elif observed_head == expected_commit:
         status = "matched"
         ok = True
     else:
         status = "commit_mismatch"
         ok = False
+        reason = "EduardoRL HEAD differs from the frozen commit"
 
     return {
         "status": status,
+        "reason": reason,
         "repo_dir": str(rdir),
         "expected_commit": expected_commit,
         "observed_commit": observed_head,

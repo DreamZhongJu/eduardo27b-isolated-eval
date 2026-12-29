@@ -378,7 +378,13 @@ class LaunchOrchestrator:
             except subprocess.TimeoutExpired:
                 pass
             signal_group(m.proc, signal.SIGKILL)  # also sweeps group members that outlived the leader
-            m.proc.wait(timeout=30)
+            try:
+                m.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                # Not reaped (e.g. stuck in a driver call). The rest of the release must still run.
+                role = "trainer" if m is self.trainer else "service"
+                self._event(f"{role}_wait_timeout_after_sigkill", name=m.name, pid=m.proc.pid)
+                continue
             self._event("closed", name=m.name, returncode=m.proc.returncode)
 
     def _reap_leftovers(self) -> list[int]:
@@ -416,6 +422,9 @@ class LaunchOrchestrator:
         self._close(list(reversed(self.services)), self.timeouts.service_grace_s)
         self._event("services_closed")
         left = self._reap_leftovers()
+        # A killed process can lose its environment before it is gone, so the run-id scan alone would miss it.
+        managed = [m for m in (self.trainer, *self.services) if m is not None]
+        left = sorted({*left, *(m.proc.pid for m in managed if m.proc.poll() is None)})
         if self.watchdog is not None:
             self.watchdog.stop()
         gpu = self._verify_gpus_empty()

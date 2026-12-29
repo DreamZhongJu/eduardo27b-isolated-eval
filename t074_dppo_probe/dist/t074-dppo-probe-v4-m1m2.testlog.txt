@@ -1,0 +1,231 @@
+T-074 v4 M1/M2 fix: raw test output, run on cu04 (CPU only) from the unpacked t074-dppo-probe-v4-m1m2.zip.
+pytest runs used: CUDA_VISIBLE_DEVICES= python -B -m pytest -p no:cacheprovider -q -rs --tb=short <args>, seven groups at the same time.
+Real ray 2.55.1, verl 0.7.1, hydra 1.3.2; the 27B network, vLLM engine, services, nvidia-smi and quota are stand-ins.
+
+##### package and CLI
+$ sha256sum t074-dppo-probe-v4-m1m2.zip
+ba363bb7b79860fb4dd8b692bcbf8c716efaa1c5864265b7fb7ef2995cd470bd  t074-dppo-probe-v4-m1m2.zip
+$ python -B -m compileall -q t074_dppo_probe  (pyc written to a separate cache dir)
+compileall_rc=0
+$ python -B -m t074_dppo_probe.run_probe --check-only --mode cu04-dryrun --work-root <tmp> --eduardorl-dir <EduardoRL@e8c89b7>
+{
+  "mode": "cu04-dryrun",
+  "gpu_used": 0,
+  "model_calls": 0,
+  "frozen_refs": {
+    "t017_commit": "526ee983679e9406f3eb517eefb972f4ed214f82",
+    "eduardorl_commit": "e8c89b7293e65e632149571b16a1c2d4e33c77fe"
+  },
+  "locked_thresholds": {
+    "gpu_mem_stop_mib": 66073,
+    "mem_available_min_gib": 96.0,
+    "tmp_write_stop_gib": 2.0,
+    "quota_soft_limit_gib": 300.0,
+    "step_duration_stop_min": 45,
+    "release_deadline_min": 105,
+    "hard_limit_min": 120,
+    "clip_norm_rtol": 0.0001,
+    "clip_norm_atol": 1e-06,
+    "ray_object_store_bytes": 8589934592
+  },
+  "recomputed_budgets": {
+    "a7_total_params": 27356728560,
+    "a7_lang_params": 26895998464,
+    "a7_vision_params": 460730096,
+    "state_4x_pow2_all_grad_gib": 495.24,
+    "state_4x_pow2_text_only_gib": 489.21,
+    "sync_peak_revised_gib_range": [
+      32.2,
+      38.5
+    ]
+  },
+  "checks": {
+    "rlimit_core_zero": {
+      "passed": true,
+      "value": [
+        0,
+        0
+      ]
+    },
+    "no_tmp_and_zmq_both_ends": {
+      "passed": true,
+      "zmq_handle_bytes": 69,
+      "eduardo_conv_dir_not_devnull": true,
+      "tmp_fallback_rejected": true
+    },
+    "resolved_config_and_topology": {
+      "passed": true,
+      "override_count": 120,
+      "interaction_config_rel": "eduardo/eduardo_interaction_config.yaml",
+      "interaction_config_rendered": true,
+      "summary": {
+        "strategy": "fsdp2",
+        "offload_policy": true,
+        "param_offload": false,
+        "optimizer_offload": false,
+        "freeze_vision_tower": false,
+        "lora_rank": 0,
+        "tutor_gpus": 4,
+        "tutor_tp": 4,
+        "expected_tutor_replicas": 1,
+        "train_batch_size": 4,
+        "rollout_n": 16,
+        "ppo_mini_batch_size": 2,
+        "num_minibatches_per_step": 2,
+        "total_training_steps": 2,
+        "save_freq": -1,
+        "test_freq": -1,
+        "ray_object_store_memory": 8589934592,
+        "teacher_turn_max_tokens": 662,
+        "reward_config_location": "custom_reward_function"
+      },
+      "topology": {
+        "tutor_replicas": 1,
+        "tutor_tp": 4,
+        "tutor_gpus": 4
+      }
+    },
+    "serving_layout_4_2_2": {
+      "passed": true,
+      "judge_has_language_model_only": true,
+      "judge_thinking_disabled": true,
+      "student_replicas": 2
+    },
+    "checkpoint_save_trap": {
+      "passed": true,
+      "trainer_trapped": true,
+      "fsdp_ckpt_mgr_trapped": true
+    },
+    "cpu_threads_and_numa": {
+      "passed": true,
+      "ray_forced_single_thread_detected": true,
+      "effective_target_threads": 24,
+      "effective_torch_num_threads": 24,
+      "numa_node_count": 1
+    },
+    "data_and_sanitize_guards": {
+      "passed": true,
+      "dev_test_path_blocked": true,
+      "student_unclosed_tag_immediate_stop": true,
+      "teacher_private_tag_leak_blocked": true,
+      "truncated_thinking_cleared_to_empty": true
+    }
+  },
+  "pro5000_live_pending": [
+    "8_gpus_empty_and_no_compute_apps",
+    "host_mem_available_ge_96gib",
+    "personal_data_quota_under_300gib_soft_limit",
+    "a7_qwen4_llama_assets_present",
+    "eduardorl_readonly_version_match_no_autoswitch",
+    "real_fsdp2_cpu_offload_27b_forward_backward_peak_vram_and_ram",
+    "real_27b_cpu_adamw_moments_and_fp32_delta",
+    "real_vllm_tp4_weight_sync_peak_and_loaded_weight_match",
+    "real_step2_rollout_uses_step1_weights_within_105m"
+  ],
+  "failures": [],
+  "cleanup": {
+    "pre_cleanup": {
+      "/home/m20265227048/tmp/m12/wk/r89fe": 0,
+      "/home/m20265227048/tmp/m12/wk/preflight_scratch/cache": 0,
+      "/home/m20265227048/tmp/m12/wk/preflight_scratch/tmp": 0,
+      "/home/m20265227048/tmp/m12/wk/preflight_scratch/z": 0,
+      "total_ephemeral_bytes": 0
+    },
+    "post_cleanup_ephemeral_bytes": 0,
+    "cleaned_paths": [
+      "/home/m20265227048/tmp/m12/wk/r89fe",
+      "/home/m20265227048/tmp/m12/wk/preflight_scratch/cache",
+      "/home/m20265227048/tmp/m12/wk/preflight_scratch/tmp",
+      "/home/m20265227048/tmp/m12/wk/preflight_scratch/z"
+    ],
+    "spill_files_detected": [],
+    "unauthorized_checkpoints": []
+  },
+  "status": "preflight_passed",
+  "rc": 0
+}
+--- MACHINE SUMMARY ---
+status: preflight_passed
+rc: 0
+calls: 0
+failures: 0
+mode: cu04-dryrun
+checks_passed: 7/7
+unauthorized_checkpoints: 0
+pro5000_live_pending_count: 9
+check_only_rc=0
+$ python -B -m t074_dppo_probe.run_probe   (no approval phrase)
+STOP: Live GPU launch is NOT authorized until code-diff review passes and lead assigns 8 GPUs. Use --check-only for zero-GPU preflight.
+status: launch_blocked_awaiting_approval
+rc: 3
+calls: 0
+failures: 0
+no_approval_rc=3
+
+##### zip members against the committed source tree
+members=42 unique=42 differing=[] only_in_zip=[] only_in_tree=[]
+suffixes= ['dist-info/METADATA', 'md', 'py'] largest_member_bytes= 35698
+zip_matches_tree_rc=0
+
+##### collected
+106 tests collected in 10.92s
+
+##### e2e_a
+$ pytest t074_dppo_probe/tests/test_launch_e2e.py -k normal_two or zero_advantage or blocked
+....                                                                     [100%]
+4 passed, 6 deselected in 411.91s (0:06:51)
+e2e_a_rc=0
+
+##### e2e_b
+$ pytest t074_dppo_probe/tests/test_launch_e2e.py -k gpu_memory or crash
+..                                                                       [100%]
+2 passed, 8 deselected in 326.25s (0:05:26)
+e2e_b_rc=0
+
+##### e2e_c
+$ pytest t074_dppo_probe/tests/test_launch_e2e.py -k oom or actor_killed
+..                                                                       [100%]
+2 passed, 8 deselected in 331.08s (0:05:31)
+e2e_c_rc=0
+
+##### e2e_d
+$ pytest t074_dppo_probe/tests/test_launch_e2e.py -k corrupt_sync or sigterm
+..                                                                       [100%]
+2 passed, 8 deselected in 259.30s (0:04:19)
+e2e_d_rc=0
+
+##### ranks
+$ pytest t074_dppo_probe/tests/test_four_rank_actor.py
+.......                                                                  [100%]
+=============================== warnings summary ===============================
+../site/ray/util/state/util.py:55
+  /home/m20265227048/tmp/m12/site/ray/util/state/util.py:55: DeprecationWarning: Ray state API is no longer experimental. Please import from `ray.util.state`. instead. Importing from `ray.experimental` will be deprecated in future releases. 
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+7 passed, 1 warning in 180.82s (0:03:00)
+ranks_rc=0
+
+##### units_a
+$ pytest t074_dppo_probe/tests/test_failure_paths.py
+..................................                                       [100%]
+=============================== warnings summary ===============================
+../site/ray/util/state/util.py:55
+  /home/m20265227048/tmp/m12/site/ray/util/state/util.py:55: DeprecationWarning: Ray state API is no longer experimental. Please import from `ray.util.state`. instead. Importing from `ray.experimental` will be deprecated in future releases. 
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+34 passed, 1 warning in 180.16s (0:03:00)
+units_a_rc=0
+
+##### units_b
+$ pytest t074_dppo_probe/tests --ignore=t074_dppo_probe/tests/test_launch_e2e.py --ignore=t074_dppo_probe/tests/test_four_rank_actor.py --ignore=t074_dppo_probe/tests/test_failure_paths.py
+.......................................................                  [100%]
+=============================== warnings summary ===============================
+../site/ray/util/state/util.py:55
+  /home/m20265227048/tmp/m12/site/ray/util/state/util.py:55: DeprecationWarning: Ray state API is no longer experimental. Please import from `ray.util.state`. instead. Importing from `ray.experimental` will be deprecated in future releases. 
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+55 passed, 1 warning in 80.94s (0:01:20)
+units_b_rc=0
