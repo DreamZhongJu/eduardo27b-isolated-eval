@@ -6,7 +6,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import resource
+try:
+    import resource
+except ModuleNotFoundError:  # pragma: no cover - Windows cu04-side dry checks
+    class _ResourceCompat:
+        RLIMIT_CORE = 4
+        @staticmethod
+        def getrlimit(_kind):
+            return (0, 0)
+        @staticmethod
+        def setrlimit(_kind, _limits):
+            return None
+    resource = _ResourceCompat()
 import secrets
 import shutil
 import socket
@@ -25,6 +36,14 @@ from .constants import (
 
 RAY_SOCK_SUFFIX = "/session_2099-12-31_23-59-59_999999_4194304/sockets/plasma_store"
 FORBIDDEN_TMP_ROOTS = (Path("/tmp"), Path("/var/tmp"))
+
+
+def _map_training_name_to_rollout(name: str) -> str:
+    """Translate HF/veRL checkpoint names to vLLM's Qwen prefix."""
+    prefix = "model.language_model."
+    if str(name).startswith(prefix):
+        return "language_model.model." + str(name)[len(prefix):]
+    return str(name)
 
 
 class CheckpointSaveForbiddenError(RuntimeError):
@@ -417,7 +436,7 @@ class T074vLLMColocateWorkerExtension(_VLLM_EXT_BASE):  # type: ignore[misc,vali
         model = self.model_runner.model
         meta: dict[str, dict[str, Any]] = {}
         for name, p in model.named_parameters():
-            if cand_set is not None and name not in cand_set:
+            if cand_set is not None and name not in cand_set and _map_training_name_to_rollout(name) not in cand_set:
                 continue
             meta[name] = {
                 "shape": list(p.shape),
@@ -451,9 +470,10 @@ class T074vLLMColocateWorkerExtension(_VLLM_EXT_BASE):  # type: ignore[misc,vali
         model = self.model_runner.model
         tensors_out: dict[str, dict[str, Any]] = {}
         for name, p in model.named_parameters():
-            if name not in wanted:
+            requested_name = name if name in wanted else _map_training_name_to_rollout(name)
+            if requested_name not in wanted:
                 continue
-            idxs = wanted[name]
+            idxs = wanted[requested_name]
             flat = p.detach().reshape(-1)
             numel = int(flat.numel())
             valid_idxs = [i for i in idxs if 0 <= i < numel]
@@ -463,7 +483,9 @@ class T074vLLMColocateWorkerExtension(_VLLM_EXT_BASE):  # type: ignore[misc,vali
             # Gather ONLY <=64 scalar elements onto CPU (O(1) memory, zero full-tensor clone)
             sampled = flat.index_select(0, idx_t).to(device="cpu").contiguous()
             raw_hex = sampled.view(torch.uint8).numpy().tobytes().hex()
-            tensors_out[name] = {
+            # Preserve the requested rollout key so the driver compares the
+            # mapped training tensor under the same name.
+            tensors_out[requested_name] = {
                 "dtype": str(sampled.dtype),
                 "numel": numel,
                 "indices": valid_idxs,
@@ -483,7 +505,7 @@ def patch_verl_collective_rpc_return(
     http_server_cls: Any = None,
     require_verl: bool = False,
 ) -> bool:
-    """Patch ``vLLMHttpServerBase.collective_rpc`` in veRL 0.7.1 so it RETURNS the RPC result.
+    """Patch the real veRL ``vLLMHttpServer.collective_rpc`` so it RETURNS the RPC result.
 
     In stock ``verl/workers/rollout/vllm_rollout/vllm_async_server.py:191-203``, ``collective_rpc``
     awaits ``self.engine.collective_rpc(...)`` without returning its result, which would drop
@@ -492,12 +514,12 @@ def patch_verl_collective_rpc_return(
     if http_server_cls is None:
         try:
             from verl.workers.rollout.vllm_rollout.vllm_async_server import (
-                vLLMHttpServerBase as http_server_cls,
+                vLLMHttpServer as http_server_cls,
             )
         except Exception as exc:
             if require_verl:
                 raise RuntimeError(
-                    f"Failed to import verl vLLMHttpServerBase for collective_rpc return patch: {exc}"
+                    f"Failed to import verl vLLMHttpServer for collective_rpc return patch: {exc}"
                 ) from exc
             return False
 
@@ -601,9 +623,9 @@ def patch_verl_zmq_both_ends(
             worker_ext_cls._get_zmq_handle = _patched_get_zmq_handle
         patched["receiver_patched"] = True
 
-    # 3. Ensure vLLMHttpServerBase.collective_rpc returns RPC values for sampled weight readback
+    # 3. Ensure the real vLLMHttpServer.collective_rpc returns RPC values for sampled weight readback
     patched["collective_rpc_return_patched"] = patch_verl_collective_rpc_return(
-        require_verl=False
+        require_verl=require_verl
     )
 
     return patched
@@ -821,7 +843,7 @@ def install_worker_guards(
     req_eduardo = (
         bool(require_eduardo)
         if require_eduardo is not None
-        else (os.environ.get("T074_REQUIRE_EDUARDO", "0").strip().lower() in ("1", "true", "yes"))
+        else (os.environ.get("T074_REQUIRE_EDUARDO", "1").strip().lower() in ("1", "true", "yes"))
     )
 
     zmq_dir_env = os.environ.get("T074_ZMQ_DIR", "").strip()

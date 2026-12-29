@@ -81,9 +81,11 @@ from .verification_probes import (
     ZeroAdvantageStop,
     build_fixed_probe_coords,
     check_minibatch_advantages,
+    check_minibatch_advantages_global,
     decode_rpc_sampled_weights,
     independent_grad_l2_norm_fp64,
     inspect_model_parameters,
+    resolve_parameter_name_mapping,
     read_sampled_tensor_slices,
     snapshot_fp32_param_samples,
     verify_cpu_adamw_update,
@@ -411,7 +413,7 @@ def _check_dataproto_minibatch_advantages(data: Any, ppo_mini_batch_size: int, s
     adv = batch["advantages"]
     n = int(adv.shape[0]) if hasattr(adv, "shape") and len(adv.shape) > 0 else 0
     if n == 0:
-        check_minibatch_advantages(adv, step=step_hint, minibatch_idx=0)
+        check_minibatch_advantages_global(adv, step=step_hint, minibatch_idx=0)
         return
     # Split into minibatches matching DataParallelPPOActor.update_policy
     mb_sz = max(1, int(ppo_mini_batch_size))
@@ -419,9 +421,9 @@ def _check_dataproto_minibatch_advantages(data: Any, ppo_mini_batch_size: int, s
         n_mbs = n // mb_sz
         for idx in range(n_mbs):
             sub = adv[idx * mb_sz : (idx + 1) * mb_sz]
-            check_minibatch_advantages(sub, step=step_hint, minibatch_idx=idx)
+            check_minibatch_advantages_global(sub, step=step_hint, minibatch_idx=idx)
     else:
-        check_minibatch_advantages(adv, step=step_hint, minibatch_idx=0)
+        check_minibatch_advantages_global(adv, step=step_hint, minibatch_idx=0)
 
 
 def install_dp_actor_probes(
@@ -606,14 +608,11 @@ def install_fsdp_worker_probes(
             return status
 
     if not getattr(worker_cls, "_t074_worker_hooked", False):
-        orig_init_model = getattr(worker_cls, "init_model", None)
-        if orig_init_model is not None:
-            def _wrapped_init_model(self, *args, **kwargs):
-                res = orig_init_model(self, *args, **kwargs)
-                if getattr(self, "actor", None) is not None:
-                    install_dp_actor_probes(dp_actor_cls=type(self.actor), require_verl=False)
-                return res
-            worker_cls.init_model = _wrapped_init_model
+        # Do not wrap ``init_model`` here.  veRL's @register decorator writes
+        # dispatch metadata directly on the function object.  Replacing it
+        # with a plain closure makes RayWorkerGroup drop ``init_model`` from
+        # its bound-method table.  Worker hooks below are installed by the
+        # real ``worker_process_setup_hook`` and need no init_model wrapper.
 
         def t074_list_training_param_metadata(self) -> dict[str, int]:
             module = getattr(self, "actor_module_fsdp", None) or getattr(getattr(self, "actor", None), "actor_module", None)
@@ -640,8 +639,19 @@ def install_fsdp_worker_probes(
             module = getattr(self, "actor_module_fsdp", None) or getattr(getattr(self, "actor", None), "actor_module", None)
             if module is None:
                 return {"tensors": {}}
-            wanted_names = set(probe_coords.keys())
-            weights_subset = {name: p for name, p in module.named_parameters() if name in wanted_names}
+            training_names = [str(name) for name, _ in module.named_parameters()]
+            mapping = resolve_parameter_name_mapping(
+                list(probe_coords.keys()), training_names, minimum_hits=1
+            )
+            weights_subset = {
+                requested: p
+                for actual, p in module.named_parameters()
+                for requested, mapped in mapping.items()
+                if mapped == str(actual)
+            }
+            # read_sampled_tensor_slices expects the coordinate keys to match
+            # the returned dictionary.  The explicit mapping above avoids the
+            # previous silent 0/8 hit when vLLM/HF prefixes differ.
             slices = read_sampled_tensor_slices(
                 weights_subset,
                 probe_coords,
@@ -1334,6 +1344,19 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                         dt = clock_fn() - t0
                         _add_phase("gen", dt)
                         current_step_rec["timings_s"]["gen"] = round(dt, 4)
+                        # ray_trainer.fit() sleeps rollout replicas immediately
+                        # after generate_sequences().  Capture the pre-sync
+                        # sample before sleep_replicas() releases the mapped
+                        # weight memory.  Reading in _compute_old_log_prob is
+                        # too late and is rejected by real vLLM workers.
+                        if probe_coords_holder["pre_rollout"] is None:
+                            coords = _ensure_probe_coords()
+                            pre_rpc = _call_rollout_collective_rpc(
+                                self.async_rollout_manager,
+                                "t074_read_sampled_weights",
+                                {"probe_coords": coords, "max_coords_per_tensor": MAX_SYNC_PROBE_COORDS_PER_TENSOR},
+                            )
+                            probe_coords_holder["pre_rollout"] = decode_rpc_sampled_weights(pre_rpc)
                         # If Step 1 weights were verified loaded and we are now generating Step 2, record usage
                         if step_num >= 2 and summary["step1_new_weights_loaded_on_rollout"]:
                             summary["step1_new_weights_used_in_next_step"] = True
@@ -1355,6 +1378,11 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                         _check_wd()
                         return out
                     self._compute_reward_colocate = _hooked_reward
+                else:
+                    # In veRL colocate mode reward/judge executes inline in
+                    # generate_sequences.  Do not present a misleading zero
+                    # as an unmeasured seventh phase.
+                    summary["judge_grade_timing_note"] = "inlined_in_generate_sequences"
 
                 # Hook 3: _compute_old_log_prob -> old_log_prob timing + proof path exercised
                 if orig_old_lp is not None:
@@ -1367,14 +1395,6 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                         summary["old_log_prob_exercised"] = True
                         if "timings_s" in current_step_rec:
                             current_step_rec["timings_s"]["old_log_prob"] = round(dt, 4)
-                        # Snapshot pre-sync sampled rollout weights (O(1) memory, <=64 coords/layer)
-                        coords = _ensure_probe_coords()
-                        pre_rpc = _call_rollout_collective_rpc(
-                            self.async_rollout_manager,
-                            "t074_read_sampled_weights",
-                            {"probe_coords": coords, "max_coords_per_tensor": MAX_SYNC_PROBE_COORDS_PER_TENSOR},
-                        )
-                        probe_coords_holder["pre_rollout"] = decode_rpc_sampled_weights(pre_rpc)
                         _check_wd()
                         return out
                     self._compute_old_log_prob = _hooked_old_lp
@@ -1537,6 +1557,16 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                 summary["stop_message"] = str(exc)
                 summary["framework_failed"] = bool(getattr(exc, "framework_failed", True))
                 raise
+            except Exception as exc:
+                # Never leave the machine-readable summary at
+                # ``initializing`` when a Ray/serving failure crosses the
+                # trainer boundary.  The external orchestrator still owns
+                # process termination and filesystem cleanup.
+                summary["status"] = "failed_exception"
+                summary["stop_reason"] = type(exc).__name__
+                summary["stop_message"] = str(exc)
+                summary["framework_failed"] = True
+                raise
             finally:
                 # Restore patched instance methods
                 if orig_gen is not None:
@@ -1550,7 +1580,9 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                 if orig_compute_reward is not None:
                     self._compute_reward_colocate = orig_compute_reward
 
-                # Phase 7: Release watchdog, services, ephemeral dirs, verify 0 checkpoints & 8 GPUs empty
+                # Phase 7: stop the in-process watchdog and hand release to the
+                # external orchestrator.  A Ray actor must never delete its
+                # own raytmp while workers still hold files or CUDA mappings.
                 t_rel = clock_fn()
                 if watchdog is not None:
                     watchdog.stop()
@@ -1561,16 +1593,7 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                         summary["service_release"] = release_hook()
                     except Exception as exc:
                         summary["service_release"] = {"error": str(exc)}
-                summary["cleanup_summary"] = cleanup_ephemeral_dirs(layout)
-                summary["unauthorized_checkpoints_found"] = summary["cleanup_summary"]["unauthorized_checkpoints"]
-                gpu_fn = getattr(self, "t074_verify_post_release_gpu_fn", None)
-                if callable(gpu_fn):
-                    try:
-                        summary["post_release_gpu_check"] = assert_all_8_gpus_empty(
-                            gpu_fn(), context="trainer_post_release"
-                        )
-                    except Exception as exc:
-                        summary["post_release_gpu_check"] = {"all_empty": False, "error": str(exc)}
+                summary["release_delegated_to_external_orchestrator"] = True
                 _add_phase("release", clock_fn() - t_rel)
                 summary["total_elapsed_s"] = round(max(0.0, clock_fn() - run_t0), 4)
                 try:
@@ -1582,3 +1605,41 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                     pass
 
     return T074FullParamDPPOTrainer
+
+
+def install_real_verl_entrypoint(*, require_verl: bool = True) -> dict[str, Any]:
+    """Install the adapter into veRL's real ``main_ppo`` launch chain.
+
+    ``main_ppo.TaskRunner.run`` constructs ``RayPPOTrainer`` from its module
+    global, so replacing that global before ``run_ppo(..., task_runner_class)``
+    is the only reliable way to ensure the probes run in the real actor path.
+    The migration wrapper also checks the post-migration reward block and the
+    150+512=662 agent-loop budget.
+    """
+    try:
+        from verl.trainer import main_ppo
+    except Exception as exc:
+        if require_verl:
+            raise RuntimeError(f"Unable to import real verl.trainer.main_ppo: {exc}") from exc
+        return {"installed": False, "error": str(exc)}
+    native = getattr(main_ppo, "RayPPOTrainer", None)
+    if native is None:
+        raise RuntimeError("verl.trainer.main_ppo.RayPPOTrainer is missing")
+    wrapped = build_verl_trainer_wrapper(native)
+    main_ppo.RayPPOTrainer = wrapped
+    orig_migrate = getattr(main_ppo, "migrate_legacy_reward_impl", None)
+    if callable(orig_migrate) and not getattr(orig_migrate, "_t074_wrapped", False):
+        def _migrate_and_assert(config):
+            migrated = orig_migrate(config)
+            try:
+                rw = migrated.reward.custom_reward_function
+                visible = int(rw.reward_kwargs.max_tokens_per_turn)
+                thinking = int(rw.reward_kwargs.max_thinking_tokens_per_turn)
+            except Exception as exc:
+                raise RuntimeError("Migrated reward.custom_reward_function is unavailable") from exc
+            if (visible, thinking, visible + thinking) != (150, 512, 662):
+                raise RuntimeError(f"EduardoAgentLoop budget must be 150+512=662, got {visible}+{thinking}")
+            return migrated
+        _migrate_and_assert._t074_wrapped = True  # type: ignore[attr-defined]
+        main_ppo.migrate_legacy_reward_impl = _migrate_and_assert
+    return {"installed": True, "native_trainer": native, "wrapped_trainer": wrapped, "main_ppo": main_ppo}

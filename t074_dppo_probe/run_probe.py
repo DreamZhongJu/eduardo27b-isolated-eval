@@ -66,6 +66,8 @@ from .no_write_guard import (
     prepare_isolated_layout,
 )
 from .resource_watchdog import (
+    OneHzResourceWatchdog,
+    WatchdogLimits,
     assert_all_8_gpus_empty,
     check_eduardorl_version_readonly,
     query_gpu_state,
@@ -78,6 +80,37 @@ from .sanitize_guard import (
     prepare_judge_payload,
     prepare_student_payload,
 )
+
+
+def build_real_t074_task_runner(*, require_verl: bool = True) -> Any:
+    """Return veRL's real TaskRunner after installing the T-074 trainer adapter."""
+    from .probe_trainer_entry import install_real_verl_entrypoint
+    install_real_verl_entrypoint(require_verl=require_verl)
+    try:
+        from verl.trainer.main_ppo import TaskRunner
+    except Exception as exc:
+        if require_verl:
+            raise RuntimeError(f"Unable to import real veRL TaskRunner: {exc}") from exc
+        return None
+    return TaskRunner
+
+
+def launch_approved_probe(*, config: Any, layout: Any, allow_approved_launch: bool = False) -> Any:
+    """Launch the real veRL TaskRunner only after the external approval gate.
+
+    This function is intentionally unreachable from the default CLI.  It
+    exists so the eventual Mac-terminal launch uses the same real TaskRunner,
+    external watchdog, and release ordering validated in the package.
+    """
+    if not allow_approved_launch:
+        raise PermissionError("T-074 launch requires explicit approved-launch flag")
+    from verl.trainer.main_ppo import run_ppo
+    runner_cls = build_real_t074_task_runner(require_verl=True)
+    orchestrator = ProbeProcessOrchestrator(layout=layout)
+    # run_ppo internally creates the Ray remote TaskRunner.  The adapter's fit
+    # delegates release to this orchestrator via config-bound hooks.
+    config.t074_external_orchestrator = orchestrator
+    return run_ppo(config, task_runner_class=runner_cls)
 
 
 def _overrides_to_nested_dict(overrides: Sequence[str]) -> dict[str, Any]:
@@ -238,8 +271,9 @@ def run_zero_gpu_preflight(
             )
             interaction_rendered = True
         else:
-            interaction_cfg = raw_interaction_cfg
-            interaction_rendered = False
+            # The real launch cannot resolve a missing interaction tree.  A
+            # dry-run must fail closed instead of counting this as a pass.
+            raise FileNotFoundError(f"Missing required EduardoRL interaction YAML: {raw_interaction_cfg}")
         overrides = build_probe_overrides(
             layout=layout,
             a7_model_dir=a7_model_dir,
@@ -481,6 +515,47 @@ class ProbeProcessOrchestrator:
         self._spawn_fn = spawn_fn
         self._verify_post_release_gpu_fn = verify_post_release_gpu_fn
         self._procs: list[Any] = []
+        self._trainer_proc: Any = None
+        self._stop_reason: Optional[str] = None
+        self._watchdog: Any = None
+
+    def start_external_watchdog(self, collector: Any, *, limits: Optional[WatchdogLimits] = None) -> None:
+        """Run the 1 Hz stop monitor outside Ray actors and kill on first breach."""
+        self._watchdog = OneHzResourceWatchdog(
+            collector=collector,
+            limits=limits or WatchdogLimits(),
+            on_stop=lambda code, message: self.stop_process_group(f"{code}: {message}"),
+        )
+        self._watchdog.start()
+
+    def stop_external_watchdog(self) -> dict[str, Any]:
+        if self._watchdog is None:
+            return {}
+        self._watchdog.stop()
+        result = self._watchdog.summary()
+        self._watchdog = None
+        return result
+
+    def register_trainer_process(self, proc: Any) -> Any:
+        """Register the external trainer process for immediate watchdog termination."""
+        self._trainer_proc = proc
+        return proc
+
+    def stop_process_group(self, reason: str) -> None:
+        """Terminate trainer and services before any filesystem cleanup."""
+        self._stop_reason = str(reason)
+        proc = self._trainer_proc
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=10.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self.release_all_services()
 
     def start_service(self, cmd: Sequence[str], *, env: Mapping[str, str], name: str) -> Any:
         import subprocess
@@ -520,8 +595,13 @@ class ProbeProcessOrchestrator:
             outcome["status"] = "exception"
             outcome["error"] = f"{type(exc).__name__}: {exc}"
         finally:
-            outcome["service_release"] = self.release_all_services()
-            outcome["cleanup"] = cleanup_ephemeral_dirs(self.layout)
+            # Ray/trainer process first, all serving services second, GPU
+            # emptiness third, and only then remove the permitted run tree.
+            outcome["watchdog_summary"] = self.stop_external_watchdog()
+            if self._trainer_proc is not None:
+                self.stop_process_group(outcome.get("error") or "normal_completion")
+            else:
+                outcome["service_release"] = self.release_all_services()
             if callable(self._verify_post_release_gpu_fn):
                 try:
                     outcome["post_release_gpu_check"] = assert_all_8_gpus_empty(
@@ -529,6 +609,8 @@ class ProbeProcessOrchestrator:
                     )
                 except Exception as exc:
                     outcome["post_release_gpu_check"] = {"all_empty": False, "error": str(exc)}
+            outcome["cleanup"] = cleanup_ephemeral_dirs(self.layout)
+            outcome["stop_reason"] = self._stop_reason
         return outcome
 
 

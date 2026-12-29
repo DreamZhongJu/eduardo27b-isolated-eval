@@ -288,10 +288,26 @@ def build_probe_overrides(
         f"custom_reward_function.reward_kwargs.judge_concurrency={judge_concurrency}",
         f"custom_reward_function.reward_kwargs.student_concurrency={student_concurrency}",
         "custom_reward_function.reward_kwargs.eval_judge_model=''",
+        # main_ppo.migrate_legacy_reward_impl may relocate this block under
+        # reward.custom_reward_function.  Emit the post-migration shape too so
+        # the real fit path keeps the author reward contract and 662-token cap.
+        "++reward.custom_reward_function.path=pkg://eduardo.reward_function",
+        "++reward.custom_reward_function.name=eduardo_reward_func",
+        f"++reward.custom_reward_function.reward_kwargs.max_tokens_per_turn={TEACHER_VISIBLE_BUDGET}",
+        f"++reward.custom_reward_function.reward_kwargs.max_thinking_tokens_per_turn={TEACHER_THINKING_BUDGET}",
+        f"++reward.custom_reward_function.reward_kwargs.num_student_attempts={NUM_STUDENT_ATTEMPTS}",
+        "++reward.custom_reward_function.reward_kwargs.judge_hard_gate=true",
+        f"++reward.custom_reward_function.reward_kwargs.gate_penalty={GATE_PENALTY}",
+        "++reward.custom_reward_function.reward_kwargs.omit_teacher_turns=true",
+        "++reward.custom_reward_function.reward_kwargs.test_on_transfer=true",
         f"vars.student_model_name={_hydra_quote(student_model_name)}",
         f"vars.judge_model_name={_hydra_quote(judge_model_name)}",
         # Req 3: Zero checkpoints, zero extra validation, Ray 8 GiB no-spill, non-/tmp raytmp, worker hook
         f"trainer.total_training_steps={int(total_steps)}",
+        # Preserve deterministic 2-problem minibatches.  veRL's default
+        # balance_batch=True reorders by response length and invalidates the
+        # driver-side 2 x 16 lesson grouping.
+        "trainer.balance_batch=false",
         "trainer.save_freq=-1",
         "trainer.test_freq=-1",
         "trainer.val_before_train=false",
@@ -320,12 +336,15 @@ def build_probe_overrides(
         f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_PERMITTED_ROOT={_hydra_quote(layout.run_dir)}",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_RAY_TMP={_hydra_quote(layout.raytmp)}",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_LOGS_DIR={_hydra_quote(layout.logs_dir)}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_TARGET_CPU_THREADS={int(cpu_threads_per_worker)}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_MIN_CPU_THREADS={int(MIN_EFFECTIVE_CPU_THREADS)}",
-        "+ray_kwargs.ray_init.runtime_env.env_vars.T074_STRICT_CPU_THREADS=1",
-        "+ray_kwargs.ray_init.runtime_env.env_vars.T074_REQUIRE_VERL=1",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS={int(cpu_threads_per_worker)}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.MKL_NUM_THREADS={int(cpu_threads_per_worker)}",
+        # Ray 2.55 rejects non-string runtime_env.env_vars after Hydra resolution.
+        # Keep every value quoted so the real ray.init path cannot fail before workers start.
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_TARGET_CPU_THREADS={_hydra_quote(str(int(cpu_threads_per_worker)))}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_MIN_CPU_THREADS={_hydra_quote(str(int(MIN_EFFECTIVE_CPU_THREADS)))}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_STRICT_CPU_THREADS={_hydra_quote('1')}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_REQUIRE_VERL={_hydra_quote('1')}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_REQUIRE_EDUARDO={_hydra_quote('1')}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS={_hydra_quote(str(int(cpu_threads_per_worker)))}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.MKL_NUM_THREADS={_hydra_quote(str(int(cpu_threads_per_worker)))}",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.TMPDIR={_hydra_quote(layout.tmp_dir)}",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.TRITON_CACHE_DIR={_hydra_quote(layout.triton_cache_dir)}",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.TORCHINDUCTOR_CACHE_DIR={_hydra_quote(layout.inductor_cache_dir)}",
@@ -412,18 +431,25 @@ def assert_resolved_probe_config(
     _assert_eq(config, "actor_rollout_ref.actor.optim.lr", LR)
     _assert_eq(config, "actor_rollout_ref.actor.grad_clip", GRAD_CLIP)
 
-    rw = _get_nested(config, "custom_reward_function.reward_kwargs")
+    # veRL 0.7.1's migration can move the legacy block below ``reward``.
+    # Accept either resolved shape, while requiring the same values.
+    reward_root = config.get("reward") if isinstance(config, Mapping) else None
+    if isinstance(reward_root, Mapping) and isinstance(reward_root.get("custom_reward_function"), Mapping):
+        reward_prefix = "reward.custom_reward_function"
+    else:
+        reward_prefix = "custom_reward_function"
+    rw = _get_nested(config, f"{reward_prefix}.reward_kwargs")
     vis_b = int(rw["max_tokens_per_turn"])
     thk_b = int(rw["max_thinking_tokens_per_turn"])
     if (vis_b, thk_b) != (TEACHER_VISIBLE_BUDGET, TEACHER_THINKING_BUDGET) or (vis_b + thk_b) != TEACHER_TURN_MAX_TOKENS:
         raise ConfigAssertionError(f"Teacher turn budget must be 150+512=662, got {vis_b}+{thk_b}")
-    _assert_eq(config, "custom_reward_function.path", "pkg://eduardo.reward_function")
-    _assert_eq(config, "custom_reward_function.name", "eduardo_reward_func")
-    _assert_eq(config, "custom_reward_function.reward_kwargs.num_student_attempts", NUM_STUDENT_ATTEMPTS)
-    _assert_eq(config, "custom_reward_function.reward_kwargs.judge_hard_gate", True)
-    _assert_eq(config, "custom_reward_function.reward_kwargs.gate_penalty", GATE_PENALTY)
-    _assert_eq(config, "custom_reward_function.reward_kwargs.omit_teacher_turns", True)
-    _assert_eq(config, "custom_reward_function.reward_kwargs.test_on_transfer", True)
+    _assert_eq(config, f"{reward_prefix}.path", "pkg://eduardo.reward_function")
+    _assert_eq(config, f"{reward_prefix}.name", "eduardo_reward_func")
+    _assert_eq(config, f"{reward_prefix}.reward_kwargs.num_student_attempts", NUM_STUDENT_ATTEMPTS)
+    _assert_eq(config, f"{reward_prefix}.reward_kwargs.judge_hard_gate", True)
+    _assert_eq(config, f"{reward_prefix}.reward_kwargs.gate_penalty", GATE_PENALTY)
+    _assert_eq(config, f"{reward_prefix}.reward_kwargs.omit_teacher_turns", True)
+    _assert_eq(config, f"{reward_prefix}.reward_kwargs.test_on_transfer", True)
 
     # Req 3: Zero checkpoints, zero extra validation, Ray 8 GiB, non-/tmp raytmp & conv dir
     total_steps = int(_get_nested(config, "trainer.total_training_steps"))
@@ -432,6 +458,7 @@ def assert_resolved_probe_config(
     _assert_eq(config, "trainer.save_freq", -1)
     _assert_eq(config, "trainer.test_freq", -1)
     _assert_eq(config, "trainer.val_before_train", False)
+    _assert_eq(config, "trainer.balance_batch", False)
     _assert_eq(config, "trainer.resume_mode", "disable")
 
     ray_init = _get_nested(config, "ray_kwargs.ray_init")
@@ -462,6 +489,9 @@ def assert_resolved_probe_config(
     assert_not_tmp_path(ray_tmp, label="ray_init._temp_dir", permitted_roots=permitted_roots)
 
     ray_env_vars = _get_nested(config, "ray_kwargs.ray_init.runtime_env.env_vars")
+    if not all(isinstance(v, str) for v in ray_env_vars.values()):
+        bad = {k: type(v).__name__ for k, v in ray_env_vars.items() if not isinstance(v, str)}
+        raise ConfigAssertionError(f"ray_init.runtime_env.env_vars must contain strings only, got {bad!r}")
     if not str(ray_env_vars.get("PYTHONPATH") or "").strip():
         raise ConfigAssertionError("ray_init.runtime_env.env_vars.PYTHONPATH must be explicitly populated")
     for req_key in REQUIRED_RUNTIME_ENV_VARS:

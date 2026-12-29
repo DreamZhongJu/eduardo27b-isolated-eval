@@ -26,6 +26,23 @@ class ProbeStopError(RuntimeError):
         self.framework_failed = framework_failed
         self.details = details or {}
 
+    @staticmethod
+    def _rebuild(cls: type["ProbeStopError"], reason_code: str, message: str, framework_failed: bool, details: dict[str, Any]):
+        # Ray serializes worker exceptions before they reach the driver.  Do
+        # not invoke subclass constructors because their signatures differ.
+        obj = cls.__new__(cls)
+        RuntimeError.__init__(obj, message)
+        obj.reason_code = reason_code
+        obj.framework_failed = framework_failed
+        obj.details = dict(details or {})
+        return obj
+
+    def __reduce__(self):
+        return (
+            ProbeStopError._rebuild,
+            (type(self), self.reason_code, str(self), bool(self.framework_failed), dict(self.details)),
+        )
+
 
 class ZeroAdvantageStop(ProbeStopError):
     """Raised when a minibatch has all-zero advantages: record '没验到' and stop (NOT a framework failure)."""
@@ -49,6 +66,46 @@ class NonFiniteOrSkippedUpdateError(ProbeStopError):
 
 class WeightSyncVerificationError(ProbeStopError):
     """Raised when rollout loaded weights mismatch training weights or exhibit zero changed elements."""
+
+
+def map_rollout_parameter_name(name: str, *, direction: str = "either") -> str:
+    """Map the vLLM 0.19.1/Qwen checkpoint prefix to the HF/veRL prefix.
+
+    TP workers expose ``language_model.model.*`` while the FSDP actor exposes
+    ``model.language_model.*``.  Keeping this conversion explicit prevents a
+    silent 0/8 sampled-probe match.  ``direction='to_rollout'`` performs the
+    inverse mapping and all other values normalize to the HF spelling.
+    """
+    value = str(name)
+    hf = "model.language_model."
+    rollout = "language_model.model."
+    if direction == "to_rollout" and value.startswith(hf):
+        return rollout + value[len(hf):]
+    if direction != "to_rollout" and value.startswith(rollout):
+        return hf + value[len(rollout):]
+    return value
+
+
+def resolve_parameter_name_mapping(
+    rollout_names: Sequence[str], training_names: Sequence[str], *, minimum_hits: int = 1
+) -> dict[str, str]:
+    """Return rollout-name -> training-name matches and fail closed on no hits."""
+    train = {str(n) for n in training_names}
+    mapping: dict[str, str] = {}
+    for raw in rollout_names:
+        r = str(raw)
+        candidates = (r, map_rollout_parameter_name(r))
+        for candidate in candidates:
+            if candidate in train:
+                mapping[r] = candidate
+                break
+    if len(mapping) < int(minimum_hits):
+        raise WeightSyncVerificationError(
+            "missing_sync_probe_tensor",
+            f"Parameter-name mapping matched {len(mapping)} tensors, required at least {minimum_hits}.",
+            details={"rollout_count": len(tuple(rollout_names)), "training_count": len(train)},
+        )
+    return mapping
 
 
 def _is_vision_param(name: str) -> bool:
@@ -143,6 +200,40 @@ def check_minibatch_advantages(advantages: Any, *, step: int, minibatch_idx: int
         "advantage_elements": int(adv.numel()),
         "nonzero_advantage_elements": nonzero_count,
         "max_abs_advantage": max_abs,
+    }
+
+
+def check_minibatch_advantages_global(
+    advantages: Any, *, step: int, minibatch_idx: int, all_reduce_count_fn: Optional[Any] = None
+) -> dict[str, Any]:
+    """Check a minibatch after aggregating non-zero counts across FSDP ranks.
+
+    A rank may own only identical-reward examples while another rank has the
+    non-zero examples.  The old local check incorrectly stopped that valid
+    minibatch.  The count reduction is deliberately separate from the tensor
+    value check and works with injected collectives in CPU contract tests.
+    """
+    import torch
+    adv = advantages if isinstance(advantages, torch.Tensor) else torch.as_tensor(advantages)
+    if adv.numel() == 0:
+        raise ProbeStopError("empty_advantages", f"Empty advantage tensor at step={step} mb={minibatch_idx}")
+    if not bool(torch.isfinite(adv).all().item()):
+        raise NonFiniteOrSkippedUpdateError("nonfinite_advantages", f"Non-finite advantage values at step={step} mb={minibatch_idx}")
+    local_count = int((adv.abs() > 0).sum().item())
+    global_count = int(all_reduce_count_fn(local_count)) if all_reduce_count_fn is not None else local_count
+    if all_reduce_count_fn is None and torch.distributed.is_available() and torch.distributed.is_initialized():
+        count = torch.tensor([local_count], dtype=torch.long, device=adv.device)
+        torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
+        global_count = int(count.item())
+    if global_count == 0:
+        raise ZeroAdvantageStop(minibatch_idx=minibatch_idx, step=step)
+    return {
+        "step": step,
+        "minibatch_idx": minibatch_idx,
+        "advantage_elements": int(adv.numel()),
+        "local_nonzero_advantage_elements": local_count,
+        "global_nonzero_advantage_elements": global_count,
+        "max_abs_advantage": float(adv.abs().max().item()),
     }
 
 
@@ -404,7 +495,10 @@ def select_probe_layer_names(
         n for n in names
         if any(tok in n.lower() for tok in ("input_layernorm", "post_attention_layernorm", ".norm.weight", "layernorm"))
     ]
-    pool = norm_like if norm_like else names
+    # Norm layers are useful for exact equality but often do not cross a BF16
+    # quantum at lr=1e-6. Prefer ordinary linear layers for the change probe.
+    linear_like = [n for n in names if any(tok in n.lower() for tok in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"))]
+    pool = linear_like or names
     if len(pool) <= cap:
         return list(pool)
     # Deterministic evenly spaced indices including first and last
@@ -454,7 +548,13 @@ def read_sampled_tensor_slices(
             raise ValueError(f"Refusing > {cap} probe coords ({len(idxs)}) for {name!r} to prevent bulk cloning")
         t = weights_by_name[name].detach()
         if hasattr(t, "full_tensor"):
-            # Safe ONLY because probe_coords selects tiny replicated layers (e.g. 1D layernorm ~20 KB)
+            # veRL FSDP2 requires materializing on the owning device first.
+            # This stays O(1) because only the bounded probe slice is read.
+            if hasattr(t, "to"):
+                try:
+                    t = t.to(device=getattr(t, "device", None) or "cpu")
+                except Exception:
+                    pass
             t = t.full_tensor()
         elif hasattr(t, "to_local"):
             t = t.to_local()
