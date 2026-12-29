@@ -217,15 +217,22 @@ def estimate_method_comparison_mde(
     """
     if n_total <= 0 or n_per_method <= 0:
         return {"available": False}
-    z_crit = 1.959963984540054  # two-sided 95% normal quantile
+    z_crit = 1.959963984540054  # two-sided 95% normal quantile (alpha=0.05)
     z_power80 = 0.8416212335729143
+    # If ci_width came from a different alpha (e.g., bonferroni alpha=0.05/3), invert with matching z
+    if abs(float(alpha) - 0.05) < 1e-9:
+        z_ci = z_crit
+    elif abs(float(alpha) - (0.05 / 3.0)) < 1e-5:
+        z_ci = 2.393980005167247  # two-sided 98.333% normal quantile
+    else:
+        z_ci = z_crit
     scale_indep = math.sqrt(2.0 * float(n_total) / float(n_per_method))
-    se_from_ci = float(ci_width) / (2.0 * z_crit)
+    se_from_ci = float(ci_width) / (2.0 * z_ci)
     se_used = float(se_boot) if se_boot > 0 else se_from_ci
     se_diff_indep = se_used * scale_indep
     min_sig_indep = z_crit * se_diff_indep
     mde80_indep = (z_crit + z_power80) * se_diff_indep
-    mde80_from_ci_width = ((z_crit + z_power80) / (2.0 * z_crit)) * float(ci_width) * scale_indep
+    mde80_from_ci_width = (z_crit + z_power80) * se_from_ci * scale_indep
 
     scale_paired_r05 = math.sqrt(float(n_total) / float(n_per_method))
     mde80_paired_r05 = (z_crit + z_power80) * se_used * scale_paired_r05
@@ -404,7 +411,7 @@ def compute_full_stats(
                     ci_width=boot["ci_width"],
                     se_boot=boot["se_boot"],
                     n_total=boot["n_total"],
-                    alpha=0.05,
+                    alpha=eff_alpha,
                     n_per_method=100,
                 )
             line_out[line] = boot

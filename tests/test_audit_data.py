@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import audit_data as ad
+from t090_closed_book import audit_data as ad
 
 
 class TestAuditData(unittest.TestCase):

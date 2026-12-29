@@ -82,6 +82,20 @@ FORBIDDEN_VISIBLE_PRIVATE_TOKENS: Tuple[str, ...] = (
     "<|end_header_id|>",
 )
 
+# Supervised loss tokens legitimately include Llama-3.1's turn-end EOS token (<|eot_id|>),
+# but must NEVER include private thinking/protocol/control tags or role header tokens.
+FORBIDDEN_SUPERVISED_LOSS_TOKENS: Tuple[str, ...] = (
+    "<think>",
+    "</think>",
+    "<cs_bsp_memory>",
+    "</cs_bsp_memory>",
+    "<cs_bsp_protocol>",
+    "</cs_bsp_protocol>",
+    "<end_of_conversation>",
+    "<|start_header_id|>",
+    "<|end_header_id|>",
+)
+
 # Official verbatim EduRL student prompt fallback (used only in cu04 synthetic tests when
 # EduardoRL source repo is absent; live Stage 1 loads verbatim from EduardoRL repo).
 STUDENT_OPENING_PREFIX = "This is the problem I am trying to understand:"
@@ -116,9 +130,14 @@ def assert_not_forbidden_path(path: Any) -> None:
             raise ValueError(f"Refusing forbidden dev/test path token {tok!r}: {path}")
 
 
-def assert_no_private_tags(text: str, *, context: str = "") -> None:
+def assert_no_private_tags(
+    text: str,
+    *,
+    context: str = "",
+    forbidden_tokens: Tuple[str, ...] = FORBIDDEN_VISIBLE_PRIVATE_TOKENS,
+) -> None:
     s = str(text or "")
-    for tok in FORBIDDEN_VISIBLE_PRIVATE_TOKENS:
+    for tok in forbidden_tokens:
         if tok in s:
             raise AssertionError(f"Forbidden private token {tok!r} found in {context}")
 

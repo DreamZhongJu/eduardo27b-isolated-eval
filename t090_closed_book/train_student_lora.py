@@ -299,6 +299,11 @@ def _train_live(
                 logits = model(input_ids=ids).logits
             shift_logits = logits[:, :-1, :].contiguous().float()
             shift_labels = labs[:, 1:].contiguous()
+            active = int((shift_labels != -100).sum().item())
+            if active <= 0:
+                continue
+            # Note: training uses per-dialogue mean loss divided by grad_accum (equal dialogue weight),
+            # whereas pre/post _eval_mean_loss reports token-weighted mean loss (sum / tok_sum).
             loss = F.cross_entropy(
                 shift_logits.view(-1, shift_logits.size(-1)),
                 shift_labels.view(-1),

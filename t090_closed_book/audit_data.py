@@ -711,8 +711,9 @@ def run_audit(
     # 4. Simulate seed=42 draw 200 + stratified split half + cross-half collision check
     if n_hw_probs >= sample_n:
         rng = random.Random(seed)
-        sorted_pool = sorted(pool_with_hw, key=lambda x: x["source_id"])
-        chosen = rng.sample(sorted_pool, sample_n)
+        sorted_pool = list(sorted(pool_with_hw, key=lambda x: x["source_id"]))
+        rng.shuffle(sorted_pool)
+        chosen = sorted_pool[:sample_n]
         chosen.sort(key=lambda x: (x["mean_hw_pre"], x["source_id"]))
         half_a: List[Dict[str, Any]] = []
         half_b: List[Dict[str, Any]] = []

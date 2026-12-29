@@ -31,6 +31,7 @@ from .config import (
     DEFAULT_HIGH_PRETEST_THRESHOLD,
     DEFAULT_SAMPLE_PROBLEMS,
     DEFAULT_SEED,
+    FORBIDDEN_SUPERVISED_LOSS_TOKENS,
     FORBIDDEN_VISIBLE_PRIVATE_TOKENS,
     STUDENT_OPENING_PREFIX,
     assert_no_private_tags,
@@ -166,11 +167,10 @@ def clean_teacher_turn(raw: str, *, is_final_unseen: bool = False) -> str:
     # Remove closed <think>...</think> blocks first
     rest = _THINK_BLOCK_RE.sub("", source)
     n_close = rest.count("</think>")
-    if n_close >= 2 and is_final_unseen:
+    if n_close >= 1:
         source = "</think>" + rest.rsplit("</think>", 1)[1]
-    elif n_close >= 1:
-        source = "</think>" + rest.rsplit("</think>", 1)[1]
-    # Note: if raw had zero </think> and no <think>, assume_thinking=False preserves visible text
+    # Note: if raw had zero </think> and no <think>, assume_thinking=False preserves visible text;
+    # if raw had an orphan <think> without </think>, treat as pure thinking -> empty (matches T-085).
     has_think_tag = ("</think>" in str(raw or "")) or ("<think>" in str(raw or ""))
     vis = _strip_controls_local(source, assume_thinking=has_think_tag)
     vis = _PAIRED_PROTOCOL_BLOCK_RE.sub("", vis)
@@ -473,7 +473,7 @@ def select_and_split_dataset(
     chosen = [pool_after_own_orig[sid] for sid in chosen_sids]
     chosen.sort(key=lambda x: (x["mean_hw_pre"], x["source_id"]))
 
-    split_rng = random.Random(seed + 1000) if False else rng  # Keep exact single RNG stream (seed=42)
+    split_rng = rng  # Keep single deterministic RNG stream (seed=42)
     half_a: List[Dict[str, Any]] = []
     half_b: List[Dict[str, Any]] = []
     for i in range(0, sample_n, 2):
@@ -864,7 +864,13 @@ def verify_loss_mask_purity(
             # Check distinctive slice of teacher text does not appear in supervised tokens
             if t["content"] in decoded_sup:
                 raise AssertionError("CRITICAL: Teacher turn text leaked into supervised loss tokens!")
-    assert_no_private_tags(decoded_sup, context="supervised_loss_tokens")
+    # Allow legitimate Llama-3.1 turn-end EOS (<|eot_id|>) in supervised assistant spans,
+    # while still forbidding all private thinking/protocol tags and chat role headers.
+    assert_no_private_tags(
+        decoded_sup,
+        context="supervised_loss_tokens",
+        forbidden_tokens=FORBIDDEN_SUPERVISED_LOSS_TOKENS,
+    )
     return {
         "ok": True,
         "n_tokens": len(input_ids),

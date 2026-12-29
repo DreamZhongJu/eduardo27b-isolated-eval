@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .closed_book_eval import (
+    build_closed_book_messages,
+    check_response_model_identity,
     run_closed_book_exam,
     verify_adapter_manifest_for_eval,
     verify_server_models,
@@ -44,6 +46,8 @@ from .config import (
     DEFAULT_STUDENT_DIR,
     DEFAULT_SYNTH_JSONL,
     DEFAULT_T023_JSONL,
+    LOCKED_STUDENT_SHARD_COUNT,
+    LOCKED_STUDENT_TOTAL_BYTES,
     VerdictConfig,
     adapter_name,
     all_model_names,
@@ -84,6 +88,38 @@ def _load_student_system_prompt(eduardo_repo: str) -> str:
     return FALLBACK_STUDENT_SYSTEM_PROMPT
 
 
+def _verify_student_dir_no_hash(student_dir: Path) -> Dict[str, Any]:
+    assert_not_forbidden_path(student_dir)
+    if not student_dir.is_dir():
+        raise FileNotFoundError(f"Student base model dir missing: {student_dir}")
+    shards = [p for p in student_dir.iterdir() if p.is_file() and p.name.endswith(".safetensors")]
+    total_bytes = sum(p.stat().st_size for p in student_dir.iterdir() if p.is_file())
+    if len(shards) != LOCKED_STUDENT_SHARD_COUNT:
+        raise ValueError(
+            f"Student shard count mismatch in {student_dir}: got {len(shards)} != {LOCKED_STUDENT_SHARD_COUNT}"
+        )
+    if total_bytes != LOCKED_STUDENT_TOTAL_BYTES:
+        raise ValueError(
+            f"Student total bytes mismatch in {student_dir}: got {total_bytes} != {LOCKED_STUDENT_TOTAL_BYTES}"
+        )
+    for req in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+        if not (student_dir / req).is_file():
+            raise FileNotFoundError(f"Student dir missing {req}: {student_dir}")
+    return {"ok": True, "shards": len(shards), "total_bytes": total_bytes, "hash_computed": False}
+
+
+def _try_make_token_counter(student_dir: Path) -> Optional[Any]:
+    if not student_dir.is_dir():
+        return None
+    try:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(student_dir), local_files_only=True, trust_remote_code=False)
+        return lambda s: len(tok.encode(str(s or ""), add_special_tokens=False))
+    except Exception:
+        return None
+
+
 def prepare_dataset_and_examples(
     *,
     run_dir: Path,
@@ -93,6 +129,7 @@ def prepare_dataset_and_examples(
     sample_n: int,
     seed: int,
     student_system_prompt_tmpl: str,
+    token_count_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     ds = select_and_split_dataset(
         synth_jsonl=synth_jsonl,
@@ -100,6 +137,7 @@ def prepare_dataset_and_examples(
         source_pretest_jsonl=source_pretest_jsonl,
         seed=seed,
         sample_n=sample_n,
+        token_count_fn=token_count_fn,
     )
     data_dir = run_dir / "prepared"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -240,6 +278,9 @@ def _print_machine_summary(
     print(f"failures: {failures}")
     if prep_summary:
         sel = prep_summary["selection"]
+        print(f"t053_seg_ge2_problems: {sel.get('t053_seg_ge2_problems')}")
+        print(f"t053_turn_clean_ge2_problems: {sel.get('t053_turn_clean_ge2_problems')}")
+        print(f"t053_turn_reject_in_ge2: {json.dumps(sel.get('t053_turn_reject_in_ge2', {}), sort_keys=True)}")
         print(f"own_orig_dropped: {sel['dedup_stats'].get('dropped_own_orig_total', 0)}")
         print(f"initial_200_backfilled: {sel['initial_200_backfilled_count']}")
         print(f"exam_items_total: {sel['exam_items_total']}")
@@ -258,9 +299,83 @@ def _print_machine_summary(
             )
 
 
+def run_smoke_verify(
+    *,
+    run_dir: Path,
+    api_bases: Sequence[str],
+    min_tier: int,
+    lora_r: int,
+    seed: int,
+    n_items: int = 2,
+    max_tokens: int = 128,
+    smoke_call_fn: Optional[Any] = None,
+    fetch_models_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Verify ep1_A & ep1_B loss decreased, manifests match, servers expose exact IDs,
+    and each model produces non-empty replies without errors. Explicitly does NOT compute gain/accuracy.
+    """
+    m_a = adapter_name(min_tier, "A")
+    m_b = adapter_name(min_tier, "B")
+    smoke_models = [BASE_MODEL_NAME, m_a, m_b]
+    for h, name in (("A", m_a), ("B", m_b)):
+        ad_dir = run_dir / "adapters" / name
+        m = verify_adapter_manifest_for_eval(
+            ad_dir,
+            expected_name=name,
+            expected_half=h,
+            expected_epochs=min_tier,
+            expected_lora_r=lora_r,
+            expected_seed=seed,
+        )
+        if not m.get("loss_decreased"):
+            raise RuntimeError(f"SMOKE FAIL: loss did not decrease for {name}")
+    verify_server_models(api_bases, smoke_models, fetch_fn=fetch_models_fn)
+
+    exam_items_p = run_dir / "prepared" / "exam_items.jsonl"
+    items = [json.loads(ln) for ln in exam_items_p.read_text(encoding="utf-8").splitlines() if ln.strip()][:n_items]
+    if not items:
+        raise ValueError("No prepared exam items available for smoke-verify")
+
+    def _default_smoke_call(api_base: str, model_name: str, messages: list, s: int) -> Tuple[str, Optional[str]]:
+        import openai
+
+        cli = openai.OpenAI(base_url=api_base, api_key="EMPTY", timeout=120.0, max_retries=1)
+        resp = cli.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            n=1,
+            temperature=0.6,
+            max_tokens=max_tokens,
+            seed=s,
+        )
+        txt = str((resp.choices[0].message.content if resp.choices and resp.choices[0].message else "") or "")
+        return txt, getattr(resp, "model", None)
+
+    caller = smoke_call_fn or _default_smoke_call
+    counts: Dict[str, Dict[str, int]] = {}
+    total_calls = 0
+    for idx, m_name in enumerate(smoke_models):
+        non_empty = 0
+        min_len = None
+        for j, it in enumerate(items):
+            msgs = build_closed_book_messages(str(it["problem"]))
+            api_base = api_bases[(idx + j) % len(api_bases)]
+            txt, ret_model = caller(api_base, m_name, msgs, seed + idx * 13 + j)
+            check_response_model_identity(m_name, ret_model)
+            total_calls += 1
+            ln_txt = len(txt.strip())
+            if ln_txt > 0:
+                non_empty += 1
+            min_len = ln_txt if min_len is None else min(min_len, ln_txt)
+        if non_empty <= 0:
+            raise RuntimeError(f"SMOKE FAIL: model {m_name} produced 0 non-empty replies!")
+        counts[m_name] = {"calls": len(items), "non_empty": non_empty, "min_chars": int(min_len or 0)}
+    return {"ok": True, "calls": total_calls, "models": counts, "gain_peeked": False}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="T-090 Stage 1 orchestrator")
-    ap.add_argument("--mode", choices=("prep-only", "smoke-only", "train-only", "eval-only", "full", "synthetic"), required=True)
+    ap.add_argument("--mode", choices=("prep-only", "smoke-verify", "eval-only", "synthetic"), required=True)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--synth-jsonl", default=DEFAULT_SYNTH_JSONL)
     ap.add_argument("--t023-jsonl", default=DEFAULT_T023_JSONL)
@@ -277,9 +392,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     ap.add_argument("--k-attempts", type=int, default=DEFAULT_EXAM_K)
     ap.add_argument("--chunk-n", type=int, default=DEFAULT_EXAM_CHUNK_N)
+    ap.add_argument("--concurrency-per-gpu", type=int, default=4)
     ap.add_argument("--temperature", type=float, default=DEFAULT_EXAM_TEMP)
     ap.add_argument("--max-tokens", type=int, default=DEFAULT_EXAM_MAX_TOKENS)
     ap.add_argument("--n-boot", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
+    ap.add_argument("--skip-student-dir-check", action="store_true")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--confirm-stage1-approved", action="store_true")
     # Configurable verdict rule (Inbox #2 item 2; default literally matches Card v1)
@@ -302,7 +419,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tiers=tiers,
     )
 
-    if args.mode in ("smoke-only", "train-only", "eval-only", "full") and not args.confirm_stage1_approved:
+    if args.mode in ("smoke-verify", "eval-only") and not args.confirm_stage1_approved:
         print("ERROR: Stage 1 GPU execution is locked; pass --confirm-stage1-approved only after dual review approval.")
         return 3
 
@@ -397,6 +514,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Live sub-modes (called by scripts/run_stage1.sh after GPU allocation)
     stu_prompt = _load_student_system_prompt(args.eduardo_repo)
     if args.mode == "prep-only":
+        stu_dir = Path(args.student_dir)
+        if not args.skip_student_dir_check:
+            _verify_student_dir_no_hash(stu_dir)
+        tok_counter = _try_make_token_counter(stu_dir) if not args.skip_student_dir_check else None
         prep = prepare_dataset_and_examples(
             run_dir=run_dir,
             synth_jsonl=Path(args.synth_jsonl),
@@ -405,11 +526,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sample_n=args.sample_n,
             seed=args.seed,
             student_system_prompt_tmpl=stu_prompt,
+            token_count_fn=tok_counter,
         )
         _print_machine_summary(status="T090_PREP_DONE", rc=0, calls=0, failures=0, prep_summary=prep["prep_summary"])
         return 0
 
-    if args.mode in ("eval-only", "full"):
+    if args.mode == "smoke-verify":
+        api_bases = [x.strip() for x in args.api_bases.split(",") if x.strip()]
+        if not api_bases:
+            raise ValueError("--api-bases required for smoke-verify")
+        if not args.skip_student_dir_check:
+            _verify_student_dir_no_hash(Path(args.student_dir))
+        res = run_smoke_verify(
+            run_dir=run_dir,
+            api_bases=api_bases,
+            min_tier=min(tiers),
+            lora_r=args.lora_r,
+            seed=args.seed,
+        )
+        print("status: T090_SMOKE_VERIFY_OK")
+        print("rc: 0")
+        print(f"calls: {res['calls']}")
+        print("failures: 0")
+        print(f"gain_peeked: {res['gain_peeked']}")
+        print(f"smoke_models: {json.dumps(res['models'], sort_keys=True)}")
+        return 0
+
+    if args.mode == "eval-only":
+        if not args.skip_student_dir_check:
+            _verify_student_dir_no_hash(Path(args.student_dir))
         exam_items_p = run_dir / "prepared" / "exam_items.jsonl"
         if not exam_items_p.is_file():
             raise FileNotFoundError(f"Prepared exam_items.jsonl missing: {exam_items_p}")
@@ -431,7 +576,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
         api_bases = [x.strip() for x in args.api_bases.split(",") if x.strip()]
         if not api_bases:
-            raise ValueError("--api-bases required for eval-only/full")
+            raise ValueError("--api-bases required for eval-only")
         verify_server_models(api_bases, m_names)
         exam_res = run_closed_book_exam(
             exam_items=exam_items,
@@ -444,6 +589,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_tokens=args.max_tokens,
             base_seed=args.seed,
             resume=args.resume,
+            concurrency_per_gpu=args.concurrency_per_gpu,
         )
         stats_out = compute_full_stats(
             records=exam_res["records"],

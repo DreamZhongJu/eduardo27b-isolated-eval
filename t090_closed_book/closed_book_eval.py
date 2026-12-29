@@ -10,9 +10,11 @@ Key guarantees:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -246,6 +248,27 @@ def _load_cumulative_ledger(ledger_path: Path, ledger: FailureLedger) -> None:
             ledger.failures += int(ev.get("n_failed", 0))
 
 
+_THREAD_LOCAL = threading.local()
+
+
+def _get_thread_openai_client(api_base: str, timeout: float = 180.0) -> Any:
+    import openai
+
+    cache = getattr(_THREAD_LOCAL, "clients", None)
+    if cache is None:
+        cache = {}
+        _THREAD_LOCAL.clients = cache
+    key = (str(api_base), float(timeout))
+    if key not in cache:
+        cache[key] = openai.OpenAI(
+            base_url=api_base,
+            api_key="EMPTY",
+            timeout=timeout,
+            max_retries=2,
+        )
+    return cache[key]
+
+
 def _call_openai_chunk(
     *,
     api_base: str,
@@ -258,9 +281,7 @@ def _call_openai_chunk(
     timeout: float = 180.0,
 ) -> Tuple[List[str], int]:
     """Call OpenAI-compatible vLLM /v1/chat/completions with strict model identity check."""
-    import openai
-
-    client = openai.OpenAI(base_url=api_base, api_key="EMPTY", timeout=timeout, max_retries=2)
+    client = _get_thread_openai_client(api_base, timeout=timeout)
     try:
         resp = client.chat.completions.create(
             model=model_name,
@@ -298,8 +319,13 @@ def run_closed_book_exam(
     max_failure_rate: float = TECH_FAIL_ABORT_RATE,
     lesson_snippets_by_sid: Optional[Mapping[str, Sequence[str]]] = None,
     progress_every: int = 100,
+    concurrency_per_gpu: int = 4,
 ) -> Dict[str, Any]:
-    """Run closed-book exam over all (model, item) slots with checkpointing and stop line."""
+    """Run closed-book exam over all (model, item) slots with concurrent multi-GPU HTTP requests.
+
+    Generation chunks execute concurrently across all ``api_bases`` (``max_workers = n_bases * concurrency_per_gpu``);
+    CPU rule grading (``SIGALRM``), ``FailureLedger``, and JSONL checkpointing run strictly on the main thread.
+    """
     records_jsonl.parent.mkdir(parents=True, exist_ok=True)
     grader = grader_fn or make_rule_grader(allow_simple_fallback=(generate_chunk_fn is not None))
     gen_fn = generate_chunk_fn or _call_openai_chunk
@@ -310,12 +336,56 @@ def run_closed_book_exam(
     if resume and ledger_path.is_file():
         _load_cumulative_ledger(ledger_path, ledger)
     elif resume:
-        # Backward compat if only records_jsonl existed
         for rec in existing.values():
             n_att = int(rec.get("n_attempts", rec.get("n_scored", 0) + rec.get("n_failed", 0)))
             n_fail = int(rec.get("n_failed", 0))
             ledger.calls += n_att
             ledger.failures += n_fail
+
+    # Build pending slot list deterministically
+    pending_slots: List[Dict[str, Any]] = []
+    slot_idx = 0
+    for m_name in model_names:
+        for it in exam_items:
+            sid = str(it["source_id"])
+            vid = str(it["variant_id"])
+            it_type = str(it["item_type"])
+            key = (m_name, it_type, sid, vid)
+            if (
+                key in existing
+                and int(existing[key].get("n_scored", 0)) == int(k_attempts)
+                and int(existing[key].get("n_failed", 0)) == 0
+            ):
+                slot_idx += 1
+                continue
+            msgs = build_closed_book_messages(str(it["problem"]))
+            if lesson_snippets_by_sid and sid in lesson_snippets_by_sid:
+                assert_closed_book_no_notes(msgs, forbidden_lesson_snippets=lesson_snippets_by_sid[sid])
+            chunks: List[Tuple[int, int, str]] = []
+            remaining = int(k_attempts)
+            c_idx = 0
+            while remaining > 0:
+                req_n = min(int(chunk_n), remaining)
+                api_base = api_bases[(slot_idx + c_idx) % len(api_bases)] if api_bases else "http://synthetic/v1"
+                req_seed = int(base_seed) + (slot_idx * 17) + c_idx
+                chunks.append((req_n, req_seed, api_base))
+                remaining -= req_n
+                c_idx += 1
+            pending_slots.append(
+                {
+                    "key": key,
+                    "model_name": m_name,
+                    "it": it,
+                    "msgs": msgs,
+                    "chunks": chunks,
+                    "was_existing": key in existing,
+                    "responses": [],
+                    "slot_failed": 0,
+                    "chunks_done": 0,
+                    "chunks_total": len(chunks),
+                }
+            )
+            slot_idx += 1
 
     t0 = time.monotonic()
     total_slots = len(model_names) * len(exam_items)
@@ -323,97 +393,135 @@ def run_closed_book_exam(
     ran_slots = 0
     failed_slots = 0
     updated_existing_slot = False
+    n_workers = max(1, (len(api_bases) if api_bases else 1) * max(1, int(concurrency_per_gpu)))
+    if generate_chunk_fn is not None and not api_bases:
+        n_workers = 1  # Keep custom single-thread test fakes strictly deterministic
 
     with ledger_path.open("a" if resume else "w", encoding="utf-8") as f_led:
         os.chmod(ledger_path, 0o600)
-        slot_idx = 0
-        for m_name in model_names:
-            for it in exam_items:
-                sid = str(it["source_id"])
-                vid = str(it["variant_id"])
-                it_type = str(it["item_type"])
-                key = (m_name, it_type, sid, vid)
-                if key in existing and int(existing[key].get("n_scored", 0)) == int(k_attempts) and int(existing[key].get("n_failed", 0)) == 0:
-                    slot_idx += 1
-                    continue
 
-                was_existing = key in existing
-                msgs = build_closed_book_messages(str(it["problem"]))
-                if lesson_snippets_by_sid and sid in lesson_snippets_by_sid:
-                    assert_closed_book_no_notes(msgs, forbidden_lesson_snippets=lesson_snippets_by_sid[sid])
+        def _finalize_slot(slot: Dict[str, Any]) -> None:
+            nonlocal ran_slots, failed_slots, updated_existing_slot
+            it = slot["it"]
+            key = slot["key"]
+            responses = slot["responses"]
+            slot_failed = int(slot["slot_failed"])
+            n_correct = 0
+            n_incorrect_fmt = 0
+            gold = str(it["answer"])
+            for txt in responses:
+                g = grader(txt, gold)
+                if float(g.get("acc", 0.0)) >= 0.5:
+                    n_correct += 1
+                if int(g.get("incorrect_format", 0)):
+                    n_incorrect_fmt += 1
+            n_scored = len(responses)
+            acc = (n_correct / n_scored) if n_scored > 0 else 0.0
+            rec = {
+                "model_name": slot["model_name"],
+                "item_type": str(it["item_type"]),
+                "line": str(it["line"]),
+                "source_id": str(it["source_id"]),
+                "variant_id": str(it["variant_id"]),
+                "half": str(it["half"]),
+                "n_attempts": int(k_attempts),
+                "n_scored": n_scored,
+                "n_failed": slot_failed,
+                "n_correct": n_correct,
+                "n_incorrect_format": n_incorrect_fmt,
+                "accuracy": acc,
+            }
+            existing[key] = rec
+            if slot["was_existing"]:
+                updated_existing_slot = True
+                _rewrite_records_atomic(records_jsonl, existing)
+            else:
+                with records_jsonl.open("a", encoding="utf-8") as fout:
+                    os.chmod(records_jsonl, 0o600)
+                    fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    fout.flush()
+            ran_slots += 1
+            if slot_failed > 0:
+                failed_slots += 1
+            if progress_every > 0 and ran_slots % progress_every == 0:
+                print(
+                    f"[exam] progress slots={len(existing)}/{total_slots} "
+                    f"calls={ledger.calls} failures={ledger.failures} "
+                    f"elapsed={time.monotonic()-t0:.1f}s",
+                    flush=True,
+                )
 
-                responses: List[str] = []
-                slot_failed = 0
-                remaining = int(k_attempts)
-                chunk_idx = 0
-                while remaining > 0:
-                    req_n = min(int(chunk_n), remaining)
-                    api_base = api_bases[slot_idx % len(api_bases)] if api_bases else "http://synthetic/v1"
-                    req_seed = int(base_seed) + (slot_idx * 17) + chunk_idx
+        if n_workers == 1:
+            for slot in pending_slots:
+                for req_n, req_seed, api_base in slot["chunks"]:
                     texts, n_fail = gen_fn(
                         api_base=api_base,
-                        model_name=m_name,
-                        messages=msgs,
+                        model_name=slot["model_name"],
+                        messages=slot["msgs"],
                         n=req_n,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         seed=req_seed,
                     )
-                    f_led.write(json.dumps({"key": list(key), "n_attempts": req_n, "n_failed": int(n_fail)}) + "\n")
+                    f_led.write(json.dumps({"key": list(slot["key"]), "n_attempts": req_n, "n_failed": int(n_fail)}) + "\n")
                     f_led.flush()
                     ledger.record(n_attempts=req_n, n_failed=n_fail)
-                    responses.extend(texts)
-                    slot_failed += int(n_fail)
-                    remaining -= req_n
-                    chunk_idx += 1
+                    slot["responses"].extend(texts)
+                    slot["slot_failed"] += int(n_fail)
+                    slot["chunks_done"] += 1
+                _finalize_slot(slot)
+        else:
+            # Bounded in-flight window so StopLineExceededError cancels promptly
+            all_tasks: List[Tuple[Dict[str, Any], int, int, str]] = [
+                (slot, req_n, req_seed, api_base)
+                for slot in pending_slots
+                for (req_n, req_seed, api_base) in slot["chunks"]
+            ]
+            max_in_flight = n_workers * 2
+            task_iter = iter(all_tasks)
+            in_flight: Dict[concurrent.futures.Future, Tuple[Dict[str, Any], int]] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+                def _submit_more() -> None:
+                    while len(in_flight) < max_in_flight:
+                        try:
+                            slot, req_n, req_seed, api_base = next(task_iter)
+                        except StopIteration:
+                            break
+                        fut = pool.submit(
+                            gen_fn,
+                            api_base=api_base,
+                            model_name=slot["model_name"],
+                            messages=slot["msgs"],
+                            n=req_n,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            seed=req_seed,
+                        )
+                        in_flight[fut] = (slot, req_n)
 
-                # Rule-grade every successful response in main thread (safe for SIGALRM)
-                n_correct = 0
-                n_incorrect_fmt = 0
-                gold = str(it["answer"])
-                for txt in responses:
-                    g = grader(txt, gold)
-                    if float(g.get("acc", 0.0)) >= 0.5:
-                        n_correct += 1
-                    if int(g.get("incorrect_format", 0)):
-                        n_incorrect_fmt += 1
-
-                n_scored = len(responses)
-                acc = (n_correct / n_scored) if n_scored > 0 else 0.0
-                rec = {
-                    "model_name": m_name,
-                    "item_type": it_type,
-                    "line": str(it["line"]),
-                    "source_id": sid,
-                    "variant_id": vid,
-                    "half": str(it["half"]),
-                    "n_attempts": int(k_attempts),
-                    "n_scored": n_scored,
-                    "n_failed": slot_failed,
-                    "n_correct": n_correct,
-                    "n_incorrect_format": n_incorrect_fmt,
-                    "accuracy": acc,
-                }
-                existing[key] = rec
-                if was_existing:
-                    updated_existing_slot = True
-                    _rewrite_records_atomic(records_jsonl, existing)
-                else:
-                    with records_jsonl.open("a", encoding="utf-8") as fout:
-                        os.chmod(records_jsonl, 0o600)
-                        fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        fout.flush()
-                ran_slots += 1
-                if slot_failed > 0:
-                    failed_slots += 1
-                slot_idx += 1
-                if progress_every > 0 and ran_slots % progress_every == 0:
-                    print(
-                        f"[exam] progress slots={len(existing)}/{total_slots} "
-                        f"calls={ledger.calls} failures={ledger.failures} "
-                        f"elapsed={time.monotonic()-t0:.1f}s",
-                        flush=True,
-                    )
+                _submit_more()
+                try:
+                    while in_flight:
+                        done, _ = concurrent.futures.wait(
+                            list(in_flight.keys()),
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        for fut in done:
+                            slot, req_n = in_flight.pop(fut)
+                            texts, n_fail = fut.result()
+                            f_led.write(json.dumps({"key": list(slot["key"]), "n_attempts": req_n, "n_failed": int(n_fail)}) + "\n")
+                            f_led.flush()
+                            ledger.record(n_attempts=req_n, n_failed=n_fail)
+                            slot["responses"].extend(texts)
+                            slot["slot_failed"] += int(n_fail)
+                            slot["chunks_done"] += 1
+                            if slot["chunks_done"] == slot["chunks_total"]:
+                                _finalize_slot(slot)
+                        _submit_more()
+                except Exception:
+                    for fut in in_flight:
+                        fut.cancel()
+                    raise
 
     if not records_jsonl.is_file() or (not resume and ran_slots == 0):
         _rewrite_records_atomic(records_jsonl, existing)

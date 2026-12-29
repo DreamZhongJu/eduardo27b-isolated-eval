@@ -63,16 +63,16 @@ class _WordTokenizer:
 
 
 class _ChatTemplateTokenizer(_WordTokenizer):
-    """Simulates transformers 5.x apply_chat_template returning BatchEncoding-like dict."""
+    """Simulates transformers 5.x + Meta-Llama-3.1-8B-Instruct apply_chat_template."""
 
     def apply_chat_template(self, messages: list, tokenize: bool = True, add_generation_prompt: bool = False):
         ids = []
         for m in messages:
-            ids.extend(self.encode(f"HDR_{m['role'].upper()}"))
+            ids.extend(self.encode(f"<|start_header_id|>{m['role']}<|end_header_id|>"))
             ids.extend(self.encode(m["content"]))
-            ids.extend(self.encode("EOT"))
+            ids.extend(self.encode("<|eot_id|>"))
         if add_generation_prompt:
-            ids.extend(self.encode("HDR_ASSISTANT"))
+            ids.extend(self.encode("<|start_header_id|>assistant<|end_header_id|>"))
         return {"input_ids": ids}
 
 
@@ -437,7 +437,7 @@ class TestT090Stage0(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rd = Path(td) / "s1"
             # Locked without --confirm-stage1-approved
-            rc_lock = stage1_main(["--mode", "full", "--run-dir", str(rd)])
+            rc_lock = stage1_main(["--mode", "eval-only", "--run-dir", str(rd)])
             self.assertEqual(rc_lock, 3)
             # Full synthetic pipeline end-to-end
             rc_syn = stage1_main(["--mode", "synthetic", "--run-dir", str(rd), "--tiers", "1,4,16", "--k-attempts", "16", "--chunk-n", "8"])
@@ -445,6 +445,83 @@ class TestT090Stage0(unittest.TestCase):
             summary = json.loads((rd / "summary" / "t090_stage1_summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary["validation"]["ok"])
             self.assertIsNotNone(summary["reference_mde_100v100"]["mde_80pct_alpha05_indep"])
+
+    def test_concurrent_multi_gpu_exam_and_smoke_verify(self) -> None:
+        from t090_closed_book.stage1_runner import run_smoke_verify
+
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td)
+            # Concurrent exam across 3 simulated API bases
+            items = [
+                {"item_type": "homework", "line": "self_built", "source_id": f"p{i}", "variant_id": "v0", "half": "A", "problem": "2+2=?", "answer": "4"}
+                for i in range(6)
+            ]
+            seen_bases = set()
+            def _gen_multi(**kw):
+                seen_bases.add(kw["api_base"])
+                return ["\\boxed{4}"] * kw["n"], 0
+            res = run_closed_book_exam(
+                exam_items=items,
+                model_names=[BASE_MODEL_NAME],
+                records_jsonl=rd / "exam.jsonl",
+                api_bases=["http://g0/v1", "http://g1/v1", "http://g2/v1"],
+                generate_chunk_fn=_gen_multi,
+                k_attempts=16,
+                chunk_n=8,
+                concurrency_per_gpu=2,
+                resume=False,
+                progress_every=0,
+            )
+            self.assertEqual(res["summary"]["calls"], 96)
+            self.assertEqual(res["summary"]["failures"], 0)
+            self.assertEqual(len(seen_bases), 3)
+
+            # smoke-verify checks loss_decreased, identity, and non-empty replies without gain peeking
+            (rd / "prepared").mkdir(parents=True)
+            (rd / "prepared" / "exam_items.jsonl").write_text(
+                "\n".join(json.dumps(it) for it in items[:2]) + "\n", encoding="utf-8"
+            )
+            for h in ("A", "B"):
+                ad_dir = rd / "adapters" / f"student-ep1-{h}"
+                ad_dir.mkdir(parents=True)
+                (ad_dir / "adapter_model.safetensors").write_bytes(b"1234")
+                (ad_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+                (ad_dir / "adapter_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "adapter_name": f"student-ep1-{h}",
+                            "half": h,
+                            "epochs": 1,
+                            "lora_r": 16,
+                            "seed": 42,
+                            "adapter_bytes": 4,
+                            "loss_decreased": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            sv = run_smoke_verify(
+                run_dir=rd,
+                api_bases=["http://g0/v1", "http://g1/v1"],
+                min_tier=1,
+                lora_r=16,
+                seed=42,
+                fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
+                smoke_call_fn=lambda base, model, msgs, s: ("reasoning...", model),
+            )
+            self.assertTrue(sv["ok"])
+            self.assertFalse(sv["gain_peeked"])
+            # Empty reply must fail smoke-verify!
+            with self.assertRaises(RuntimeError):
+                run_smoke_verify(
+                    run_dir=rd,
+                    api_bases=["http://g0/v1", "http://g1/v1"],
+                    min_tier=1,
+                    lora_r=16,
+                    seed=42,
+                    fetch_models_fn=lambda _: ["student-base", "student-ep1-A", "student-ep1-B"],
+                    smoke_call_fn=lambda base, model, msgs, s: ("   ", model),
+                )
 
     def test_budget_estimator(self) -> None:
         b = estimate_stage1_budget(n_problems=200, n_hw_items=371, n_orig_items=200, k_attempts=16, tiers=(1, 4, 16), n_gpus=6)
