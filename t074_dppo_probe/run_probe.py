@@ -135,9 +135,10 @@ def launch_approved_probe(
     # collector and therefore do not touch nvidia-smi or any GPU.
     if watchdog_collector is None and using_default_run_ppo:
         run_t0 = time.monotonic()
+        orchestrator.mark_step_start(run_t0)
         watchdog_collector = make_live_snapshot_collector(
             run_start_monotonic=run_t0,
-            get_step_start_monotonic=lambda: run_t0,
+            get_step_start_monotonic=orchestrator.current_step_start_monotonic,
             ephemeral_dirs=(layout.tmp_dir, layout.cache_dir, layout.raytmp, layout.zmq_dir),
             clock_fn=time.monotonic,
         )
@@ -562,6 +563,26 @@ class ProbeProcessOrchestrator:
         self._trainer_proc: Any = None
         self._stop_reason: Optional[str] = None
         self._watchdog: Any = None
+        self._step_start_monotonic = time.monotonic()
+
+    def mark_step_start(self, when: Optional[float] = None) -> float:
+        """Publish the current trainer step start for the external watchdog."""
+        self._step_start_monotonic = time.monotonic() if when is None else float(when)
+        return self._step_start_monotonic
+
+    def current_step_start_monotonic(self) -> float:
+        """Read a trainer-provided step clock when available, else the last mark."""
+        proc = self._trainer_proc
+        getter = getattr(proc, "get_step_start_monotonic", None) if proc is not None else None
+        if callable(getter):
+            try:
+                return float(getter())
+            except Exception:
+                pass
+        value = getattr(proc, "step_start_monotonic", None) if proc is not None else None
+        if isinstance(value, (int, float)):
+            return float(value)
+        return float(self._step_start_monotonic)
 
     def start_external_watchdog(self, collector: Any, *, limits: Optional[WatchdogLimits] = None) -> None:
         """Run the 1 Hz stop monitor outside Ray actors and kill on first breach."""

@@ -1198,6 +1198,7 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
             clock_fn = getattr(self, "t074_clock_fn", time.monotonic)
             run_t0 = clock_fn()
             step_start_holder = [run_t0]
+            external_step_start_hook = getattr(self, "t074_step_start_hook", None)
             release_deadline_s = float(getattr(self, "t074_release_deadline_s", RELEASE_DEADLINE_S))
             release_margin_s = float(getattr(self, "t074_release_margin_s", RELEASE_SAFETY_MARGIN_S))
             require_verl = bool(getattr(self, "t074_require_verl", True))
@@ -1336,6 +1337,8 @@ def build_verl_trainer_wrapper(native_trainer_cls: Any) -> Any:
                     def _hooked_gen(gen_batch):
                         _check_wd()
                         step_start_holder[0] = clock_fn()
+                        if callable(external_step_start_hook):
+                            external_step_start_hook(step_start_holder[0])
                         step_num = int(getattr(self, "global_steps", 0))
                         current_step_rec.clear()
                         current_step_rec.update({"step": step_num, "timings_s": {p: 0.0 for p in TIMING_PHASES}})

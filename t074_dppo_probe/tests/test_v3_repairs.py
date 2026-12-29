@@ -79,11 +79,16 @@ def test_v3_launch_wrapper_cleanup_registration_watchdog_and_release_receipt(mon
     class _Proc:
         pid = 4321
 
+        def __init__(self):
+            self.active = True
+            self.terminated = False
+
         def poll(self):
-            return 0
+            return None if self.active else 0
 
         def terminate(self):
-            raise AssertionError("already exited fake trainer must not terminate")
+            self.terminated = True
+            self.active = False
 
         def wait(self, timeout=None):
             return 0
@@ -100,19 +105,23 @@ def test_v3_launch_wrapper_cleanup_registration_watchdog_and_release_receipt(mon
         quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
     )
     try:
+        proc = _Proc()
         orch = ProbeProcessOrchestrator(
             layout=layout,
             verify_post_release_gpu_fn=lambda: {
                 "by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0
             },
         )
+        orch.mark_step_start(123.25)
+        assert orch.current_step_start_monotonic() == 123.25
         outcome = launch_approved_probe(
             config={}, layout=layout, allow_approved_launch=True,
-            orchestrator=orch, trainer_process=_Proc(), watchdog_collector=collector,
+            orchestrator=orch, trainer_process=proc, watchdog_collector=collector,
             run_ppo_fn=_run_ppo,
         )
         assert calls["runner"] == "fake-runner"
         assert outcome["status"] == "ok"
+        assert proc.terminated is True
         receipt = outcome["post_release_gpu_check"]
         assert receipt["all_empty"] is True
         assert receipt["verified"] is True
