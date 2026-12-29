@@ -240,7 +240,7 @@ def launch_approved_probe(
     poll_fn = getattr(trainer_process, "poll", None)
     if not callable(poll_fn) or poll_fn() is not None:
         raise RuntimeError("T-074 trainer_process handle is not an active training process")
-    if getattr(trainer_process, "is_trainer_process", True) is False:
+    if getattr(trainer_process, "is_trainer_process", None) is not True:
         raise RuntimeError("T-074 trainer_process handle is not confirmed as a training process")
     using_default_run_ppo = run_ppo_fn is None
     if using_default_run_ppo and not spawned_external:

@@ -77,6 +77,7 @@ def test_v3_launch_wrapper_cleanup_registration_watchdog_and_release_receipt(mon
     layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
 
     class _Proc:
+        is_trainer_process = True
         pid = 4321
 
         def __init__(self):
@@ -159,6 +160,7 @@ def test_v3_watchdog_terminates_active_trainer_on_step_breach():
     layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
 
     class _ActiveProc:
+        is_trainer_process = True
         pid = 9876
 
         def __init__(self):
@@ -231,6 +233,7 @@ def test_v3_default_launch_wires_gpu_verifier_and_contract(monkeypatch):
     layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
 
     class _Proc:
+        is_trainer_process = True
         pid = 2468
 
         def __init__(self):
@@ -280,6 +283,8 @@ def test_v3_watchdog_stop_reason_wins_over_later_runtime_error():
     layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
 
     class _Proc:
+        is_trainer_process = True
+
         def poll(self):
             return None
 
