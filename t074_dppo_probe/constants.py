@@ -92,6 +92,23 @@ AF_UNIX_MAX_BYTES = 107
 DEFAULT_CPU_THREADS_PER_WORKER = 32    # 4 workers x 32 = 128 logical CPUs (matches NUMA 0)
 MIN_EFFECTIVE_CPU_THREADS = 8
 
+# Safe default serving GPU memory utilizations (leaves headroom below 66,073 MiB 90% stop line;
+# historical Pro 5000 peaks: Qwen4 65,645 MiB, Llama-8B 66,927-67,771 MiB at higher util).
+DEFAULT_STUDENT_GPU_UTIL = 0.72
+DEFAULT_JUDGE_GPU_UTIL = 0.72
+MAX_SYNC_PROBE_COORDS_PER_TENSOR = 64
+MAX_SYNC_PROBE_LAYERS = 8
+
+# Required runtime env vars for EduardoRL/veRL OmegaConf ${oc.env:...} resolution
+REQUIRED_RUNTIME_ENV_VARS = (
+    "EDUARDO_RECIPE_DIR",
+    "WORK_DIR",
+    "EXPERIMENT",
+    "SERVING_API_KEY",
+    "STUDENT_API_BASE",
+    "JUDGE_API_BASE",
+)
+
 # Pinned-memory & sync-peak reference constants (recomputed per Audit item 7)
 GIB = 1024 ** 3
 PINNED_1X_FP32_RAW_GIB = (A7_TOTAL_PARAMS * 4) / GIB          # 101.9118 GiB

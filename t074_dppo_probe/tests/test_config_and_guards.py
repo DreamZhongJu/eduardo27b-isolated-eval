@@ -293,9 +293,15 @@ def test_req6_deterministic_single_transfer_pool_and_dev_test_block(request):
     manifest_json = json.dumps(manifest)
     assert "P1" not in manifest_json and "T2a" not in manifest_json
 
-    train_rows, val_rows = build_train_and_placeholder_val_rows(selected, val_placeholder_count=2)
+    train_rows, val_rows = build_train_and_placeholder_val_rows(
+        selected,
+        val_placeholder_count=2,
+        teacher_system_template="Tutor prompt with <end_of_conversation>.\nProblem: {problem}",
+    )
     assert len(train_rows) == 4
     assert len(val_rows) == 2
+    assert all(r["agent_name"] == "eduardo_agent" for r in train_rows)
+    assert all(r["extra_info"]["interaction_kwargs"]["answer"] == r["extra_info"]["answer"] for r in train_rows)
     assert all(r["extra_info"]["split"] == "train_placeholder_val" for r in val_rows)
     assert {r["extra_info"]["source_id"] for r in val_rows}.issubset({r["extra_info"]["source_id"] for r in train_rows})
 
@@ -319,11 +325,14 @@ def test_req6_visible_text_sanitize_and_student_unclosed_tag_immediate_stop():
     with pytest.raises(StudentUnclosedTagStopError):
         prepare_student_payload("sys", [{"role": "user", "content": "My step <think>oops"}])
 
-    # Teacher unclosed <think> or inline [State] -> PrivateTagLeakError
+    # Teacher unclosed <think> or inline [State] (after closing think) -> PrivateTagLeakError
     with pytest.raises(PrivateTagLeakError):
         prepare_judge_payload([{"role": "assistant", "content": "<think>never closed"}])
     with pytest.raises(PrivateTagLeakError):
-        prepare_judge_payload([{"role": "assistant", "content": "Here is inline [State] leak"}])
+        prepare_judge_payload([{"role": "assistant", "content": "<think>ok</think>Here is inline [State] leak"}])
+    # 662-token truncated private thinking (neither <think> nor </think>) -> MUST return "" (never leak!)
+    trunc = prepare_judge_payload([{"role": "assistant", "content": "Let me reason privately: answer is 42"}])
+    assert trunc[0]["content"] == ""
 
     # Raw payload assertion catches unstripped tags sent directly to student or judge
     with pytest.raises(PrivateTagLeakError):
@@ -342,6 +351,8 @@ def test_serving_specs_4_2_2_qwen4_no_thinking():
         judge_port=18003,
     )
     assert specs["layout"] == {"tutor_gpus": [0, 1, 2, 3], "judge_gpus": [4, 5], "student_gpus": [6, 7]}
+    assert specs["student_gpu_util"] == pytest.approx(0.72)
+    assert specs["judge_gpu_util"] == pytest.approx(0.72)
     assert "--language-model-only" in specs["judge"]["cmd"]
     assert specs["judge"]["extra_env"]["VLLM_USE_FLASHINFER_SAMPLER"] == "0"
     assert specs["judge"]["request_extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}

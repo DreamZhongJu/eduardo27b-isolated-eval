@@ -4,15 +4,24 @@ enforce core dump = 0, Ray 8 GiB object store with no spill, and hard-fail any c
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import resource
 import secrets
 import shutil
+import socket
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from .constants import AF_UNIX_MAX_BYTES, RAY_OBJECT_STORE_BYTES
+from .constants import (
+    AF_UNIX_MAX_BYTES,
+    MAX_SYNC_PROBE_COORDS_PER_TENSOR,
+    MIN_EFFECTIVE_CPU_THREADS,
+    RAY_OBJECT_STORE_BYTES,
+    REQUIRED_RUNTIME_ENV_VARS,
+)
 
 RAY_SOCK_SUFFIX = "/session_2099-12-31_23-59-59_999999_4194304/sockets/plasma_store"
 FORBIDDEN_TMP_ROOTS = (Path("/tmp"), Path("/var/tmp"))
@@ -213,14 +222,80 @@ def prepare_isolated_layout(
     return layout
 
 
+def build_pythonpath_value(
+    *,
+    package_root: Optional[Path] = None,
+    eduardorl_dir: Optional[Path] = None,
+    existing: Optional[str] = None,
+) -> str:
+    """Build deduplicated PYTHONPATH ensuring t074_dppo_probe and EduardoRL are importable in Ray/mp workers."""
+    entries: list[str] = []
+    pkg_root = Path(package_root).resolve(strict=False) if package_root is not None else Path(__file__).resolve().parent.parent
+    entries.append(str(pkg_root))
+    if eduardorl_dir is not None:
+        entries.append(str(Path(eduardorl_dir).resolve(strict=False)))
+    if existing:
+        for seg in existing.split(os.pathsep):
+            s = seg.strip()
+            if s:
+                entries.append(s)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in entries:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return os.pathsep.join(deduped)
+
+
 def build_isolated_env(
     layout: IsolatedRunLayout,
     *,
     base_env: Optional[Mapping[str, str]] = None,
     cpu_threads: int = 32,
+    package_root: Optional[Path] = None,
+    eduardorl_dir: Optional[Path] = None,
+    eduardo_recipe_dir: Optional[Path] = None,
+    work_dir: Optional[Path] = None,
+    experiment: Optional[str] = None,
+    serving_api_key: Optional[str] = None,
+    student_api_base: Optional[str] = None,
+    judge_api_base: Optional[str] = None,
+    require_runtime_vars: bool = False,
 ) -> dict[str, str]:
-    """Build environment variables pinning ALL temp, cache, socket, Hydra, log, and conversation paths."""
+    """Build environment variables pinning ALL temp, cache, socket, Hydra, log, conversation,
+    PYTHONPATH, and required EduardoRL/veRL OmegaConf runtime variables.
+    """
     env = dict(base_env if base_env is not None else os.environ)
+
+    if eduardo_recipe_dir is not None:
+        env["EDUARDO_RECIPE_DIR"] = str(eduardo_recipe_dir)
+    elif eduardorl_dir is not None and not env.get("EDUARDO_RECIPE_DIR"):
+        env["EDUARDO_RECIPE_DIR"] = str(Path(eduardorl_dir) / "eduardo")
+
+    if work_dir is not None:
+        env["WORK_DIR"] = str(work_dir)
+    elif not env.get("WORK_DIR"):
+        env["WORK_DIR"] = str(layout.run_dir)
+
+    if experiment is not None:
+        env["EXPERIMENT"] = str(experiment)
+    elif not env.get("EXPERIMENT"):
+        env["EXPERIMENT"] = layout.run_dir.name
+
+    if serving_api_key is not None:
+        env["SERVING_API_KEY"] = str(serving_api_key)
+    if student_api_base is not None:
+        env["STUDENT_API_BASE"] = str(student_api_base)
+    if judge_api_base is not None:
+        env["JUDGE_API_BASE"] = str(judge_api_base)
+
+    py_path = build_pythonpath_value(
+        package_root=package_root,
+        eduardorl_dir=eduardorl_dir,
+        existing=env.get("PYTHONPATH"),
+    )
+
     env.update(
         {
             "TMPDIR": str(layout.tmp_dir),
@@ -230,6 +305,7 @@ def build_isolated_env(
             "T074_ZMQ_DIR": str(layout.zmq_dir),
             "T074_PERMITTED_ROOT": str(layout.run_dir),
             "T074_RAY_TMP": str(layout.raytmp),
+            "T074_LOGS_DIR": str(layout.logs_dir),
             "TRITON_CACHE_DIR": str(layout.triton_cache_dir),
             "TORCHINDUCTOR_CACHE_DIR": str(layout.inductor_cache_dir),
             "HF_HOME": str(layout.hf_home),
@@ -239,7 +315,10 @@ def build_isolated_env(
             "EDUARDO_CONV_DIR": str(layout.conversations_dir),
             "EDU_QUEUE_METRICS_DIR": str(layout.queue_metrics_dir),
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": py_path,
             "T074_TARGET_CPU_THREADS": str(int(cpu_threads)),
+            "T074_MIN_CPU_THREADS": str(int(MIN_EFFECTIVE_CPU_THREADS)),
+            "T074_STRICT_CPU_THREADS": "1",
             "OMP_NUM_THREADS": str(int(cpu_threads)),
             "MKL_NUM_THREADS": str(int(cpu_threads)),
             "OPENBLAS_NUM_THREADS": str(int(cpu_threads)),
@@ -248,12 +327,19 @@ def build_isolated_env(
             "RAY_OBJECT_STORE_MEMORY": str(RAY_OBJECT_STORE_BYTES),
         }
     )
+
+    if require_runtime_vars:
+        missing = [k for k in REQUIRED_RUNTIME_ENV_VARS if not str(env.get(k) or "").strip()]
+        if missing:
+            raise ValueError(f"Missing required EduardoRL/veRL runtime env vars: {missing}")
+
     for key in (
         "TMPDIR",
         "TEMP",
         "TMP",
         "RAY_TMPDIR",
         "T074_ZMQ_DIR",
+        "T074_LOGS_DIR",
         "TRITON_CACHE_DIR",
         "TORCHINDUCTOR_CACHE_DIR",
         "HF_HOME",
@@ -268,25 +354,209 @@ def build_isolated_env(
     return env
 
 
+def _resolve_vllm_extension_base() -> type:
+    try:
+        from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension
+        return vLLMColocateWorkerExtension
+    except Exception:
+        return object
+
+
+_VLLM_EXT_BASE = _resolve_vllm_extension_base()
+
+
+class T074vLLMColocateWorkerExtension(_VLLM_EXT_BASE):  # type: ignore[misc,valid-type]
+    """vLLM ``mp`` subprocess worker extension replacing ``vLLMColocateWorkerExtension``.
+
+    Because veRL 0.7.1 launches vLLM with ``distributed_executor_backend="mp"`` (spawned
+    multiprocessing children rather than Ray workers), Ray's ``worker_process_setup_hook``
+    never runs in vLLM TP workers. Setting
+    ``++actor_rollout_ref.rollout.engine_kwargs.vllm.worker_extension_cls=t074_dppo_probe.no_write_guard.T074vLLMColocateWorkerExtension``
+    ensures every spawned vLLM worker process:
+      1. Enforces ``RLIMIT_CORE = (0, 0)`` inside the child process.
+      2. Binds/connects its ZMQ colocate receiver socket to ``T074_ZMQ_DIR`` (NEVER ``/tmp``).
+      3. Exposes read-only sampled weight readback RPC ``t074_read_sampled_weights`` (<=64 indices/layer,
+         zero full-model clone) and ``t074_list_rollout_param_metadata``.
+    """
+
+    def _ensure_t074_subprocess_guards(self) -> tuple[int, int]:
+        return disable_core_dumps()
+
+    def _get_zmq_handle(self) -> str:
+        self._ensure_t074_subprocess_guards()
+        zmq_dir_env = os.environ.get("T074_ZMQ_DIR", "").strip()
+        if not zmq_dir_env:
+            raise ForbiddenPathError(
+                "T074vLLMColocateWorkerExtension requires T074_ZMQ_DIR env var (refusing /tmp default)."
+            )
+        permitted_roots: list[Path] = []
+        for env_key in ("T074_PERMITTED_ROOT", "T074_RAY_TMP"):
+            v = os.environ.get(env_key, "").strip()
+            if v:
+                permitted_roots.append(Path(v))
+        if not hasattr(self, "device_uuid") or not self.device_uuid:
+            from verl.workers.rollout.vllm_rollout.utils import get_device_uuid
+            self.device_uuid = get_device_uuid(self.device.index)
+        return build_colocate_zmq_handle(
+            Path(zmq_dir_env),
+            self.device_uuid,
+            permitted_roots=permitted_roots,
+        )
+
+    def update_weights_from_ipc(self, *args: Any, **kwargs: Any) -> Any:
+        self._ensure_t074_subprocess_guards()
+        return super().update_weights_from_ipc(*args, **kwargs)
+
+    def t074_list_rollout_param_metadata(
+        self,
+        candidate_names: Optional[Sequence[str]] = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return shape/numel/dtype metadata for loaded rollout parameters (zero tensor copy)."""
+        self._ensure_t074_subprocess_guards()
+        cand_set = set(candidate_names) if candidate_names is not None else None
+        model = self.model_runner.model
+        meta: dict[str, dict[str, Any]] = {}
+        for name, p in model.named_parameters():
+            if cand_set is not None and name not in cand_set:
+                continue
+            meta[name] = {
+                "shape": list(p.shape),
+                "numel": int(p.numel()),
+                "dtype": str(p.dtype),
+            }
+        return meta
+
+    def t074_read_sampled_weights(
+        self,
+        probe_coords: Mapping[str, Sequence[int]],
+        max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
+    ) -> dict[str, Any]:
+        """Read ONLY <=64 sampled flat coordinates per requested layer from loaded vLLM weights.
+
+        NEVER clones full tensors or full models. Returned raw bytes are strictly for in-memory
+        elementwise equality comparison against training weights and must NEVER be written to logs/JSON.
+        """
+        import torch
+
+        rlimit_core = self._ensure_t074_subprocess_guards()
+        cap = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
+        wanted = {str(k): [int(i) for i in v] for k, v in probe_coords.items() if v}
+        for name, idxs in wanted.items():
+            if len(idxs) > cap:
+                raise ValueError(
+                    f"t074_read_sampled_weights refused {len(idxs)} coords > cap {cap} for {name!r} "
+                    "(full-model clone / bulk readback strictly forbidden)"
+                )
+
+        model = self.model_runner.model
+        tensors_out: dict[str, dict[str, Any]] = {}
+        for name, p in model.named_parameters():
+            if name not in wanted:
+                continue
+            idxs = wanted[name]
+            flat = p.detach().reshape(-1)
+            numel = int(flat.numel())
+            valid_idxs = [i for i in idxs if 0 <= i < numel]
+            if not valid_idxs:
+                continue
+            idx_t = torch.tensor(valid_idxs, dtype=torch.long, device=flat.device)
+            # Gather ONLY <=64 scalar elements onto CPU (O(1) memory, zero full-tensor clone)
+            sampled = flat.index_select(0, idx_t).to(device="cpu").contiguous()
+            raw_hex = sampled.view(torch.uint8).numpy().tobytes().hex()
+            tensors_out[name] = {
+                "dtype": str(sampled.dtype),
+                "numel": numel,
+                "indices": valid_idxs,
+                "raw_bytes_hex": raw_hex,
+            }
+
+        return {
+            "pid": os.getpid(),
+            "rlimit_core": list(rlimit_core),
+            "checked_tensor_count": len(tensors_out),
+            "tensors": tensors_out,
+        }
+
+
+def patch_verl_collective_rpc_return(
+    *,
+    http_server_cls: Any = None,
+    require_verl: bool = False,
+) -> bool:
+    """Patch ``vLLMHttpServerBase.collective_rpc`` in veRL 0.7.1 so it RETURNS the RPC result.
+
+    In stock ``verl/workers/rollout/vllm_rollout/vllm_async_server.py:191-203``, ``collective_rpc``
+    awaits ``self.engine.collective_rpc(...)`` without returning its result, which would drop
+    sampled weight readback responses.
+    """
+    if http_server_cls is None:
+        try:
+            from verl.workers.rollout.vllm_rollout.vllm_async_server import (
+                vLLMHttpServerBase as http_server_cls,
+            )
+        except Exception as exc:
+            if require_verl:
+                raise RuntimeError(
+                    f"Failed to import verl vLLMHttpServerBase for collective_rpc return patch: {exc}"
+                ) from exc
+            return False
+
+    orig = getattr(http_server_cls, "collective_rpc", None)
+    if orig is None:
+        if require_verl:
+            raise RuntimeError(f"{http_server_cls} missing collective_rpc method")
+        return False
+
+    if not getattr(orig, "_t074_returns_result", False):
+        async def _collective_rpc_returning(
+            self,
+            method: Any,
+            timeout: Optional[float] = None,
+            args: tuple = (),
+            kwargs: Optional[dict[str, Any]] = None,
+        ) -> Any:
+            return await self.engine.collective_rpc(
+                method=method,
+                timeout=timeout,
+                args=args,
+                kwargs=kwargs,
+            )
+
+        _collective_rpc_returning._t074_returns_result = True  # type: ignore[attr-defined]
+        http_server_cls.collective_rpc = _collective_rpc_returning
+    return True
+
+
 def patch_verl_zmq_both_ends(
     zmq_dir: Path,
     *,
     permitted_roots: Sequence[Path] = (),
     server_adapter_cls: Any = None,
     worker_ext_cls: Any = None,
+    require_verl: bool = True,
 ) -> dict[str, Any]:
     """Patch BOTH sender (vllm_rollout.py:98) and receiver (vllm_rollout/utils.py:236) ZMQ paths.
 
-    Accepts optional class overrides for pure-CPU synthetic unit testing without importing vLLM/verl.
+    When ``require_verl=True`` (default for live runs), import failures raise ``RuntimeError``
+    (fail-closed) rather than silently returning ``False``.
     """
     zdir = assert_not_tmp_path(Path(zmq_dir), label="zmq_dir", permitted_roots=permitted_roots)
-    patched: dict[str, Any] = {"zmq_dir": str(zdir), "sender_patched": False, "receiver_patched": False}
+    patched: dict[str, Any] = {
+        "zmq_dir": str(zdir),
+        "sender_patched": False,
+        "receiver_patched": False,
+        "collective_rpc_return_patched": False,
+    }
 
     # 1. Sender: verl.workers.rollout.vllm_rollout.vllm_rollout.ServerAdapter.__init__ (L98)
     if server_adapter_cls is None:
         try:
             from verl.workers.rollout.vllm_rollout.vllm_rollout import ServerAdapter as server_adapter_cls
-        except Exception:
+        except Exception as exc:
+            if require_verl:
+                raise RuntimeError(
+                    f"Fail-closed: could not import verl ServerAdapter to patch sender ZMQ handle: {exc}"
+                ) from exc
             server_adapter_cls = None
 
     if server_adapter_cls is not None:
@@ -308,22 +578,33 @@ def patch_verl_zmq_both_ends(
     if worker_ext_cls is None:
         try:
             from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension as worker_ext_cls
-        except Exception:
+        except Exception as exc:
+            if require_verl:
+                raise RuntimeError(
+                    f"Fail-closed: could not import verl vLLMColocateWorkerExtension to patch receiver ZMQ handle: {exc}"
+                ) from exc
             worker_ext_cls = None
 
     if worker_ext_cls is not None:
         orig_get = worker_ext_cls._get_zmq_handle
         if not getattr(orig_get, "_t074_zmq_patched", False):
             def _patched_get_zmq_handle(self) -> str:
+                disable_core_dumps()
                 if not hasattr(self, "device_uuid") or not self.device_uuid:
                     from verl.workers.rollout.vllm_rollout.utils import get_device_uuid
                     self.device_uuid = get_device_uuid(self.device.index)
                 return build_colocate_zmq_handle(
                     zdir, self.device_uuid, permitted_roots=permitted_roots
                 )
-            _patched_get_zmq_handle._t074_zmq_patched = True  # type: ignore[attr-defined]
+            _patched_get_zmq_patched = True
+            _patched_get_zmq_handle._t074_zmq_patched = _patched_get_zmq_patched  # type: ignore[attr-defined]
             worker_ext_cls._get_zmq_handle = _patched_get_zmq_handle
         patched["receiver_patched"] = True
+
+    # 3. Ensure vLLMHttpServerBase.collective_rpc returns RPC values for sampled weight readback
+    patched["collective_rpc_return_patched"] = patch_verl_collective_rpc_return(
+        require_verl=False
+    )
 
     return patched
 
@@ -467,34 +748,139 @@ def cleanup_ephemeral_dirs(layout: IsolatedRunLayout) -> dict[str, Any]:
     }
 
 
-def install_worker_guards() -> dict[str, Any]:
-    """Ray ``worker_process_setup_hook`` entry installed on every Ray worker process.
+def _append_worker_cpu_numa_record(
+    logs_dir: Optional[Path],
+    cpu_info: Mapping[str, Any],
+    *,
+    permitted_roots: Sequence[Path] = (),
+) -> Optional[str]:
+    """Append per-worker CPU thread & NUMA audit record to ``<logs_dir>/worker_cpu_numa.jsonl``."""
+    if logs_dir is None:
+        return None
+    ldir = assert_not_tmp_path(Path(logs_dir), label="logs_dir", permitted_roots=permitted_roots)
+    ldir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_file = ldir / "worker_cpu_numa.jsonl"
+    rec = {
+        "pid": os.getpid(),
+        "hostname": socket.gethostname(),
+        "timestamp_unix": round(time.time(), 3),
+        "prior_omp": cpu_info.get("prior_omp_num_threads"),
+        "prior_torch_num_threads": cpu_info.get("prior_torch_num_threads"),
+        "ray_forced_single_thread_detected": cpu_info.get("ray_forced_single_thread_detected"),
+        "effective_omp_num_threads": cpu_info.get("effective_omp_num_threads"),
+        "effective_torch_num_threads": cpu_info.get("effective_torch_num_threads"),
+        "numa": cpu_info.get("numa"),
+    }
+    payload = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(str(out_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    return str(out_file)
+
+
+def install_worker_guards(
+    *,
+    require_verl: Optional[bool] = None,
+    require_eduardo: Optional[bool] = None,
+    interaction_cls: Any = None,
+    reward_module: Any = None,
+    judge_quality_module: Any = None,
+    correctness_module: Any = None,
+    dp_actor_cls: Any = None,
+    fsdp_worker_cls: Any = None,
+) -> dict[str, Any]:
+    """Ray ``worker_process_setup_hook`` entry installed on EVERY Ray worker process
+    (ActorRolloutRefWorker, AgentLoopWorker, RewardLoopWorker, etc.).
 
     1. Disables core dumps (RLIMIT_CORE = 0).
-    2. Patches BOTH ends of veRL vLLM colocate ZMQ sockets to T074_ZMQ_DIR.
-    3. Installs checkpoint-save hard-fail traps.
-    4. Overrides Ray's default OMP_NUM_THREADS=1 / torch single-thread throttle.
+    2. Patches BOTH ends of veRL vLLM colocate ZMQ sockets to T074_ZMQ_DIR (fail-closed when require_verl).
+    3. Patches ``vLLMHttpServerBase.collective_rpc`` to return sampled weight RPC values.
+    4. Installs checkpoint-save hard-fail traps.
+    5. Installs EduardoRL visible-text sanitization & student unclosed-tag STOP hooks in worker processes.
+    6. Installs DataParallelPPOActor & ActorRolloutRefWorker runtime probes (first-clip FP64 all_reduce,
+       non-finite skip interception, CPU AdamW verification, sampled weight readback RPC).
+    7. Overrides Ray's default OMP_NUM_THREADS=1 / torch single-thread throttle with strict floor check
+       and appends ``pid / effective_torch_num_threads / prior_omp / numa`` to
+       ``<logs_dir>/worker_cpu_numa.jsonl``.
     """
     from .cpu_numa import apply_and_record_cpu_threads
+    from .probe_trainer_entry import (
+        install_dp_actor_probes,
+        install_eduardo_payload_hooks,
+        install_fsdp_worker_probes,
+    )
 
     rlimit_core = disable_core_dumps()
-    zmq_dir_env = os.environ.get("T074_ZMQ_DIR")
+    req_verl = (
+        bool(require_verl)
+        if require_verl is not None
+        else (os.environ.get("T074_REQUIRE_VERL", "1").strip().lower() not in ("0", "false", "no"))
+    )
+    req_eduardo = (
+        bool(require_eduardo)
+        if require_eduardo is not None
+        else (os.environ.get("T074_REQUIRE_EDUARDO", "0").strip().lower() in ("1", "true", "yes"))
+    )
+
+    zmq_dir_env = os.environ.get("T074_ZMQ_DIR", "").strip()
     permitted_roots: list[Path] = []
     for env_key in ("T074_PERMITTED_ROOT", "T074_RAY_TMP"):
-        v = os.environ.get(env_key)
+        v = os.environ.get(env_key, "").strip()
         if v:
             permitted_roots.append(Path(v))
+
     zmq_info = (
-        patch_verl_zmq_both_ends(Path(zmq_dir_env), permitted_roots=permitted_roots)
+        patch_verl_zmq_both_ends(
+            Path(zmq_dir_env),
+            permitted_roots=permitted_roots,
+            require_verl=req_verl,
+        )
         if zmq_dir_env
         else {"skipped": "T074_ZMQ_DIR_unset"}
     )
     ckpt_info = install_checkpoint_save_traps()
+    eduardo_hooks = install_eduardo_payload_hooks(
+        interaction_cls=interaction_cls,
+        reward_module=reward_module,
+        judge_quality_module=judge_quality_module,
+        correctness_module=correctness_module,
+        require_eduardo=req_eduardo,
+    )
+    actor_probes = install_dp_actor_probes(dp_actor_cls=dp_actor_cls, require_verl=req_verl)
+    worker_probes = install_fsdp_worker_probes(worker_cls=fsdp_worker_cls, require_verl=req_verl)
+
     target_threads = int(os.environ.get("T074_TARGET_CPU_THREADS", "32"))
-    cpu_info = apply_and_record_cpu_threads(target_threads=target_threads, min_threads=1)
+    min_threads = int(os.environ.get("T074_MIN_CPU_THREADS", str(MIN_EFFECTIVE_CPU_THREADS)))
+    strict_cpu = os.environ.get("T074_STRICT_CPU_THREADS", "1").strip().lower() not in ("0", "false", "no")
+    cpu_info = apply_and_record_cpu_threads(
+        target_threads=target_threads,
+        min_threads=min_threads,
+        strict=strict_cpu,
+    )
+
+    logs_dir_env = os.environ.get("T074_LOGS_DIR", "").strip()
+    if logs_dir_env:
+        logs_dir_path: Optional[Path] = Path(logs_dir_env)
+    elif os.environ.get("T074_PERMITTED_ROOT", "").strip():
+        logs_dir_path = Path(os.environ["T074_PERMITTED_ROOT"].strip()) / "logs"
+    else:
+        logs_dir_path = None
+    cpu_log_path = _append_worker_cpu_numa_record(
+        logs_dir_path,
+        cpu_info,
+        permitted_roots=permitted_roots,
+    )
+
     return {
+        "pid": os.getpid(),
         "rlimit_core": rlimit_core,
         "zmq_patch": zmq_info,
         "checkpoint_traps": ckpt_info,
+        "eduardo_hooks": eduardo_hooks,
+        "actor_probes": actor_probes,
+        "worker_probes": worker_probes,
         "cpu_threads": cpu_info,
+        "worker_cpu_numa_log": cpu_log_path,
     }

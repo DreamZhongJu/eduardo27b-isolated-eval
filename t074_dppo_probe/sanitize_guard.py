@@ -124,8 +124,18 @@ def _strip_paired_tag_strict(
 
 
 def sanitize_teacher_visible_text(text: str, *, assume_thinking: bool = True, context: str = "teacher") -> str:
-    """Strip teacher <think>, <cs_bsp_memory>, <end_of_conversation>, and protocol lines; fail closed on leaks."""
+    """Strip teacher <think>, <cs_bsp_memory>, <end_of_conversation>, and protocol lines; fail closed on leaks.
+
+    Matches ``EduardoRL/eduardo/utils.py:278-279``: when ``assume_thinking=True`` (Qwen3.5 chat
+    template pre-fills ``<think>``) and the teacher output contains NEITHER ``<think>`` NOR
+    ``</think>``, the turn hit the 662-token cap inside private thinking and MUST return ``""``
+    so private reasoning never leaks to the student or judge.
+    """
     raw = str(text or "")
+    if not raw:
+        return ""
+    if assume_thinking and not _THINK_TAG_TOKEN_RE.search(raw):
+        return ""
     stripped = _strip_paired_tag_strict(
         raw,
         _THINK_TAG_TOKEN_RE,

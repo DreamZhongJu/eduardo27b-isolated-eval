@@ -5,13 +5,17 @@ Hard boundaries:
 - Deterministic single-transfer selection rule (frozen & logged):
     1. Intersect approved T-061 whitelist ``pool_ids.jsonl`` with T-023 ``routeA_stage2_measured.jsonl``.
     2. Keep only problems having >= 1 ``origin == "paper_transfer"`` variant with non-empty
-       problem/answer and finite ``pre_solve_rate``.
+       problem/answer and valid pretest solve rate (prioritizing real T-023 ``n_scored == 16`` and
+       ``0 <= n_correct_hybrid <= n_scored``, with fallback compatibility for ``p_new``/``pre_solve_rate``).
     3. When a problem has multiple ``paper_transfer`` variants (25 problems in the 1,080 pool),
        select the unique variant with lexicographically smallest ``variant_id`` (ASCII ascending).
     4. Sort eligible problems by ``source_id`` ascending (ASCII lexicographical order).
     5. Take the first ``num_problems`` (8 for 2 steps x 4 problems/step).
 - Placeholder validation dataset uses ONLY training problems (first ``val_rows`` of the selected
   training subset), never Dev or Test.
+- Every row matches ``EduardoRL/eduardo/process_dataset.py`` (includes top-level
+  ``"agent_name": "eduardo_agent"``, ``interaction_kwargs["answer"]``, and frozen
+  ``eduardo/configs/prompts/teacher_prompt.txt`` — fail-closed if prompt file missing).
 - Manifest exports IDs and numeric solve rates ONLY (zero raw problem or answer text).
 """
 from __future__ import annotations
@@ -20,7 +24,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 SELECTION_RULE_ID = "t074_dppo_probe_whitelist_paper_transfer_min_variant_id_source_id_asc_v1"
 
@@ -41,12 +45,24 @@ FORBIDDEN_SPLIT_TOKENS = (
     "val_500",
 )
 
-DEFAULT_TEACHER_SYSTEM_FALLBACK = (
-    "You are an expert mathematics tutor helping a student understand the following problem:\n"
-    "{problem}\n"
-    "Guide the student step by step without revealing the final solution."
-)
+TEACHER_PROMPT_REL_PATH = Path("eduardo") / "configs" / "prompts" / "teacher_prompt.txt"
 STUDENT_OPENING_TEMPLATE = "This is the problem I am trying to understand: {problem}"
+
+
+def load_frozen_teacher_prompt(eduardorl_dir: Path) -> str:
+    """Load the frozen author teacher_prompt.txt from EduardoRL; fail closed if missing or malformed."""
+    prompt_path = Path(eduardorl_dir) / TEACHER_PROMPT_REL_PATH
+    if not prompt_path.is_file():
+        raise FileNotFoundError(
+            f"Missing frozen EduardoRL teacher prompt (fail-closed, no synthetic fallback): {prompt_path}"
+        )
+    text = prompt_path.read_text(encoding="utf-8").strip()
+    if not text or "{problem}" not in text or "<end_of_conversation>" not in text:
+        raise ValueError(
+            f"Invalid frozen EduardoRL teacher prompt (must contain '{{problem}}' and '<end_of_conversation>'): "
+            f"{prompt_path}"
+        )
+    return text
 
 
 class ForbiddenDatasetError(RuntimeError):
@@ -88,21 +104,67 @@ class SelectedTrainingProblem:
         }
 
 
-def _select_single_paper_transfer(variants: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+def _extract_variant_pre_solve_rate(v: dict[str, Any], *, source_id: str = "", variant_id: str = "") -> Optional[float]:
+    """Extract pretest solve rate prioritizing real T-023 ``n_scored`` / ``n_correct_hybrid`` fields.
+
+    Real T-023 ``routeA_stage2_measured.jsonl`` stores ``n_scored`` (must equal 16) and
+    ``n_correct_hybrid`` (must satisfy ``0 <= n_correct_hybrid <= n_scored``), plus ``p_new``.
+    Legacy synthetic schemas (``pre_solve_rate``, ``pre_correct``/``pre_denom``) remain supported
+    only when ``n_scored`` and ``n_correct_hybrid`` are absent.
+    """
+    nd_raw = v.get("n_scored")
+    nc_raw = v.get("n_correct_hybrid")
+    if nd_raw is not None or nc_raw is not None:
+        if nd_raw is None or nc_raw is None:
+            raise ValueError(
+                f"Incomplete T-023 pretest metadata (n_scored={nd_raw!r}, n_correct_hybrid={nc_raw!r}) "
+                f"for source_id={source_id!r}, variant_id={variant_id!r}"
+            )
+        nd = int(nd_raw)
+        nc = int(nc_raw)
+        if nd != 16 or not (0 <= nc <= nd):
+            raise ValueError(
+                f"Invalid T-023 pretest counts {nc}/{nd} (expected n_scored==16 and 0<=n_correct_hybrid<=16) "
+                f"for source_id={source_id!r}, variant_id={variant_id!r}"
+            )
+        return float(nc) / float(nd)
+
+    if v.get("p_new") is not None:
+        rate_f = float(v["p_new"])
+        return rate_f if math.isfinite(rate_f) else None
+    if v.get("pre_solve_rate") is not None:
+        rate_f = float(v["pre_solve_rate"])
+        return rate_f if math.isfinite(rate_f) else None
+    if v.get("pre_denom"):
+        denom = float(v["pre_denom"])
+        if denom > 0:
+            rate_f = float(v.get("pre_correct", 0)) / denom
+            return rate_f if math.isfinite(rate_f) else None
+    return None
+
+
+def _select_single_paper_transfer(
+    variants: Sequence[dict[str, Any]],
+    *,
+    source_id: str = "",
+) -> dict[str, Any] | None:
     """Pick deterministic single paper_transfer variant by lexicographically smallest variant_id."""
     cands: list[tuple[str, dict[str, Any]]] = []
     for v in variants:
         if str(v.get("origin") or "") != "paper_transfer":
             continue
         vid = str(v.get("variant_id") or "").strip()
-        tp = str(v.get("problem") or "").strip()
-        ta = str(v.get("answer") or v.get("reference_answer") or "").strip()
-        rate = v.get("pre_solve_rate")
-        if rate is None and v.get("pre_denom"):
-            rate = float(v.get("pre_correct", 0)) / float(v["pre_denom"])
-        if not vid or not tp or not ta or rate is None:
+        tp_raw = v.get("problem") if v.get("problem") is not None else v.get("transfer_problem")
+        ta_raw = (
+            v.get("answer")
+            if v.get("answer") is not None
+            else (v.get("transfer_answer") if v.get("transfer_answer") is not None else v.get("reference_answer"))
+        )
+        tp = str(tp_raw or "").strip()
+        ta = str(ta_raw or "").strip()
+        rate_f = _extract_variant_pre_solve_rate(v, source_id=source_id, variant_id=vid)
+        if not vid or not tp or not ta or rate_f is None:
             continue
-        rate_f = float(rate)
         if not math.isfinite(rate_f):
             continue
         cands.append((vid, {**v, "variant_id": vid, "problem": tp, "answer": ta, "pre_solve_rate": rate_f}))
@@ -155,14 +217,23 @@ def select_deterministic_probe_problems(
         paper_cnt = sum(1 for v in raw_variants if str(v.get("origin") or "") == "paper_transfer")
         if paper_cnt > 1:
             multi_variant_count += 1
-        chosen = _select_single_paper_transfer(raw_variants)
+        chosen = _select_single_paper_transfer(raw_variants, source_id=sid)
         if chosen is None:
             continue
 
-        orig_prob = str(row.get("problem") or row.get("source_problem") or "").strip()
-        orig_ans = str(row.get("answer") or row.get("source_answer") or row.get("reference_answer") or "").strip()
-        orig_rate_raw = row.get("pre_solve_rate", row.get("solve_rate", 0.0))
-        orig_rate = float(orig_rate_raw if orig_rate_raw is not None else 0.0)
+        orig_prob_raw = row.get("source_problem") if row.get("source_problem") is not None else row.get("problem")
+        orig_ans_raw = (
+            row.get("source_answer")
+            if row.get("source_answer") is not None
+            else (row.get("answer") if row.get("answer") is not None else row.get("reference_answer"))
+        )
+        orig_prob = str(orig_prob_raw or "").strip()
+        orig_ans = str(orig_ans_raw or "").strip()
+        orig_rate = 0.0
+        for rk in ("pre_solve_rate", "source_solve_rate", "solve_rate", "llama8b_solve_rate"):
+            if row.get(rk) is not None:
+                orig_rate = float(row[rk])
+                break
         if not orig_prob or not orig_ans or not math.isfinite(orig_rate):
             continue
 
@@ -203,13 +274,26 @@ def build_eduardo_row(
     rec: SelectedTrainingProblem,
     *,
     split: str = "train",
-    teacher_system_template: str = DEFAULT_TEACHER_SYSTEM_FALLBACK,
+    teacher_system_template: Optional[str] = None,
+    eduardorl_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Build one row matching ``eduardo.process_dataset._row`` (EduardoRL e8c89b7 L35-85)."""
+    """Build one row matching ``eduardo.process_dataset._row`` (EduardoRL e8c89b7 L35-89)."""
     if split not in ("train", "train_placeholder_val"):
         raise ForbiddenDatasetError(f"Probe dataset rows only permit training splits, got split={split!r}")
+    if teacher_system_template is None:
+        if eduardorl_dir is None:
+            raise FileNotFoundError(
+                "build_eduardo_row requires frozen EduardoRL eduardo/configs/prompts/teacher_prompt.txt "
+                "(pass eduardorl_dir or an explicit loaded teacher_system_template; no synthetic fallback)."
+            )
+        template = load_frozen_teacher_prompt(eduardorl_dir)
+    else:
+        template = str(teacher_system_template).strip()
+        if not template or "{problem}" not in template:
+            raise ValueError("teacher_system_template must be non-empty and contain '{problem}'")
+
     prompt = [
-        {"role": "system", "content": teacher_system_template.format(problem=rec.problem)},
+        {"role": "system", "content": template.format(problem=rec.problem)},
         {"role": "user", "content": STUDENT_OPENING_TEMPLATE.format(problem=rec.problem)},
     ]
     return {
@@ -234,9 +318,11 @@ def build_eduardo_row(
             "interaction_kwargs": {
                 "name": "eduardo",
                 "problem": rec.problem,
+                "answer": rec.answer,
                 "ground_truth": rec.answer,
             },
         },
+        "agent_name": "eduardo_agent",
     }
 
 
@@ -244,18 +330,26 @@ def build_train_and_placeholder_val_rows(
     selected: Sequence[SelectedTrainingProblem],
     *,
     val_placeholder_count: int = 2,
-    teacher_system_template: str = DEFAULT_TEACHER_SYSTEM_FALLBACK,
+    teacher_system_template: Optional[str] = None,
+    eduardorl_dir: Optional[Path] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Build train rows and train-only placeholder val rows (strictly zero Dev/Test data)."""
     if not selected:
         raise ValueError("selected training problems cannot be empty")
+    template = teacher_system_template
+    if template is None:
+        if eduardorl_dir is None:
+            raise FileNotFoundError(
+                "build_train_and_placeholder_val_rows requires eduardorl_dir or loaded teacher_system_template."
+            )
+        template = load_frozen_teacher_prompt(eduardorl_dir)
     train_rows = [
-        build_eduardo_row(r, split="train", teacher_system_template=teacher_system_template)
+        build_eduardo_row(r, split="train", teacher_system_template=template)
         for r in selected
     ]
     val_subset = selected[: max(1, min(val_placeholder_count, len(selected)))]
     val_rows = [
-        build_eduardo_row(r, split="train_placeholder_val", teacher_system_template=teacher_system_template)
+        build_eduardo_row(r, split="train_placeholder_val", teacher_system_template=template)
         for r in val_subset
     ]
     return train_rows, val_rows

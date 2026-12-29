@@ -441,7 +441,8 @@ def test_install_eduardo_payload_hooks_on_interaction_and_reward():
 
     fake_mod = SimpleNamespace(eduardo_reward_func=fake_reward_func)
     status = install_eduardo_payload_hooks(interaction_cls=FakeInteraction, reward_module=fake_mod)
-    assert status == {"interaction_hooked": True, "reward_hooked": True}
+    assert status["interaction_hooked"] is True
+    assert status["reward_hooked"] is True
 
     flipped = FakeInteraction._flip_perspective(
         "sys",

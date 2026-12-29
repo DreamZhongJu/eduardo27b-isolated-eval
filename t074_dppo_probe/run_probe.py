@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from .config_builder import (
+    EDUARDO_INTERACTION_CONFIG_REL,
     assert_resolved_probe_config,
     assert_rollout_topology,
     build_probe_overrides,
     build_serving_specs,
+    render_interaction_config,
 )
 from .constants import (
     A7_LANG_PARAMS,
@@ -96,6 +98,8 @@ def _overrides_to_nested_dict(overrides: Sequence[str]) -> dict[str, Any]:
             val = None
         elif raw_v == "''" or raw_v == '""':
             val = ""
+        elif (raw_v.startswith("'") and raw_v.endswith("'")) or (raw_v.startswith('"') and raw_v.endswith('"')):
+            val = raw_v[1:-1]
         elif raw_v.startswith("[") and raw_v.endswith("]"):
             inner = raw_v[1:-1].strip()
             if not inner:
@@ -198,7 +202,15 @@ def run_zero_gpu_preflight(
         report["checks"]["rlimit_core_zero"] = {"passed": rlimit == (0, 0), "value": list(rlimit)}
 
         # 2. Isolated non-/tmp env + ZMQ both-end handle validation
-        env = build_isolated_env(layout, cpu_threads=cpu_threads_per_worker)
+        env = build_isolated_env(
+            layout,
+            cpu_threads=cpu_threads_per_worker,
+            eduardorl_dir=eduardorl_dir,
+            serving_api_key="PREFLIGHT_DUMMY_KEY",
+            student_api_base="http://127.0.0.1:18101/v1",
+            judge_api_base="http://127.0.0.1:18103/v1",
+            require_runtime_vars=True,
+        )
         zmq_sender = build_colocate_zmq_handle(layout.zmq_dir, "GPU-preflight-uuid-0", permitted_roots=(layout.run_dir, layout.raytmp))
         zmq_receiver = build_colocate_zmq_handle(layout.zmq_dir, "GPU-preflight-uuid-0", permitted_roots=(layout.run_dir, layout.raytmp))
         tmp_rejected = False
@@ -216,7 +228,18 @@ def run_zero_gpu_preflight(
         # 3. Config override construction & resolved-config assertions
         train_pq = layout.run_dir / "data" / "train_probe.parquet"
         val_pq = layout.run_dir / "data" / "val_train_placeholder.parquet"
-        interaction_cfg = eduardorl_dir / "eduardo" / "configs" / "eduardo_interaction_config.yaml"
+        raw_interaction_cfg = eduardorl_dir / EDUARDO_INTERACTION_CONFIG_REL
+        if raw_interaction_cfg.is_file():
+            interaction_cfg = render_interaction_config(
+                eduardorl_dir=eduardorl_dir,
+                output_path=layout.run_dir / "configs" / "eduardo_interaction_config.yaml",
+                student_model="Meta-Llama-3.1-8B-Instruct",
+                student_concurrency=32,
+            )
+            interaction_rendered = True
+        else:
+            interaction_cfg = raw_interaction_cfg
+            interaction_rendered = False
         overrides = build_probe_overrides(
             layout=layout,
             a7_model_dir=a7_model_dir,
@@ -226,6 +249,8 @@ def run_zero_gpu_preflight(
             student_model_name="Meta-Llama-3.1-8B-Instruct",
             total_steps=total_steps,
             cpu_threads_per_worker=cpu_threads_per_worker,
+            eduardorl_dir=eduardorl_dir,
+            runtime_env_vars=env,
         )
         resolved = _overrides_to_nested_dict(overrides)
         cfg_summary = assert_resolved_probe_config(resolved, permitted_roots=(layout.run_dir, layout.raytmp))
@@ -233,6 +258,8 @@ def run_zero_gpu_preflight(
         report["checks"]["resolved_config_and_topology"] = {
             "passed": True,
             "override_count": len(overrides),
+            "interaction_config_rel": str(EDUARDO_INTERACTION_CONFIG_REL),
+            "interaction_config_rendered": interaction_rendered,
             "summary": cfg_summary,
             "topology": topo_summary,
         }
@@ -314,15 +341,27 @@ def run_zero_gpu_preflight(
             student_unclosed_stopped = True
         teacher_leak_stopped = False
         try:
-            prepare_judge_payload([{"role": "assistant", "content": "Look at [State] hidden inline."}])
+            prepare_judge_payload([{"role": "assistant", "content": "<think>t</think>Look at [State] hidden inline."}])
         except PrivateTagLeakError:
             teacher_leak_stopped = True
+        truncated_think_cleared = (
+            prepare_judge_payload([{"role": "assistant", "content": "Let me reason privately: answer is 42"}])[0]["content"]
+            == ""
+        )
 
         report["checks"]["data_and_sanitize_guards"] = {
-            "passed": dev_blocked and student_unclosed_stopped and teacher_leak_stopped and len(s_pay) == 3 and len(j_pay) == 2,
+            "passed": (
+                dev_blocked
+                and student_unclosed_stopped
+                and teacher_leak_stopped
+                and truncated_think_cleared
+                and len(s_pay) == 3
+                and len(j_pay) == 2
+            ),
             "dev_test_path_blocked": dev_blocked,
             "student_unclosed_tag_immediate_stop": student_unclosed_stopped,
             "teacher_private_tag_leak_blocked": teacher_leak_stopped,
+            "truncated_thinking_cleared_to_empty": truncated_think_cleared,
         }
 
         # 8. Live Pro 5000 hardware / asset / EduardoRL read-only checks
@@ -420,6 +459,77 @@ def format_machine_summary(report: Mapping[str, Any]) -> str:
         f"pro5000_live_pending_count: {len(report.get('pro5000_live_pending', []))}",
     ]
     return "\n".join(lines)
+
+
+class ProbeProcessOrchestrator:
+    """Real orchestration wrapper managing serving subprocesses + trainer execution + guaranteed 8-GPU release.
+
+    Guarantees on normal completion, early stop, OR any exception:
+      1. Terminates all spawned service & trainer child processes (SIGTERM -> SIGKILL fallback).
+      2. Cleans ephemeral run directories and verifies 0 unauthorized checkpoints.
+      3. Runs ``verify_post_release_gpu_fn`` to confirm all 8 GPUs are empty.
+    """
+
+    def __init__(
+        self,
+        *,
+        layout: IsolatedRunLayout,
+        spawn_fn: Any = None,
+        verify_post_release_gpu_fn: Any = None,
+    ) -> None:
+        self.layout = layout
+        self._spawn_fn = spawn_fn
+        self._verify_post_release_gpu_fn = verify_post_release_gpu_fn
+        self._procs: list[Any] = []
+
+    def start_service(self, cmd: Sequence[str], *, env: Mapping[str, str], name: str) -> Any:
+        import subprocess
+        if self._spawn_fn is not None:
+            proc = self._spawn_fn(list(cmd), env=dict(env), name=name)
+        else:
+            proc = subprocess.Popen(list(cmd), env=dict(env))
+        self._procs.append((name, proc))
+        return proc
+
+    def release_all_services(self, *, terminate_timeout_s: float = 10.0) -> dict[str, Any]:
+        released: list[dict[str, Any]] = []
+        for name, proc in reversed(self._procs):
+            rec = {"name": name, "pid": getattr(proc, "pid", None), "terminated": False, "killed": False}
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    rec["terminated"] = True
+                    try:
+                        proc.wait(timeout=terminate_timeout_s)
+                    except Exception:
+                        proc.kill()
+                        rec["killed"] = True
+                        proc.wait(timeout=5.0)
+                rec["returncode"] = proc.poll()
+            except Exception as exc:
+                rec["error"] = str(exc)
+            released.append(rec)
+        self._procs.clear()
+        return {"released_services": released, "remaining_active": 0}
+
+    def run_with_cleanup(self, body_fn: Any) -> dict[str, Any]:
+        outcome: dict[str, Any] = {"status": "ok", "error": None, "body_result": None}
+        try:
+            outcome["body_result"] = body_fn(self)
+        except Exception as exc:
+            outcome["status"] = "exception"
+            outcome["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            outcome["service_release"] = self.release_all_services()
+            outcome["cleanup"] = cleanup_ephemeral_dirs(self.layout)
+            if callable(self._verify_post_release_gpu_fn):
+                try:
+                    outcome["post_release_gpu_check"] = assert_all_8_gpus_empty(
+                        self._verify_post_release_gpu_fn(), context="orchestrator_post_release"
+                    )
+                except Exception as exc:
+                    outcome["post_release_gpu_check"] = {"all_empty": False, "error": str(exc)}
+        return outcome
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

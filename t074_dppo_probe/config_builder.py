@@ -10,6 +10,8 @@ from typing import Any, Mapping, Sequence
 from .constants import (
     ADAM_BETAS,
     ADAM_EPS,
+    DEFAULT_JUDGE_GPU_UTIL,
+    DEFAULT_STUDENT_GPU_UTIL,
     DPPO_CLIP_RATIO_C,
     DPPO_CLIP_RATIO_HIGH,
     DPPO_CLIP_RATIO_LOW,
@@ -24,10 +26,12 @@ from .constants import (
     MAX_PROMPT_LENGTH,
     MAX_RESPONSE_LENGTH,
     MAX_STEPS,
+    MIN_EFFECTIVE_CPU_THREADS,
     NUM_STUDENT_ATTEMPTS,
     PPO_MICRO_BATCH_PER_GPU,
     PPO_MINI_BATCH_SIZE,
     RAY_OBJECT_STORE_BYTES,
+    REQUIRED_RUNTIME_ENV_VARS,
     ROLLOUT_N,
     STUDENT_GPUS,
     STUDENT_TEMPERATURE,
@@ -42,15 +46,62 @@ from .constants import (
     UPDATE_WEIGHTS_BUCKET_MB,
 )
 from .dataset_pool import assert_training_pool_path
-from .no_write_guard import IsolatedRunLayout, assert_not_tmp_path
+from .no_write_guard import IsolatedRunLayout, assert_not_tmp_path, build_pythonpath_value
 
 QWEN35_WRAP_CLASSES = ("Qwen3_5DecoderLayer", "Qwen3_5VisionBlock")
 QWEN4_SERVED_MODEL_NAME = "judge-local"
 QWEN4_NO_THINKING_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+VLLM_WORKER_EXTENSION_CLS = "t074_dppo_probe.no_write_guard.T074vLLMColocateWorkerExtension"
+EDUARDO_INTERACTION_CONFIG_REL = Path("eduardo") / "eduardo_interaction_config.yaml"
+EDUARDO_AGENT_LOOP_CONFIG_REL = Path("eduardo") / "eduardo_agent_loop_config.yaml"
+
+
+def render_interaction_config(
+    *,
+    eduardorl_dir: Path,
+    output_path: Path,
+    student_model: str,
+    student_concurrency: int = 32,
+) -> Path:
+    """Render task-local interaction YAML from frozen ``eduardo/eduardo_interaction_config.yaml``.
+
+    Replaces the hardcoded ``student_model: Llama-3.1-8B-Instruct-${oc.env:USER}`` and
+    ``student_concurrency: 256`` without modifying frozen EduardoRL.
+    """
+    import yaml
+
+    src = Path(eduardorl_dir) / EDUARDO_INTERACTION_CONFIG_REL
+    if not src.is_file():
+        raise FileNotFoundError(
+            f"Missing frozen EduardoRL interaction config at {src} "
+            f"(expected relative path {EDUARDO_INTERACTION_CONFIG_REL})"
+        )
+    out = assert_not_tmp_path(Path(output_path), label="rendered_interaction_config")
+    data = yaml.safe_load(src.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("interaction"), list) or not data["interaction"]:
+        raise ConfigAssertionError(f"Unexpected interaction YAML structure in {src}")
+    updated = False
+    for entry in data["interaction"]:
+        if isinstance(entry, dict) and entry.get("name") == "eduardo":
+            cfg_block = entry.setdefault("config", {})
+            cfg_block["student_model"] = str(student_model)
+            cfg_block["student_concurrency"] = int(student_concurrency)
+            updated = True
+    if not updated:
+        raise ConfigAssertionError(f"No 'eduardo' entry found in {src}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return out
 
 
 class ConfigAssertionError(ValueError):
     """Raised when resolved training/rollout/guard configuration violates Inbox #34."""
+
+
+def _hydra_quote(val: Any) -> str:
+    """Safely single-quote a string/path value for Hydra override grammar (handles Unicode, colons, JSON)."""
+    s = str(val).replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{s}'"
 
 
 def _get_nested(cfg: Mapping[str, Any], dotted_key: str) -> Any:
@@ -96,6 +147,9 @@ def build_probe_overrides(
     student_concurrency: int = 32,
     judge_concurrency: int = 16,
     cpu_threads_per_worker: int = 32,
+    eduardorl_dir: Path | None = None,
+    package_root: Path | None = None,
+    runtime_env_vars: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Construct complete Hydra override list for T-074 Inbox #34 full-param 27B DPPO probe."""
     if not (1 <= int(total_steps) <= MAX_STEPS):
@@ -107,28 +161,60 @@ def build_probe_overrides(
     assert_not_tmp_path(layout.hydra_dir, label="hydra_dir")
     assert_not_tmp_path(layout.conversations_dir, label="conversations_dir")
 
-    # Ray _system_config disabling automatic object spilling (and pointing any legacy spill dir at 0500 guard)
-    ray_sys_cfg = json.dumps(
+    # Ray _system_config per-subkey overrides (Hydra parses into Mapping, never raw str!)
+    spill_cfg_json = json.dumps(
         {
-            "automatic_object_spilling_enabled": False,
-            "object_spilling_config": json.dumps(
-                {
-                    "type": "filesystem",
-                    "params": {"directory_path": str(layout.spill_forbidden_dir)},
-                }
-            ),
+            "type": "filesystem",
+            "params": {"directory_path": str(layout.spill_forbidden_dir)},
         },
         separators=(",", ":"),
     )
 
+    py_path = build_pythonpath_value(
+        package_root=package_root,
+        eduardorl_dir=eduardorl_dir,
+        existing=(runtime_env_vars.get("PYTHONPATH") if runtime_env_vars else None),
+    )
+
+    edu_recipe_dir = (
+        str(runtime_env_vars["EDUARDO_RECIPE_DIR"])
+        if runtime_env_vars and runtime_env_vars.get("EDUARDO_RECIPE_DIR")
+        else (str(Path(eduardorl_dir) / "eduardo") if eduardorl_dir is not None else str(interaction_config_path.parent))
+    )
+    work_dir_val = (
+        str(runtime_env_vars["WORK_DIR"])
+        if runtime_env_vars and runtime_env_vars.get("WORK_DIR")
+        else str(layout.run_dir)
+    )
+    experiment_val = (
+        str(runtime_env_vars["EXPERIMENT"])
+        if runtime_env_vars and runtime_env_vars.get("EXPERIMENT")
+        else layout.run_dir.name
+    )
+    serving_api_key_val = (
+        str(runtime_env_vars["SERVING_API_KEY"])
+        if runtime_env_vars and runtime_env_vars.get("SERVING_API_KEY")
+        else "EMPTY"
+    )
+    student_api_base_val = (
+        str(runtime_env_vars["STUDENT_API_BASE"])
+        if runtime_env_vars and runtime_env_vars.get("STUDENT_API_BASE")
+        else "http://127.0.0.1:18101/v1"
+    )
+    judge_api_base_val = (
+        str(runtime_env_vars["JUDGE_API_BASE"])
+        if runtime_env_vars and runtime_env_vars.get("JUDGE_API_BASE")
+        else "http://127.0.0.1:18103/v1"
+    )
+
     overrides = [
         # Hydra output strictly inside permitted run dir
-        f"hydra.run.dir={layout.hydra_dir}",
+        f"hydra.run.dir={_hydra_quote(layout.hydra_dir)}",
         "hydra.output_subdir=null",
         # 4 tutor GPUs, TP=4, 1 replica (4+2+2 layout)
         "trainer.nnodes=1",
         f"trainer.n_gpus_per_node={len(TUTOR_GPUS)}",
-        f"actor_rollout_ref.model.path={a7_model_dir}",
+        f"actor_rollout_ref.model.path={_hydra_quote(a7_model_dir)}",
         "actor_rollout_ref.model.use_shm=false",
         "actor_rollout_ref.model.enable_gradient_checkpointing=true",
         "actor_rollout_ref.model.lora_rank=0",
@@ -144,8 +230,8 @@ def build_probe_overrides(
         "++actor_rollout_ref.actor.freeze_vision_tower=false",
         # Req 2: 4 problems x 16 lessons, 2 minibatches of 2 problems (exercises old_log_prob)
         f"data.train_batch_size={TRAIN_BATCH_SIZE}",
-        f"data.train_files={train_parquet}",
-        f"data.val_files={val_placeholder_parquet}",
+        f"data.train_files={_hydra_quote(train_parquet)}",
+        f"data.val_files={_hydra_quote(val_placeholder_parquet)}",
         f"data.max_prompt_length={MAX_PROMPT_LENGTH}",
         f"data.max_response_length={MAX_RESPONSE_LENGTH}",
         "data.shuffle=false",
@@ -175,10 +261,11 @@ def build_probe_overrides(
         f"actor_rollout_ref.rollout.temperature={TEACHER_TEMPERATURE}",
         "actor_rollout_ref.rollout.calculate_log_probs=true",
         f"actor_rollout_ref.rollout.max_model_len={MAX_MODEL_LEN}",
-        f"actor_rollout_ref.rollout.update_weights_bucket_megabytes={UPDATE_WEIGHTS_BUCKET_MB}",
+        f"actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes={UPDATE_WEIGHTS_BUCKET_MB}",
+        f"++actor_rollout_ref.rollout.engine_kwargs.vllm.worker_extension_cls={VLLM_WORKER_EXTENSION_CLS}",
         "actor_rollout_ref.rollout.multi_turn.enable=true",
         "actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode=strict",
-        f"actor_rollout_ref.rollout.multi_turn.interaction_config_path={interaction_config_path}",
+        f"actor_rollout_ref.rollout.multi_turn.interaction_config_path={_hydra_quote(interaction_config_path)}",
         "actor_rollout_ref.rollout.agent.num_workers=2",
         # Author EduardoRL learning-gain reward + hard double gate (no legacy accuracy reward / no v10 0-score)
         "reward.num_workers=2",
@@ -201,8 +288,8 @@ def build_probe_overrides(
         f"custom_reward_function.reward_kwargs.judge_concurrency={judge_concurrency}",
         f"custom_reward_function.reward_kwargs.student_concurrency={student_concurrency}",
         "custom_reward_function.reward_kwargs.eval_judge_model=''",
-        f"vars.student_model_name={student_model_name}",
-        f"vars.judge_model_name={judge_model_name}",
+        f"vars.student_model_name={_hydra_quote(student_model_name)}",
+        f"vars.judge_model_name={_hydra_quote(judge_model_name)}",
         # Req 3: Zero checkpoints, zero extra validation, Ray 8 GiB no-spill, non-/tmp raytmp, worker hook
         f"trainer.total_training_steps={int(total_steps)}",
         "trainer.save_freq=-1",
@@ -212,26 +299,38 @@ def build_probe_overrides(
         "trainer.resume_mode=disable",
         "trainer.max_actor_ckpt_to_keep=0",
         "trainer.del_local_ckpt_after_load=false",
-        f"trainer.default_local_dir={layout.run_dir / 'forbidden_ckpt_dir'}",
+        f"trainer.default_local_dir={_hydra_quote(layout.run_dir / 'forbidden_ckpt_dir')}",
         "trainer.logger=[console]",
         "+ray_kwargs.ray_init.address=local",
-        f"+ray_kwargs.ray_init._temp_dir={layout.raytmp}",
+        f"+ray_kwargs.ray_init._temp_dir={_hydra_quote(layout.raytmp)}",
         f"+ray_kwargs.ray_init.object_store_memory={RAY_OBJECT_STORE_BYTES}",
-        f"+ray_kwargs.ray_init._system_config={ray_sys_cfg}",
+        "+ray_kwargs.ray_init._system_config.automatic_object_spilling_enabled=false",
+        f"+ray_kwargs.ray_init._system_config.object_spilling_config={_hydra_quote(spill_cfg_json)}",
         "+ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=t074_dppo_probe.no_write_guard.install_worker_guards",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={layout.conversations_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.EDU_QUEUE_METRICS_DIR={layout.queue_metrics_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_ZMQ_DIR={layout.zmq_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_PERMITTED_ROOT={layout.run_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_RAY_TMP={layout.raytmp}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH={_hydra_quote(py_path)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_RECIPE_DIR={_hydra_quote(edu_recipe_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.WORK_DIR={_hydra_quote(work_dir_val)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.EXPERIMENT={_hydra_quote(experiment_val)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.SERVING_API_KEY={_hydra_quote(serving_api_key_val)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.STUDENT_API_BASE={_hydra_quote(student_api_base_val)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.JUDGE_API_BASE={_hydra_quote(judge_api_base_val)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.EDUARDO_CONV_DIR={_hydra_quote(layout.conversations_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.EDU_QUEUE_METRICS_DIR={_hydra_quote(layout.queue_metrics_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_ZMQ_DIR={_hydra_quote(layout.zmq_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_PERMITTED_ROOT={_hydra_quote(layout.run_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_RAY_TMP={_hydra_quote(layout.raytmp)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_LOGS_DIR={_hydra_quote(layout.logs_dir)}",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_TARGET_CPU_THREADS={int(cpu_threads_per_worker)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.T074_MIN_CPU_THREADS={int(MIN_EFFECTIVE_CPU_THREADS)}",
+        "+ray_kwargs.ray_init.runtime_env.env_vars.T074_STRICT_CPU_THREADS=1",
+        "+ray_kwargs.ray_init.runtime_env.env_vars.T074_REQUIRE_VERL=1",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS={int(cpu_threads_per_worker)}",
         f"+ray_kwargs.ray_init.runtime_env.env_vars.MKL_NUM_THREADS={int(cpu_threads_per_worker)}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.TMPDIR={layout.tmp_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.TRITON_CACHE_DIR={layout.triton_cache_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.TORCHINDUCTOR_CACHE_DIR={layout.inductor_cache_dir}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.HF_HOME={layout.hf_home}",
-        f"+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_CACHE_ROOT={layout.vllm_cache_root}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.TMPDIR={_hydra_quote(layout.tmp_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.TRITON_CACHE_DIR={_hydra_quote(layout.triton_cache_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.TORCHINDUCTOR_CACHE_DIR={_hydra_quote(layout.inductor_cache_dir)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.HF_HOME={_hydra_quote(layout.hf_home)}",
+        f"+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_CACHE_ROOT={_hydra_quote(layout.vllm_cache_root)}",
     ]
     return overrides
 
@@ -281,7 +380,16 @@ def assert_resolved_probe_config(
         )
     _assert_eq(config, "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu", PPO_MICRO_BATCH_PER_GPU)
     _assert_eq(config, "actor_rollout_ref.rollout.n", ROLLOUT_N)
-    _assert_eq(config, "actor_rollout_ref.rollout.update_weights_bucket_megabytes", UPDATE_WEIGHTS_BUCKET_MB)
+    _assert_eq(
+        config,
+        "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes",
+        UPDATE_WEIGHTS_BUCKET_MB,
+    )
+    _assert_eq(
+        config,
+        "actor_rollout_ref.rollout.engine_kwargs.vllm.worker_extension_cls",
+        VLLM_WORKER_EXTENSION_CLS,
+    )
     _assert_eq(config, "data.max_prompt_length", MAX_PROMPT_LENGTH)
     _assert_eq(config, "data.max_response_length", MAX_RESPONSE_LENGTH)
     _assert_eq(config, "actor_rollout_ref.rollout.max_model_len", MAX_MODEL_LEN)
@@ -331,10 +439,34 @@ def assert_resolved_probe_config(
         raise ConfigAssertionError(
             f"Ray object_store_memory must be {RAY_OBJECT_STORE_BYTES}, got {ray_init['object_store_memory']}"
         )
+    sys_cfg = ray_init.get("_system_config")
+    if not isinstance(sys_cfg, Mapping):
+        raise ConfigAssertionError(
+            f"ray_kwargs.ray_init._system_config must be a Mapping (not str), got {type(sys_cfg).__name__}"
+        )
+    if sys_cfg.get("automatic_object_spilling_enabled") is not False:
+        raise ConfigAssertionError(
+            f"ray_init._system_config.automatic_object_spilling_enabled must be False, got {sys_cfg.get('automatic_object_spilling_enabled')!r}"
+        )
+    spill_raw = sys_cfg.get("object_spilling_config")
+    if not isinstance(spill_raw, str) or not spill_raw.strip():
+        raise ConfigAssertionError("ray_init._system_config.object_spilling_config must be a non-empty JSON string")
+    try:
+        spill_parsed = json.loads(spill_raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigAssertionError(f"Invalid JSON in object_spilling_config: {exc}") from exc
+    spill_dir = spill_parsed.get("params", {}).get("directory_path", "")
+    assert_not_tmp_path(Path(str(spill_dir)), label="object_spilling_config.directory_path", permitted_roots=permitted_roots)
+
     ray_tmp = Path(str(ray_init["_temp_dir"]))
     assert_not_tmp_path(ray_tmp, label="ray_init._temp_dir", permitted_roots=permitted_roots)
 
     ray_env_vars = _get_nested(config, "ray_kwargs.ray_init.runtime_env.env_vars")
+    if not str(ray_env_vars.get("PYTHONPATH") or "").strip():
+        raise ConfigAssertionError("ray_init.runtime_env.env_vars.PYTHONPATH must be explicitly populated")
+    for req_key in REQUIRED_RUNTIME_ENV_VARS:
+        if not str(ray_env_vars.get(req_key) or "").strip():
+            raise ConfigAssertionError(f"ray_init.runtime_env.env_vars.{req_key} must be non-empty")
     conv_dir = str(ray_env_vars["EDUARDO_CONV_DIR"])
     if conv_dir == "/dev/null":
         raise ConfigAssertionError("EDUARDO_CONV_DIR cannot be /dev/null (Worker Notice #20)")
@@ -391,10 +523,20 @@ def build_serving_specs(
     judge_model_dir: Path,
     student_ports: tuple[int, int],
     judge_port: int,
-    student_gpu_util: float = 0.80,
-    judge_gpu_util: float = 0.85,
+    student_gpu_util: float = DEFAULT_STUDENT_GPU_UTIL,
+    judge_gpu_util: float = DEFAULT_JUDGE_GPU_UTIL,
 ) -> dict[str, Any]:
-    """Build 4+2+2 service launch specs (GPU 4-5 Qwen4 no-thinking TP=2, GPU 6 & 7 2x Llama-8B TP=1)."""
+    """Build 4+2+2 service launch specs (GPU 4-5 Qwen4 no-thinking TP=2, GPU 6 & 7 2x Llama-8B TP=1).
+
+    Default ``student_gpu_util=0.72`` and ``judge_gpu_util=0.72`` intentionally keep safe VRAM
+    headroom below the 66,073 MiB (90%) hard stop line: historical Pro 5000 runs reached
+    65,645 MiB on Qwen4 (428 MiB below stop) and 66,927–67,771 MiB on Llama-8B (above stop)
+    at higher utilization settings.
+    """
+    if not (0.10 <= float(student_gpu_util) <= 0.85):
+        raise ConfigAssertionError(f"student_gpu_util out of safe bounds: {student_gpu_util}")
+    if not (0.10 <= float(judge_gpu_util) <= 0.85):
+        raise ConfigAssertionError(f"judge_gpu_util out of safe bounds: {judge_gpu_util}")
     students = []
     for idx, (gpu_id, port) in enumerate(zip(STUDENT_GPUS, student_ports)):
         students.append(
@@ -474,6 +616,12 @@ def build_serving_specs(
             "judge_gpus": list(JUDGE_GPUS),
             "student_gpus": list(STUDENT_GPUS),
         },
+        "gpu_util_safety_note": (
+            "Defaults student_gpu_util=0.72, judge_gpu_util=0.72 leave safe headroom below 66,073 MiB "
+            "(90% stop line) given historical Pro 5000 peaks (Qwen4 65,645 MiB, Llama-8B 66,927-67,771 MiB)."
+        ),
+        "student_gpu_util": float(student_gpu_util),
+        "judge_gpu_util": float(judge_gpu_util),
         "students": students,
         "judge": judge,
     }

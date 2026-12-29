@@ -12,6 +12,8 @@ from .constants import (
     CLIP_NORM_ATOL,
     CLIP_NORM_RTOL,
     GIB,
+    MAX_SYNC_PROBE_COORDS_PER_TENSOR,
+    MAX_SYNC_PROBE_LAYERS,
 )
 
 
@@ -148,11 +150,19 @@ def independent_grad_l2_norm_fp64(
     parameters: Sequence[Any],
     *,
     all_reduce_sum_fn: Optional[Any] = None,
+    use_dist_all_reduce: bool = True,
+    dist_group: Any = None,
 ) -> float:
-    """Independent FP64 global L2 gradient norm recomputation (run BEFORE first clipping)."""
+    """Independent FP64 global L2 gradient norm recomputation (run BEFORE first clipping).
+
+    Under distributed FSDP2, each rank computes the local FP64 sum of squared gradients across
+    its local DTensor shards and sums across ranks via ``torch.distributed.all_reduce(..., SUM)``
+    (or injected ``all_reduce_sum_fn``) BEFORE taking ``math.sqrt``.
+    """
     import torch
 
     sq_sum = 0.0
+    local_nonfinite = False
     for p in parameters:
         g = getattr(p, "grad", None)
         if g is None:
@@ -160,11 +170,30 @@ def independent_grad_l2_norm_fp64(
         local_g = g.to_local() if hasattr(g, "to_local") else g
         local_f64 = local_g.detach().to(dtype=torch.float64)
         if not bool(torch.isfinite(local_f64).all().item()):
-            return float("nan")
+            local_nonfinite = True
+            sq_sum = float("nan")
+            break
         sq_sum += float((local_f64 * local_f64).sum().item())
+
     if all_reduce_sum_fn is not None:
-        sq_sum = float(all_reduce_sum_fn(sq_sum))
-    if not math.isfinite(sq_sum) or sq_sum < 0.0:
+        sq_sum = float(all_reduce_sum_fn(float("nan") if local_nonfinite else sq_sum))
+    elif (
+        use_dist_all_reduce
+        and hasattr(torch, "distributed")
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        backend = ""
+        try:
+            backend = str(torch.distributed.get_backend(dist_group)).lower()
+        except Exception:
+            backend = ""
+        dev = torch.device("cuda", torch.cuda.current_device()) if (backend == "nccl" and torch.cuda.is_available()) else torch.device("cpu")
+        t = torch.tensor([float("nan") if local_nonfinite else sq_sum], dtype=torch.float64, device=dev)
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM, group=dist_group)
+        sq_sum = float(t.item())
+
+    if local_nonfinite or not math.isfinite(sq_sum) or sq_sum < 0.0:
         return float("nan")
     return math.sqrt(sq_sum)
 
@@ -354,41 +383,243 @@ def verify_cpu_adamw_update(
     }
 
 
+def select_probe_layer_names(
+    param_names: Sequence[str],
+    *,
+    max_layers: int = MAX_SYNC_PROBE_LAYERS,
+) -> list[str]:
+    """Deterministically pick <= max_layers fixed layers for O(1)-memory post-sync verification.
+
+    Prefers non-fused replicated 1D norm layers (e.g. ``input_layernorm``, ``post_attention_layernorm``,
+    ``norm``) when available so TP=4 vLLM workers share identical parameter shapes with FSDP2,
+    falling back to evenly spaced language-model layers for small/synthetic models.
+    """
+    names = [n for n in sorted(set(str(x) for x in param_names)) if not _is_vision_param(n)]
+    if not names:
+        names = sorted(set(str(x) for x in param_names))
+    if not names:
+        return []
+    cap = max(1, int(max_layers))
+    norm_like = [
+        n for n in names
+        if any(tok in n.lower() for tok in ("input_layernorm", "post_attention_layernorm", ".norm.weight", "layernorm"))
+    ]
+    pool = norm_like if norm_like else names
+    if len(pool) <= cap:
+        return list(pool)
+    # Deterministic evenly spaced indices including first and last
+    picked_idx = sorted({round(i * (len(pool) - 1) / (cap - 1)) for i in range(cap)})
+    return [pool[i] for i in picked_idx]
+
+
+def build_fixed_probe_coords(
+    numel_by_name: Mapping[str, int],
+    *,
+    max_layers: int = MAX_SYNC_PROBE_LAYERS,
+    max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
+) -> dict[str, list[int]]:
+    """Build deterministic fixed <=64 flat indices per selected layer (O(1) memory, zero full-model scan)."""
+    cap_coords = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
+    selected_layers = select_probe_layer_names(list(numel_by_name.keys()), max_layers=max_layers)
+    coords: dict[str, list[int]] = {}
+    for name in selected_layers:
+        n = int(numel_by_name[name])
+        if n <= 0:
+            continue
+        if n <= cap_coords:
+            coords[name] = list(range(n))
+        else:
+            step = max(1, n // cap_coords)
+            idxs = [i * step for i in range(cap_coords) if i * step < n]
+            coords[name] = sorted(set(idxs))[:cap_coords]
+    return coords
+
+
+def read_sampled_tensor_slices(
+    weights_by_name: Mapping[str, Any],
+    probe_coords: Mapping[str, Sequence[int]],
+    *,
+    target_dtype: Any = None,
+    max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
+) -> dict[str, Any]:
+    """Read ONLY <=64 flat coordinates per selected layer onto CPU (NEVER clones full tensors/models)."""
+    import torch
+
+    cap = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
+    samples: dict[str, Any] = {}
+    for name, idxs in sorted(probe_coords.items()):
+        if not idxs or name not in weights_by_name:
+            continue
+        if len(idxs) > cap:
+            raise ValueError(f"Refusing > {cap} probe coords ({len(idxs)}) for {name!r} to prevent bulk cloning")
+        t = weights_by_name[name].detach()
+        if hasattr(t, "full_tensor"):
+            # Safe ONLY because probe_coords selects tiny replicated layers (e.g. 1D layernorm ~20 KB)
+            t = t.full_tensor()
+        elif hasattr(t, "to_local"):
+            t = t.to_local()
+        flat = t.reshape(-1)
+        valid = [int(i) for i in idxs if 0 <= int(i) < int(flat.numel())]
+        if not valid:
+            continue
+        idx_t = torch.tensor(valid, dtype=torch.long, device=flat.device)
+        sliced = flat.index_select(0, idx_t).to(device="cpu")
+        if target_dtype is not None:
+            sliced = sliced.to(dtype=target_dtype)
+        samples[name] = sliced.contiguous()
+    return samples
+
+
+def decode_rpc_sampled_weights(rpc_payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode in-memory sampled CPU tensors returned by ``T074vLLMColocateWorkerExtension.t074_read_sampled_weights``."""
+    import torch
+
+    dtype_map = {
+        "torch.bfloat16": torch.bfloat16,
+        "torch.float16": torch.float16,
+        "torch.float32": torch.float32,
+        "torch.float64": torch.float64,
+    }
+    tensors_in = rpc_payload.get("tensors") or {}
+    decoded: dict[str, Any] = {}
+    for name, info in tensors_in.items():
+        dt_str = str(info["dtype"])
+        if dt_str not in dtype_map:
+            raise WeightSyncVerificationError("unsupported_sampled_dtype", f"Unsupported rollout weight dtype: {dt_str}")
+        dt = dtype_map[dt_str]
+        raw_bytes = bytes.fromhex(str(info["raw_bytes_hex"]))
+        u8 = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
+        decoded[str(name)] = u8.view(dt).clone()
+    return decoded
+
+
+def verify_rollout_sampled_slices(
+    *,
+    training_post_samples: Mapping[str, Any],
+    rollout_pre_samples: Mapping[str, Any],
+    rollout_post_samples: Mapping[str, Any],
+    rollout_probs_diff: Optional[Mapping[str, float]] = None,
+) -> dict[str, Any]:
+    """Elementwise verification on O(1)-memory sampled slices (<=64 elems/layer, zero full-model clone).
+
+    Asserts ``mismatched_elements == 0`` and ``changed_elements > 0``, returning COUNTS ONLY.
+    """
+    import torch
+
+    checked_tensors = 0
+    changed_tensors = 0
+    checked_elements = 0
+    mismatched_elements = 0
+    changed_elements = 0
+
+    for name in sorted(rollout_post_samples.keys()):
+        if name not in training_post_samples or name not in rollout_pre_samples:
+            raise WeightSyncVerificationError(
+                "missing_sync_probe_tensor",
+                f"Missing sampled tensor {name!r} during post-sync rollout loaded-weight check.",
+                details={"missing_tensor": name},
+            )
+        r_post = rollout_post_samples[name].detach().reshape(-1).to(device="cpu")
+        r_pre = rollout_pre_samples[name].detach().reshape(-1).to(device="cpu")
+        t_post = training_post_samples[name].detach().reshape(-1).to(device="cpu", dtype=r_post.dtype)
+        if int(r_post.numel()) == 0 or r_post.shape != t_post.shape or r_post.shape != r_pre.shape:
+            raise WeightSyncVerificationError(
+                "sync_probe_shape_mismatch",
+                f"Sampled slice shape mismatch for {name!r}: r_post={tuple(r_post.shape)}, "
+                f"r_pre={tuple(r_pre.shape)}, t_post={tuple(t_post.shape)}",
+            )
+        if not (bool(torch.isfinite(r_post).all().item()) and bool(torch.isfinite(t_post).all().item())):
+            raise WeightSyncVerificationError(
+                "nonfinite_synced_weights", f"Non-finite synced weight detected in sampled slice {name!r}."
+            )
+        checked_tensors += 1
+        checked_elements += int(r_post.numel())
+        mismatches = int((r_post != t_post).sum().item())
+        changes = int((r_post != r_pre).sum().item())
+        mismatched_elements += mismatches
+        changed_elements += changes
+        if changes > 0:
+            changed_tensors += 1
+
+    if checked_elements == 0:
+        raise WeightSyncVerificationError("empty_sync_probe", "Zero elements checked during rollout weight sync probe.")
+    if mismatched_elements > 0:
+        raise WeightSyncVerificationError(
+            "weight_sync_mismatch",
+            f"Rollout loaded weights mismatched training weights: {mismatched_elements}/{checked_elements} elements.",
+            details={
+                "checked_tensors": checked_tensors,
+                "checked_elements": checked_elements,
+                "mismatched_elements": mismatched_elements,
+                "changed_elements": changed_elements,
+            },
+        )
+    if changed_elements == 0:
+        raise WeightSyncVerificationError(
+            "weight_sync_zero_change",
+            f"Rollout loaded weights had 0 changed elements out of {checked_elements} checked elements.",
+            details={
+                "checked_tensors": checked_tensors,
+                "checked_elements": checked_elements,
+                "mismatched_elements": mismatched_elements,
+                "changed_elements": changed_elements,
+            },
+        )
+
+    out: dict[str, Any] = {
+        "checked_tensors": checked_tensors,
+        "changed_tensors": changed_tensors,
+        "checked_elements": checked_elements,
+        "mismatched_elements": mismatched_elements,
+        "changed_elements": changed_elements,
+        "loaded_verified": True,
+        "sampled_only_no_full_clone": True,
+        "raw_weight_values_exported": False,
+    }
+    if rollout_probs_diff is not None:
+        out["rollout_probs_diff_auxiliary"] = {
+            k: float(v) for k, v in rollout_probs_diff.items() if math.isfinite(float(v))
+        }
+    return out
+
+
 def select_sync_probe_coordinates(
     pre_weights_by_name: Mapping[str, Any],
     post_weights_by_name: Mapping[str, Any],
     *,
     rollout_dtype: Any = None,
-    max_coords_per_tensor: int = 64,
+    max_coords_per_tensor: int = MAX_SYNC_PROBE_COORDS_PER_TENSOR,
+    max_scan_window: int = 4096,
 ) -> dict[str, list[int]]:
-    """Select deterministic flat coordinates per tensor for post-sync rollout verification.
+    """Select deterministic flat coordinates (<=64/layer) for post-sync rollout verification.
 
-    Prioritizes coordinates whose value changed after casting to ``rollout_dtype`` (e.g. BF16),
-    supplemented with leading deterministic indices, so lr=1e-6 small-delta elements that DID
-    cross a BF16 ULP boundary are guaranteed to be checked on the rollout engine without ever
-    exporting raw weight values.
+    Scans at most a bounded prefix window (``max_scan_window``) per tensor — NEVER clones
+    or casts full 27B tensors — prioritizing coordinates that crossed a ``rollout_dtype`` ULP.
     """
     import torch
 
     dtype = rollout_dtype if rollout_dtype is not None else torch.bfloat16
+    cap = max(1, min(int(max_coords_per_tensor), MAX_SYNC_PROBE_COORDS_PER_TENSOR))
     coords: dict[str, list[int]] = {}
     for name in sorted(post_weights_by_name.keys()):
         if name not in pre_weights_by_name:
             continue
-        before = pre_weights_by_name[name].detach().reshape(-1).to(device="cpu", dtype=dtype)
-        after = post_weights_by_name[name].detach().reshape(-1).to(device="cpu", dtype=dtype)
-        n = min(int(before.numel()), int(after.numel()))
+        b_flat = pre_weights_by_name[name].detach().reshape(-1)
+        a_flat = post_weights_by_name[name].detach().reshape(-1)
+        n = min(int(b_flat.numel()), int(a_flat.numel()), int(max_scan_window))
         if n == 0:
             continue
-        changed_idx = torch.nonzero(before[:n] != after[:n], as_tuple=False).reshape(-1).tolist()
-        picked = list(changed_idx[:max_coords_per_tensor])
-        if len(picked) < min(max_coords_per_tensor, n):
+        before = b_flat[:n].to(device="cpu", dtype=dtype)
+        after = a_flat[:n].to(device="cpu", dtype=dtype)
+        changed_idx = torch.nonzero(before != after, as_tuple=False).reshape(-1).tolist()
+        picked = list(changed_idx[:cap])
+        if len(picked) < min(cap, n):
             picked_set = set(picked)
             for i in range(n):
                 if i not in picked_set:
                     picked.append(i)
                     picked_set.add(i)
-                    if len(picked) >= min(max_coords_per_tensor, n):
+                    if len(picked) >= min(cap, n):
                         break
         coords[name] = sorted(picked)
     return coords

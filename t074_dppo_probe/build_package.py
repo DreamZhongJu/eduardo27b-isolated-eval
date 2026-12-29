@@ -1,4 +1,4 @@
-"""Deterministic whitelist packager for t074_dppo_probe/dist/t074-dppo-probe-v1.zip.
+"""Deterministic whitelist packager for t074_dppo_probe/dist/t074-dppo-probe-v2.zip.
 
 Whitelist-only: packs source code, tests, and README inside ``t074_dppo_probe/``.
 Strictly excludes caches, dist/, logs, datasets, raw transcripts, weights, and credentials.
@@ -9,7 +9,7 @@ import json
 import zipfile
 from pathlib import Path
 
-PACKAGE_NAME = "t074-dppo-probe-v1.zip"
+PACKAGE_NAME = "t074-dppo-probe-v2.zip"
 FIXED_ZIP_DATE = (2026, 12, 29, 0, 0, 0)
 
 WHITELIST_REL_PATHS = (
@@ -30,6 +30,7 @@ WHITELIST_REL_PATHS = (
     "tests/test_config_and_guards.py",
     "tests/test_probes_and_watchdog.py",
     "tests/test_e2e_synthetic.py",
+    "tests/test_real_interface_contracts.py",
 )
 
 
