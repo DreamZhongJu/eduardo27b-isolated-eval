@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from t074_dppo_probe.no_write_guard import prepare_isolated_layout
-from t074_dppo_probe.resource_watchdog import ResourceSnapshot
+from t074_dppo_probe.resource_watchdog import ResourceSnapshot, WatchdogLimits
 from t074_dppo_probe.run_probe import ProbeProcessOrchestrator, launch_approved_probe
 from t074_dppo_probe.verification_probes import (
     ZeroAdvantageStop,
@@ -145,5 +145,162 @@ def test_v3_launch_wrapper_cleanup_registration_watchdog_and_release_receipt(mon
         assert stopped["status"] == "exception"
         assert "step_duration_exceeded" in stopped["stop_reason"]
         assert stopped["post_release_gpu_check"]["all_empty"] is True
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v3_watchdog_terminates_active_trainer_on_step_breach():
+    import shutil
+    import time
+
+    root = Path.home() / "tmp" / "t074_v3_active_watchdog"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+
+    class _ActiveProc:
+        pid = 9876
+
+        def __init__(self):
+            self.active = True
+            self.terminated = False
+
+        def poll(self):
+            return None if self.active else 0
+
+        def terminate(self):
+            self.terminated = True
+            self.active = False
+
+        def wait(self, timeout=None):
+            return 0
+
+    proc = _ActiveProc()
+    orch = ProbeProcessOrchestrator(
+        layout=layout,
+        verify_post_release_gpu_fn=lambda: {
+            "by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0
+        },
+    )
+    orch.register_trainer_process(proc)
+    collector = lambda: ResourceSnapshot(
+        elapsed_s=2.0, step_elapsed_s=2.0, gpu_used_mib={},
+        mem_available_gib=128.0, tmp_write_bytes=0, quota_used_gib=0.0,
+        quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
+    )
+    try:
+        orch.start_external_watchdog(
+            collector,
+            limits=WatchdogLimits(step_duration_stop_s=1.0, release_deadline_s=9999.0, hard_limit_s=99999.0),
+        )
+        deadline = time.monotonic() + 2.0
+        while proc.active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        summary = orch.stop_external_watchdog()
+        assert proc.terminated is True
+        assert summary["triggered_reason"] == "step_duration_exceeded"
+        assert orch._stop_reason.startswith("step_duration_exceeded:")
+    finally:
+        orch.stop_external_watchdog()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v3_launch_rejects_missing_trainer_handle():
+    import shutil
+
+    root = Path.home() / "tmp" / "t074_v3_missing_handle"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+    try:
+        with pytest.raises(RuntimeError, match="active trainer_process handle"):
+            launch_approved_probe(
+                config={}, layout=layout, allow_approved_launch=True,
+                run_ppo_fn=lambda config, *, task_runner_class: {"ran": True},
+            )
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v3_default_launch_wires_gpu_verifier_and_contract(monkeypatch):
+    import shutil
+
+    root = Path.home() / "tmp" / "t074_v3_default_verifier"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+
+    class _Proc:
+        pid = 2468
+
+        def __init__(self):
+            self.active = True
+            self.terminated = False
+
+        def poll(self):
+            return None if self.active else 0
+
+        def terminate(self):
+            self.terminated = True
+            self.active = False
+
+        def wait(self, timeout=None):
+            return 0
+
+    try:
+        monkeypatch.setattr("t074_dppo_probe.run_probe.build_real_t074_task_runner", lambda require_verl=True: "fake-runner")
+        monkeypatch.setattr(
+            "t074_dppo_probe.run_probe.query_gpu_state",
+            lambda: {"by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0},
+        )
+        outcome = launch_approved_probe(
+            config={}, layout=layout, allow_approved_launch=True,
+            trainer_process=_Proc(),
+            watchdog_collector=lambda: ResourceSnapshot(
+                elapsed_s=0.0, step_elapsed_s=0.0, gpu_used_mib={},
+                mem_available_gib=128.0, tmp_write_bytes=0, quota_used_gib=0.0,
+                quota_soft_gib=300.0, quota_over_soft=False, unauthorized_tmp_sockets=[],
+            ),
+            run_ppo_fn=lambda config, *, task_runner_class: {"runner": task_runner_class},
+        )
+        receipt = outcome["post_release_gpu_check"]
+        assert receipt["verified"] is True
+        assert receipt["all_empty"] is True
+        assert receipt["expected_gpu_count"] == 8
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_v3_watchdog_stop_reason_wins_over_later_runtime_error():
+    import shutil
+
+    root = Path.home() / "tmp" / "t074_v3_stop_reason_priority"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    layout = prepare_isolated_layout(root / "run", permitted_ray_parents=(root, root.parent))
+
+    class _Proc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    try:
+        orch = ProbeProcessOrchestrator(
+            layout=layout,
+            verify_post_release_gpu_fn=lambda: {
+                "by_gpu_mib": {i: 0 for i in range(8)}, "apps": [], "app_count": 0
+            },
+        )
+        orch.register_trainer_process(_Proc())
+        orch.stop_process_group("step_duration_exceeded: watchdog")
+        outcome = orch.run_with_cleanup(
+            lambda _orch: (_ for _ in ()).throw(RuntimeError("later RuntimeError"))
+        )
+        assert outcome["stop_reason"] == "step_duration_exceeded: watchdog"
     finally:
         shutil.rmtree(root, ignore_errors=True)

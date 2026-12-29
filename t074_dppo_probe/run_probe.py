@@ -119,18 +119,25 @@ def launch_approved_probe(
     """
     if not allow_approved_launch:
         raise PermissionError("T-074 launch requires explicit approved-launch flag")
-    using_default_run_ppo = run_ppo_fn is None
-    if using_default_run_ppo:
-        from verl.trainer.main_ppo import run_ppo as run_ppo_fn
-    runner_cls = build_real_t074_task_runner(require_verl=True)
-    orchestrator = orchestrator or ProbeProcessOrchestrator(
-        layout=layout, verify_post_release_gpu_fn=verify_post_release_gpu_fn
-    )
     if trainer_process is None:
         if isinstance(config, Mapping):
             trainer_process = config.get("t074_trainer_process")
         else:
             trainer_process = getattr(config, "t074_trainer_process", None)
+    if trainer_process is None:
+        raise RuntimeError(
+            "T-074 approved launch requires an active trainer_process handle for watchdog termination."
+        )
+    using_default_run_ppo = run_ppo_fn is None
+    if using_default_run_ppo:
+        from verl.trainer.main_ppo import run_ppo as run_ppo_fn
+    runner_cls = build_real_t074_task_runner(require_verl=True)
+    if orchestrator is None:
+        # The real launch always gets a live 8-GPU verifier. Contract tests may
+        # inject their own orchestrator and verifier without touching hardware.
+        orchestrator = ProbeProcessOrchestrator(
+            layout=layout, verify_post_release_gpu_fn=verify_post_release_gpu_fn or query_gpu_state
+        )
     # Real launches get an external 1 Hz collector.  Contract tests inject a
     # collector and therefore do not touch nvidia-smi or any GPU.
     if watchdog_collector is None and using_default_run_ppo:
@@ -618,7 +625,7 @@ class ProbeProcessOrchestrator:
 
     def stop_process_group(self, reason: Optional[str] = None) -> None:
         """Terminate trainer and services before cleanup, recording only real stop reasons."""
-        if reason is not None:
+        if reason is not None and self._stop_reason is None:
             self._stop_reason = str(reason)
         proc = self._trainer_proc
         if proc is not None:
