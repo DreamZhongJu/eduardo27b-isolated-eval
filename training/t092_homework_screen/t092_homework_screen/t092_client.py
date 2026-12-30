@@ -65,44 +65,72 @@ def _wrap_math_expr(text: str) -> str:
     return f"${s}$"
 
 
-def default_answer_equiv(solution_text: str, known_answer: str, *, require_math_verify: bool = False, timeout_s: int = 5) -> bool:
-    """Check solution final answer against known answer (prefers math-verify 0.8.0 with $ wrapping & timeout)."""
+def verify_answer_detailed(
+    solution_text: str,
+    known_answer: str,
+    *,
+    require_math_verify: bool = False,
+    timeout_s: int = 5,
+) -> Tuple[str, str]:
+    """Check solution final answer against known answer on the MAIN THREAD.
+
+    Returns (status, error_detail) where status in:
+      - 'match': mathematically equivalent
+      - 'mismatch': parsed cleanly and mathematically NOT equivalent
+      - 'parse_empty': math-verify parsed empty result
+      - 'verifier_error': library/thread/timeout exception (NEVER silently treated as mismatch!)
+    """
     if not str(solution_text or "").strip() or str(known_answer or "").strip() == "":
-        return False
+        return "mismatch", "empty_input"
     pred_raw = _default_answer_extract(solution_text)
     gold_raw = _default_answer_extract(known_answer)
     if not pred_raw or not gold_raw:
-        return False
+        return "mismatch", "empty_extract"
     try:
         from math_verify import parse as mv_parse, verify as mv_verify  # type: ignore
+    except ImportError:
+        if require_math_verify:
+            return "verifier_error", "math_verify_0_8_0_required_but_missing"
+        pred_s = re.sub(r"\s+", "", pred_raw).lower().rstrip(".")
+        gold_s = re.sub(r"\s+", "", gold_raw).lower().rstrip(".")
+        return ("match", "") if (pred_s and gold_s and pred_s == gold_s) else ("mismatch", "")
 
-        use_alarm = hasattr(signal, "SIGALRM") and threading.current_thread() is threading.main_thread() and timeout_s > 0
-        old_handler = None
+    if threading.current_thread() is not threading.main_thread():
+        return "verifier_error", "math_verify_called_outside_main_thread"
+
+    use_alarm = hasattr(signal, "SIGALRM") and timeout_s > 0
+    old_handler = None
+    try:
         if use_alarm:
             def _on_timeout(_sig: int, _frame: Any) -> None:
                 raise TimeoutError("math_verify_timeout")
             old_handler = signal.signal(signal.SIGALRM, _on_timeout)
             signal.alarm(int(timeout_s))
-        try:
-            gold = mv_parse(_wrap_math_expr(gold_raw))
-            pred = mv_parse(_wrap_math_expr(pred_raw))
-            if not gold or not pred:
-                return False
-            return bool(mv_verify(gold, pred))
-        finally:
-            if use_alarm:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-    except ImportError:
-        if require_math_verify:
-            raise RuntimeError("math_verify_0_8_0_required_but_missing")
-    except Exception:
-        return False
+        gold = mv_parse(_wrap_math_expr(gold_raw))
+        pred = mv_parse(_wrap_math_expr(pred_raw))
+        if not gold or not pred:
+            return "parse_empty", "mv_parse_empty"
+        return ("match", "") if bool(mv_verify(gold, pred)) else ("mismatch", "")
+    except Exception as exc:
+        return "verifier_error", f"{type(exc).__name__}:{str(exc)[:80]}"
+    finally:
+        if use_alarm:
+            signal.alarm(0)
+            if old_handler is not None:
+                signal.signal(signal.SIGALRM, old_handler)
 
-    pred_s = re.sub(r"\s+", "", pred_raw).lower().rstrip(".")
-    gold_s = re.sub(r"\s+", "", gold_raw).lower().rstrip(".")
-    return bool(pred_s and gold_s and pred_s == gold_s)
+
+def default_answer_equiv(solution_text: str, known_answer: str, *, require_math_verify: bool = False, timeout_s: int = 5) -> bool:
+    """Boolean wrapper over verify_answer_detailed that RAISES on verifier_error (never fakes False)."""
+    st, detail = verify_answer_detailed(
+        solution_text,
+        known_answer,
+        require_math_verify=require_math_verify,
+        timeout_s=timeout_s,
+    )
+    if st == "verifier_error":
+        raise RuntimeError(f"math_verify_error:{detail}")
+    return st == "match"
 
 
 class VLLMChatClient:
@@ -258,6 +286,41 @@ class JudgeRunner:
         }
 
 
+def verify_solution_on_main_thread(
+    *,
+    solution: str,
+    known_answer: Optional[str],
+    verify_fn: Optional[Callable[[str, str], bool]] = None,
+) -> Dict[str, Any]:
+    """Verify an already-generated solution strictly on the main thread.
+
+    Distinguishes:
+      - 'verified': mathematically equivalent and not answer-only
+      - 'answer_only': empty or answer-only string without derivation steps
+      - 'unverified': parsed cleanly and NOT equivalent (tech_failures=0)
+      - 'verifier_error': library/thread/timeout exception (tech_failures=1)
+      - 'missing_known_answer': no known answer provided
+    """
+    if known_answer is None or str(known_answer).strip() == "":
+        return {"status": "missing_known_answer", "solution": "", "tech_failures": 0, "error_detail": ""}
+    sol = str(solution or "").strip()
+    if is_answer_only_solution(sol, known_answer):
+        return {"status": "answer_only", "solution": "", "tech_failures": 0, "error_detail": ""}
+    checker = verify_fn or default_answer_equiv
+    try:
+        ok = bool(checker(sol, str(known_answer)))
+    except Exception as exc:
+        return {
+            "status": "verifier_error",
+            "solution": "",
+            "tech_failures": 1,
+            "error_detail": f"{type(exc).__name__}:{str(exc)[:80]}",
+        }
+    if not ok:
+        return {"status": "unverified", "solution": "", "tech_failures": 0, "error_detail": ""}
+    return {"status": "verified", "solution": sol, "tech_failures": 0, "error_detail": ""}
+
+
 def supplement_solve_one(
     *,
     problem_text: str,
@@ -267,11 +330,11 @@ def supplement_solve_one(
 ) -> Dict[str, Any]:
     """Generate a step-by-step solution locally and verify against known answer.
 
-    Returns dict with status in ('verified', 'answer_only', 'unverified', 'missing_known_answer', 'solver_failed').
+    Returns dict with status in ('verified', 'answer_only', 'unverified', 'verifier_error',
+    'missing_known_answer', 'solver_failed').
     """
-    checker = verify_fn or default_answer_equiv
     if known_answer is None or str(known_answer).strip() == "":
-        return {"status": "missing_known_answer", "solution": "", "calls": 0, "tech_failures": 0}
+        return {"status": "missing_known_answer", "solution": "", "calls": 0, "tech_failures": 0, "error_detail": ""}
     prompt = (
         "Solve the following math problem step by step. Show every key step clearly, "
         "and put the final answer in \\boxed{...}.\n\n"
@@ -279,13 +342,16 @@ def supplement_solve_one(
     )
     try:
         sol = str(solver_fn(prompt) or "").strip()
-    except Exception:
-        return {"status": "solver_failed", "solution": "", "calls": 1, "tech_failures": 1}
-    if is_answer_only_solution(sol, known_answer):
-        return {"status": "answer_only", "solution": "", "calls": 1, "tech_failures": 0}
-    if not checker(sol, str(known_answer)):
-        return {"status": "unverified", "solution": "", "calls": 1, "tech_failures": 0}
-    return {"status": "verified", "solution": sol, "calls": 1, "tech_failures": 0}
+    except Exception as exc:
+        return {
+            "status": "solver_failed",
+            "solution": "",
+            "calls": 1,
+            "tech_failures": 1,
+            "error_detail": f"{type(exc).__name__}:{str(exc)[:80]}",
+        }
+    v = verify_solution_on_main_thread(solution=sol, known_answer=known_answer, verify_fn=verify_fn)
+    return {**v, "calls": 1}
 
 
 class MockJudgeClient:

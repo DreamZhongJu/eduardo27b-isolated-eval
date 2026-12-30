@@ -946,6 +946,220 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             self.assertEqual(p_tst.returncode, 4)
             self.assertIn("T092_TEST_ACCESS_BLOCKED", p_tst.stdout)
 
+    def test_v6_resume_rechecks_exclude_and_row_index_dedup_and_batch_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            author = _make_author_pairs(4)
+            mismatch = build_mismatch_pairs(author, seed=42)
+            for mp in mismatch:
+                mp["homework"] = "MISMATCH " + mp["homework"]
+            cal_dir = root / "cal"
+            run_calibration(
+                author_pairs=author,
+                mismatch_pairs=mismatch,
+                judge=JudgeRunner(MockJudgeClient(lambda p, seed=None, i=0: '{"label":"E","failing_step":"diff","copy_works":false}' if "MISMATCH" in p else '{"label":"A","failing_step":"","copy_works":true}')),
+                run_dir=cal_dir,
+                expected_denom=4,
+                min_pass=4,
+                is_mock=True,
+            )
+            recs = [
+                {"source_id": "s1", "variant_id": "v1", "origin": "self_generated", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "CHANGED_A first homework text here", "homework_solution": GOOD_EX_SOL, "homework_answer": "4"},
+                # Duplicate variant_id on row 1 (MUST mark row 0 kept, row 1 duplicate_dropped!)
+                {"source_id": "s1", "variant_id": "v1", "origin": "self_generated", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "CHANGED_A first homework text here", "homework_solution": GOOD_EX_SOL, "homework_answer": "4"},
+                {"source_id": "s_later_excl", "variant_id": "v2", "origin": "self_generated", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "CHANGED_B second homework text here", "homework_solution": GOOD_EX_SOL, "homework_answer": "6"},
+            ]
+            c_judge = JudgeRunner(MockJudgeClient(lambda p, seed=None, i=0: '{"label":"C","failing_step":"new step","copy_works":false}'))
+            sdir = root / "scr"
+            r1 = run_screening(
+                split="train", records=recs, judge=c_judge, run_dir=sdir,
+                calib_lock_path=cal_dir / "calib_lock.json", exclude_sids=set(), is_mock=True,
+            )
+            self.assertEqual(r1["kept_c_dedup"], 2)  # s1/v1 (kept once) + s_later_excl/v2
+            self.assertEqual(r1["duplicate_kept_deduped"], 1)
+            ledger_rows = [json.loads(ln) for ln in (sdir / "screen_train_per_item_ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(ledger_rows[0]["dedup_status"], "kept")
+            self.assertEqual(ledger_rows[1]["dedup_status"], "duplicate_dropped")
+            self.assertEqual(ledger_rows[1]["duplicate_reason"], "duplicate_variant_id")
+
+            # Inbox #17: resume with NEW exclude_sids MUST override checkpointed s_later_excl!
+            r2 = run_screening(
+                split="train", records=recs, judge=c_judge, run_dir=sdir,
+                calib_lock_path=cal_dir / "calib_lock.json", exclude_sids={"s_later_excl"}, resume=True, is_mock=True,
+            )
+            self.assertEqual(r2["run_batch_id"], r1["run_batch_id"])
+            self.assertEqual(r2["outcomes"]["excluded_overlap_sids"], 1)
+            self.assertEqual(r2["kept_c_dedup"], 1)
+
+            # Missing source_id/variant_id MUST fail loudly (never fabricate v0!)
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(
+                    split="train",
+                    records=[{"source_id": "s1", "variant_id": "", "origin": "self_generated", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "homework": "hw", "homework_solution": GOOD_EX_SOL}],
+                    judge=c_judge, run_dir=root / "scr_bad_vid", calib_lock_path=cal_dir / "calib_lock.json", is_mock=True,
+                )
+
+            # Inbox #18: export_j002_manifest rejects batch_id mismatch & duplicate source_id rows!
+            bad_batch_man = root / "bad_batch.jsonl"
+            bad_batch_man.write_text(json.dumps({"run_batch_id": "deadbeef", "split": "train", "source_id": "s1", "qualified": [{"variant_id": "v1", "label": "C"}]}) + "\n", encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(split="train", screen_manifest_path=bad_batch_man, screen_summary_path=sdir / "screen_train_summary.json", records=recs, out_jsonl_path=root / "x1.jsonl", enforce_min_threshold=False)
+            dup_sid_man = root / "dup_sid.jsonl"
+            dup_sid_man.write_text(
+                json.dumps({"run_batch_id": r2["run_batch_id"], "split": "train", "source_id": "s1", "qualified": []}) + "\n"
+                + json.dumps({"run_batch_id": r2["run_batch_id"], "split": "train", "source_id": "s1", "qualified": []}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(split="train", screen_manifest_path=dup_sid_man, screen_summary_path=sdir / "screen_train_summary.json", records=recs, out_jsonl_path=root / "x2.jsonl", enforce_min_threshold=False)
+
+    def test_v6_main_thread_verify_and_batch_resume_and_hw_gen_and_table1_ledger(self) -> None:
+        import threading
+        from t092_homework_screen.t092_hw_gen import run_supplement_hw_generation
+        from t092_homework_screen.t092_supplement import (
+            attach_solved_solutions,
+            build_priority_slice_288,
+            render_table1_from_ledgers,
+            run_batch_solve,
+        )
+        main_tid = threading.get_ident()
+        seen_verify_tids = []
+
+        def _strict_main_verify(sol: str, gold: str) -> bool:
+            tid = threading.get_ident()
+            seen_verify_tids.append(tid)
+            if tid != main_tid:
+                raise RuntimeError("signal only works in main thread")
+            if "BOOM_ERR" in sol:
+                raise TimeoutError("sympy_crash")
+            return f"\\boxed{{{gold}}}" in sol
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q_p = root / "queue.jsonl"
+            q_p.write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"task_key": "k_ok", "kind": "dev_author_hw", "problem": "P_OK", "answer": "5"},
+                    {"task_key": "k_wrong", "kind": "dev_self_hw", "problem": "P_WRONG", "answer": "6"},
+                    {"task_key": "k_err", "kind": "train_self_hw", "problem": "P_ERR", "answer": "7"},
+                    {"task_key": "k_fail", "kind": "train_self_hw", "problem": "P_FAIL", "answer": "8"},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            solved_p = root / "solved.jsonl"
+            # Seed stale out-of-queue key + retryable solver_failed key!
+            solved_p.write_text(
+                json.dumps({"task_key": "OLD_OUT_OF_QUEUE", "kind": "old", "status": "verified", "verified": True, "solution": GOOD_EX_SOL, "calls": 1, "tech_failures": 0}) + "\n"
+                + json.dumps({"task_key": "k_fail", "kind": "train_self_hw", "status": "solver_failed", "verified": False, "solution": "", "calls": 1, "tech_failures": 1}) + "\n",
+                encoding="utf-8",
+            )
+            def _solver(p: str) -> str:
+                if "P_OK" in p:
+                    return "Step 1: Solve neatly. Step 2: Conclude. Final answer: \\boxed{5}."
+                if "P_WRONG" in p:
+                    return "Step 1: Compute wrongly. Step 2: Conclude. Final answer: \\boxed{99}."
+                if "P_ERR" in p:
+                    return "Step 1: Crash verifier. Step 2: Conclude. Final answer: \\boxed{BOOM_ERR}."
+                return "Step 1: Retry succeeded. Step 2: Conclude. Final answer: \\boxed{8}."
+
+            bs = run_batch_solve(
+                queue_path=q_p, out_path=solved_p, summary_path=root / "bs.json",
+                solver_fn=_solver, verify_fn=_strict_main_verify, concurrency=4, resume=True,
+            )
+            # ALL verify calls ran strictly on main thread! (k_ok, k_wrong, k_err, retried k_fail = 4)
+            self.assertTrue(len(seen_verify_tids) == 4 and all(t == main_tid for t in seen_verify_tids))
+            self.assertEqual(bs["skipped_out_of_queue_old_keys"], 1)
+            self.assertEqual(bs["retried_error_keys_count"], 1)
+            self.assertEqual(bs["processed_in_queue"], 4)
+            self.assertEqual(bs["verified_total"], 2)  # k_ok + retried k_fail!
+            self.assertEqual(bs["unverified_math_mismatch"], 1)  # k_wrong
+            self.assertEqual(bs["verifier_error_count"], 1)  # k_err
+            self.assertEqual(bs["failures"], 1)  # ONLY k_err (not k_wrong!)
+            self.assertTrue(bs["complete_reconciled"])
+
+            # Inbox #21: attach_solved_solutions rejects incomplete queue when require_complete_queue=True
+            incomplete_base = root / "inc_base.jsonl"
+            incomplete_base.write_text(
+                json.dumps({"source_id": "t1", "example_solution_key": "k_ok", "homework_solution_key": "k_missing"}) + "\n"
+                + json.dumps({"source_id": "t1", "example_solution_key": "k_ok", "homework_solution_key": "k_ok"}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                attach_solved_solutions(in_jsonl=incomplete_base, solved_jsonl=solved_p, out_jsonl=root / "att_bad.jsonl", queue_path=q_p, solve_summary_path=root / "bs.json", require_complete_queue=True)
+            ok_base = root / "ok_base.jsonl"
+            ok_base.write_text(
+                json.dumps({"source_id": "t1", "example_solution_key": "k_ok", "homework_solution_key": "k_ok"}) + "\n"
+                + json.dumps({"source_id": "t1", "example_solution_key": "k_ok", "homework_solution_key": "k_fail"}) + "\n",
+                encoding="utf-8",
+            )
+            att = attach_solved_solutions(in_jsonl=ok_base, solved_jsonl=solved_p, out_jsonl=root / "att_ok.jsonl", queue_path=q_p, solve_summary_path=root / "bs.json", require_complete_queue=True)
+            self.assertEqual(att["attached_example_sol_rows"], 2)
+            self.assertEqual(att["attached_example_sol_unique_keys"], 1)
+
+            # Supplement homework generation (Inbox #16 + #20 main-thread verify)
+            seen_verify_tids.clear()
+            hg = run_supplement_hw_generation(
+                targets=[{"source_id": "t1", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "existing_homework": "Old hw text about apples.", "difficulty": "medium"}],
+                drafter_fn=lambda _p: "[PROBLEM]\nA chemist mixes three solutions of completely different ratios and reverses the final concentration equation to find volume x.\n[ANSWER]\n\\boxed{12}",
+                solver_fn=lambda _p: "Step 1: Set mass balance for three solutions. Step 2: Solve for x. Final answer: \\boxed{12}.",
+                out_jsonl_path=root / "supp_hw.jsonl",
+                summary_path=root / "supp_hw_sum.json",
+                verify_fn=_strict_main_verify,
+                candidates_per_problem=2,
+                concurrency=2,
+            )
+            self.assertEqual(hg["new_verified"], 2)
+            self.assertTrue(all(t == main_tid for t in seen_verify_tids))
+            supp_row = json.loads((root / "supp_hw.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(supp_row["origin"], "supplement_self_generated")
+
+            # Table 1 from per-item ledgers (Inbox #18 + #19)
+            dl = root / "dev_l.jsonl"
+            tl = root / "tr_l.jsonl"
+            sl = root / "supp_l.jsonl"
+            dl.write_text(json.dumps({"source_id": "d1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            tl.write_text(
+                json.dumps({"source_id": "t1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n"
+                + json.dumps({"source_id": "t1", "origin": "self_generated", "outcome": "C", "dedup_status": "duplicate_dropped"}) + "\n",
+                encoding="utf-8",
+            )
+            sl.write_text(json.dumps({"source_id": "t1", "origin": "supplement_self_generated", "outcome": "D", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            md = render_table1_from_ledgers(
+                calib_summary={"calib_passed": True, "calib_denom": 94, "author_ab": 90, "mismatch_e": 91},
+                dev_ledger_path=dl, train_ledger_path=tl, supp_train_ledger_path=sl, t065_ref_sids={"t1"},
+            )
+            self.assertIn("训练集补出新作业", md)
+            self.assertIn("够两道：1 题", md)
+            self.assertIn("94 道自建作业与 2 道原论文作业", md)
+            self.assertNotIn("T-065", md)
+
+            # Inbox #22 priority slice
+            pdir = root / "prep"
+            pdir.mkdir()
+            (pdir / "dev94_ids.jsonl").write_text(json.dumps({"source_id": "d1"}) + "\n", encoding="utf-8")
+            (pdir / "dev_author_94_base.jsonl").write_text(json.dumps({"source_id": "d1", "homework_solution_key": "k_auth"}) + "\n", encoding="utf-8")
+            (pdir / "dev_records_base.jsonl").write_text(json.dumps({"source_id": "d1", "homework_solution_key": "k_d"}) + "\n", encoding="utf-8")
+            (pdir / "train_records_base.jsonl").write_text(
+                json.dumps({"source_id": "t_ver", "origin": "self_generated", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "hw1", "homework_solution_key": "k_tv"}) + "\n"
+                + json.dumps({"source_id": "t_other", "origin": "self_generated", "example": GOOD_EX, "example_solution": "", "example_answer": "5", "homework": "hw2", "example_solution_key": "k_tex", "homework_solution_key": "k_to"}) + "\n",
+                encoding="utf-8",
+            )
+            (pdir / "solve_queue.jsonl").write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"task_key": "k_auth", "kind": "dev_author_hw", "problem": "p", "answer": "1"},
+                    {"task_key": "k_d", "kind": "dev_self_hw", "problem": "p", "answer": "1"},
+                    {"task_key": "k_tv", "kind": "train_self_hw", "problem": "p", "answer": "1"},
+                    {"task_key": "k_tex", "kind": "train_ex", "problem": "p", "answer": "1"},
+                    {"task_key": "k_to", "kind": "train_self_hw", "problem": "p", "answer": "1"},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            t65 = root / "t65.jsonl"
+            t65.write_text(json.dumps({"source_id": "t_ver", "verified": True, "ref_solution": GOOD_EX_SOL, "source_answer": "5"}) + "\n", encoding="utf-8")
+            pr = build_priority_slice_288(prep_dir=pdir, t065_ref_path=t65, out_dir=root / "p288")
+            self.assertEqual(pr["prio_queue_total"], 3)  # excludes k_tex & k_to!
+            self.assertEqual(pr["supp_hw_targets_288"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

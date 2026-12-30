@@ -536,7 +536,9 @@ def classify_origin(variant: Mapping[str, Any], *, sid: str, origin_map: Optiona
             low = str(mapped).strip().lower()
             if "paper" in low and "transfer" in low:
                 return "paper_transfer"
-            if low in ("self_generated", "self_gen", "self_built", "supplement_self_generated"):
+            if low == "supplement_self_generated":
+                return "supplement_self_generated"
+            if low in ("self_generated", "self_gen", "self_built"):
                 return "self_generated"
             return "other"
     for key in ("origin", "source"):
@@ -545,7 +547,9 @@ def classify_origin(variant: Mapping[str, Any], *, sid: str, origin_map: Optiona
             low = str(val).strip().lower()
             if "paper" in low and "transfer" in low:
                 return "paper_transfer"
-            if low in ("self_generated", "self_gen", "self_built", "supplement_self_generated"):
+            if low == "supplement_self_generated":
+                return "supplement_self_generated"
+            if low in ("self_generated", "self_gen", "self_built"):
                 return "self_generated"
             if low:
                 return "other"

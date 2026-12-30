@@ -310,6 +310,7 @@ def _cmd_screen(args: argparse.Namespace) -> int:
         smoke=args.smoke,
         is_mock=bool(args.mock_mode),
         allow_mock_calib=bool(args.allow_mock_calib),
+        allow_supplement_origin=bool(args.allow_supplement_origin),
         allow_overwrite=args.allow_overwrite,
     )
     print(format_machine_summary(res))
@@ -392,6 +393,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_scr.add_argument("--max-wall-seconds", type=int, default=10800)
     p_scr.add_argument("--smoke", action="store_true")
     p_scr.add_argument("--allow-mock-calib", action="store_true")
+    p_scr.add_argument("--allow-supplement-origin", action="store_true")
     p_scr.add_argument("--allow-empty-exclude", action="store_true")
     p_scr.add_argument("--allow-fallback-equiv", action="store_true")
     p_scr.add_argument("--allow-overwrite", action="store_true")
@@ -410,6 +412,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_exp.add_argument("--t065-ref-solutions", default=None)
     p_exp.add_argument("--t023-measured", default=None)
     p_exp.add_argument("--exclude-sids", default=None)
+    p_exp.add_argument("--allow-empty-exclude", action="store_true")
+    p_exp.add_argument("--allow-supplement-origin", action="store_true")
     p_exp.add_argument("--allow-below-min", action="store_true")
     p_exp.add_argument("--allow-overwrite", action="store_true")
 
@@ -456,12 +460,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_at.add_argument("--in-jsonl", required=True)
     p_at.add_argument("--solved-jsonl", required=True)
     p_at.add_argument("--out-jsonl", required=True)
+    p_at.add_argument("--queue-jsonl", default=None)
+    p_at.add_argument("--solve-summary", default=None)
+    p_at.add_argument("--require-complete-queue", action="store_true")
     p_at.add_argument("--allow-overwrite", action="store_true")
 
-    p_t1 = sub.add_parser("gen-table1", help="Render Section 6 Table 1 markdown from summary JSONs")
+    p_p288 = sub.add_parser("slice-priority-288", help="Slice base records & queue to Inbox #22 priority 288 verified problems")
+    p_p288.add_argument("--prep-dir", required=True)
+    p_p288.add_argument("--t065-ref-path", required=True)
+    p_p288.add_argument("--out-dir", required=True)
+    p_p288.add_argument("--allow-overwrite", action="store_true")
+
+    p_shg = sub.add_parser("supp-hw-gen", help="Draft new C/D homework with Qwen3.6-27B + independent 2nd solve & main-thread verify")
+    p_shg.add_argument("--targets", required=True)
+    p_shg.add_argument("--out-jsonl", required=True)
+    p_shg.add_argument("--summary-json", required=True)
+    p_shg.add_argument("--solver-vllm-urls", default="")
+    p_shg.add_argument("--solver-model", default="qwen3.6-27b")
+    p_shg.add_argument("--solver-max-tokens", type=int, default=2048)
+    p_shg.add_argument("--solver-enable-thinking", action="store_true")
+    p_shg.add_argument("--drafter-max-tokens", type=int, default=1536)
+    p_shg.add_argument("--candidates-per-problem", type=int, default=2)
+    p_shg.add_argument("--exclude-sids", default=None)
+    p_shg.add_argument("--concurrency", type=int, default=32)
+    p_shg.add_argument("--max-wall-seconds", type=int, default=3600)
+    p_shg.add_argument("--resume", action="store_true")
+    p_shg.add_argument("--allow-fallback-equiv", action="store_true")
+
+    p_vsc = sub.add_parser("verify-selfcheck", help="Run real concurrent main-thread math-verify 0.8.0 self-check (Inbox #20)")
+    p_vsc.add_argument("--out-dir", required=True)
+    p_vsc.add_argument("--concurrency", type=int, default=4)
+
+    p_t1 = sub.add_parser("gen-table1", help="Render Section 6 Table 1 markdown from summary JSONs or per-item ledgers")
     p_t1.add_argument("--calib-summary", required=True)
-    p_t1.add_argument("--dev-summary", required=True)
-    p_t1.add_argument("--train-summary", required=True)
+    p_t1.add_argument("--dev-summary", default=None)
+    p_t1.add_argument("--train-summary", default=None)
+    p_t1.add_argument("--dev-ledger", default=None)
+    p_t1.add_argument("--train-ledger", default=None)
+    p_t1.add_argument("--supp-train-ledger", default=None)
+    p_t1.add_argument("--t065-ref-sids", default=None)
     p_t1.add_argument("--out-md", required=True)
 
     args = ap.parse_args(argv)
@@ -513,16 +550,140 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 in_jsonl=Path(args.in_jsonl),
                 solved_jsonl=Path(args.solved_jsonl),
                 out_jsonl=Path(args.out_jsonl),
+                queue_path=Path(args.queue_jsonl) if args.queue_jsonl else None,
+                solve_summary_path=Path(args.solve_summary) if args.solve_summary else None,
+                require_complete_queue=bool(args.require_complete_queue),
                 allow_overwrite=bool(args.allow_overwrite),
             )
             print(format_machine_summary(res))
             return int(res["rc"])
+        if args.cmd == "slice-priority-288":
+            from t092_homework_screen.t092_supplement import build_priority_slice_288
+            res = build_priority_slice_288(
+                prep_dir=Path(args.prep_dir),
+                t065_ref_path=Path(args.t065_ref_path),
+                out_dir=Path(args.out_dir),
+                allow_overwrite=bool(args.allow_overwrite),
+            )
+            print(format_machine_summary(res))
+            return int(res["rc"])
+        if args.cmd == "supp-hw-gen":
+            from t092_homework_screen.t092_hw_gen import run_supplement_hw_generation
+            urls = [u.strip() for u in str(args.solver_vllm_urls or "").split(",") if u.strip()]
+            if not urls:
+                raise ValueError("solver_vllm_urls_required_for_supp_hw_gen")
+            drafter_client = VLLMChatClient(
+                urls,
+                model=str(args.solver_model),
+                max_tokens=int(args.drafter_max_tokens),
+                temperature=0.7,
+                enable_thinking=bool(args.solver_enable_thinking),
+            )
+            solver_client = VLLMChatClient(
+                urls,
+                model=str(args.solver_model),
+                max_tokens=int(args.solver_max_tokens),
+                temperature=0.0,
+                enable_thinking=bool(args.solver_enable_thinking),
+            )
+            excl_sids = _load_id_set(Path(args.exclude_sids), required=True) if args.exclude_sids else set()
+            verify_fn = None if args.allow_fallback_equiv else (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
+            res = run_supplement_hw_generation(
+                targets=_load_records(Path(args.targets)),
+                drafter_fn=lambda p: drafter_client.complete(p),
+                solver_fn=lambda p: solver_client.complete(p),
+                out_jsonl_path=Path(args.out_jsonl),
+                summary_path=Path(args.summary_json),
+                verify_fn=verify_fn,
+                candidates_per_problem=int(args.candidates_per_problem),
+                exclude_sids=excl_sids,
+                concurrency=max(1, int(args.concurrency)),
+                max_wall_seconds=int(args.max_wall_seconds),
+                resume=bool(args.resume),
+            )
+            print(format_machine_summary(res))
+            return int(res["rc"])
+        if args.cmd == "verify-selfcheck":
+            import math_verify  # type: ignore
+            from t092_homework_screen.t092_core import write_jsonl_0600
+            from t092_homework_screen.t092_supplement import run_batch_solve
+            out_dir = Path(args.out_dir)
+            assert_not_test_path(out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            q_p = out_dir / "selfcheck_queue.jsonl"
+            s_p = out_dir / "selfcheck_solved.jsonl"
+            sum_p = out_dir / "selfcheck_summary.json"
+            write_jsonl_0600(
+                q_p,
+                [
+                    {"task_key": "sc_match_frac", "kind": "sc", "problem": "MATCH_FRAC", "answer": "0.5"},
+                    {"task_key": "sc_wrong_num", "kind": "sc", "problem": "WRONG_NUM", "answer": "6"},
+                    {"task_key": "sc_ans_only", "kind": "sc", "problem": "ANS_ONLY", "answer": "5"},
+                    {"task_key": "sc_err_force", "kind": "sc", "problem": "ERR_FORCE", "answer": "7"},
+                ],
+                allow_overwrite=False,
+            )
+            def _sc_solver(p: str) -> str:
+                if "MATCH_FRAC" in p:
+                    return "Step 1: Divide 1 by 2. Step 2: Simplify fraction. Final answer: \\boxed{\\frac{1}{2}}."
+                if "WRONG_NUM" in p:
+                    return "Step 1: Add 2 and 3. Step 2: Write total. Final answer: \\boxed{5}."
+                if "ANS_ONLY" in p:
+                    return "\\boxed{5}"
+                return "Step 1: Compute expression carefully. Step 2: Finish result. Final answer: \\boxed{FORCE_ERR_TOKEN}."
+            def _sc_verify(s: str, g: str) -> bool:
+                if "FORCE_ERR_TOKEN" in s:
+                    raise RuntimeError("injected_verifier_exception")
+                return default_answer_equiv(s, g, require_math_verify=True)
+            bs = run_batch_solve(
+                queue_path=q_p,
+                out_path=s_p,
+                summary_path=sum_p,
+                solver_fn=_sc_solver,
+                verify_fn=_sc_verify,
+                concurrency=max(2, int(args.concurrency)),
+                max_wall_seconds=60,
+            )
+            ok = (
+                bs.get("verified_total") == 1
+                and bs.get("unverified_math_mismatch") == 1
+                and bs.get("answer_only_count") == 1
+                and bs.get("verifier_error_count") == 1
+                and bs.get("failures") == 1
+                and bs.get("verify_thread") == "main_thread"
+            )
+            out = {
+                "status": "T092_VERIFY_SELFCHECK_OK" if ok else "T092_VERIFY_SELFCHECK_FAILED",
+                "rc": 0 if ok else 1,
+                "calls": bs.get("calls", 0),
+                "failures": 0 if ok else 1,
+                "math_verify_version": getattr(math_verify, "__version__", "unknown"),
+                "verified_total": bs.get("verified_total"),
+                "unverified_math_mismatch": bs.get("unverified_math_mismatch"),
+                "answer_only_count": bs.get("answer_only_count"),
+                "verifier_error_count": bs.get("verifier_error_count"),
+                "verify_thread": bs.get("verify_thread"),
+            }
+            print(format_machine_summary(out))
+            return int(out["rc"])
         if args.cmd == "gen-table1":
-            from t092_homework_screen.t092_supplement import render_table1_markdown
+            from t092_homework_screen.t092_supplement import render_table1_from_ledgers, render_table1_markdown
             cs = json.loads(Path(args.calib_summary).read_text(encoding="utf-8"))
-            ds = json.loads(Path(args.dev_summary).read_text(encoding="utf-8"))
-            ts = json.loads(Path(args.train_summary).read_text(encoding="utf-8"))
-            md = render_table1_markdown(calib_summary=cs, dev_summary=ds, train_summary=ts)
+            if args.dev_ledger and args.train_ledger:
+                t65_sids = _load_id_set(Path(args.t065_ref_sids), required=False) if args.t065_ref_sids else None
+                md = render_table1_from_ledgers(
+                    calib_summary=cs,
+                    dev_ledger_path=Path(args.dev_ledger),
+                    train_ledger_path=Path(args.train_ledger),
+                    supp_train_ledger_path=Path(args.supp_train_ledger) if args.supp_train_ledger else None,
+                    t065_ref_sids=t65_sids,
+                )
+            else:
+                if not args.dev_summary or not args.train_summary:
+                    raise ValueError("gen_table1_requires_ledgers_or_summaries")
+                ds = json.loads(Path(args.dev_summary).read_text(encoding="utf-8"))
+                ts = json.loads(Path(args.train_summary).read_text(encoding="utf-8"))
+                md = render_table1_markdown(calib_summary=cs, dev_summary=ds, train_summary=ts)
             out_p = Path(args.out_md)
             assert_not_test_path(out_p)
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -547,8 +708,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return int(res["rc"])
         if args.cmd == "export-j002":
             from t092_homework_screen.t092_pipeline import export_j002_manifest
+            if str(args.split).strip().lower() == "train" and not args.exclude_sids and not args.allow_empty_exclude:
+                raise SecurityBoundaryError("train_export_requires_exclude_sids")
+            excl_req = (str(args.split).strip().lower() == "train" and not args.allow_empty_exclude)
             ref_map = _load_ref_solutions(Path(args.t065_ref_solutions)) if args.t065_ref_solutions else {}
-            excl_sids = _load_id_set(Path(args.exclude_sids), required=False) if args.exclude_sids else None
+            excl_sids = _load_id_set(Path(args.exclude_sids), required=excl_req) if args.exclude_sids else None
             origin_map = _load_origin_map(Path(args.t023_measured)) if args.t023_measured else None
             res = export_j002_manifest(
                 split=args.split,
@@ -560,6 +724,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 origin_map=origin_map,
                 exclude_sids=excl_sids,
                 enforce_min_threshold=not bool(args.allow_below_min),
+                allow_supplement_origin=bool(args.allow_supplement_origin),
                 allow_overwrite=bool(args.allow_overwrite),
             )
             print(format_machine_summary(res))

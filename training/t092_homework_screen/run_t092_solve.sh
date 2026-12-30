@@ -15,8 +15,22 @@ QUEUE_PATH="${T092_QUEUE_PATH:-}"
 OUT_PATH="${T092_OUT_PATH:-}"
 BASE_PORT="${T092_SOLVER_BASE_PORT:-18510}"
 MAX_WALL_S="${T092_MAX_WALL_S:-10800}"
+PRIOR_ELAPSED_S="${T092_PRIOR_ELAPSED_S:-0}"
 MAX_REPLICAS="${T092_MAX_REPLICAS:-4}"
 CLEANUP_RESERVE_S=60
+
+if [[ "${MAX_WALL_S}" -gt 10800 || "${MAX_WALL_S}" -lt 90 || "${PRIOR_ELAPSED_S}" -lt 0 ]]; then
+  echo "status: T092_WALL_LIMIT_EXCEEDED"; echo "rc: 4"; exit 4
+fi
+if (( MAX_WALL_S + PRIOR_ELAPSED_S > 10800 )); then
+  MAX_WALL_S=$(( 10800 - PRIOR_ELAPSED_S ))
+  if (( MAX_WALL_S < 90 )); then
+    echo "status: T092_TOTAL_3H_BUDGET_EXHAUSTED"; echo "rc: 2"; exit 2
+  fi
+fi
+if [[ "${MAX_REPLICAS}" -gt 4 || "${MAX_REPLICAS}" -lt 1 ]]; then
+  echo "status: T092_GPU_LIMIT_EXCEEDED"; echo "rc: 4"; exit 4
+fi
 
 if [[ -z "${RUN_DIR}" || -z "${QUEUE_PATH}" || -z "${OUT_PATH}" ]]; then
   echo "status: T092_SOLVE_ARGS_REQUIRED"
@@ -35,6 +49,7 @@ if [[ -e "${RUN_DIR}" && "${IS_RESUME}" -eq 0 ]]; then
   fi
 fi
 
+export LD_LIBRARY_PATH="${BASE}/envs/pro5000-fast/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export PYTHONPATH="${CODE_ROOT}${DEPS_L2S:+:${DEPS_L2S}}${PYTHONPATH:+:${PYTHONPATH}}"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
@@ -193,13 +208,53 @@ if (( REM_WALL_S <= 10 )); then
 fi
 
 CONC="${T092_SOLVE_CONCURRENCY:-$(( MAX_REPLICAS * 16 ))}"
-timeout --signal=TERM "${REM_WALL_S}" "${FAST_PY}" -B -m t092_homework_screen.t092_cli batch-solve \
-  --queue "${QUEUE_PATH}" \
-  --out-jsonl "${OUT_PATH}" \
-  --summary-json "${RUN_DIR}/batch_solve_summary.json" \
-  --solver-vllm-urls "${URLS}" \
-  --solver-model "qwen3.6-27b" \
-  --solver-max-tokens "${T092_SOLVE_MAX_TOKENS:-2048}" \
-  --concurrency "${CONC}" \
-  --max-wall-seconds "${REM_WALL_S}" \
-  "$@"
+SUPP_TARGETS="${T092_SUPP_TARGETS_PATH:-}"
+SUPP_OUT="${T092_SUPP_OUT_PATH:-}"
+SUPP_EXCL="${T092_SUPP_EXCLUDE_SIDS:-}"
+SUPP_CANDS="${T092_SUPP_CANDIDATES:-3}"
+
+if [[ "${T092_SKIP_BATCH_SOLVE:-0}" != "1" ]]; then
+  BS_RC=0
+  timeout --signal=TERM "${REM_WALL_S}" "${FAST_PY}" -B -m t092_homework_screen.t092_cli batch-solve \
+    --queue "${QUEUE_PATH}" \
+    --out-jsonl "${OUT_PATH}" \
+    --summary-json "${RUN_DIR}/batch_solve_summary.json" \
+    --solver-vllm-urls "${URLS}" \
+    --solver-model "qwen3.6-27b" \
+    --solver-max-tokens "${T092_SOLVE_MAX_TOKENS:-2048}" \
+    --concurrency "${CONC}" \
+    --max-wall-seconds "${REM_WALL_S}" \
+    "$@" || BS_RC=$?
+  echo "batch_solve_rc: ${BS_RC}"
+  echo "batch_solve_elapsed_s: $(( $(date +%s) - SCRIPT_START_EPOCH ))"
+  [[ "${BS_RC}" -ne 0 ]] && exit "${BS_RC}"
+fi
+
+if [[ -n "${SUPP_TARGETS}" && -n "${SUPP_OUT}" ]]; then
+  ELAPSED2=$(( $(date +%s) - SCRIPT_START_EPOCH ))
+  REM_WALL2=$(( MAX_WALL_S - ELAPSED2 - CLEANUP_RESERVE_S ))
+  if (( REM_WALL2 <= 30 )); then
+    echo "status: T092_WALL_BUDGET_EXHAUSTED_BEFORE_SUPP_GEN"; echo "rc: 2"; exit 2
+  fi
+  SUPP_EXCL_ARGS=()
+  if [[ -n "${SUPP_EXCL}" ]]; then
+    SUPP_EXCL_ARGS=(--exclude-sids "${SUPP_EXCL}")
+  fi
+  SUPP_RESUME_ARGS=()
+  [[ "${IS_RESUME}" -eq 1 ]] && SUPP_RESUME_ARGS=(--resume)
+  timeout --signal=TERM "${REM_WALL2}" "${FAST_PY}" -B -m t092_homework_screen.t092_cli supp-hw-gen \
+    --targets "${SUPP_TARGETS}" \
+    --out-jsonl "${SUPP_OUT}" \
+    --summary-json "${RUN_DIR}/supp_hw_gen_summary.json" \
+    --solver-vllm-urls "${URLS}" \
+    --solver-model "qwen3.6-27b" \
+    --solver-max-tokens "${T092_SOLVE_MAX_TOKENS:-2048}" \
+    --drafter-max-tokens "${T092_DRAFTER_MAX_TOKENS:-1536}" \
+    --candidates-per-problem "${SUPP_CANDS}" \
+    --concurrency "${CONC}" \
+    --max-wall-seconds "${REM_WALL2}" \
+    ${SUPP_EXCL_ARGS[@]+"${SUPP_EXCL_ARGS[@]}"} \
+    ${SUPP_RESUME_ARGS[@]+"${SUPP_RESUME_ARGS[@]}"}
+  echo "supp_hw_gen_elapsed_s: $(( $(date +%s) - SCRIPT_START_EPOCH ))"
+fi
+echo "solve_total_elapsed_s: $(( $(date +%s) - SCRIPT_START_EPOCH ))"
