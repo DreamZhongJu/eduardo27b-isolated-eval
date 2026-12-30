@@ -1,0 +1,252 @@
+{
+  "card": "J-002",
+  "step": "item104_additive_tables78_runner_v2",
+  "base_bundle": "j002-item103-merge-v1.zip (untouched, 57 members unchanged)",
+  "prior_superseded": "j002-item104-tables78-v1.zip (untouched, audit FAIL on complete=False / prob_uncls symmetry / d12=None losing dir)",
+  "inbox_covered": "item 104 v2 (fixes complete=False exclusion, symmetric prob_uncls==0 comparable_n, single-side None & tie handling in Table 8 losing dir, optional --deadline-epoch guard)",
+  "zip_name": "j002-item104-tables78-v2.zip",
+  "zip_bytes": 258113,
+  "member_count": 59,
+  "added_files": [
+    "tables_report/run_qwen4_item104.py",
+    "tables_report/test_qwen4_item104.py"
+  ],
+  "members": [
+    {
+      "path": "README.md",
+      "bytes": 2764
+    },
+    {
+      "path": "run_t093_step2_3.sh",
+      "bytes": 2260
+    },
+    {
+      "path": "t093_error_explanation/__init__.py",
+      "bytes": 107
+    },
+    {
+      "path": "t093_error_explanation/constants.py",
+      "bytes": 9921
+    },
+    {
+      "path": "t093_error_explanation/isolation.py",
+      "bytes": 25528
+    },
+    {
+      "path": "t093_error_explanation/manifest.py",
+      "bytes": 10297
+    },
+    {
+      "path": "t093_error_explanation/grading.py",
+      "bytes": 12026
+    },
+    {
+      "path": "t093_error_explanation/clients.py",
+      "bytes": 6558
+    },
+    {
+      "path": "t093_error_explanation/selection.py",
+      "bytes": 21078
+    },
+    {
+      "path": "t093_error_explanation/servers.py",
+      "bytes": 3724
+    },
+    {
+      "path": "t093_error_explanation/pipeline.py",
+      "bytes": 60659
+    },
+    {
+      "path": "t093_error_explanation/cli.py",
+      "bytes": 12517
+    },
+    {
+      "path": "t093_error_explanation/baseline_tiering.py",
+      "bytes": 8726
+    },
+    {
+      "path": "t093_error_explanation/tier_supplement.py",
+      "bytes": 21292
+    },
+    {
+      "path": "t093_error_explanation/pilot_ab_30.py",
+      "bytes": 20321
+    },
+    {
+      "path": "t093_error_explanation/test_t093.py",
+      "bytes": 37502
+    },
+    {
+      "path": "t093_error_explanation/test_items29_30.py",
+      "bytes": 24983
+    },
+    {
+      "path": "t093_error_explanation/test_pilot_ab_30.py",
+      "bytes": 16418
+    },
+    {
+      "path": "step2_3_launch/preflight_handoff_check.py",
+      "bytes": 10969
+    },
+    {
+      "path": "step2_3_launch/check_step2_3_outcome.py",
+      "bytes": 10145
+    },
+    {
+      "path": "step2_3_launch/launch_step2_3_handoff.sh",
+      "bytes": 16544
+    },
+    {
+      "path": "step2_3_launch/test_launch_handoff.py",
+      "bytes": 9507
+    },
+    {
+      "path": "step2_3_launch/test_cross_card_item24.py",
+      "bytes": 13935
+    },
+    {
+      "path": "step4_lora/__init__.py",
+      "bytes": 173
+    },
+    {
+      "path": "step4_lora/j001_join.py",
+      "bytes": 7928
+    },
+    {
+      "path": "step4_lora/step4_pipeline.py",
+      "bytes": 25490
+    },
+    {
+      "path": "step4_lora/dev_runner.py",
+      "bytes": 12468
+    },
+    {
+      "path": "step4_lora/step4_cli.py",
+      "bytes": 19412
+    },
+    {
+      "path": "step4_lora/run_t093_step4.sh",
+      "bytes": 4147
+    },
+    {
+      "path": "step4_lora/test_step4.py",
+      "bytes": 17706
+    },
+    {
+      "path": "tables_report/__init__.py",
+      "bytes": 94
+    },
+    {
+      "path": "tables_report/qwen4_classify_hook.py",
+      "bytes": 3622
+    },
+    {
+      "path": "tables_report/build_tables.py",
+      "bytes": 67680
+    },
+    {
+      "path": "tables_report/run_qwen4_classify.py",
+      "bytes": 10768
+    },
+    {
+      "path": "tables_report/run_table10_ablation.py",
+      "bytes": 19680
+    },
+    {
+      "path": "tables_report/test_tables.py",
+      "bytes": 14644
+    },
+    {
+      "path": "step5_grpo/__init__.py",
+      "bytes": 87
+    },
+    {
+      "path": "step5_grpo/grpo_reward.py",
+      "bytes": 5615
+    },
+    {
+      "path": "step5_grpo/online_driver.py",
+      "bytes": 9468
+    },
+    {
+      "path": "step5_grpo/verl_config.py",
+      "bytes": 4971
+    },
+    {
+      "path": "step5_grpo/step5_cli.py",
+      "bytes": 4496
+    },
+    {
+      "path": "step5_grpo/run_t093_step5.sh",
+      "bytes": 2237
+    },
+    {
+      "path": "step5_grpo/test_step5.py",
+      "bytes": 8110
+    },
+    {
+      "path": "t093_error_explanation/old_hw_unpicked_eval.py",
+      "bytes": 55022
+    },
+    {
+      "path": "t093_error_explanation/old_hw_cli.py",
+      "bytes": 15441
+    },
+    {
+      "path": "t093_error_explanation/test_old_hw_unpicked.py",
+      "bytes": 73452
+    },
+    {
+      "path": "t093_error_explanation/reuse_cross_hw.py",
+      "bytes": 12176
+    },
+    {
+      "path": "t093_error_explanation/cross_hw_item77.py",
+      "bytes": 25072
+    },
+    {
+      "path": "t093_error_explanation/test_item82_cross_hw.py",
+      "bytes": 40531
+    },
+    {
+      "path": "tables_report/far_group_item92.py",
+      "bytes": 14072
+    },
+    {
+      "path": "tables_report/test_far_group_item92.py",
+      "bytes": 9158
+    },
+    {
+      "path": "tables_report/run_qwen4_classify_item77.py",
+      "bytes": 24554
+    },
+    {
+      "path": "tables_report/test_qwen4_classify_item77.py",
+      "bytes": 12839
+    },
+    {
+      "path": "t093_error_explanation/old_hw_multireuse_cli.py",
+      "bytes": 17375
+    },
+    {
+      "path": "t093_error_explanation/test_old_hw_multireuse_cli.py",
+      "bytes": 7191
+    },
+    {
+      "path": "t093_error_explanation/merge_cross_hw_item77.py",
+      "bytes": 14543
+    },
+    {
+      "path": "t093_error_explanation/test_merge_cross_hw_item77.py",
+      "bytes": 5940
+    },
+    {
+      "path": "tables_report/run_qwen4_item104.py",
+      "bytes": 27854
+    },
+    {
+      "path": "tables_report/test_qwen4_item104.py",
+      "bytes": 12604
+    }
+  ]
+}
