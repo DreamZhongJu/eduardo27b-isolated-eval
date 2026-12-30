@@ -88,7 +88,7 @@ class TestPilotAB30AndRegressions(unittest.TestCase):
                 draft_and_solve_fn=lambda j, pr, t: ("", "", ""),
                 verify_fn=lambda s, g: True, frozen_judge_fn=lambda jp: {"grade_label": "C"},
                 student_backend=_MapStudent({}), grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
-                skill_v2_module=load_j001_skill_v2(),
+                skill_v2_module=type("_Stub", (), {"SKILL_NAME": "math-transfer-key-step-v1"})(),
             ))
 
     def test_prefer_other_chain_picker(self) -> None:
