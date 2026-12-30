@@ -143,9 +143,130 @@ class TestOldHwUnpickedItems42And51(unittest.TestCase):
                 grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
                 count_tokens_fn=simple_whitespace_token_counter, bootstrap_samples=50,
             ))
-            self.assertEqual(res["total_calls"], 0)
+            self.assertEqual(res["status"], "OLD_HW_UNPICKED_DONE")
+            self.assertEqual(res["total_calls"], 8)  # item 60: baseline 8x only, zero teacher calls!
             self.assertEqual(res["problems_reused_from_cache"], 1)
             self.assertEqual(res["problems_all_correct_16"], 1)
+            far_r = next(r for r in res["rows"] if r["cell"] == "far")
+            self.assertTrue(far_r["complete"])
+            self.assertEqual(far_r["n_problems"], 1)
+            self.assertEqual(far_r["delta_pp"], 0.0)
+
+
+    def test_v10_item60_exam_fallback_prefilter_conflict_and_exact_concurrency(self) -> None:
+        from t093_error_explanation.isolation import validate_teacher_candidate
+        from t093_error_explanation.old_hw_unpicked_eval import aggregate_old_hw_cells
+
+        # 1) Tokenizer exception -> technical_failure=True (never real invalid fallback or 0.0)
+        def _boom(_t):
+            raise RuntimeError("tok_boom")
+        vt = validate_teacher_candidate(
+            raw_content="<diagnosis>d</diagnosis>\n<explanation>e</explanation>",
+            ref_visible_tokens=100,
+            count_tokens_fn=_boom,
+        )
+        self.assertFalse(vt["valid"])
+        self.assertTrue(vt["technical_failure"])
+        self.assertIn("explanation_token_count_unavailable", vt["reasons"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # 2) inbox40 judge_label + prefilter_dropped + verified_refs_path + external override conflict
+            f_in = td / "train_near.jsonl"
+            f_in.write_text(
+                json.dumps({"source_id": "t1", "variant_id": "v1", "judge_label": "A", "origin": "self_generated", "split": "train", "example": "e", "example_answer": "42", "example_solution": "s \\boxed{42}", "homework": "h1", "homework_answer": "99", "homework_solution": "hs"}) + "\n"
+                + json.dumps({"source_id": "t2", "variant_id": "v2", "judge_label": "prefilter_dropped", "origin": "self_generated", "split": "train", "example": "e", "example_answer": "42", "example_solution": "s \\boxed{42}", "homework": "h2", "homework_answer": "99", "homework_solution": "hs"}) + "\n",
+                encoding="utf-8",
+            )
+            f_vr = td / "refs.jsonl"
+            f_vr.write_text(json.dumps({"source_id": "t1", "verified": True, "ref_solution": "s \\boxed{42}"}) + "\n", encoding="utf-8")
+            rows = load_j001_old_hw_rows(f_in, split_name="train", verified_refs_path=f_vr)
+            by_s = {r["source_id"]: r for r in rows}
+            self.assertTrue(by_s["t1"]["ref_solution_verified"])
+            self.assertFalse(by_s["t2"]["ref_solution_verified"])
+            self.assertEqual(classify_old_hw_cell(by_s["t1"]["homeworks"][0]), ("near", "near_self_built"))
+            self.assertEqual(classify_old_hw_cell(by_s["t2"]["homeworks"][0]), ("near_prefilter", "near_self_prefilter"))
+
+            # External judge_labels overriding prefilter_dropped with A must raise ValueError
+            f_jl = td / "ext_jl.jsonl"
+            f_jl.write_text(json.dumps({"source_id": "t2", "variant_id": "v2", "grade_label": "A"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_j001_old_hw_rows(f_in, split_name="train", judge_labels_path=f_jl)
+
+            # 3) Partial/duplicate teacher cache raises ValueError instead of resampling
+            bad_cache = td / "bad_cache"
+            bad_cache.mkdir()
+            (bad_cache / "summary.json").write_text(json.dumps({"split": "dev"}), encoding="utf-8")
+            (bad_cache / "ref_solutions.jsonl").write_text(json.dumps({"source_id": "d1", "verified": True, "ref_solution_visible": "Step 1: 42."}) + "\n", encoding="utf-8")
+            (bad_cache / "example_attempts.jsonl").write_text(json.dumps({"source_id": "d1", "selection": {"all_correct": False, "has_usable_wrong": True, "incomplete_or_failed": False}, "selected_attempts": [{"text": "w"}]}) + "\n", encoding="utf-8")
+            (bad_cache / "teacher_candidates.jsonl").write_text(json.dumps({"source_id": "d1", "slot_idx": 0, "valid": True, "explanation": "e"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                asyncio.run(run_old_hw_unpicked_eval(
+                    problem_rows=[{"source_id": "d1", "split": "dev", "source_problem": "ex", "source_answer": "42", "homeworks": [{"homework_id": "h1", "problem": "p", "answer": "99", "grade_label": "C", "source_type": "self_built"}]}],
+                    split_name="dev", run_dir=td / "r_bad_ts", reuse_example_teacher_dir=bad_cache,
+                    teacher_backend=_SyntheticTeacherBackend(), student_backend=_SyntheticStudentBackend(),
+                    grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                    count_tokens_fn=simple_whitespace_token_counter, bootstrap_samples=50,
+                ))
+
+            # 4) Concurrent N=2 run: EXACT O(N) counts + item 60 invalid slot falls back to base_acc (NOT 0.0!)
+            r_conc = td / "r_conc"
+            res_c = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=[
+                    {"source_id": "c1", "split": "dev", "source_problem": "ex", "source_answer": "42", "ref_solution": "s \\boxed{42}", "ref_solution_verified": True, "homeworks": [{"homework_id": "h1", "problem": "p", "answer": "99", "grade_label": "C", "source_type": "self_built"}]},
+                    {"source_id": "c2", "split": "dev", "source_problem": "ex", "source_answer": "42", "ref_solution": "s \\boxed{42}", "ref_solution_verified": True, "homeworks": [{"homework_id": "h2", "problem": "p", "answer": "99", "grade_label": "D", "source_type": "self_built"}]},
+                ],
+                split_name="dev", run_dir=r_conc, concurrency=2,
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=True),
+                student_backend=_SyntheticStudentBackend(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                count_tokens_fn=simple_whitespace_token_counter, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_c["status"], "OLD_HW_UNPICKED_DONE")
+            hw_lines = (r_conc / "old_hw_eval.jsonl").read_text(encoding="utf-8").splitlines()
+            ref_lines = (r_conc / "ref_solutions.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(hw_lines), 2)
+            self.assertEqual(len(ref_lines), 2)
+            self.assertTrue((r_conc / "old_hw_attempts.jsonl").is_file())
+            far_c = next(r for r in res_c["rows"] if r["cell"] == "far")
+            self.assertEqual(far_c["n_homeworks"], 2)
+            self.assertEqual(far_c["invalid_fallback_slots"], 2)
+            self.assertEqual(far_c["total_teacher_slots"], 16)
+            for ln in hw_lines:
+                rec = json.loads(ln)
+                # slot 0 was invalid -> MUST equal base_acc, NOT 0.0!
+                self.assertEqual(rec["slot_scores"][0], rec["base_acc"])
+                self.assertEqual(rec["slot_modes"][0], "invalid_baseline_fallback")
+
+            # 5) Real tech failure (tokenizer boom on valid-looking slot) MUST return rc=4, NEVER fallback!
+            r_tf = td / "r_tf"
+            res_tf = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=[{"source_id": "tf1", "split": "dev", "source_problem": "ex", "source_answer": "42", "ref_solution": "s \\boxed{42}", "ref_solution_verified": True, "homeworks": [{"homework_id": "h1", "problem": "p", "answer": "99", "grade_label": "C", "source_type": "self_built"}]}],
+                split_name="dev", run_dir=r_tf,
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=False),
+                student_backend=_SyntheticStudentBackend(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                count_tokens_fn=(lambda t: (_boom(t) if "SLOT_TAG_0" in t else len(t.split()))),
+                bootstrap_samples=50,
+            ))
+            self.assertEqual(res_tf["status"], "OLD_HW_UNPICKED_INCOMPLETE")
+            self.assertEqual(res_tf["rc"], 4)
+            tf_rec = json.loads((r_tf / "old_hw_eval.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertIsNone(tf_rec["slot_scores"][0])
+            self.assertEqual(tf_rec["slot_modes"][0], "technical_failure")
+
+            # 6) hw_gap caught even when another sid is no_usable_wrong (and all_correct_16 is NOT subtracted!)
+            agg = aggregate_old_hw_cells(
+                hw_records=[{"source_id": "s1", "homework_id": "h1", "transfer_group": "far", "cell_key": "far", "complete": True, "base_acc": 0.5, "mean8_acc": 0.6, "truncated_attempts": 0, "planned_attempts": 72}],
+                split_name="dev",
+                expected_by_cell={"far": {"sids": {"s1", "s2"}, "hws": {("s1", "h1"), ("s1", "h2"), ("s2", "h3")}}},
+                problem_status_by_sid={"s1": "evaluated", "s2": "all_correct_16"},
+                bootstrap_samples=50,
+            )
+            self.assertTrue(agg["any_cell_incomplete"])
+            far_r = next(x for x in agg["rows"] if x["cell"] == "far")
+            self.assertFalse(far_r["complete"])
+            self.assertIsNone(far_r["delta_pp"])
 
 if __name__ == "__main__":
     unittest.main()

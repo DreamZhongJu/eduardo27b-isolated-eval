@@ -379,11 +379,13 @@ def validate_teacher_candidate(
         reasons.append("ref_token_count_unavailable")
     else:
         cap = explanation_token_cap(int(ref_visible_tokens))
+    tok_failed = False
     if parsed["explanation"]:
         try:
             exp_tokens = int(count_tokens_fn(parsed["explanation"]))
         except Exception:
             reasons.append("explanation_token_count_unavailable")
+            tok_failed = True
         else:
             if cap is not None and exp_tokens > cap:
                 reasons.append("explanation_too_long")
@@ -396,7 +398,7 @@ def validate_teacher_candidate(
         "explanation_tokens": exp_tokens,
         "token_cap": cap,
         "sft_target": parsed["sft_target"] if valid else "",
-        "technical_failure": False,
+        "technical_failure": tok_failed,
     }
 
 

@@ -39,9 +39,18 @@ def load_j001_old_hw_rows(
     *,
     split_name: str,
     judge_labels_path: Optional[Path] = None,
+    verified_refs_path: Optional[Path] = None,
     force_near_author_paper: bool = False,
     limit_problems: Optional[int] = None,
 ) -> list[dict[str, Any]]:
+    verified_ref_sids: set[str] = set()
+    if verified_refs_path is not None:
+        if not verified_refs_path.is_file():
+            raise FileNotFoundError(f"missing verified_refs_path: {verified_refs_path}")
+        for vr in _read_jsonl(verified_refs_path):
+            vsid = str(vr.get("source_id") or "").strip()
+            if vsid and vr.get("verified") is True and str(vr.get("ref_solution") or vr.get("ref_solution_visible") or "").strip():
+                verified_ref_sids.add(vsid)
     lbl_map: dict[tuple[str, str], str] = {}
     if judge_labels_path is not None:
         if not judge_labels_path.is_file():
@@ -82,8 +91,19 @@ def load_j001_old_hw_rows(
 
         orig = str(r.get("origin") or ("author_paper" if force_near_author_paper else "")).strip().lower()
         st = "author_paper" if (force_near_author_paper or "paper" in orig or "author" in orig) else "self_built"
-        prefilter_hit = bool(r.get("prefilter_hit") is True or str(r.get("label_source") or "").strip().lower() == "prefilter")
-        lbl = lbl_map.get((sid, vid)) or str(r.get("grade_label") or r.get("final_label") or r.get("label") or ("A" if force_near_author_paper else "")).strip().upper()
+        _pre_toks = ("PREFILTER_DROPPED", "PREFILTER_AB", "PREFILTER", "RULE_AB")
+        row_lbl_up = str(r.get("grade_label") or r.get("judge_label") or r.get("final_label") or r.get("label") or ("A" if force_near_author_paper else "")).strip().upper()
+        ext_lbl_up = str(lbl_map.get((sid, vid)) or "").strip().upper()
+        if row_lbl_up in _pre_toks and ext_lbl_up and ext_lbl_up not in _pre_toks:
+            raise ValueError(f"row {idx} ({sid}/{vid}): prefilter label {row_lbl_up!r} conflicts with external judge label {ext_lbl_up!r}")
+        raw_lbl_up = ext_lbl_up or row_lbl_up
+        prefilter_hit = bool(
+            r.get("prefilter_hit") is True
+            or str(r.get("label_source") or "").strip().lower() == "prefilter"
+            or row_lbl_up in _pre_toks
+            or raw_lbl_up in _pre_toks
+        )
+        lbl = raw_lbl_up
 
         entry = by_sid.get(sid)
         if entry is None:
@@ -96,10 +116,14 @@ def load_j001_old_hw_rows(
                         r.get("example_solution_verified") is True
                         or r.get("ref_solution_verified") is True
                         or bool(str(r.get("example_solution_key") or "").strip())
+                        or sid in verified_ref_sids
                         or force_near_author_paper
                     )
                 ),
-                "ref_solution_source": "j001_attached_verified" if (ex_s and (r.get("example_solution_verified") is True or r.get("ref_solution_verified") is True or bool(str(r.get("example_solution_key") or "").strip()) or force_near_author_paper)) else "missing",
+                "ref_solution_source": (
+                    "t065_verified_refs" if (ex_s and sid in verified_ref_sids)
+                    else ("j001_attached_verified" if (ex_s and (r.get("example_solution_verified") is True or r.get("ref_solution_verified") is True or bool(str(r.get("example_solution_key") or "").strip()) or force_near_author_paper)) else "missing")
+                ),
                 "homeworks": [],
             }
             by_sid[sid] = entry
@@ -123,6 +147,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--judge-labels", type=Path, default=None)
     ap.add_argument("--reuse-example-teacher-dir", type=Path, default=None)
+    ap.add_argument("--verified-refs-jsonl", type=Path, default=None)
+    ap.add_argument("--concurrency", type=int, default=1)
+    ap.add_argument("--deadline-epoch", type=int, default=None)
     ap.add_argument("--force-near-author-paper", action="store_true")
     ap.add_argument("--limit-problems", type=int, default=None)
     ap.add_argument("--teacher-url", type=str, default=None)
@@ -139,6 +166,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     rows = load_j001_old_hw_rows(
         args.records, split_name=args.split, judge_labels_path=args.judge_labels,
+        verified_refs_path=args.verified_refs_jsonl,
         force_near_author_paper=args.force_near_author_paper, limit_problems=args.limit_problems,
     )
     if not rows:
@@ -177,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 problem_rows=rows, split_name=args.split, run_dir=args.run_dir,
                 teacher_backend=t_backend, student_backend=s_backend, grader=grader,
                 count_tokens_fn=tok_counter, reuse_example_teacher_dir=args.reuse_example_teacher_dir,
+                concurrency=args.concurrency, deadline_epoch=args.deadline_epoch,
                 bootstrap_samples=args.bootstrap_samples, seed=args.seed,
             )
         finally:
@@ -199,7 +228,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         d = "NA" if r["delta_pp"] is None else f"{r['delta_pp']:+.2f}pp"
         ci = r["ci95_pp"]
         cs = "NA" if ci["ci_low_pp"] is None else f"[{ci['ci_low_pp']:+.2f},{ci['ci_high_pp']:+.2f}]"
-        print(f"row_{r['cell']}: exp_p={r['expected_problems']} n_prob={r['n_problems']} n_hw={r['n_homeworks']} all16={r['all_correct_16_problems']} inc_hw={r['incomplete_homeworks']} base={b} expl8={e} delta={d} ci95={cs} note={r['note']}")
+        fb_r = "NA" if r.get("invalid_fallback_rate") is None else f"{r['invalid_fallback_rate']*100:.2f}%"
+        print(f"row_{r['cell']}: exp_p={r['expected_problems']} n_prob={r['n_problems']} n_hw={r['n_homeworks']} all16={r['all_correct_16_problems']} inv_fb={r.get('invalid_fallback_slots',0)}/{r.get('total_teacher_slots',0)}({fb_r}) inc_hw={r['incomplete_homeworks']} base={b} expl8={e} delta={d} ci95={cs} note={r['note']}")
     print(f"excluded_E: {summary['excluded_homeworks'].get('irrelevant_E', 0)}")
     print(f"excluded_unjudged: {summary['excluded_homeworks'].get('unjudged', 0)}")
     return int(summary["rc"])
