@@ -623,6 +623,8 @@ def render_table1_from_ledgers(
     t065_ref_sids: Optional[Set[str]] = None,
     train_records_paths: Optional[Sequence[Path]] = None,
     dev_records_paths: Optional[Sequence[Path]] = None,
+    calib_rev0_summary: Optional[Mapping[str, Any]] = None,
+    c_only_policy: bool = False,
 ) -> str:
     """Recompute Section 6 Table 1 directly from per-item deduplicated ledgers (Inbox #15, #18, #19, #23).
 
@@ -706,6 +708,11 @@ def render_table1_from_ledgers(
             ds = str(row.get("dedup_status") or "").strip()
             if ds == "duplicate_dropped":
                 dup_dropped += 1
+                continue
+            if out == "D" and c_only_policy:
+                if ds not in ("excluded_d_c_only_policy", "duplicate_dropped"):
+                    raise ValueError(f"table1_c_only_unexpected_d_dedup_status:{sid}|{vid}|{ds}")
+                c[out] += 1
                 continue
             if out in ("C", "D"):
                 if ds != "kept":
@@ -794,12 +801,27 @@ def render_table1_from_ledgers(
     denom = int(calib_summary.get("calib_denom", 94))
     auth_ab = int(calib_summary.get("author_ab", 0))
     mis_e = int(calib_summary.get("mismatch_e", 0))
+    mis_c = int(calib_summary.get("mismatch_c", (calib_summary.get("mismatch_dist") or {}).get("C", 0)))
     cal_pass = "通过" if calib_summary.get("calib_passed") else "未通过"
+    branch_note = (
+        f"- 判决分支：**只收“步骤变”（C），全部淘汰“换方法”（D）**（错配组没过原线，因此只收关键步骤变的作业；原论文组 {auth_ab}/{denom} ≥ 85，错配误判为 C 仅 {mis_c} ≤ 5，原双线结果仍记未通过）。"
+        if c_only_policy
+        else f"- 判决分支：**原双线通过，保留“步骤变”（C）与“换方法”（D）**。"
+    )
+    rev0_line = ""
+    if calib_rev0_summary is not None:
+        r0_ab = int(calib_rev0_summary.get("author_ab", 0))
+        r0_e = int(calib_rev0_summary.get("mismatch_e", 0))
+        r0_ad = json.dumps(calib_rev0_summary.get("author_dist") or {}, ensure_ascii=False, sort_keys=True)
+        r0_md = json.dumps(calib_rev0_summary.get("mismatch_dist") or {}, ensure_ascii=False, sort_keys=True)
+        rev0_line = f"- 首轮校准（`v0`，原提示词）：原论文 **{r0_ab} / {denom}**（{r0_ad}）；错配 **{r0_e} / {denom}**（{r0_md}）。"
 
     lines = [
         "### 表 1　筛作业（裁判准不准，作业够不够）",
         "",
-        f"- 裁判校准（结果：**{cal_pass}**）：原论文作业（应判“换数字”或“小改”）判对 **{auth_ab} / {denom}** 对；错配题（应判“不相关”）判对 **{mis_e} / {denom}** 对；达标线各 85 / 94 对。",
+        *([rev0_line] if rev0_line else []),
+        f"- 裁判校准（当前轮，双线结果：**{cal_pass}**）：原论文作业（应判“换数字”或“小改”）判对 **{auth_ab} / {denom}** 对；错配题（应判“不相关”）判对 **{mis_e} / {denom}** 对；达标线各 85 / 94 对。",
+        branch_note,
         "",
         "| 范围 | 换数字（道） | 小改（道） | 步骤变（道） | 换方法（道） | 不相关（道） | 缺解/无多数/失败（道） | 原论文或排除（道） | 去重丢掉（道） | 最后合格剩几题 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
@@ -909,6 +931,8 @@ def render_table1_markdown(
     calib_summary: Mapping[str, Any],
     dev_summary: Mapping[str, Any],
     train_summary: Mapping[str, Any],
+    calib_rev0_summary: Optional[Mapping[str, Any]] = None,
+    c_only_policy: bool = False,
 ) -> str:
     """Render Section 6 Table 1 in plain Chinese (no old codenames, no problem IDs, `<20` flagged)."""
     def _fmt_cell(n: int) -> str:
@@ -950,12 +974,27 @@ def render_table1_markdown(
     denom = int(calib_summary.get("calib_denom", 94))
     auth_ab = int(calib_summary.get("author_ab", 0))
     mis_e = int(calib_summary.get("mismatch_e", 0))
+    mis_c = int(calib_summary.get("mismatch_c", (calib_summary.get("mismatch_dist") or {}).get("C", 0)))
     cal_pass = "通过" if calib_summary.get("calib_passed") else "未通过"
+    branch_note = (
+        f"- 判决分支：**只收“步骤变”（C），全部淘汰“换方法”（D）**（错配组没过原线，因此只收关键步骤变的作业；原论文组 {auth_ab}/{denom} ≥ 85，错配误判为 C 仅 {mis_c} ≤ 5，原双线结果仍记未通过）。"
+        if c_only_policy
+        else f"- 判决分支：**原双线通过，保留“步骤变”（C）与“换方法”（D）**。"
+    )
+    rev0_line = ""
+    if calib_rev0_summary is not None:
+        r0_ab = int(calib_rev0_summary.get("author_ab", 0))
+        r0_e = int(calib_rev0_summary.get("mismatch_e", 0))
+        r0_ad = json.dumps(calib_rev0_summary.get("author_dist") or {}, ensure_ascii=False, sort_keys=True)
+        r0_md = json.dumps(calib_rev0_summary.get("mismatch_dist") or {}, ensure_ascii=False, sort_keys=True)
+        rev0_line = f"- 首轮校准（`v0`，原提示词）：原论文 **{r0_ab} / {denom}**（{r0_ad}）；错配 **{r0_e} / {denom}**（{r0_md}）。"
 
     lines = [
         "### 表 1　筛作业（裁判准不准，作业够不够）",
         "",
-        f"- 裁判校准（结果：**{cal_pass}**）：原论文作业（应判“换数字”或“小改”）判对 **{auth_ab} / {denom}** 对；错配题（应判“不相关”）判对 **{mis_e} / {denom}** 对；达标线各 85 / 94 对。",
+        *([rev0_line] if rev0_line else []),
+        f"- 裁判校准（当前轮，双线结果：**{cal_pass}**）：原论文作业（应判“换数字”或“小改”）判对 **{auth_ab} / {denom}** 对；错配题（应判“不相关”）判对 **{mis_e} / {denom}** 对；达标线各 85 / 94 对。",
+        branch_note,
         "",
         "| 范围 | 换数字（道） | 小改（道） | 步骤变（道） | 换方法（道） | 不相关（道） | 缺解/无多数/失败（道） | 原论文或排除（道） | 去重丢掉（道） | 最后合格剩几题 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",

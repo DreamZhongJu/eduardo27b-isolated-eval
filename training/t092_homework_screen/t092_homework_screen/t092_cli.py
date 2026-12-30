@@ -311,6 +311,7 @@ def _cmd_screen(args: argparse.Namespace) -> int:
         is_mock=bool(args.mock_mode),
         allow_mock_calib=bool(args.allow_mock_calib),
         allow_supplement_origin=bool(args.allow_supplement_origin),
+        allow_c_only_fallback=bool(args.allow_c_only_fallback),
         allow_overwrite=args.allow_overwrite,
     )
     print(format_machine_summary(res))
@@ -394,6 +395,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_scr.add_argument("--smoke", action="store_true")
     p_scr.add_argument("--allow-mock-calib", action="store_true")
     p_scr.add_argument("--allow-supplement-origin", action="store_true")
+    p_scr.add_argument("--allow-c-only-fallback", action="store_true")
     p_scr.add_argument("--allow-empty-exclude", action="store_true")
     p_scr.add_argument("--allow-fallback-equiv", action="store_true")
     p_scr.add_argument("--allow-overwrite", action="store_true")
@@ -503,6 +505,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_t1.add_argument("--supp-train-ledger", default=None)
     p_t1.add_argument("--dev-records", default=None)
     p_t1.add_argument("--train-records", default=None)
+    p_t1.add_argument("--calib-rev0-summary", default=None)
+    p_t1.add_argument("--c-only-policy", action="store_true")
     p_t1.add_argument("--t065-ref-sids", default=None)
     p_t1.add_argument("--out-md", required=True)
 
@@ -682,6 +686,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 t65_sids = _load_id_set(Path(args.t065_ref_sids), required=False) if args.t065_ref_sids else None
                 dev_recs_p = [Path(x.strip()) for x in str(args.dev_records or "").split(",") if x.strip()] or None
                 tr_recs_p = [Path(x.strip()) for x in str(args.train_records or "").split(",") if x.strip()] or None
+                r0_sum = json.loads(Path(args.calib_rev0_summary).read_text(encoding="utf-8")) if args.calib_rev0_summary else None
                 md = render_table1_from_ledgers(
                     calib_summary=cs,
                     dev_ledger_path=Path(args.dev_ledger),
@@ -690,6 +695,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     t065_ref_sids=t65_sids,
                     dev_records_paths=dev_recs_p,
                     train_records_paths=tr_recs_p,
+                    calib_rev0_summary=r0_sum,
+                    c_only_policy=bool(args.c_only_policy),
                 )
             else:
                 if not args.dev_summary or not args.train_summary:

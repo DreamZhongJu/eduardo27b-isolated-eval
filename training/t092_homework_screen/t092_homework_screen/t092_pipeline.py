@@ -149,6 +149,7 @@ def run_calibration(
     is_mock: bool = False,
     allow_mock_calib: bool = False,
     allow_supplement_origin: bool = False,
+    allow_c_only_fallback: bool = False,
     history_file: Optional[Path] = None,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
@@ -339,9 +340,21 @@ def run_calibration(
 
     author_denom_ok = (len(author_pairs) == expected_denom)
     mismatch_denom_ok = (len(mismatch_pairs) == expected_denom)
+    mismatch_c = int(mismatch_res["dist"].get("C", 0))
     author_passed = author_denom_ok and (author_ab >= min_pass)
     mismatch_passed = mismatch_denom_ok and (mismatch_e >= min_pass)
     passed = author_passed and mismatch_passed
+    # Inbox #30 pre-registered fallback branch (only evaluated when dual-line does NOT pass; max 1 revision):
+    c_only_eligible = (author_denom_ok and mismatch_denom_ok and author_passed and (not mismatch_passed) and (mismatch_c <= 5))
+    if passed:
+        fallback_decision = "dual_pass"
+        allowed_keep_labels = ["C", "D"]
+    elif c_only_eligible:
+        fallback_decision = "c_only_fallback"
+        allowed_keep_labels = ["C"]
+    else:
+        fallback_decision = "stop"
+        allowed_keep_labels = []
 
     if passed:
         status = "T092_CALIB_PASS"
@@ -378,7 +391,10 @@ def run_calibration(
         "author_ab": author_ab,
         "author_passed": author_passed,
         "mismatch_e": mismatch_e,
+        "mismatch_c": mismatch_c,
         "mismatch_passed": mismatch_passed,
+        "fallback_decision": fallback_decision,
+        "allowed_keep_labels": allowed_keep_labels,
         "prefilter_used": False,
     }
     write_json_0600(run_dir / "calib_lock.json", lock_obj, allow_overwrite=allow_overwrite)
@@ -401,10 +417,13 @@ def run_calibration(
         "author_unanimous_rate": author_res["unanimous_rate"],
         "author_passed": author_passed,
         "mismatch_e": mismatch_e,
+        "mismatch_c": mismatch_c,
         "mismatch_dist": mismatch_res["dist"],
         "mismatch_unanimous_rate": mismatch_res["unanimous_rate"],
         "mismatch_passed": mismatch_passed,
         "calib_passed": passed,
+        "fallback_decision": fallback_decision,
+        "allowed_keep_labels": allowed_keep_labels,
         "spotcheck_counts": {lb: len(spotcheck[lb]) for lb in SPOTCHECK_LABELS},
         "old_changed_descriptive": old_desc,
     }
@@ -436,6 +455,7 @@ def run_screening(
     is_mock: bool = False,
     allow_mock_calib: bool = False,
     allow_supplement_origin: bool = False,
+    allow_c_only_fallback: bool = False,
     history_file: Optional[Path] = None,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
@@ -453,7 +473,23 @@ def run_screening(
     if not calib_lock_path.exists():
         raise SecurityBoundaryError("calibration_lock_missing")
     calib_lock = json.loads(calib_lock_path.read_text(encoding="utf-8"))
-    if not calib_lock.get("passed"):
+    calib_dual_passed = bool(calib_lock.get("passed"))
+    c_only_policy_active = False
+    if calib_dual_passed:
+        active_keep_labels: FrozenSet[str] = KEEP_LABELS
+        keep_labels_policy = "CD_dual_pass"
+    elif allow_c_only_fallback:
+        # Inbox #30: verify STRICTLY from recorded numbers (never fake dual-line pass!)
+        _auth_ab = int(calib_lock.get("author_ab", -1))
+        _min_p = int(calib_lock.get("min_pass", CALIB_MIN_PASS))
+        _mis_c = int(calib_lock.get("mismatch_c", 999))
+        _fb = str(calib_lock.get("fallback_decision") or "")
+        if _fb != "c_only_fallback" or _auth_ab < _min_p or _mis_c > 5:
+            raise SecurityBoundaryError(f"c_only_fallback_not_authorized:fb={_fb},auth_ab={_auth_ab},mis_c={_mis_c}")
+        active_keep_labels = frozenset(("C",))
+        keep_labels_policy = "C_only_fallback"
+        c_only_policy_active = True
+    else:
         raise SecurityBoundaryError("calibration_not_passed")
     if not is_mock and not allow_mock_calib:
         if calib_lock.get("is_mock"):
@@ -483,7 +519,9 @@ def run_screening(
         "run_batch_id": run_batch_id,
         "split": split_norm,
         "prompt_version": str(prompt_version),
-        "calib_passed": True,
+        "calib_passed": calib_dual_passed,
+        "keep_labels_policy": keep_labels_policy,
+        "allowed_keep_labels": sorted(active_keep_labels),
         "calib_denom": int(calib_lock.get("expected_denom", 0)),
         "calib_is_mock": bool(calib_lock.get("is_mock", False)),
         "is_mock": bool(is_mock),
@@ -494,7 +532,7 @@ def run_screening(
         if not meta_path.exists():
             raise SecurityBoundaryError("resume_meta_missing")
         old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        for mk in ("split", "prompt_version", "calib_denom", "calib_is_mock", "is_mock"):
+        for mk in ("split", "prompt_version", "keep_labels_policy", "calib_denom", "calib_is_mock", "is_mock"):
             if old_meta.get(mk) != run_meta.get(mk):
                 raise SecurityBoundaryError(f"resume_meta_mismatch:{mk}")
         if old_meta.get("run_batch_id"):
@@ -802,7 +840,10 @@ def run_screening(
 
     for row_i, d in enumerate(all_decisions):
         out = str(d.get("outcome") or "")
-        if out not in KEEP_LABELS:
+        if out == "D" and c_only_policy_active:
+            dedup_info_by_row[row_i] = {"dedup_status": "excluded_d_c_only_policy", "duplicate_reason": "c_only_fallback_policy", "duplicate_of": ""}
+            continue
+        if out not in active_keep_labels:
             continue
         sid = str(d.get("source_id") or "").strip()
         vid = str(d.get("variant_id") or "").strip()
@@ -917,6 +958,9 @@ def run_screening(
         "failures": total_failures,
         "parse_failures": parse_failures,
         "retries": retries,
+        "calib_dual_passed": calib_dual_passed,
+        "keep_labels_policy": keep_labels_policy,
+        "allowed_keep_labels": sorted(active_keep_labels),
         "run_batch_id": run_batch_id,
         "split": split_norm,
         "partial": partial_budget,
@@ -1022,6 +1066,11 @@ def export_j002_manifest(
     expected_batch_id = str(scr_sum.get("run_batch_id") or "").strip()
     if not expected_batch_id:
         raise SecurityBoundaryError("j002_missing_summary_run_batch_id")
+    exp_policy = str(scr_sum.get("keep_labels_policy") or "CD_dual_pass")
+    if exp_policy == "C_only_fallback" or list(scr_sum.get("allowed_keep_labels") or []) == ["C"]:
+        export_keep_labels: FrozenSet[str] = frozenset(("C",))
+    else:
+        export_keep_labels = KEEP_LABELS
 
     ledger_kept_origin: Optional[Dict[Tuple[str, str], Tuple[str, str]]] = None
     if screen_ledger_path is not None:
@@ -1034,11 +1083,14 @@ def export_j002_manifest(
             if not lbid or lbid != expected_batch_id:
                 raise SecurityBoundaryError(f"j002_ledger_batch_id_mismatch:{lbid}!={expected_batch_id}")
             if str(lrow.get("outcome") or "") in KEEP_LABELS and str(lrow.get("dedup_status") or "") == "kept":
+                lout_chk = str(lrow.get("outcome") or "")
+                if lout_chk not in export_keep_labels:
+                    raise SecurityBoundaryError(f"j002_c_only_policy_forbids_label_{lout_chk}")
                 lsid = str(lrow.get("source_id") or "").strip()
                 lvid = str(lrow.get("variant_id") or "").strip()
                 if (lsid, lvid) in ledger_kept_origin:
                     raise SecurityBoundaryError(f"j002_ledger_duplicate_kept_key:{lsid}|{lvid}")
-                ledger_kept_origin[(lsid, lvid)] = (str(lrow.get("outcome") or ""), str(lrow.get("origin") or ""))
+                ledger_kept_origin[(lsid, lvid)] = (lout_chk, str(lrow.get("origin") or ""))
 
     excl = set(exclude_sids or ())
     min_hw = 2 if split_norm == "train" else 1
@@ -1102,7 +1154,9 @@ def export_j002_manifest(
         for q in qualified:
             vid = str(q.get("variant_id") or "").strip()
             label = str(q.get("label") or "").strip().upper()
-            if label not in KEEP_LABELS or not vid or vid in seen_hw_ids:
+            if label in KEEP_LABELS and label not in export_keep_labels:
+                raise SecurityBoundaryError(f"j002_c_only_policy_forbids_manifest_label_{label}")
+            if label not in export_keep_labels or not vid or vid in seen_hw_ids:
                 continue
             rec = by_key.get((sid, vid))
             if rec is None:

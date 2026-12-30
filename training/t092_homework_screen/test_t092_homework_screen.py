@@ -1278,6 +1278,65 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
                     out_jsonl_path=root / "o4.jsonl", enforce_min_threshold=False,
                 )
 
+    def test_v10_inbox30_c_only_fallback_and_stop_gate(self) -> None:
+        from t092_homework_screen.t092_supplement import render_table1_from_ledgers
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            recs = [
+                {"source_id": "t1", "variant_id": "vc", "origin": "self_generated", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "CHANGED_KEY hw C", "homework_solution": GOOD_EX_SOL, "homework_answer": "4"},
+                {"source_id": "t1", "variant_id": "vd", "origin": "self_generated", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "DIFF_METHOD hw D", "homework_solution": GOOD_EX_SOL, "homework_answer": "6"},
+            ]
+            cd_judge = JudgeRunner(MockJudgeClient(
+                lambda p, seed=None, i=0: '{"label":"D","failing_step":"diff method","copy_works":false}' if "DIFF_METHOD" in p else '{"label":"C","failing_step":"changed step","copy_works":false}'
+            ))
+            # 1) C-only fallback lock (author>=85, mismatch_e<85, mismatch_c=3<=5, passed=False!)
+            fb_lock = root / "fb_lock.json"
+            fb_lock.write_text(json.dumps({
+                "passed": False, "is_mock": True, "is_smoke": False, "prompt_version": "v1",
+                "expected_denom": 94, "min_pass": 85, "author_ab": 86, "mismatch_e": 78, "mismatch_c": 3,
+                "fallback_decision": "c_only_fallback", "allowed_keep_labels": ["C"],
+            }), encoding="utf-8")
+            # Without --allow-c-only-fallback -> BLOCKED!
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(split="train", records=recs, judge=cd_judge, run_dir=root / "s_blk", calib_lock_path=fb_lock, prompt_version="v1", is_mock=True)
+            # With --allow-c-only-fallback -> keeps ONLY C, drops D, calib_dual_passed stays False!
+            s_dir = root / "s_conly"
+            res = run_screening(split="train", records=recs, judge=cd_judge, run_dir=s_dir, calib_lock_path=fb_lock, prompt_version="v1", is_mock=True, allow_c_only_fallback=True)
+            self.assertFalse(res["calib_dual_passed"])
+            self.assertEqual(res["keep_labels_policy"], "C_only_fallback")
+            self.assertEqual(res["kept_c_dedup"], 1)
+            self.assertEqual(res["kept_d_dedup"], 0)
+            self.assertEqual(res["outcomes"]["D"], 1)
+            # Manifest has NO D!
+            man_rows = [json.loads(l) for l in (s_dir / "screen_train_manifest.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual([q["label"] for r in man_rows for q in r["qualified"]], ["C"])
+            # Table 1 in c_only mode notes fallback reason cleanly and counts only C!
+            dl = root / "dl.jsonl"
+            dl.write_text(json.dumps({"run_batch_id": "bd", "source_id": "d1", "variant_id": "dv1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            md = render_table1_from_ledgers(
+                calib_summary={"calib_passed": False, "calib_denom": 94, "author_ab": 86, "mismatch_e": 78, "mismatch_c": 3},
+                dev_ledger_path=dl, train_ledger_path=s_dir / "screen_train_per_item_ledger.jsonl",
+                calib_rev0_summary={"author_ab": 86, "mismatch_e": 73, "author_dist": {"A": 82, "B": 4}, "mismatch_dist": {"C": 3, "D": 12, "E": 73}},
+                c_only_policy=True,
+            )
+            self.assertIn("错配组没过原线，因此只收关键步骤变的作业", md)
+            self.assertIn("首轮校准", md)
+            # Export refuses smuggled D row under C_only_fallback policy!
+            smug_man = root / "smug_man.jsonl"
+            smug_man.write_text(json.dumps({"run_batch_id": res["run_batch_id"], "split": "train", "source_id": "t1", "qualified": [{"variant_id": "vd", "label": "D"}]}) + "\n", encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(split="train", screen_manifest_path=smug_man, screen_summary_path=s_dir / "screen_train_summary.json", records=recs, out_jsonl_path=root / "smug_out.jsonl", enforce_min_threshold=False)
+
+            # 2) STOP branch (mismatch_c > 5 OR author_ab < 85) BLOCKED even WITH allow_c_only_fallback!
+            stop_lock = root / "stop_lock.json"
+            stop_lock.write_text(json.dumps({
+                "passed": False, "is_mock": True, "is_smoke": False, "prompt_version": "v1",
+                "expected_denom": 94, "min_pass": 85, "author_ab": 86, "mismatch_e": 70, "mismatch_c": 6,
+                "fallback_decision": "c_only_fallback", "allowed_keep_labels": ["C"],
+            }), encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(split="train", records=recs, judge=cd_judge, run_dir=root / "s_stop", calib_lock_path=stop_lock, prompt_version="v1", is_mock=True, allow_c_only_fallback=True)
+
 
 if __name__ == "__main__":
     unittest.main()
