@@ -96,7 +96,7 @@ class TestT092ScreenNew235(unittest.TestCase):
                 if "MOCK_INVALID_C" in prompt:
                     return 'Bad C rationale.\n{"label":"C","failing_step":"","copy_works":true}'
                 if "MOCK_SPLIT_3" in prompt:
-                    idx = ((int(seed or 0) - 10000) // 1009) % 3
+                    idx = ((int(seed or 0) - 100) // 1009) % 3
                     lb = ("A", "C", "E")[idx]
                     fs = "new step" if lb == "C" else ("diff" if lb == "E" else "")
                     return f'Split rationale.\n{{"label":"{lb}","failing_step":"{fs}","copy_works":{str(lb=="A").lower()}}}'
@@ -157,11 +157,22 @@ class TestT092ScreenNew235(unittest.TestCase):
             self.assertEqual(len(t1_row["homeworks"]), 3)
             self.assertEqual(t1_row["ref_solution_source"], "t065_reused")
 
-            # Verify Table 1 markdown flags < 100 and < 20 and avoids raw text/IDs
+            # Verify full_qualified_inventory first 2 entries match main_exam_order per problem
+            finv = [json.loads(l) for l in (rdir / "full_qualified_inventory.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            t1_finv = [r["variant_id"] for r in finv if r["source_id"] == "t1"]
+            self.assertEqual(t1_finv[:2], t1_row["main_exam_order"])
+            self.assertEqual(len(t1_finv), 3)
+
+            # Verify Table 1 markdown flags < 100 and < 20, prints balance equation & ticket counts
             t1_md = (rdir / "new235_table1_zh.md").read_text(encoding="utf-8")
             self.assertIn("不足 100 题", t1_md)
             self.assertIn("未生成（不足 100 题", t1_md)
             self.assertIn("题少，只看方向", t1_md)
+            self.assertIn("6 = 2×2 + 1 + 1", t1_md)
+            self.assertIn("inventory_balance_ok=True", t1_md)
+            self.assertIn("实投票", t1_md)
+            self.assertIn("有效票", t1_md)
+            self.assertIn("调用总计（含重试）", t1_md)
             self.assertNotIn("old distinct homework", t1_md)
 
             # Verify non-fresh run_dir refused without --resume
@@ -316,21 +327,22 @@ class TestT092ScreenNew235(unittest.TestCase):
                     self.assertNotIn("messages", pl)
                     self.assertNotIn("student_score", pl)
                     self.assertNotIn("difficulty", pr)
-                self.assertEqual(len(seeds), 3)
+                self.assertEqual(seeds, {100, 1109, 2118})
                 led = [json.loads(l) for l in (r_ok / "screen_new235_per_item_ledger.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-                self.assertEqual(len(led[0]["vote_tickets"]), 3)
+                self.assertEqual([t["seed"] for t in led[0]["vote_tickets"]], [100, 1109, 2118])
                 self.assertIn("Step match.", led[0]["vote_tickets"][0]["response_text"])
 
-                # 4) Fatal HTTP 400 on /v1/completions stops immediately (calls=1, NOT 9!)
+                # 4) Fatal HTTP 400 on /v1/completions stops immediately (calls=1) and emits NO formal files!
                 state["comp_payloads"].clear()
                 state["force_400"] = True
+                r_err = root / "r_err"
                 p_err = subprocess.run(
                     [
                         sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
                         "--new-records", str(three_recs), "--old-train-far", str(old_far),
                         "--calib-lock", str(cdir / "calib_lock.json"),
                         "--prompt-file", str(cdir / "calib_prompt_frozen.txt"),
-                        "--exclude-sids", str(excl), "--run-dir", str(root / "r_err"),
+                        "--exclude-sids", str(excl), "--run-dir", str(r_err),
                         "--vllm-url", f"http://127.0.0.1:{port}", "--model", "Qwen4-35B-A3B",
                         "--concurrency", "1", "--vote-concurrency", "1",
                     ],
@@ -340,8 +352,39 @@ class TestT092ScreenNew235(unittest.TestCase):
                 self.assertIn("status: T092_NEW235_ABORTED_FATAL_ENDPOINT", p_err.stdout)
                 self.assertIn("calls: 1", p_err.stdout)
                 self.assertIn("failures: 1", p_err.stdout)
+                self.assertIn("formal_handoff_written: False", p_err.stdout)
                 self.assertEqual(len(state["comp_payloads"]), 1)
                 self.assertEqual(state["chat_hits"], 0)
+                self.assertTrue((r_err / "new235_diag_summary.json").exists())
+                for forbidden in (
+                    "j002_train_two_hw_handoff.jsonl",
+                    "j002_train_two_hw_capped150.jsonl",
+                    "j002_train_single_hw_only.jsonl",
+                    "full_qualified_inventory.jsonl",
+                    "screen_new235_per_item_ledger.jsonl",
+                    "new235_summary.json",
+                    "new235_table1_zh.md",
+                ):
+                    self.assertFalse((r_err / forbidden).exists(), msg=f"unexpected formal file on abort: {forbidden}")
+
+                # 5) Formal gate: expected-new-count mismatch refused before any POST (rc=4)
+                state["comp_payloads"].clear()
+                state["force_400"] = False
+                p_cnt = subprocess.run(
+                    [
+                        sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
+                        "--new-records", str(new_recs), "--old-train-far", str(old_far),
+                        "--calib-lock", str(cdir / "calib_lock.json"),
+                        "--prompt-file", str(cdir / "calib_prompt_frozen.txt"),
+                        "--exclude-sids", str(excl), "--run-dir", str(root / "r_cnt"),
+                        "--vllm-url", f"http://127.0.0.1:{port}", "--model", "Qwen4-35B-A3B",
+                        "--expected-new-count", "235",
+                    ],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_cnt.returncode, 4, msg=p_cnt.stdout + p_cnt.stderr)
+                self.assertIn("new_records_count_mismatch", p_cnt.stdout)
+                self.assertEqual(len(state["comp_payloads"]), 0)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -355,20 +398,20 @@ class TestT092ScreenNew235(unittest.TestCase):
                 {"source_id": "t1", "variant_id": "old_c2", "origin": "self_generated", "judge_label": "D", "difficulty": "hard", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Second old distinct homework problem solved by induction over integers.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
             ])
             old_led = _write_jl(root / "old_led.jsonl", [
-                {"origin": "self_generated", "outcome": "A"},
-                {"origin": "self_generated", "outcome": "C"},
-                {"origin": "self_generated", "outcome": "D"},
-                {"origin": "self_generated", "outcome": "missing_sol_dropped"},
-                {"origin": "self_generated", "outcome": "answer_only_dropped"},
-                {"origin": "paper_transfer", "outcome": "excluded_paper_transfer"},
-                {"origin": "paper_transfer", "outcome": "excluded_paper_transfer"},
+                {"source_id": "t2", "variant_id": "old_a", "origin": "self_generated", "outcome": "A"},
+                {"source_id": "t1", "variant_id": "old_c1", "origin": "self_generated", "outcome": "C"},
+                {"source_id": "t1", "variant_id": "old_c2", "origin": "self_generated", "outcome": "D"},
+                {"source_id": "t3", "variant_id": "old_m", "origin": "self_generated", "outcome": "missing_sol_dropped"},
+                {"source_id": "t4", "variant_id": "old_ao", "origin": "self_generated", "outcome": "answer_only_dropped"},
+                {"source_id": "t1", "variant_id": "p1", "origin": "paper_transfer", "outcome": "excluded_paper_transfer"},
+                {"source_id": "t2", "variant_id": "p2", "origin": "paper_transfer", "outcome": "excluded_paper_transfer"},
             ])
             new_recs = _write_jl(root / "new_recs.jsonl", [
                 {"source_id": "t2", "variant_id": "n1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique new geometry task reversing given side length.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
             ])
 
             def _one_vote_err(prompt: str, *, seed=None) -> str:
-                v_idx = ((int(seed or 0) - 10000) // 1009) % 3
+                v_idx = ((int(seed or 0) - 100) // 1009) % 3
                 if v_idx == 2:
                     raise RuntimeError("transient_http_500")
                 return 'Step diff.\n{"label":"C","failing_step":"reversed constraint","copy_works":false}'
@@ -384,16 +427,85 @@ class TestT092ScreenNew235(unittest.TestCase):
                 exclude_sids={"dev_only"},
                 run_dir=rdir,
                 complete_fn=_one_vote_err,
+                expected_new_count=1,
+                expected_old_c=1,
+                expected_old_d=1,
             )
             self.assertEqual(res["status"], "T092_NEW235_DONE_BELOW_100_WITH_VOTE_ERR")
             self.assertEqual(res["rc"], 0)
             self.assertEqual(res["failures"], 1)
             self.assertTrue(res["has_nonfatal_vote_failures"])
+            self.assertTrue(res["formal_handoff_written"])
             self.assertEqual(res["two_hw_source_breakdown"]["old_plus_old"], 1)
             t1_md = (rdir / "new235_table1_zh.md").read_text(encoding="utf-8")
             self.assertIn("5（齐解 3）", t1_md)
             self.assertIn("2（原论文）", t1_md)
             self.assertNotIn("288（齐解 226）", t1_md)
+            self.assertIn("3 = 2×1 + 1 + 0", t1_md)
+
+    def test_exact_seed_with_parse_retry_and_old_ledger_and_pool_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = _make_calib_dir(root, passed=True, is_mock=False)
+            old_far = _write_jl(root / "old_far.jsonl", [
+                {"source_id": "t1", "variant_id": "old_c1", "origin": "self_generated", "judge_label": "C", "difficulty": "easy", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Old distinct problem about boxes and crates with changed step.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+            ])
+            old_led_bad = _write_jl(root / "old_led_bad.jsonl", [
+                {"source_id": "t1", "variant_id": "old_c1", "origin": "self_generated", "outcome": "D"},
+            ])
+            old_led_ok = _write_jl(root / "old_led_ok.jsonl", [
+                {"source_id": "t1", "variant_id": "old_c1", "origin": "self_generated", "outcome": "C"},
+            ])
+            new_recs = _write_jl(root / "new_recs.jsonl", [
+                {"source_id": "t1", "variant_id": "n1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique problem zero for parse retry seed check.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+            ])
+            outside_recs = _write_jl(root / "outside_recs.jsonl", [
+                {"source_id": "stranger_999", "variant_id": "n1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Problem outside train 288 pool.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+            ])
+
+            # 1) Old ledger label mismatch (C vs D) must block
+            with self.assertRaises(SecurityBoundaryError):
+                run_screen_new235(
+                    new_records_path=new_recs, old_train_far_path=old_far, old_train_ledger_path=old_led_bad,
+                    old_train_records_path=None, calib_lock_path=cdir / "calib_lock.json", prompt_file_path=None,
+                    exclude_sids={"dev_x"}, run_dir=root / "r_mismatch", complete_fn=lambda p, seed=None: 'ok\n{"label":"C","failing_step":"x","copy_works":false}',
+                )
+
+            # 2) New record outside train 288 pool must block
+            with self.assertRaises(SecurityBoundaryError):
+                run_screen_new235(
+                    new_records_path=outside_recs, old_train_far_path=old_far, old_train_ledger_path=old_led_ok,
+                    old_train_records_path=None, calib_lock_path=cdir / "calib_lock.json", prompt_file_path=None,
+                    exclude_sids={"dev_x"}, run_dir=root / "r_outside", complete_fn=lambda p, seed=None: 'ok\n{"label":"C","failing_step":"x","copy_works":false}',
+                )
+
+            # 3) Exact concrete seeds with parse-failure retry on vote 0 (attempt 0 -> bad JSON, attempt 1 -> valid C)
+            seen_seeds = []
+            def _retry_once(prompt: str, *, seed=None) -> str:
+                seen_seeds.append(int(seed))
+                if int(seed) == 100:  # idx=0, v_idx=0, attempt=0
+                    return "no json line here"
+                return 'Step match.\n{"label":"C","failing_step":"changed setup","copy_works":false}'
+
+            r_seed = root / "r_seed"
+            res = run_screen_new235(
+                new_records_path=new_recs, old_train_far_path=old_far, old_train_ledger_path=old_led_ok,
+                old_train_records_path=None, calib_lock_path=cdir / "calib_lock.json", prompt_file_path=None,
+                exclude_sids={"dev_x"}, run_dir=r_seed, complete_fn=_retry_once,
+                concurrency=1, vote_concurrency=1,
+            )
+            # 100 + 17*0 + 1009*0 + 9176*0 = 100; retry: 100 + 17*0 + 1009*0 + 9176*1 = 9276; v1=1109; v2=2118
+            self.assertEqual(seen_seeds, [100, 9276, 1109, 2118])
+            self.assertEqual(res["calls"], 4)
+            self.assertEqual(res["actual_vote_tickets"], 4)
+            self.assertEqual(res["retries"], 1)
+            self.assertEqual(res["parse_failures"], 1)
+            self.assertEqual(res["valid_vote_count_total"], 3)
+            self.assertEqual(res["failures"], 0)
+            self.assertTrue(res["reconcile_ok"])
+            self.assertTrue(res["formal_handoff_written"])
+            self.assertEqual(res["two_hw_problems_total"], 1)
+            self.assertEqual(res["full_inventory_total_hw"], 2)
 
 
 if __name__ == "__main__":

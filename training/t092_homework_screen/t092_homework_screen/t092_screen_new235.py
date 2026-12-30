@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter, defaultdict
@@ -84,6 +85,19 @@ NEW235_DEFAULT_WALL_S = 3600
 QWEN4_STOP_TOKENS: Tuple[str, ...] = ("<|im_end|>", "<|endoftext|>")
 QWEN4_DEFAULT_MODEL = "Qwen4-35B-A3B"
 FATAL_HTTP_CODES: Set[int] = {400, 401, 403, 404, 422}
+
+
+LOOPBACK_HOSTS: Set[str] = {"127.0.0.1", "localhost", "::1"}
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen_loopback_safe(req_or_url: Any, *, timeout: int):
+    """Bypass external proxies strictly for loopback hosts without mutating env vars."""
+    url_s = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    host = (urllib.parse.urlparse(url_s).hostname or "").strip().lower()
+    if host in LOOPBACK_HOSTS:
+        return _DIRECT_OPENER.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
 
 
 class FatalEndpointError(RuntimeError):
@@ -155,7 +169,7 @@ class VLLMCompletionsClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with _urlopen_loopback_safe(req, timeout=self.timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_snip = ""
@@ -275,7 +289,7 @@ def _verify_and_load_locked_prompt(
 
 def _discover_served_model(base_url: str, *, requested_model: str = "", timeout_s: int = 10) -> str:
     url = f"{base_url.rstrip('/')}/v1/models"
-    with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+    with _urlopen_loopback_safe(url, timeout=timeout_s) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     data = body.get("data") or []
     ids = [str(it["id"]) for it in data if isinstance(it, Mapping) and it.get("id")]
@@ -598,7 +612,8 @@ def _render_new235_table1_markdown(
         "### 表 1（续）　补出 235 道新作业过锁定 `v1` 裁判与双作业锁定汇总",
         "",
         f"- **裁判口径**：复用已过原双 85 线的锁定 `v1` 提示词快照（原论文 `86/94`、错配 `88/94`）；`temperature=0.6`、`top_p=0.95`、`max_tokens=4096`、关思考、3 票取多数（预筛命中不伪造票）。**未重判任何老作业**。本次经 `/v1/completions`（复刻 J-002 已实测 `19110` 的 Qwen4 关思考模板与停词）调用，等价性边界：协议/模板与 J-002 实测一致，原 `94+94` 校准本身未在 `/v1/completions` 上重跑。",
-        f"- **全票一致率（新作业已定档）**：{summary['new_unanimous_rate']:.4f}（`{summary['new_unanimous_count']}/{summary['new_decided_count']}`）；调用总次数 `{summary['calls']}`，技术失败 `{summary['failures']}`，解析重试 `{summary['retries']}`（解析失败 `{summary['parse_failures']}`）。",
+        f"- **全票一致率（新作业已定档）**：{summary['new_unanimous_rate']:.4f}（`{summary['new_unanimous_count']}/{summary['new_decided_count']}`）。",
+        f"- **票数与调用对账**：实投票 `{summary['actual_vote_tickets']}`、有效票 `{summary['valid_vote_count_total']}`、无效 C/D 票 `{summary['invalid_cd_votes_total']}`、解析失败 `{summary['parse_failed_votes_total']}`、重试 `{summary['retries']}`、调用总计（含重试）`{summary['calls']}`、技术失败 `{summary['failures']}`。",
         "",
         "| 批次 | 分母/送判（道） | 规则预筛 | A 换数字 | B 小改 | 近合计 | C 步骤变 | D 换方法 | 远合计 | E 不相关 | 缺解/仅答 | 无多数 | 失败 | 排除 | 去重后合格远 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -614,7 +629,7 @@ def _render_new235_table1_markdown(
         f"  - 旧不合格时两道新合格：**{bd['new_plus_new']}** 题；",
         f"  - 老合格两道（如有）：**{bd.get('old_plus_old', 0)}** 题。",
         f"- **仅 1 道合格远作业（单列不混双题交接）**：`{summary['single_hw_problems']}` 题。",
-        f"- **保留全部不同合格库存（不截断为 2 道）**：`{summary['full_inventory_total_hw']}` 道（覆盖 `{summary['full_inventory_problems']}` 题，其中主考锁定 `{ge2 * 2}` 道，余 `{summary['extra_inventory_hw']}` 道留后段）。",
+        f"- **保留全部不同合格库存（不截断为 2 道）**：`{summary['full_inventory_total_hw']}` 道（覆盖 `{summary['full_inventory_problems']}` 题；恒等核验：`{summary['full_inventory_total_hw']} = 2×{ge2} + {summary['single_hw_problems']} + {summary['extra_inventory_hw']}`，`inventory_balance_ok={summary['inventory_balance_ok']}`）。",
         f"- **训练与开发交集**：`{summary['train_dev_overlap']}`（严核为 0）。",
         (
             f"- **上限 150 封顶名单**：`{summary['capped_150_problems']}` 题（`capped_out_over_150: {summary['capped_out_over_150']}`）。"
@@ -646,6 +661,10 @@ def run_screen_new235(
     resume: bool = False,
     allow_mock_calib: bool = False,
     allow_overwrite: bool = False,
+    expected_new_count: Optional[int] = None,
+    expected_old_c: Optional[int] = None,
+    expected_old_d: Optional[int] = None,
+    allowed_train_sids: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     assert_not_test_path(new_records_path)
     assert_not_test_path(run_dir)
@@ -668,26 +687,56 @@ def run_screen_new235(
         exclude_sids=exclude_sids,
     )
     old_ledger_dist: Optional[Dict[str, int]] = None
+    old_ledger_cd_map: Optional[Dict[Tuple[str, str], str]] = None
+    old_ledger_train_sids: Optional[Set[str]] = None
     if old_train_ledger_path is not None and old_train_ledger_path.exists():
         c_old: Counter = Counter()
         o_paper_excl = 0
+        cd_map: Dict[Tuple[str, str], str] = {}
+        t_sids: Set[str] = set()
         for r in read_jsonl(old_train_ledger_path):
             orig_r = str(r.get("origin") or "")
-            out_r = str(r.get("outcome") or "")
+            out_r = str(r.get("outcome") or "").strip()
+            sid_r = str(r.get("source_id") or "").strip()
+            vid_r = str(r.get("variant_id") or "").strip()
             if orig_r == "self_generated":
                 c_old[out_r] += 1
+                if sid_r:
+                    t_sids.add(sid_r)
+                out_up = out_r.upper()
+                if out_up in KEEP_LABELS and str(r.get("dedup_status") or "") in ("kept", "") and sid_r not in exclude_sids:
+                    if not sid_r or not vid_r:
+                        raise SecurityBoundaryError("old_ledger_cd_missing_key")
+                    cd_map[(sid_r, vid_r)] = out_up
             elif out_r == "excluded_paper_transfer" or orig_r == "paper_transfer":
                 o_paper_excl += 1
         old_ledger_dist = dict(c_old)
+        old_ledger_cd_map = cd_map
+        old_ledger_train_sids = t_sids
         o_self_tot = sum(old_ledger_dist.values())
         o_miss_ao = int(old_ledger_dist.get("missing_sol_dropped", 0)) + int(old_ledger_dist.get("answer_only_dropped", 0))
         old_meta["old_ledger_self_total"] = o_self_tot
         old_meta["old_ledger_self_solved"] = max(0, o_self_tot - o_miss_ao)
         old_meta["old_ledger_paper_excluded"] = o_paper_excl
 
+    # Strict cross-check: loaded old C/D items MUST match old train ledger keys & C/D labels exactly!
+    old_match_ok = True
+    if old_ledger_cd_map is not None:
+        loaded_cd_map = {(it["source_id"], it["variant_id"]): it["label"] for it in old_far_items}
+        if loaded_cd_map != old_ledger_cd_map:
+            missing_in_far = len(set(old_ledger_cd_map) - set(loaded_cd_map))
+            extra_in_far = len(set(loaded_cd_map) - set(old_ledger_cd_map))
+            label_diff = sum(1 for k in (set(loaded_cd_map) & set(old_ledger_cd_map)) if loaded_cd_map[k] != old_ledger_cd_map[k])
+            raise SecurityBoundaryError(f"old_far_ledger_mismatch:miss={missing_in_far},extra={extra_in_far},label_diff={label_diff}")
+    if expected_old_c is not None and int(old_meta["old_far_c"]) != int(expected_old_c):
+        raise SecurityBoundaryError(f"old_far_c_mismatch:{old_meta['old_far_c']}!={expected_old_c}")
+    if expected_old_d is not None and int(old_meta["old_far_d"]) != int(expected_old_d):
+        raise SecurityBoundaryError(f"old_far_d_mismatch:{old_meta['old_far_d']}!={expected_old_d}")
+
     # Load new 235 verified records
     new_records = read_jsonl(new_records_path)
     seen_new_keys: Set[Tuple[str, str]] = set()
+    effective_allowed_train = allowed_train_sids if allowed_train_sids is not None else old_ledger_train_sids
     for idx, rec in enumerate(new_records):
         sid = str(rec.get("source_id") or "").strip()
         vid = str(rec.get("variant_id") or "").strip()
@@ -696,7 +745,13 @@ def run_screen_new235(
         assert_not_test_path(sid)
         if (sid, vid) in seen_new_keys:
             raise SecurityBoundaryError(f"new_records_duplicate_key:{sid}|{vid}")
+        if effective_allowed_train is not None and sid not in effective_allowed_train:
+            raise SecurityBoundaryError(f"new_record_outside_allowed_train_pool_at_row:{idx}")
         seen_new_keys.add((sid, vid))
+    new_count_ok = (expected_new_count is None) or (len(new_records) == int(expected_new_count) and len(seen_new_keys) == int(expected_new_count))
+    if not new_count_ok:
+        raise SecurityBoundaryError(f"new_records_count_mismatch:{len(new_records)}!={expected_new_count}")
+    train_pool_ok = True
 
     # Prepare fresh run_dir or resume
     ckpt_path = run_dir / "screen_new235_checkpoint.jsonl"
@@ -843,7 +898,7 @@ def run_screen_new235(
             prompt=prompt,
             item_ticket_prefix=f"{run_batch_id}|{sid}|{vid}",
             complete_fn=complete_fn,
-            base_seed=10000 + idx * 17,
+            base_seed=100 + idx * 17,
             votes_per_pair=VOTES_PER_PAIR,
             max_parse_retries=MAX_PARSE_RETRIES_PER_VOTE,
             vote_concurrency=vote_concurrency,
@@ -1163,9 +1218,21 @@ def run_screen_new235(
     total_failures = sum(int(d.get("tech_failures") or 0) for d in ordered_new_decisions)
     total_parse_fail = sum(int(d.get("parse_failures") or 0) for d in ordered_new_decisions)
     total_retries = sum(int(d.get("retries") or 0) for d in ordered_new_decisions)
+    actual_vote_tickets = sum(len(d.get("vote_tickets") or []) for d in ordered_new_decisions)
+    valid_vote_count_total = sum(int(d.get("valid_vote_count") or 0) for d in ordered_new_decisions)
+    invalid_cd_votes_total = sum(int(d.get("invalid_cd_votes") or 0) for d in ordered_new_decisions)
+    parse_failed_votes_total = sum(int(d.get("parse_failed_votes") or 0) for d in ordered_new_decisions)
+    inv_balance_ok = (len(full_inv_rows) == 2 * len(two_hw_rows) + len(single_hw_rows) + extra_inv_hw)
+    if not inv_balance_ok:
+        raise RuntimeError(f"inventory_balance_failed:{len(full_inv_rows)}!=2*{len(two_hw_rows)}+{len(single_hw_rows)}+{extra_inv_hw}")
 
     reconciled_sum = sum(int(v) for v in new_outcomes.values())
-    reconcile_ok = (len(ordered_new_decisions) == len(new_records)) and (reconciled_sum == len(ordered_new_decisions)) and not partial
+    reconcile_ok = (
+        (len(ordered_new_decisions) == len(new_records))
+        and (reconciled_sum == len(ordered_new_decisions))
+        and (actual_vote_tickets == total_calls)
+        and not partial
+    )
     below_100 = len(two_hw_rows) < TRAIN_MIN_TWO_HW
     if fatal_stop_error:
         status = "T092_NEW235_ABORTED_FATAL_ENDPOINT"
@@ -1183,11 +1250,28 @@ def run_screen_new235(
         status = "T092_NEW235_DONE_READY_WITH_VOTE_ERR" if total_failures > 0 else "T092_NEW235_DONE_READY"
         rc = 0
 
+    formal_handoff_written = bool(
+        rc == 0
+        and reconcile_ok
+        and not partial
+        and not fatal_stop_error
+        and overlap == 0
+        and int(new_outcomes.get("failed", 0)) == 0
+        and new_count_ok
+        and old_match_ok
+        and train_pool_ok
+        and inv_balance_ok
+    )
+
     summary: Dict[str, Any] = {
         "status": status,
         "rc": rc,
         "calls": total_calls,
         "failures": total_failures,
+        "actual_vote_tickets": actual_vote_tickets,
+        "valid_vote_count_total": valid_vote_count_total,
+        "invalid_cd_votes_total": invalid_cd_votes_total,
+        "parse_failed_votes_total": parse_failed_votes_total,
         "parse_failures": total_parse_fail,
         "retries": total_retries,
         "run_batch_id": run_batch_id,
@@ -1195,7 +1279,12 @@ def run_screen_new235(
         "partial": partial,
         "fatal_stop": bool(fatal_stop_error),
         "api_endpoint": "/v1/completions",
+        "seed_formula": "100+17*idx+1009*vote_idx+9176*attempt",
         "reconcile_ok": reconcile_ok,
+        "formal_handoff_written": formal_handoff_written,
+        "inventory_balance_ok": inv_balance_ok,
+        "old_ledger_match_ok": old_match_ok,
+        "train_pool_ok": train_pool_ok,
         "new_total_records": len(new_records),
         "new_processed_records": len(ordered_new_decisions),
         "new_sent_to_judge": new_sent,
@@ -1222,14 +1311,18 @@ def run_screen_new235(
         "full_inventory_total_hw": len(full_inv_rows),
         "extra_inventory_hw": extra_inv_hw,
         "capped_150_problems": len(capped_150),
-        "capped_150_written": capped_150_written,
+        "capped_150_written": bool(formal_handoff_written and capped_150_written),
         "capped_out_over_150": capped_out,
         "train_dev_overlap": overlap,
     }
     assert_no_text_leak_in_summary(summary)
 
-    # Write all 0600 server-local outputs
+    # Write outputs: partial/failed/interrupted runs emit ONLY diagnostic summary (NO formal files!)
     ow = True if resume else allow_overwrite
+    if not formal_handoff_written:
+        write_json_0600(run_dir / "new235_diag_summary.json", summary, allow_overwrite=ow)
+        return summary
+
     write_jsonl_0600(run_dir / "screen_new235_per_item_ledger.jsonl", ordered_new_decisions, allow_overwrite=ow)
     write_jsonl_0600(run_dir / "combined_per_item_audit_server_only.jsonl", audit_rows, allow_overwrite=ow)
     write_jsonl_0600(run_dir / "full_qualified_inventory.jsonl", full_inv_rows, allow_overwrite=ow)
@@ -1270,10 +1363,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--allow-mock-calib", action="store_true")
     ap.add_argument("--allow-overwrite", action="store_true")
+    ap.add_argument("--expected-new-count", type=int, default=None)
+    ap.add_argument("--expected-old-c", type=int, default=None)
+    ap.add_argument("--expected-old-d", type=int, default=None)
+    ap.add_argument("--allowed-train-sids", default=None)
     args = ap.parse_args(argv)
 
     try:
         excl = _load_id_union(args.exclude_sids, required=True)
+        allowed_train = _load_id_union(args.allowed_train_sids, required=False) if args.allowed_train_sids else None
         if args.mock_mode:
             def _mock_complete(prompt: str, *, seed: Optional[int] = None) -> str:
                 if "MOCK_D" in prompt:
@@ -1324,6 +1422,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             resume=bool(args.resume),
             allow_mock_calib=bool(args.allow_mock_calib),
             allow_overwrite=bool(args.allow_overwrite),
+            expected_new_count=args.expected_new_count,
+            expected_old_c=args.expected_old_c,
+            expected_old_d=args.expected_old_d,
+            allowed_train_sids=allowed_train,
         )
         print(format_machine_summary(res))
         return int(res["rc"])
