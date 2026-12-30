@@ -1,0 +1,30 @@
+{
+  "card": "J-013",
+  "step": "stage0_readonly_5part_near_analysis_v2",
+  "zip_name": "j013-near-analysis-v2.zip",
+  "zip_bytes": 30460,
+  "member_count": 5,
+  "code_only_whitelist": true,
+  "members": [
+    {
+      "path": "README.md",
+      "bytes": 1892
+    },
+    {
+      "path": "j013_near_analysis/__init__.py",
+      "bytes": 364
+    },
+    {
+      "path": "j013_near_analysis/analyzer.py",
+      "bytes": 74217
+    },
+    {
+      "path": "j013_near_analysis/cli.py",
+      "bytes": 7294
+    },
+    {
+      "path": "tests/test_j013_near_analysis.py",
+      "bytes": 37203
+    }
+  ]
+}
