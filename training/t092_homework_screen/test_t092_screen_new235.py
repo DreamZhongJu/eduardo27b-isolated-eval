@@ -1,0 +1,268 @@
+"""Comprehensive synthetic CPU & mock-HTTP tests for `t092_screen_new235.py` (Inbox #45)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from t092_homework_screen.t092_core import SecurityBoundaryError
+from t092_homework_screen.t092_screen_new235 import run_screen_new235
+
+GOOD_EX = "A store sells pens for 3 dollars each and notebooks for 5 dollars each. Total 12 items cost 46 dollars. How many notebooks?"
+GOOD_EX_SOL = "Step 1: Let x be pens and y be notebooks. Step 2: x + y = 12 and 3x + 5y = 46. Step 3: Subtracting 3x+3y=36 gives 2y=10 so y=5. Answer: \\boxed{5}."
+GOOD_HW_SOL = "Step 1: Set up the new relation from the problem statement. Step 2: Simplify and solve for the unknown cleanly. Answer: \\boxed{7}."
+
+LOCKED_V1_TPL = (
+    "Compare example and homework.\n"
+    "[EXAMPLE] {example}\n"
+    "[EXAMPLE SOLUTION] {example_solution}\n"
+    "[HOMEWORK] {homework}\n"
+    "[HOMEWORK SOLUTION] {homework_solution}\n"
+)
+
+
+def _write_jl(path: Path, rows: list) -> Path:
+    path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def _make_calib_dir(root: Path, *, passed: bool = True, is_mock: bool = False, tpl: str = LOCKED_V1_TPL) -> Path:
+    cdir = root / "calib"
+    cdir.mkdir(parents=True, exist_ok=True)
+    snap = cdir / "calib_prompt_frozen.txt"
+    snap.write_text(tpl, encoding="utf-8")
+    lock = cdir / "calib_lock.json"
+    lock.write_text(json.dumps({
+        "passed": passed,
+        "is_mock": is_mock,
+        "is_smoke": False,
+        "prompt_version": "v1",
+        "prompt_snapshot_file": "calib_prompt_frozen.txt",
+        "expected_denom": 94,
+        "min_pass": 85,
+        "author_ab": 86,
+        "mismatch_e": 88,
+    }), encoding="utf-8")
+    return cdir
+
+
+class TestT092ScreenNew235(unittest.TestCase):
+    def test_end_to_end_old_priority_dedup_tickets_inventory_and_below_100(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = _make_calib_dir(root, passed=True, is_mock=False)
+            prompt_f = root / "judge_prompt_v1.txt"
+            prompt_f.write_text(LOCKED_V1_TPL, encoding="utf-8")
+
+            old_far = _write_jl(root / "old_far.jsonl", [
+                # t1 has an old qualified C item -> MUST lock as main_exam_1!
+                {"source_id": "t1", "variant_id": "old_c1", "origin": "self_generated", "judge_label": "C", "difficulty": "medium", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Old distinct homework problem about boxes and crates with a changed step.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # dev_bad MUST be excluded by exclude_sids!
+                {"source_id": "dev_bad", "variant_id": "old_dev", "origin": "self_generated", "judge_label": "C", "difficulty": "hard", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Dev homework must never enter train.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+            ])
+            new_recs = _write_jl(root / "new_recs.jsonl", [
+                # t1 new C #1 (locks as main_exam_2)
+                {"source_id": "t1", "variant_id": "n1_c", "origin": "supplement_self_generated", "difficulty": "unmeasured", "difficulty_source": "new_hw_unmeasured", "parent_difficulty": "medium", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_C Chemist mixes liquids in reversed ratio to determine initial amount.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # t1 new D #2 (kept in full_qualified_inventory as extra_qualified_inventory!)
+                {"source_id": "t1", "variant_id": "n2_d", "origin": "supplement_self_generated", "difficulty": "unmeasured", "difficulty_source": "new_hw_unmeasured", "parent_difficulty": "medium", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_D Find all nonnegative integer lattice solutions by modular congruence.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # t1 duplicate normalized text of old_c1 -> dropped!
+                {"source_id": "t1", "variant_id": "n3_dup_old", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "  old distinct homework problem about boxes and crates with a changed step. ", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # t2 (NO old qualified C/D) gets TWO new qualified C/D -> new+new!
+                {"source_id": "t2", "variant_id": "t2_c", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_C Cyclist reverses round-trip speed condition with headwind delay.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                {"source_id": "t2", "variant_id": "t2_d", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_D Use pigeonhole principle to prove minimum matching glove count.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # t3 prefilter hit (digit swap of example) -> NO forged votes!
+                {"source_id": "t3", "variant_id": "t3_pre", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "A store sells pens for 8 dollars each and notebooks for 9 dollars each. Total 15 items cost 126 dollars. How many notebooks?", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # t4 3-distinct votes -> no_majority!
+                {"source_id": "t4", "variant_id": "t4_nm", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_SPLIT_3 Ambiguous bridge crossing optimization task with constraints.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # t5 invalid C (copy_works=True, empty failing_step) -> invalidated votes -> no_majority!
+                {"source_id": "t5", "variant_id": "t5_invc", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_INVALID_C Garden perimeter fencing puzzle with square corners.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # t6 only 1 qualified C -> single_hw_only (NOT in two_hw_handoff!)
+                {"source_id": "t6", "variant_id": "t6_one", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_C Single qualified new geometry area bisection exercise.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                # dev_bad MUST be excluded!
+                {"source_id": "dev_bad", "variant_id": "d_leak", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "MOCK_C Should never be judged.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+            ])
+            t65 = _write_jl(root / "t65.jsonl", [
+                {"source_id": "t1", "verified": True, "ref_solution": GOOD_EX_SOL, "source_answer": "5"},
+            ])
+
+            def _mock(prompt: str, *, seed=None) -> str:
+                if "MOCK_INVALID_C" in prompt:
+                    return 'Bad C rationale.\n{"label":"C","failing_step":"","copy_works":true}'
+                if "MOCK_SPLIT_3" in prompt:
+                    idx = ((int(seed or 0) - 10000) // 1009) % 3
+                    lb = ("A", "C", "E")[idx]
+                    fs = "new step" if lb == "C" else ("diff" if lb == "E" else "")
+                    return f'Split rationale.\n{{"label":"{lb}","failing_step":"{fs}","copy_works":{str(lb=="A").lower()}}}'
+                if "MOCK_D" in prompt:
+                    return 'D rationale.\n{"label":"D","failing_step":"method differs","copy_works":false}'
+                if "MOCK_C" in prompt:
+                    return 'C rationale.\n{"label":"C","failing_step":"new relation","copy_works":false}'
+                return 'C dup rationale.\n{"label":"C","failing_step":"new relation","copy_works":false}'
+
+            rdir = root / "run1"
+            res = run_screen_new235(
+                new_records_path=new_recs,
+                old_train_far_path=old_far,
+                old_train_ledger_path=None,
+                old_train_records_path=None,
+                calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=prompt_f,
+                exclude_sids={"dev_bad"},
+                run_dir=rdir,
+                complete_fn=_mock,
+                t065_ref_path=t65,
+                concurrency=4,
+                vote_concurrency=3,
+            )
+            self.assertEqual(res["status"], "T092_NEW235_DONE_BELOW_100")
+            self.assertEqual(res["rc"], 0)
+            self.assertTrue(res["reconcile_ok"])
+            self.assertEqual(res["train_dev_overlap"], 0)
+            self.assertEqual(res["old_far_joined"], 1)
+            self.assertEqual(res["new_outcomes"]["prefilter_dropped"], 1)
+            self.assertEqual(res["new_outcomes"]["excluded_overlap_sids"], 1)
+            self.assertEqual(res["new_outcomes"]["no_majority"], 2)  # t4 + t5
+            self.assertEqual(res["dedup_reasons"]["duplicate_normalized_text"], 1)
+            self.assertEqual(res["two_hw_problems_total"], 2)
+            self.assertEqual(res["two_hw_source_breakdown"], {"old_plus_new": 1, "new_plus_new": 1})
+            self.assertEqual(res["single_hw_problems"], 1)  # t6
+            self.assertEqual(res["full_inventory_total_hw"], 6)  # t1(3) + t2(2) + t6(1)
+            self.assertEqual(res["extra_inventory_hw"], 1)  # t1's n2_d preserved!
+            self.assertFalse(res["capped_150_written"])
+            self.assertFalse((rdir / "j002_train_two_hw_capped150.jsonl").exists())
+            self.assertTrue((rdir / "j002_train_two_hw_handoff.jsonl").exists())
+            self.assertTrue((rdir / "full_qualified_inventory.jsonl").exists())
+            self.assertEqual(os.stat(rdir / "screen_new235_per_item_ledger.jsonl").st_mode & 0o777, 0o600)
+
+            # Verify prefilter hit did NOT forge votes, and judged item stored raw rationale & ticket IDs
+            led = [json.loads(l) for l in (rdir / "screen_new235_per_item_ledger.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            by_vid = {r["variant_id"]: r for r in led}
+            self.assertEqual(by_vid["t3_pre"]["vote_tickets"], [])
+            self.assertEqual(by_vid["t3_pre"]["calls"], 0)
+            self.assertEqual(len(by_vid["n1_c"]["vote_tickets"]), 3)
+            self.assertIn("C rationale", by_vid["n1_c"]["vote_tickets"][0]["response_text"])
+
+            # Verify t1 locked old_c1 FIRST, n1_c SECOND, and preserved n2_d in homeworks!
+            two = [json.loads(l) for l in (rdir / "j002_train_two_hw_handoff.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            t1_row = next(r for r in two if r["source_id"] == "t1")
+            self.assertEqual(t1_row["main_exam_order"], ["old_c1", "n1_c"])
+            self.assertEqual(len(t1_row["homeworks"]), 3)
+            self.assertEqual(t1_row["ref_solution_source"], "t065_reused")
+
+            # Verify Table 1 markdown flags < 100 and < 20 and avoids raw text/IDs
+            t1_md = (rdir / "new235_table1_zh.md").read_text(encoding="utf-8")
+            self.assertIn("不足 100 题", t1_md)
+            self.assertIn("题少，只看方向", t1_md)
+            self.assertNotIn("old distinct homework", t1_md)
+
+            # Verify non-fresh run_dir refused without --resume
+            with self.assertRaises(FileExistsError):
+                run_screen_new235(
+                    new_records_path=new_recs, old_train_far_path=old_far, old_train_ledger_path=None,
+                    old_train_records_path=None, calib_lock_path=cdir / "calib_lock.json", prompt_file_path=prompt_f,
+                    exclude_sids={"dev_bad"}, run_dir=rdir, complete_fn=_mock,
+                )
+
+    def test_security_guards_and_real_http_cli_subprocess(self) -> None:
+        captured_payloads = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "qwen4-test-served"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(ln).decode("utf-8"))
+                captured_payloads.append(payload)
+                resp = json.dumps({
+                    "choices": [{"message": {"content": 'Step match.\n{"label":"C","failing_step":"reversed constraint","copy_works":false}'}}]
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cdir = _make_calib_dir(root, passed=True, is_mock=False)
+                bad_prompt = root / "bad_prompt.txt"
+                bad_prompt.write_text(LOCKED_V1_TPL + "\nTAMPERED", encoding="utf-8")
+                old_far = _write_jl(root / "old_far.jsonl", [])
+                new_recs = _write_jl(root / "new_recs.jsonl", [
+                    {"source_id": "t1", "variant_id": "v1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique new geometry task reversing given side length.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                ])
+                excl = _write_jl(root / "excl.jsonl", [{"source_id": "dev_x"}])
+
+                # 1) Tampered prompt file refused (rc=4)
+                repo_root = Path(__file__).resolve().parent
+                env = os.environ.copy()
+                env["CUDA_VISIBLE_DEVICES"] = ""
+                env["PYTHONPATH"] = str(repo_root)
+                p_bad = subprocess.run(
+                    [
+                        sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
+                        "--new-records", str(new_recs), "--old-train-far", str(old_far),
+                        "--calib-lock", str(cdir / "calib_lock.json"), "--prompt-file", str(bad_prompt),
+                        "--exclude-sids", str(excl), "--run-dir", str(root / "r_bad"),
+                        "--vllm-url", f"http://127.0.0.1:{port}",
+                    ],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_bad.returncode, 4, msg=p_bad.stdout + p_bad.stderr)
+                self.assertIn("prompt_file_differs_from_calib_snapshot", p_bad.stdout)
+
+                # 2) Formal CLI subprocess over real local HTTP (/v1/models + /v1/chat/completions)
+                p_ok = subprocess.run(
+                    [
+                        sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
+                        "--new-records", str(new_recs), "--old-train-far", str(old_far),
+                        "--calib-lock", str(cdir / "calib_lock.json"),
+                        "--prompt-file", str(cdir / "calib_prompt_frozen.txt"),
+                        "--exclude-sids", str(excl), "--run-dir", str(root / "r_ok"),
+                        "--vllm-url", f"http://127.0.0.1:{port}",
+                        "--concurrency", "2", "--vote-concurrency", "3",
+                    ],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_ok.returncode, 0, msg=p_ok.stdout + p_ok.stderr)
+                self.assertIn("status: T092_NEW235_DONE_BELOW_100", p_ok.stdout)
+                self.assertEqual(len(captured_payloads), 3)  # exactly 3 votes sent!
+                for pl in captured_payloads:
+                    self.assertEqual(pl["model"], "qwen4-test-served")
+                    self.assertEqual(pl["temperature"], 0.6)
+                    self.assertEqual(pl["top_p"], 0.95)
+                    self.assertEqual(pl["max_tokens"], 4096)
+                    self.assertEqual(pl["chat_template_kwargs"], {"enable_thinking": False})
+                    self.assertIn("seed", pl)
+                    self.assertNotIn("student_score", pl)
+                    self.assertNotIn("difficulty", pl["messages"][0]["content"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
