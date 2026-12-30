@@ -148,12 +148,14 @@ class HybridMathGrader:
         rule_verify_fn: Optional[Callable[[str, str], bool]] = None,
         boxed_extract_fn: Optional[Callable[[str], str]] = None,
         llm_judge_fn: Optional[Callable[[list[dict[str, str]]], Awaitable[str]]] = None,
+        llm_judge_retry_fn: Optional[Callable[[list[dict[str, str]]], Awaitable[str]]] = None,
         max_attempts: int = 3,
         max_window: int = 16,
     ) -> None:
         self._rule_verify = rule_verify_fn or _verify_with_math_verify
         self._boxed_extract = boxed_extract_fn or extract_boxed_answer
         self._llm_judge = llm_judge_fn
+        self._llm_judge_retry = llm_judge_retry_fn
         self._max_attempts = max(1, int(max_attempts))
         self._aimd = AIMDWindow(start=1, max_window=max_window)
 
@@ -240,30 +242,39 @@ class HybridMathGrader:
         )
         last_err = ""
         judge_calls = 0
+        judge_parse_errors = 0
+        judge_retries = 0
+        judge_attempt_reasons: list[str] = []
+        last_was_parse_err = False
         for attempt in range(self._max_attempts):
+            if attempt > 0:
+                judge_retries += 1
             judge_calls += 1
+            fn = (self._llm_judge_retry or self._llm_judge) if (last_was_parse_err and attempt > 0) else self._llm_judge
             try:
-                raw = await self._llm_judge(messages)
+                raw = await fn(messages)
             except Exception as exc:
                 self._aimd.on_error()
-                last_err = f"llm_judge_error:{type(exc).__name__}"
+                err_tag = f"llm_judge_error:{type(exc).__name__}"
+                last_err = err_tag
+                judge_attempt_reasons.append(err_tag)
                 if attempt + 1 < self._max_attempts:
                     await asyncio.sleep(0.05 * (2 ** attempt))
                 continue
             self._aimd.on_success()
             try:
                 verdict = parse_strict_equiv_json(raw)
-            except Exception:
-                return {
-                    "status": "unknown",
-                    "is_correct": None,
-                    "method": "llm_equiv",
-                    "truncated": truncated,
-                    "extracted_answer": pred,
-                    "reason": "judge_unparseable_json",
-                    "judge_calls": judge_calls,
-                }
+            except Exception as exc:
+                judge_parse_errors += 1
+                last_was_parse_err = True
+                pe_tag = f"parse_error:{type(exc).__name__}"
+                last_err = "judge_unparseable_json_exhausted"
+                judge_attempt_reasons.append(pe_tag)
+                if attempt + 1 < self._max_attempts:
+                    await asyncio.sleep(0.05 * (2 ** attempt))
+                continue
             if verdict is None:
+                judge_attempt_reasons.append("valid_null")
                 return {
                     "status": "unknown",
                     "is_correct": None,
@@ -272,7 +283,11 @@ class HybridMathGrader:
                     "extracted_answer": pred,
                     "reason": "judge_returned_null",
                     "judge_calls": judge_calls,
+                    "judge_parse_errors": judge_parse_errors,
+                    "judge_retries": judge_retries,
+                    "judge_attempt_reasons": judge_attempt_reasons,
                 }
+            judge_attempt_reasons.append("valid_true" if verdict else "valid_false")
             return {
                 "status": "ok",
                 "is_correct": bool(verdict),
@@ -281,6 +296,9 @@ class HybridMathGrader:
                 "extracted_answer": pred,
                 "reason": "llm_equiv_match" if verdict else "llm_equiv_mismatch",
                 "judge_calls": judge_calls,
+                "judge_parse_errors": judge_parse_errors,
+                "judge_retries": judge_retries,
+                "judge_attempt_reasons": judge_attempt_reasons,
             }
         return {
             "status": "technical_failure",
@@ -290,4 +308,7 @@ class HybridMathGrader:
             "extracted_answer": pred,
             "reason": last_err or "llm_judge_exhausted",
             "judge_calls": judge_calls,
+            "judge_parse_errors": judge_parse_errors,
+            "judge_retries": judge_retries,
+            "judge_attempt_reasons": judge_attempt_reasons,
         }

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from .cli import _SyntheticStudentBackend, _SyntheticTeacherBackend, _synthetic_rule_verify
-from .clients import OpenAIChatBackend, make_hf_token_counter, simple_whitespace_token_counter
+from .clients import EQUIV_JUDGE_JSON_SCHEMA, OpenAIChatBackend, make_hf_token_counter, simple_whitespace_token_counter
 from .constants import DTYPE, JUDGE_MODEL_NAME, STUDENT_MODEL_NAME, TEACHER_MODEL_NAME
 from .grading import HybridMathGrader
 from .isolation import assert_not_test_set_path
@@ -151,7 +151,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--deadline-epoch", type=int, default=None)
     ap.add_argument("--judge-use-completions", action="store_true")
-    ap.add_argument("--cap-mode", choices=("default", "fallback_1x"), default="default")
+    ap.add_argument("--judge-structured-retry", action="store_true")
+    ap.add_argument("--cap-mode", choices=("default",), default="default")
     ap.add_argument("--teacher-length-hint", action="store_true")
     ap.add_argument("--force-near-author-paper", action="store_true")
     ap.add_argument("--limit-problems", type=int, default=None)
@@ -202,7 +203,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return str(res[0]["content"])
 
-        grader = HybridMathGrader(llm_judge_fn=_llm_judge)
+        _llm_judge_retry = None
+        if args.judge_use_completions and args.judge_structured_retry:
+            async def _llm_judge_retry(msgs: list[dict[str, str]]) -> str:
+                return await j_backend.complete_chat_via_completions(
+                    messages=msgs, temperature=0.0, top_p=1.0, max_tokens=256,
+                    enable_thinking=False, structured_json_schema=EQUIV_JUDGE_JSON_SCHEMA,
+                )
+
+        grader = HybridMathGrader(llm_judge_fn=_llm_judge, llm_judge_retry_fn=_llm_judge_retry)
 
     closables = [b for b in (t_backend, s_backend, j_backend) if hasattr(b, "close")]
 
@@ -240,7 +249,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ci = r["ci95_pp"]
         cs = "NA" if ci["ci_low_pp"] is None else f"[{ci['ci_low_pp']:+.2f},{ci['ci_high_pp']:+.2f}]"
         fb_r = "NA" if r.get("invalid_fallback_rate") is None else f"{r['invalid_fallback_rate']*100:.2f}%"
-        print(f"row_{r['cell']}: exp_p={r['expected_problems']} n_prob={r['n_problems']} n_hw={r['n_homeworks']} all16={r['all_correct_16_problems']} inv_fb={r.get('invalid_fallback_slots',0)}/{r.get('total_teacher_slots',0)}({fb_r}) inc_hw={r['incomplete_homeworks']} base={b} expl8={e} delta={d} ci95={cs} note={r['note']}")
+        dl = "NA" if r.get("delta_low_pp") is None else f"{r['delta_low_pp']:+.2f}"
+        dh = "NA" if r.get("delta_high_pp") is None else f"{r['delta_high_pp']:+.2f}"
+        print(f"row_{r['cell']}: exp_p={r['expected_problems']} n_prob={r['n_problems']} n_hw={r['n_homeworks']} all16={r['all_correct_16_problems']} inv_fb={r.get('invalid_fallback_slots',0)}/{r.get('total_teacher_slots',0)}({fb_r}) base_null={r.get('base_null_count',0)}/{r.get('base_actual_attempts',0)} expl_null={r.get('expl_null_count',0)}/{r.get('expl_actual_attempts',0)} inc_hw={r['incomplete_homeworks']} base={b} expl8={e} delta={d} range=[{dl},{dh}]pp ci95={cs} note={r['note']}")
         vo = r.get("valid_only_supplementary") or {}
         if vo.get("n_problems", 0) > 0:
             print(f"supp_valid_only_{r['cell']}: n_prob={vo['n_problems']} n_hw={vo['n_homeworks']} n_valid_slots={vo['n_valid_slots']} base={vo['base_acc']*100:.2f}% valid_only={vo['valid_only_acc']*100:.2f}% delta={vo['delta_pp']:+.2f}pp note={vo['note']}")

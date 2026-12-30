@@ -200,6 +200,11 @@ def aggregate_old_hw_cells(
     cell_valid_only_slots: dict[str, int] = defaultdict(int)
     cell_valid_only_hws: dict[str, int] = defaultdict(int)
     cell_fb_reasons: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    cell_bounds: dict[str, dict[str, list[tuple[float, float]]]] = defaultdict(lambda: defaultdict(list))
+    cell_b_null: dict[str, int] = defaultdict(int)
+    cell_b_att: dict[str, int] = defaultdict(int)
+    cell_e_null: dict[str, int] = defaultdict(int)
+    cell_e_att: dict[str, int] = defaultdict(int)
     excluded = {"irrelevant_E": 0, "unjudged": 0}
     trunc_num = trunc_den = 0
     for rec in hw_records:
@@ -221,6 +226,14 @@ def aggregate_old_hw_cells(
             continue
         sid_r = str(rec["source_id"])
         cell_probs[cell][sid_r].append((float(rec["base_acc"]), float(rec["mean8_acc"])))
+        _def_d = (float(rec["mean8_acc"]) - float(rec["base_acc"])) * 100.0
+        _d_lo = float(rec["delta_low_pp"]) if rec.get("delta_low_pp") is not None else _def_d
+        _d_hi = float(rec["delta_high_pp"]) if rec.get("delta_high_pp") is not None else _def_d
+        cell_bounds[cell][sid_r].append((_d_lo, _d_hi))
+        cell_b_null[cell] += int(rec.get("base_null_count", 0) or 0)
+        cell_b_att[cell] += int(rec.get("base_actual_attempts", 0) or 0)
+        cell_e_null[cell] += int(rec.get("expl_null_count", 0) or 0)
+        cell_e_att[cell] += int(rec.get("expl_actual_attempts", 0) or 0)
         # Item 71 supplementary valid-only row (non-all16 homeworks with >=1 valid evaluated slot)
         if not rec.get("all_correct_16_fallback", False):
             s_scores = list(rec.get("slot_scores") or ())
@@ -271,6 +284,16 @@ def aggregate_old_hw_cells(
             "incomplete_homeworks": n_inc, "missing_problem_gap": gap, "missing_homework_gap": hw_gap,
             "truncation_rate": c_trunc,
             "invalid_fallback_slots": fb_n, "total_teacher_slots": ts_n, "invalid_fallback_rate": fb_rate,
+            "base_null_count": int(cell_b_null[cell_key]),
+            "base_actual_attempts": int(cell_b_att[cell_key]),
+            "base_null_rate": (cell_b_null[cell_key] / cell_b_att[cell_key]) if cell_b_att[cell_key] > 0 else None,
+            "expl_null_count": int(cell_e_null[cell_key]),
+            "expl_actual_attempts": int(cell_e_att[cell_key]),
+            "expl_null_rate": (cell_e_null[cell_key] / cell_e_att[cell_key]) if cell_e_att[cell_key] > 0 else None,
+            "null_rate_warning": bool(
+                (cell_b_att[cell_key] > 0 and cell_b_null[cell_key] * 50 > cell_b_att[cell_key])
+                or (cell_e_att[cell_key] > 0 and cell_e_null[cell_key] * 50 > cell_e_att[cell_key])
+            ),
             "over_length_slots": int(cell_over_len.get(cell_key, 0)),
             "returned_judgeable_slots": int(cell_judgeable_ts.get(cell_key, 0)),
             "over_length_rate": (
@@ -304,6 +327,7 @@ def aggregate_old_hw_cells(
             rows.append({
                 **base_fields, "complete": bool(cell_ok and n_exp_p > 0),
                 "base_acc": None, "expl_mean8_acc": None, "delta_pp": None,
+                "delta_low_pp": None, "delta_high_pp": None,
                 "ci95_pp": {"mean_pp": None, "ci_low_pp": None, "ci_high_pp": None},
                 "note": "存在缺测/失败，不出全体差" if (n_exp_p > 0 and not cell_ok) else ("无可用错" if n_exp_p > 0 else "无样本"),
             })
@@ -312,11 +336,22 @@ def aggregate_old_hw_cells(
         pe = [sum(x[1] for x in vs) / len(vs) for vs in by_sid.values()]
         pd = [(e - b) * 100.0 for b, e in zip(pb, pe)]
         ci = paired_bootstrap_ci_pp(pd, n_resamples=int(bootstrap_samples), seed=int(seed))
-        note = LOW_FAR_N_NOTE if (cell_key == "far" and len(by_sid) < 30) else ("题数少，只看方向" if len(by_sid) < 20 else "")
+        b_list = list(cell_bounds[cell_key].values())
+        d_lo_mean = sum(sum(x[0] for x in vs) / len(vs) for vs in b_list) / len(b_list) if b_list else None
+        d_hi_mean = sum(sum(x[1] for x in vs) / len(vs) for vs in b_list) / len(b_list) if b_list else None
+        note_parts = []
+        if cell_key == "far" and len(by_sid) < 30:
+            note_parts.append(LOW_FAR_N_NOTE)
+        elif len(by_sid) < 20:
+            note_parts.append("题数少，只看方向")
+        if base_fields["null_rate_warning"]:
+            note_parts.append("未判偏多，只看范围")
         rows.append({
             **base_fields, "complete": True,
             "base_acc": sum(pb) / len(pb), "expl_mean8_acc": sum(pe) / len(pe),
-            "delta_pp": sum(pd) / len(pd), "ci95_pp": ci, "note": note,
+            "delta_pp": sum(pd) / len(pd),
+            "delta_low_pp": d_lo_mean, "delta_high_pp": d_hi_mean,
+            "ci95_pp": ci, "note": "；".join(note_parts),
         })
     return {
         "split": split_name, "rows": rows, "excluded_homeworks": excluded,
@@ -519,6 +554,9 @@ async def run_old_hw_unpicked_eval(
                         "truncated": bool(ga.get("truncated")),
                         "extracted_answer": ga.get("extracted_answer"),
                         "judge_calls": int(ga.get("judge_calls", 0) or 0),
+                        "judge_parse_errors": int(ga.get("judge_parse_errors", 0) or 0),
+                        "judge_retries": int(ga.get("judge_retries", 0) or 0),
+                        "judge_attempt_reasons": list(ga.get("judge_attempt_reasons") or ()),
                         "response_text": str(ga.get("text") or ""),
                         "selected": int(ga["attempt_idx"]) in _sel_idx_set,
                     }
@@ -590,46 +628,67 @@ async def run_old_hw_unpicked_eval(
                     continue
                 hp, ha, hsol = str(hw["problem"]), str(hw["answer"]), str(hw.get("solution") or "")
 
-                async def _eval_arm(arm_name: str, expl_text: Optional[str], diag_txt: str = "", raw_think: str = "") -> tuple[Optional[float], int, int, bool]:
+                async def _eval_arm(arm_name: str, expl_text: Optional[str], diag_txt: str = "", raw_think: str = "") -> dict[str, Any]:
                     nonlocal total_calls, total_failures
                     msgs = build_student_homework_messages(example_problem=ex_prob, ref_solution_visible=ref_vis, homework_problem=hp, explanation=expl_text)
                     assert_student_isolation(msgs, arm=arm_name, example_problem=ex_prob, ref_solution_visible=ref_vis, homework_problem=hp, explanation=expl_text, forbidden_diagnosis=diag_txt, forbidden_thinking=raw_think, forbidden_homework_solution=hsol, forbidden_homework_answer=ha)
-                    total_calls += int(hw_attempts)
+                    m_att = int(hw_attempts)
+                    total_calls += m_att
+                    fail_res = {"acc": None, "low": None, "high": None, "null_n": 0, "actual_n": 0, "ok_n": 0, "tr_n": 0, "planned_n": m_att, "ok": False}
                     try:
-                        ch = await student_backend.chat_n(messages=msgs, n=int(hw_attempts), temperature=STUDENT_TEMPERATURE, top_p=STUDENT_TOP_P, max_tokens=STUDENT_MAX_TOKENS, enable_thinking=False, seed=seed)
+                        ch = await student_backend.chat_n(messages=msgs, n=m_att, temperature=STUDENT_TEMPERATURE, top_p=STUDENT_TOP_P, max_tokens=STUDENT_MAX_TOKENS, enable_thinking=False, seed=seed)
                     except Exception:
-                        total_failures += int(hw_attempts)
-                        for ai_hw in range(int(hw_attempts)):
-                            hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": None, "request_id": None, "index_source": "student_request_exception", "status": "technical_failure", "is_correct": None, "reason": "student_request_exception", "truncated": False, "grade_method": "none", "extracted_answer": "", "judge_calls": 0, "response_text": ""})
-                        return None, 0, int(hw_attempts), False
-                    _hw_aligned, _hw_idx_ok, _hw_idx_src = _align_choices_by_index(ch, int(hw_attempts))
+                        total_failures += m_att
+                        for ai_hw in range(m_att):
+                            hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": None, "request_id": None, "index_source": "student_request_exception", "status": "technical_failure", "is_correct": None, "reason": "student_request_exception", "truncated": False, "grade_method": "none", "extracted_answer": "", "judge_calls": 0, "judge_parse_errors": 0, "judge_retries": 0, "judge_attempt_reasons": [], "response_text": ""})
+                        return fail_res
+                    _hw_aligned, _hw_idx_ok, _hw_idx_src = _align_choices_by_index(ch, m_att)
                     if not _hw_idx_ok or _hw_aligned is None:
-                        total_failures += int(hw_attempts)
+                        total_failures += m_att
                         _req_id_h = ch[0].get("request_id") if ch else None
-                        for ai_hw in range(int(hw_attempts)):
-                            hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": None, "request_id": _req_id_h, "index_source": _hw_idx_src, "status": "technical_failure", "is_correct": None, "reason": f"choice_align_failed:{_hw_idx_src}", "truncated": False, "grade_method": "none", "extracted_answer": "", "judge_calls": 0, "response_text": ""})
-                        return None, 0, int(hw_attempts), False
-                    corr = ok_n = tr_n = 0
+                        for ai_hw in range(m_att):
+                            hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": None, "request_id": _req_id_h, "index_source": _hw_idx_src, "status": "technical_failure", "is_correct": None, "reason": f"choice_align_failed:{_hw_idx_src}", "truncated": False, "grade_method": "none", "extracted_answer": "", "judge_calls": 0, "judge_parse_errors": 0, "judge_retries": 0, "judge_attempt_reasons": [], "response_text": ""})
+                        return fail_res
+                    corr = ok_n = null_n = bad_n = tr_n = 0
                     for ai_hw, ci in enumerate(_hw_aligned):
                         gr = await grader.grade(question=hp, gold_answer=ha, response_text=str(ci.get("content") or ""), finish_reason=ci.get("finish_reason"))
-                        hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": ci.get("choice_index"), "request_id": ci.get("request_id"), "index_source": _hw_idx_src, "status": gr["status"], "is_correct": gr["is_correct"], "reason": gr.get("reason"), "truncated": gr["truncated"], "grade_method": gr.get("method"), "extracted_answer": gr.get("extracted_answer"), "judge_calls": int(gr.get("judge_calls", 0) or 0), "response_text": str(ci.get("content") or "")})
+                        hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": ci.get("choice_index"), "request_id": ci.get("request_id"), "index_source": _hw_idx_src, "status": gr["status"], "is_correct": gr["is_correct"], "reason": gr.get("reason"), "truncated": gr["truncated"], "grade_method": gr.get("method"), "extracted_answer": gr.get("extracted_answer"), "judge_calls": int(gr.get("judge_calls", 0) or 0), "judge_parse_errors": int(gr.get("judge_parse_errors", 0) or 0), "judge_retries": int(gr.get("judge_retries", 0) or 0), "judge_attempt_reasons": list(gr.get("judge_attempt_reasons") or ()), "response_text": str(ci.get("content") or "")})
                         if gr["truncated"]: tr_n += 1
-                        if gr["status"] == "ok":
+                        if gr["status"] == "ok" and isinstance(gr.get("is_correct"), bool):
                             ok_n += 1
                             if gr["is_correct"]: corr += 1
-                        elif gr["status"] == "technical_failure": total_failures += 1
-                    if ok_n != int(hw_attempts): return None, tr_n, int(hw_attempts), False
-                    return corr / float(hw_attempts), tr_n, int(hw_attempts), True
+                        elif gr["status"] == "unknown" and gr.get("is_correct") is None and gr.get("reason") == "judge_returned_null":
+                            # Item 77: ONLY legitimate judge_returned_null may be excluded from cell denominator.
+                            null_n += 1
+                        else:
+                            bad_n += 1
+                            if gr["status"] == "technical_failure":
+                                total_failures += 1
+                    # Require zero bad/fault attempts, exact ok_n+null_n == m_att, and at least 1 decided (8/8 null = incomplete!)
+                    if bad_n > 0 or (ok_n + null_n) != m_att or ok_n == 0:
+                        return {"acc": None, "low": None, "high": None, "null_n": null_n, "actual_n": m_att, "ok_n": ok_n, "tr_n": tr_n, "planned_n": m_att, "ok": False}
+                    return {
+                        "acc": corr / float(ok_n),
+                        "low": corr / float(m_att),
+                        "high": (corr + null_n) / float(m_att),
+                        "null_n": null_n, "actual_n": m_att, "ok_n": ok_n,
+                        "tr_n": tr_n, "planned_n": m_att, "ok": True,
+                    }
 
-                base_acc, b_tr, b_pl, b_ok = await _eval_arm(BASELINE_ARM, None)
+                b_res = await _eval_arm(BASELINE_ARM, None)
+                base_acc, b_lo, b_hi, b_tr, b_pl, b_ok = b_res["acc"], b_res["low"], b_res["high"], b_res["tr_n"], b_res["planned_n"], b_res["ok"]
                 if is_all16_exam:
-                    # Item 60: 16/16 all-correct -> only baseline 8x evaluated, delta = 0.0
+                    # Item 60 + 77: 16/16 all-correct reuses baseline -> delta & bounds are identically 0.0; do NOT inflate expl attempts!
                     complete_hw = bool(b_ok and base_acc is not None)
                     rec_out = {
                         "source_id": sid, "homework_id": hid, "homework_problem": hp, "homework_answer": ha, "transfer_group": grp, "cell_key": cell,
                         "all_correct_16_fallback": True,
                         "complete": complete_hw, "base_acc": base_acc if complete_hw else None,
                         "mean8_acc": base_acc if complete_hw else None,
+                        "delta_low_pp": 0.0 if complete_hw else None,
+                        "delta_high_pp": 0.0 if complete_hw else None,
+                        "base_null_count": b_res["null_n"], "base_actual_attempts": b_res["actual_n"],
+                        "expl_null_count": 0, "expl_actual_attempts": 0,
                         "slot_scores": [base_acc] * int(teacher_slots) if complete_hw else [],
                         "slot_modes": ["all16_baseline_fallback"] * int(teacher_slots),
                         "invalid_fallback_slots": 0, "total_teacher_slots": 0, **({"judge_votes": hw["judge_votes"]} if "judge_votes" in hw else {}),
@@ -640,21 +699,20 @@ async def run_old_hw_unpicked_eval(
 
                 slot_scores: list[Optional[float]] = []
                 slot_modes: list[str] = []
-                inv_fb_cnt = 0
-                over_len_cnt = 0
-                judgeable_cnt = 0
+                slot_d_lows: list[float] = []
+                slot_d_highs: list[float] = []
+                inv_fb_cnt = over_len_cnt = judgeable_cnt = e_null_sum = e_att_sum = 0
                 fb_reason_cnt: dict[str, int] = defaultdict(int)
                 tr_sum, pl_sum, slots_ok = b_tr, b_pl, b_ok
                 for c in cands:
                     if c.get("technical_failure") is True:
-                        # Real tech failure (incl. tokenizer exception) -> NEVER fall back!
                         slot_scores.append(None); slot_modes.append("technical_failure"); slots_ok = False; continue
                     judgeable_cnt += 1
                     c_reasons = list(c.get("reasons") or ())
                     if "explanation_too_long" in c_reasons:
                         over_len_cnt += 1
                     if c.get("valid") is not True:
-                        # Item 60: real invalid (blank/too long/bad tags) in EXAM -> fall back to same-batch fixed baseline 8x!
+                        # Item 60 + 77: fallback reuses same-batch fixed baseline -> delta contribution IDENTICALLY 0.0; zero expl attempts added!
                         inv_fb_cnt += 1
                         primary_r = str(c_reasons[0]) if c_reasons else "unknown_invalid"
                         fb_reason_cnt[primary_r] += 1
@@ -663,18 +721,31 @@ async def run_old_hw_unpicked_eval(
                             slot_scores.append(None); slots_ok = False
                         else:
                             slot_scores.append(base_acc)
+                            slot_d_lows.append(0.0); slot_d_highs.append(0.0)
                         continue
-                    sc, st_tr, st_pl, st_ok = await _eval_arm(f"slot_{c['slot_idx']}", str(c["explanation"]), str(c.get("diagnosis") or ""), str(c.get("raw_reasoning_content") or ""))
-                    tr_sum += st_tr; pl_sum += st_pl
+                    s_res = await _eval_arm(f"slot_{c['slot_idx']}", str(c["explanation"]), str(c.get("diagnosis") or ""), str(c.get("raw_reasoning_content") or ""))
+                    tr_sum += s_res["tr_n"]; pl_sum += s_res["planned_n"]
+                    e_null_sum += s_res["null_n"]; e_att_sum += s_res["actual_n"]
+                    sc, st_ok = s_res["acc"], s_res["ok"]
                     slot_modes.append("valid_evaluated" if (st_ok and sc is not None) else "student_or_grade_incomplete")
-                    if not st_ok or sc is None: slots_ok = False
+                    if not st_ok or sc is None or not b_ok or b_lo is None or b_hi is None:
+                        slots_ok = False
+                    else:
+                        # Item 77 correlated worst/best bounds: expl null wrong & base null right = lower; opposite = upper.
+                        slot_d_lows.append(float(s_res["low"]) - float(b_hi))
+                        slot_d_highs.append(float(s_res["high"]) - float(b_lo))
                     slot_scores.append(sc)
                 mean8 = (sum(float(x) for x in slot_scores) / len(slot_scores)) if (slots_ok and len(slot_scores) == int(teacher_slots)) else None
+                d_lo_hw = (sum(slot_d_lows) / len(slot_d_lows) * 100.0) if (slots_ok and len(slot_d_lows) == int(teacher_slots)) else None
+                d_hi_hw = (sum(slot_d_highs) / len(slot_d_highs) * 100.0) if (slots_ok and len(slot_d_highs) == int(teacher_slots)) else None
                 rec_out = {
                     "source_id": sid, "homework_id": hid, "homework_problem": hp, "homework_answer": ha, "transfer_group": grp, "cell_key": cell,
                     "all_correct_16_fallback": False,
                     "complete": bool(slots_ok and base_acc is not None and mean8 is not None),
                     "base_acc": base_acc, "mean8_acc": mean8,
+                    "delta_low_pp": d_lo_hw, "delta_high_pp": d_hi_hw,
+                    "base_null_count": b_res["null_n"], "base_actual_attempts": b_res["actual_n"],
+                    "expl_null_count": e_null_sum, "expl_actual_attempts": e_att_sum,
                     "slot_scores": slot_scores, "slot_modes": slot_modes,
                     "invalid_fallback_slots": inv_fb_cnt, "total_teacher_slots": int(teacher_slots), **({"judge_votes": hw["judge_votes"]} if "judge_votes" in hw else {}), "over_length_slots": over_len_cnt, "returned_judgeable_slots": judgeable_cnt, "invalid_fallback_reason_counts": dict(fb_reason_cnt),
                     "truncated_attempts": tr_sum, "planned_attempts": pl_sum,

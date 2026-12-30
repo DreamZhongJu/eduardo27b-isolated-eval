@@ -614,5 +614,208 @@ class TestOldHwUnpickedItems42And51(unittest.TestCase):
 
 
 
+
+    def test_v14_item76_judge_parse_retry_and_strict_rejections(self) -> None:
+        from types import SimpleNamespace
+        from t093_error_explanation.clients import EQUIV_JUDGE_JSON_SCHEMA, OpenAIChatBackend
+
+        def _seq(items):
+            it = iter(items)
+            async def _fn(_msgs):
+                v = next(it)
+                if isinstance(v, Exception):
+                    raise v
+                return v
+            return _fn
+
+        # 1) Pos stops on call 1; 2) Neg stops on call 1; 3) Valid null stops on call 1 (NO retry!)
+        for raw, exp_st, exp_c, exp_r in [
+            ('{"correct": true}', "ok", True, "llm_equiv_match"),
+            ('{"correct": false}', "ok", False, "llm_equiv_mismatch"),
+            ('{"correct": null}', "unknown", None, "judge_returned_null"),
+        ]:
+            g = HybridMathGrader(rule_verify_fn=lambda p, g: False, llm_judge_fn=_seq([raw, '{"correct": true}']))
+            res = asyncio.run(g.grade(question="1+1=?", gold_answer="2", response_text="\\boxed{2}"))
+            self.assertEqual((res["status"], res["is_correct"], res["reason"]), (exp_st, exp_c, exp_r))
+            self.assertEqual(res["judge_calls"], 1)
+            self.assertEqual(res["judge_parse_errors"], 0)
+            self.assertEqual(res["judge_retries"], 0)
+
+        # 4) Trailing prose fails strictly, then structured retry recovers on call 2!
+        retry_hit = []
+        async def _retry_ok(_msgs):
+            retry_hit.append(1)
+            return '{"correct": true}'
+        g_rec = HybridMathGrader(
+            rule_verify_fn=lambda p, g: False,
+            llm_judge_fn=_seq(['{"correct": true} because 1+1=2']),
+            llm_judge_retry_fn=_retry_ok,
+        )
+        r_rec = asyncio.run(g_rec.grade(question="1+1=?", gold_answer="2", response_text="\\boxed{2}"))
+        self.assertEqual((r_rec["status"], r_rec["is_correct"]), ("ok", True))
+        self.assertEqual((r_rec["judge_calls"], r_rec["judge_parse_errors"], r_rec["judge_retries"]), (2, 1, 1))
+        self.assertEqual(len(retry_hit), 1)
+
+        # 5) Exhausted after 3 parse errors -> technical_failure (NEVER ok/wrong!)
+        g_exh = HybridMathGrader(
+            rule_verify_fn=lambda p, g: False,
+            llm_judge_fn=_seq(['bad1', 'bad2', 'bad3']),
+        )
+        r_exh = asyncio.run(g_exh.grade(question="1+1=?", gold_answer="2", response_text="\\boxed{2}"))
+        self.assertEqual(r_exh["status"], "technical_failure")
+        self.assertIsNone(r_exh["is_correct"])
+        self.assertEqual(r_exh["reason"], "judge_unparseable_json_exhausted")
+        self.assertEqual((r_exh["judge_calls"], r_exh["judge_parse_errors"], r_exh["judge_retries"]), (3, 3, 2))
+
+        # 6) Duplicate key rejected strictly as DuplicateJSONKey
+        g_dup = HybridMathGrader(
+            rule_verify_fn=lambda p, g: False,
+            llm_judge_fn=_seq(['{"correct": true, "correct": false}', '{"correct": true, "correct": false}', '{"correct": true, "correct": false}']),
+        )
+        r_dup = asyncio.run(g_dup.grade(question="1+1=?", gold_answer="2", response_text="\\boxed{2}"))
+        self.assertEqual(r_dup["status"], "technical_failure")
+        self.assertEqual(r_dup["judge_attempt_reasons"], ["parse_error:DuplicateJSONKey"] * 3)
+
+        # 7) Mixed request error + parse error shares single max_attempts=3 budget!
+        g_mix = HybridMathGrader(
+            rule_verify_fn=lambda p, g: False,
+            llm_judge_fn=_seq([RuntimeError("net"), 'prose {"correct": true}', RuntimeError("net2")]),
+        )
+        r_mix = asyncio.run(g_mix.grade(question="1+1=?", gold_answer="2", response_text="\\boxed{2}"))
+        self.assertEqual(r_mix["status"], "technical_failure")
+        self.assertEqual((r_mix["judge_calls"], r_mix["judge_parse_errors"], r_mix["judge_retries"]), (3, 1, 2))
+
+        # 8) structured_json_schema sends exact extra_body.structured_outputs.json
+        cap = {}
+        class _FC:
+            async def create(self, **kwargs):
+                cap.update(kwargs)
+                return SimpleNamespace(choices=[SimpleNamespace(text='{"correct": null}')])
+        b = OpenAIChatBackend.__new__(OpenAIChatBackend)
+        b._model = "Qwen4-35B-A3B"; b._max_retries = 1; b._client = SimpleNamespace(completions=_FC())
+        out = asyncio.run(b.complete_chat_via_completions(
+            messages=[{"role": "user", "content": "q"}],
+            enable_thinking=False,
+            structured_json_schema=EQUIV_JUDGE_JSON_SCHEMA,
+        ))
+        self.assertEqual(out, '{"correct": null}')
+        self.assertEqual(cap["extra_body"], {"structured_outputs": {"json": EQUIV_JUDGE_JSON_SCHEMA}})
+
+
+    def test_v14_item77_null_handling_bounds_cancellation_and_2pct(self) -> None:
+        from t093_error_explanation.old_hw_unpicked_eval import aggregate_old_hw_cells
+
+        def _mk_prob(sid="p1", hid="h1"):
+            return [{"source_id": sid, "split": "dev", "source_problem": "ex", "source_answer": "42", "ref_solution": "s \\boxed{42}", "ref_solution_verified": True, "homeworks": [{"homework_id": hid, "problem": "hp", "answer": "99", "grade_label": "C", "source_type": "self_built"}]}]
+
+        # 1) 1/8 legitimate judge_returned_null on BOTH baseline and slot_1..7 (slot_0 invalid fallback -> delta EXACT 0!)
+        class _NullOneStudent:
+            async def chat_n(self, *, messages, n=8, **kwargs):
+                ut = str(messages[-1].get("content") or "")
+                if "New Homework Problem:" not in ut:
+                    return [{"choice_index": i, "request_id": "ex", "content": f"\\boxed{{{10+i}}}", "finish_reason": "stop"} for i in range(int(n))]
+                is_expl = "Teacher's note on your mistakes" in ut
+                out = []
+                for i in range(int(n)):
+                    if i == 0:
+                        out.append({"choice_index": i, "request_id": "hw", "content": "NULL_TOK", "finish_reason": "stop"})
+                    elif is_expl:
+                        # 5/7 right among decided (0..6 -> i in 1..5 right)
+                        out.append({"choice_index": i, "request_id": "hw", "content": "\\boxed{99}" if i <= 5 else "\\boxed{1}", "finish_reason": "stop"})
+                    else:
+                        # 3/7 right among decided (i in 1..3 right)
+                        out.append({"choice_index": i, "request_id": "hw", "content": "\\boxed{99}" if i <= 3 else "\\boxed{1}", "finish_reason": "stop"})
+                return out
+
+        async def _null_tok_judge(msgs):
+            return '{"correct": null}' if "NULL_TOK" in msgs[-1]["content"] else '{"correct": false}'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            res = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=_mk_prob(), split_name="dev", run_dir=td / "r1",
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=True),
+                student_backend=_NullOneStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_null_tok_judge),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res["status"], "OLD_HW_UNPICKED_DONE")
+            self.assertEqual(res["rc"], 0)
+            far = next(r for r in res["rows"] if r["cell"] == "far")
+            # base_acc = 3/7; expl: 1 fallback (=3/7) + 7 slots (=5/7) -> mean8 = (3 + 35)/56 = 38/56
+            self.assertAlmostEqual(far["base_acc"], 3/7, places=6)
+            self.assertAlmostEqual(far["expl_mean8_acc"], (3/7 + 7 * 5/7) / 8, places=6)
+            # Bounds: fallback slot contributes EXACT 0.0! Valid 7 slots: s_low=5/8, s_high=6/8; b_low=3/8, b_high=4/8.
+            # lower = (0 + 7*(5/8 - 4/8))/8 * 100 = 7/64 * 100 = 10.9375
+            # upper = (0 + 7*(6/8 - 3/8))/8 * 100 = 21/64 * 100 = 32.8125
+            self.assertAlmostEqual(far["delta_low_pp"], 7 / 64 * 100.0, places=5)
+            self.assertAlmostEqual(far["delta_high_pp"], 21 / 64 * 100.0, places=5)
+            # Actual attempts: base=8 (1 null), expl=7*8=56 (7 null) -> fallback slot NOT counted!
+            self.assertEqual((far["base_null_count"], far["base_actual_attempts"]), (1, 8))
+            self.assertEqual((far["expl_null_count"], far["expl_actual_attempts"]), (7, 56))
+            self.assertTrue(far["null_rate_warning"])
+            self.assertIn("未判偏多，只看范围", far["note"])
+
+            # 2) 8/8 all legitimate null on baseline -> incomplete (rc=4)!
+            class _AllNullHw:
+                async def chat_n(self, *, messages, n=8, **kwargs):
+                    ut = str(messages[-1].get("content") or "")
+                    if "New Homework Problem:" not in ut:
+                        return [{"choice_index": i, "request_id": "ex", "content": f"\\boxed{{{10+i}}}", "finish_reason": "stop"} for i in range(int(n))]
+                    return [{"choice_index": i, "request_id": "hw", "content": "NULL_TOK", "finish_reason": "stop"} for i in range(int(n))]
+            res_an = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=_mk_prob(), split_name="dev", run_dir=td / "r_an",
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=False),
+                student_backend=_AllNullHw(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_null_tok_judge),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_an["status"], "OLD_HW_UNPICKED_INCOMPLETE")
+            self.assertEqual(res_an["rc"], 4)
+
+            # 3) Exhausted parse error on homework -> incomplete (rc=4), NOT treated as legitimate null!
+            class _BadJsonJudge:
+                async def __call__(self, _msgs):
+                    return "not_json"
+            res_pe = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=_mk_prob(), split_name="dev", run_dir=td / "r_pe",
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=False),
+                student_backend=_NullOneStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_BadJsonJudge()),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_pe["status"], "OLD_HW_UNPICKED_INCOMPLETE")
+            self.assertEqual(res_pe["rc"], 4)
+
+            # 4) Same-source fallback exact cancellation: 8/8 invalid fallback + 1/8 baseline null -> delta_low == delta_high == 0.0!
+            res_fb = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=_mk_prob(), split_name="dev", run_dir=td / "r_fb",
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=True),
+                student_backend=_NullOneStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_null_tok_judge),
+                count_tokens_fn=lambda t: 999,  # force all 8 slots explanation_too_long (invalid fallback!)
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_fb["status"], "OLD_HW_UNPICKED_DONE")
+            far_fb = next(r for r in res_fb["rows"] if r["cell"] == "far")
+            self.assertEqual(far_fb["delta_low_pp"], 0.0)
+            self.assertEqual(far_fb["delta_high_pp"], 0.0)
+            self.assertEqual((far_fb["expl_null_count"], far_fb["expl_actual_attempts"]), (0, 0))
+
+            # 5) Exact 2% boundary (1/50 -> False, 2/100 -> False, 3/100 -> True)
+            a_eq = aggregate_old_hw_cells(
+                hw_records=[{"source_id": "s1", "homework_id": "h1", "transfer_group": "far", "cell_key": "far", "complete": True, "base_acc": 0.5, "mean8_acc": 0.5, "base_null_count": 2, "base_actual_attempts": 100, "expl_null_count": 0, "expl_actual_attempts": 100}],
+                split_name="dev", bootstrap_samples=50,
+            )
+            self.assertFalse(next(r for r in a_eq["rows"] if r["cell"] == "far")["null_rate_warning"])
+            a_gt = aggregate_old_hw_cells(
+                hw_records=[{"source_id": "s1", "homework_id": "h1", "transfer_group": "far", "cell_key": "far", "complete": True, "base_acc": 0.5, "mean8_acc": 0.5, "base_null_count": 3, "base_actual_attempts": 100, "expl_null_count": 0, "expl_actual_attempts": 100}],
+                split_name="dev", bootstrap_samples=50,
+            )
+            self.assertTrue(next(r for r in a_gt["rows"] if r["cell"] == "far")["null_rate_warning"])
+
 if __name__ == "__main__":
     unittest.main()

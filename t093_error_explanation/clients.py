@@ -7,6 +7,14 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 _TOKEN_RE = re.compile(r"\S+")
 
+# Verified supported on live Pro 5000 vLLM 0.19.1 (/v1/completions) for item 76 retry.
+EQUIV_JUDGE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"correct": {"type": ["boolean", "null"]}},
+    "required": ["correct"],
+    "additionalProperties": False,
+}
+
 
 def compute_safe_max_tokens(
     *,
@@ -123,6 +131,7 @@ class OpenAIChatBackend:
         top_p: float = 1.0,
         max_tokens: int = 256,
         enable_thinking: bool = False,
+        structured_json_schema: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """Send Qwen chat-framed prompt to /v1/completions (for servers without native chat mode)."""
         parts: list[str] = []
@@ -145,6 +154,8 @@ class OpenAIChatBackend:
             "max_tokens": int(max_tokens),
             "stop": ["<|im_end|>", "<|endoftext|>"],
         }
+        if structured_json_schema is not None:
+            kwargs["extra_body"] = {"structured_outputs": {"json": dict(structured_json_schema)}}
         last_exc: Optional[BaseException] = None
         for attempt in range(self._max_retries):
             try:
