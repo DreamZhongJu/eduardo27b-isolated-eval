@@ -1,12 +1,10 @@
-# j013_near_analysis v3（J-013 只读五项拆解 + 事项 217 同讲解两差之差表）
+# j013_near_analysis v5（J-013 收件箱第 5 条：严格同源 + 全分母去泄 + 安全部署）
 
 独立、纯 CPU、零模型请求、零外部依赖（Python 3.8+ 标准库）、不实算哈希。
-仅代码白名单，不含任何数据、日志、权重或密钥；汇总 JSON 零原文，候选定位 JSONL 仅机内 `0o600` 留存。
+仅代码白名单，不含任何数据、日志、权重或密钥；汇总 JSON 与屏显零原文、零题号；候选定位 JSONL 仅机内 `0o600` 留存。
 
-## v3 主要修订（暂停 v2，合修原审全部意见与事项 217）
-1. 支持 `--dev-author-spotcheck` / `--spotcheck-jsonl`（联接 `v8 calib_spotcheck_server_only.jsonl` `group=="author"` 抽查标签，未联接到单列缺类，绝不借聚合 `author_dist` 伪填 A/B）。
-2. 严格四项同源校验（缺字段/空值标 `unconfirmable` 绝不当一致；核 `example_problem`、`ref_solution_visible`、16 次 `status/is_correct/truncated/extracted_answer/response_text(or text)/choice_index/selected(or selected_indices)`、8 槽 `valid/technical_failure/diagnosis/explanation/choice_index`，`all_correct_16` 免槽单计）。同时报 `raw_overlap_n` 与 `strict_same_source_n`。
-3. 新增事项 217 **同题、同讲解换作业两差之差表**（`item3b_same_expl_diff_in_diffs`）：`dev_near51 vs dev_author89`（另列 `AB 48`、`prefilter 3`）与 `dev_far24 vs dev_author89`，配对重采样 `10000` 次、`seed=42`，两近组不合并。
-4. 训练换题 `cross_hw` 严格按 `cross_hw_item77.py:29-94` 逐臂确判分母重算（整臂未判算缺测，缺槽绝不默认退回）。
-5. 泄答筛查改多规则掩码（不再因例题先命中或共用模板长串遮蔽/误报）；支持 `--out-leak-candidates-jsonl`（机内 `0o600` 候选定位）与 `--leak-reviews-jsonl`（人工复核回填），仅按有效份重算（空题两边齐去）。
-6. 新增 `--strict`（遇缺失组或未完成作业返回 `rc=2`）。
+## v5 主要修订（暂停 v4，落实负责人 01:30/01:34 裁定与双审第 47–68 行）
+1. **严格四项同源**：禁止重复覆盖（`ref`/`ex`/`tc` 槽重复直接报 `conflict_duplicate`）；禁止同空（`example_problem`、`ref_solution_visible`、16 次 `response_text/text`、有效槽 `diagnosis/explanation` 为空即 `unconfirmable`）；**严格保留 `selection.selected_indices` 选取顺序**（不排序，缺失报 `unconfirmable`，错序报 `mismatch`）；任意冲突清点并停用所涉比较。
+2. **第 1/2/4 项补证**：第 1 项补双键全等、漏重冲突、基线配置（读 `summary.json`）、作者抽查计数（不回题号）；第 2 项补三档+未判五列与区间；第 4 项对每个预期有效槽核 `0–7`（含零行缺失臂）并显式报不可比数。
+3. **第 5 项候选与全分母去泄**：同数与共用长串仅算候选（绝不自动确证）；先屏蔽例题 `>=16` 字符公共串再全检；四键 `(group_name, source_id, homework_id, slot_idx)` 机内复核回填严格唯一且全联，未核不得确证。**主行保留退回和例题 16 全对零差**，只剔确证，剔空双侧同去，原本无有效讲解另列；无剔除精确还原原三行；另报连可疑一起剔除与有效槽敏感性。
+4. **CLI 输出精简**：`cli.py` 不再向 stdout 倾倒整份 JSON，仅打印固定字段短尾标（避免终端超长截断）。

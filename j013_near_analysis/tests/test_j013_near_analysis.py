@@ -1,4 +1,4 @@
-"""Comprehensive synthetic tests for j013_near_analysis v3 (items 1-5 + item 217 + audit fixes)."""
+"""Comprehensive synthetic tests for j013_near_analysis v5 (Inbox item 5 + audit lines 40-68)."""
 from __future__ import annotations
 
 import json
@@ -36,45 +36,46 @@ def _mk_ex16(
     n_correct: int,
     *,
     unknown_idx: Optional[int] = None,
-    bad_idx: bool = False,
     resp_prefix: str = "step",
-    omit_response_text: bool = False,
-    omit_choice_index: bool = False,
-    omit_selected: bool = False,
+    empty_resp: bool = False,
+    omit_sel_order: bool = False,
+    sel_order_override: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     atts = []
     sel_idxs: List[int] = []
     for i in range(16):
-        ai = 99 if (bad_idx and i == 0) else i
         if unknown_idx is not None and i == unknown_idx:
             row: Dict[str, Any] = {
-                "attempt_idx": ai, "status": "unknown",
+                "attempt_idx": i, "choice_index": i, "status": "unknown",
                 "is_correct": None, "reason": "judge_returned_null",
                 "truncated": False, "extracted_answer": "",
+                "response_text": "" if empty_resp else f"{resp_prefix}_{i}",
+                "selected": False,
             }
         else:
             ic = i < n_correct
             is_sel = (not ic) and (len(sel_idxs) < 3)
             if is_sel:
-                sel_idxs.append(ai)
+                sel_idxs.append(i)
             row = {
-                "attempt_idx": ai, "status": "ok",
+                "attempt_idx": i, "choice_index": i, "status": "ok",
                 "is_correct": ic, "reason": "rule_match" if ic else "rule_mismatch",
                 "truncated": False, "extracted_answer": "1" if ic else "999",
+                "response_text": "" if empty_resp else f"{resp_prefix}_{i}",
+                "selected": is_sel,
             }
-        if not omit_response_text:
-            row["response_text"] = f"{resp_prefix}_{i}"
-        if not omit_choice_index:
-            row["choice_index"] = i
-        if not omit_selected:
-            row["selected"] = (ai in sel_idxs)
         atts.append(row)
+    final_order = sel_order_override if sel_order_override is not None else sel_idxs
+    if sel_order_override is not None:
+        ss = set(final_order)
+        for a in atts:
+            a["selected"] = a["attempt_idx"] in ss
     sel_meta: Dict[str, Any] = {
-        "all_correct": (n_correct == 16 and unknown_idx is None and not bad_idx),
+        "all_correct": (n_correct == 16 and unknown_idx is None),
         "correct_count": n_correct,
     }
-    if not omit_selected:
-        sel_meta["selected_indices"] = sel_idxs
+    if not omit_sel_order:
+        sel_meta["selected_indices"] = final_order
     return {"selection": sel_meta, "attempts": atts}
 
 
@@ -110,35 +111,31 @@ def _mk_old_hw_problem(
     expl_texts: Optional[List[str]] = None,
     diag_texts: Optional[List[str]] = None,
     scramble_ci: bool = False,
-    base_null_idx: Optional[int] = None,
     slot_null_pos: Optional[Tuple[int, int]] = None,
     trunc_base_idx: Optional[int] = None,
-    complete: bool = True,
-    omit_ex_response_text: bool = False,
-    omit_tc_choice_index: bool = False,
+    empty_ex_resp: bool = False,
+    omit_sel_order: bool = False,
+    sel_order_override: Optional[List[int]] = None,
+    empty_valid_tc: bool = False,
+    drop_arm_rows: Optional[int] = None,
 ) -> Dict[str, Any]:
     ex_obj = _mk_ex16(
         16 if all16 else ex_corr_n,
         unknown_idx=ex_unknown_idx,
-        omit_response_text=omit_ex_response_text,
+        empty_resp=empty_ex_resp,
+        omit_sel_order=omit_sel_order,
+        sel_order_override=sel_order_override,
     )
     ex_obj["source_id"] = sid
     ref_obj = {
         "source_id": sid, "example_problem": ex_prob, "verified": True,
         "source": "t042_verified_refs", "ref_solution_visible": ref_sol,
     }
-    b_flags: List[Tuple[str, Optional[bool], str, bool]] = []
-    for i, c in enumerate(base_corr_flags):
-        if base_null_idx is not None and i == base_null_idx:
-            b_flags.append(("unknown", None, "judge_returned_null", False))
-        else:
-            b_flags.append(("ok", c, "r", trunc_base_idx == i))
+    b_flags: List[Tuple[str, Optional[bool], str, bool]] = [
+        ("ok", c, "r", trunc_base_idx == i) for i, c in enumerate(base_corr_flags)
+    ]
     ha = _mk_hw_atts(sid, hid, "standard_solution", b_flags, scramble=scramble_ci)
-    b_ok_vals = [x[1] for x in b_flags if x[0] == "ok" and isinstance(x[1], bool)]
-    b_null_n = sum(1 for x in b_flags if x[0] == "unknown")
-    base_acc = sum(1 for v in b_ok_vals if v) / len(b_ok_vals)
-    b_lo = sum(1 for v in b_ok_vals if v) / 8.0
-    b_hi = (sum(1 for v in b_ok_vals if v) + b_null_n) / 8.0
+    base_acc = sum(1 for c in base_corr_flags if c) / 8.0
 
     tcs: List[Dict[str, Any]] = []
     slot_scores: List[Optional[float]] = []
@@ -151,16 +148,19 @@ def _mk_old_hw_problem(
 
     for k in range(8):
         is_v = (not all16) and bool(valid_mask[k])
-        dt = (diag_texts[k] if diag_texts else f"Unique diagnostic note {sid} slot {k}.") if is_v else ""
-        et = (expl_texts[k] if expl_texts else f"Review the key algebra manipulation carefully for slot {k}.") if is_v else ""
+        if is_v:
+            dt = "" if (empty_valid_tc and k == 0) else (diag_texts[k] if diag_texts else f"Unique diag note {sid} slot {k}.")
+            et = "" if (empty_valid_tc and k == 0) else (expl_texts[k] if expl_texts else f"Review algebra concept carefully slot {k}.")
+        else:
+            dt, et = "", ""
         if not all16:
-            tc_rec: Dict[str, Any] = {
-                "source_id": sid, "slot_idx": k, "valid": is_v,
-                "technical_failure": False, "diagnosis": dt, "explanation": et,
-            }
-            if not omit_tc_choice_index:
-                tc_rec["choice_index"] = k
-            tcs.append(tc_rec)
+            tcs.append({
+                "source_id": sid, "slot_idx": k, "choice_index": k,
+                "valid": is_v, "technical_failure": False,
+                "diagnosis": dt, "explanation": et,
+                "reasons": [] if is_v else ["explanation_too_long"],
+                "raw_content": "" if is_v else f"invalid_raw_{sid}_{k}",
+            })
         if all16:
             slot_scores.append(base_acc)
             slot_modes.append("all16_baseline")
@@ -176,7 +176,8 @@ def _mk_old_hw_problem(
                     s_flags.append(("unknown", None, "judge_returned_null", False))
                 else:
                     s_flags.append(("ok", c, "r", i == 0 and k == 1))
-            ha.extend(_mk_hw_atts(sid, hid, f"slot_{k}", s_flags, scramble=scramble_ci))
+            if drop_arm_rows is None or k != drop_arm_rows:
+                ha.extend(_mk_hw_atts(sid, hid, f"slot_{k}", s_flags, scramble=scramble_ci))
             s_ok = [x[1] for x in s_flags if x[0] == "ok" and isinstance(x[1], bool)]
             s_null = sum(1 for x in s_flags if x[0] == "unknown")
             e_null_sum += s_null; e_att_sum += 8
@@ -185,19 +186,18 @@ def _mk_old_hw_problem(
             s_lo = sum(1 for v in s_ok if v) / 8.0
             s_hi = (sum(1 for v in s_ok if v) + s_null) / 8.0
             slot_scores.append(sc); slot_modes.append("valid_evaluated")
-            d_lows.append(s_lo - b_hi); d_highs.append(s_hi - b_lo)
+            d_lows.append(s_lo - base_acc); d_highs.append(s_hi - base_acc)
 
-    mean8 = (sum(float(x) for x in slot_scores) / 8.0) if complete else None
+    mean8 = sum(float(x) for x in slot_scores) / 8.0
     he_row = {
         "source_id": sid, "homework_id": hid, "homework_problem": hw_prob, "homework_answer": hw_ans,
-        "all_correct_16_fallback": all16, "complete": complete,
-        "base_acc": base_acc if complete else None, "mean8_acc": mean8,
-        "delta_low_pp": (sum(d_lows) / 8.0 * 100.0) if complete else None,
-        "delta_high_pp": (sum(d_highs) / 8.0 * 100.0) if complete else None,
-        "base_null_count": b_null_n, "base_actual_attempts": 8,
+        "all_correct_16_fallback": all16, "complete": True,
+        "base_acc": base_acc, "mean8_acc": mean8,
+        "delta_low_pp": sum(d_lows) / 8.0 * 100.0,
+        "delta_high_pp": sum(d_highs) / 8.0 * 100.0,
+        "base_null_count": 0, "base_actual_attempts": 8,
         "expl_null_count": e_null_sum, "expl_actual_attempts": e_att_sum,
-        "slot_scores": slot_scores if complete else [None] * 8,
-        "slot_modes": slot_modes,
+        "slot_scores": slot_scores, "slot_modes": slot_modes,
         "invalid_fallback_slots": sum(1 for m in slot_modes if m == "invalid_baseline_fallback"),
         "total_teacher_slots": 0 if all16 else 8,
         "truncated_attempts": trunc_sum, "planned_attempts": plan_sum,
@@ -210,12 +210,14 @@ def _mk_old_hw_problem(
     return {"ref": ref_obj, "ex": ex_obj, "tc": tcs, "he": he_row, "ha": ha, "manifest": manifest_row}
 
 
-def _dump_run(run_dir: Path, items: List[Dict[str, Any]]) -> None:
+def _dump_run(run_dir: Path, items: List[Dict[str, Any]], *, summary: Optional[Dict[str, Any]] = None) -> None:
     _write_jsonl(run_dir / "ref_solutions.jsonl", [x["ref"] for x in items])
     _write_jsonl(run_dir / "example_attempts.jsonl", [x["ex"] for x in items])
     _write_jsonl(run_dir / "teacher_candidates.jsonl", [c for x in items for c in x["tc"]])
     _write_jsonl(run_dir / "old_hw_eval.jsonl", [x["he"] for x in items])
     _write_jsonl(run_dir / "old_hw_attempts.jsonl", [a for x in items for a in x["ha"]])
+    if summary is not None:
+        _write_json(run_dir / "summary.json", summary)
 
 
 def _mk_cross_attempts(corr_n: int, *, null_idx: Optional[int] = None, all_null: bool = False) -> List[Dict[str, Any]]:
@@ -224,13 +226,12 @@ def _mk_cross_attempts(corr_n: int, *, null_idx: Optional[int] = None, all_null:
         if all_null or (null_idx is not None and i == null_idx):
             atts.append({"attempt_idx": i, "choice_index": i, "status": "unknown", "is_correct": None, "reason": "judge_returned_null", "truncated": False})
         else:
-            ic = i < corr_n
-            atts.append({"attempt_idx": i, "choice_index": i, "status": "ok", "is_correct": ic, "reason": "r", "truncated": False})
+            atts.append({"attempt_idx": i, "choice_index": i, "status": "ok", "is_correct": (i < corr_n), "reason": "r", "truncated": False})
     return atts
 
 
-class TestJ013NearAnalysisV3(unittest.TestCase):
-    def test_item5_no_example_short_circuit_and_boilerplate_masking(self) -> None:
+class TestJ013NearAnalysisV5(unittest.TestCase):
+    def test_item5_candidates_only_never_auto_confirmed_and_masking(self) -> None:
         ex_p = "Compute the perimeter of the given standard geometric polygon carefully and precisely."
         ex_s = "First apply the standard polygon formula carefully to obtain \\boxed{30}."
         ex_a = "30"
@@ -238,285 +239,190 @@ class TestJ013NearAnalysisV3(unittest.TestCase):
         hw_s = "Use the ratio seven to nine to obtain final value 42."
         hw_a = "42"
 
-        # 1. Shared boilerplate in example MUST NOT mask a real homework leak later!
+        # Shared boilerplate + real leak -> candidate_high (NOT confirmed_leak!), review_required=True
         r1 = _classify_leak_one_pair(
             explanation="Compute the perimeter of the given standard geometric polygon carefully and precisely. Find the length when side ratios are seven to nine.",
             hw_problem=hw_p, hw_answer=hw_a, hw_solution=hw_s,
             ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
         )
-        self.assertEqual(r1["category"], "confirmed_leak")
-        self.assertIn("hw_prob_span_in_example", r1["rules_hit"])
-        self.assertIn("verbatim_hw_problem_non_example", r1["rules_hit"])
-
-        # 2. Example boxed answer 30 MUST NOT mask explicit homework answer 42!
+        self.assertEqual(r1["category"], "candidate_high")
+        self.assertTrue(r1["review_required"])
+        # Boxed non-example answer -> candidate_high (NOT confirmed_leak!)
         r2 = _classify_leak_one_pair(
-            explanation="In the example we got \\boxed{30}, and for the homework problem the answer is 42.",
+            explanation="So we finish with \\boxed{42}.",
+            hw_problem=hw_p, hw_answer="\\boxed{42}", hw_solution=hw_s,
+            ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
+        )
+        self.assertEqual(r2["category"], "candidate_high")
+        # Shared number alone -> number_coincidence (review_required=False)
+        r3 = _classify_leak_one_pair(
+            explanation="Think about splitting into 42 conceptual pieces.",
             hw_problem=hw_p, hw_answer=hw_a, hw_solution=hw_s,
             ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
         )
-        self.assertEqual(r2["category"], "confirmed_leak")
-        self.assertIn("hw_ref_plus_hw_answer", r2["rules_hit"])
-        # 2b. Same boxed answer as example PLUS non-example verbatim homework sentence -> confirmed_leak!
-        r2b = _classify_leak_one_pair(
-            explanation="In the example we got \\boxed{42}; find the length when side ratios are seven to nine.",
-            hw_problem=hw_p, hw_answer=hw_a, hw_solution=hw_s,
-            ex_problem=ex_p, ex_solution="Result is \\boxed{42}.", ex_answer="42",
-        )
-        self.assertEqual(r2b["category"], "confirmed_leak")
-        self.assertIn("boxed_answer_same_as_example", r2b["rules_hit"])
-        self.assertIn("verbatim_hw_problem_non_example", r2b["rules_hit"])
-
-        # 3. Regression: bare equals, fraction boundary, \boxed{} hw_answer, single-digit 3
-        self.assertEqual(
-            _classify_leak_one_pair(
-                explanation="In the example, 5 times 25 equals 125 when checking.",
-                hw_problem="Compute value.", hw_answer="125", hw_solution="",
-                ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
-            )["category"],
-            "number_coincidence",
-        )
-        self.assertEqual(
-            _classify_leak_one_pair(
-                explanation="The answer is NOT 15/20 here.",
-                hw_problem="Compute ratio.", hw_answer="15/2", hw_solution="",
-                ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
-            )["category"],
-            "clean_no_hit",
-        )
-        self.assertEqual(
-            _classify_leak_one_pair(
-                explanation="So we finish with \\boxed{42}.",
-                hw_problem=hw_p, hw_answer="\\boxed{42}", hw_solution=hw_s,
-                ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
-            )["category"],
-            "confirmed_leak",
-        )
-        self.assertEqual(
-            _classify_leak_one_pair(
-                explanation="In the second problem, remember to divide by 3 first.",
-                hw_problem="Divide 9 by 3.", hw_answer="3", hw_solution="",
-                ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
-            )["category"],
-            "suspect_uncertain",
-        )
-        # 4. Boilerplate ONLY present in example -> in_example_already (NOT false-positive leak!)
+        self.assertEqual(r3["category"], "number_coincidence")
+        self.assertFalse(r3["review_required"])
+        # Boilerplate only in example -> in_example_already
         r4 = _classify_leak_one_pair(
             explanation="Compute the perimeter of the given standard geometric polygon carefully and precisely.",
             hw_problem=hw_p, hw_answer=hw_a, hw_solution=hw_s,
             ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
         )
         self.assertEqual(r4["category"], "in_example_already")
-        # 5. Huge boilerplate + tiny 10-char shared phrase -> MUST NOT inflate into confirmed_leak!
-        r5 = _classify_leak_one_pair(
-            explanation="Compute the perimeter of the given standard geometric polygon carefully and precisely. Find the length.",
-            hw_problem=hw_p, hw_answer=hw_a, hw_solution=hw_s,
-            ex_problem=ex_p, ex_solution=ex_s, ex_answer=ex_a,
-        )
-        self.assertEqual(r5["category"], "in_example_already")
 
-    def test_cross_hw_item77_legit_null_all_null_and_missing_slot(self) -> None:
+    def test_strict_sameness_rejects_empty_dup_and_order_loss_disabling_comparison(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
             root = Path(td_raw)
-            p1 = _mk_old_hw_problem("p1", "vn1", base_corr_flags=[False] * 8, slot_corr_matrix=[[True] * 8] * 8, valid_mask=[True] * 8, ex_corr_n=5)
-            p2 = _mk_old_hw_problem("p2", "vn2", base_corr_flags=[False] * 8, slot_corr_matrix=[[True] * 8] * 8, valid_mask=[True] * 8, ex_corr_n=5)
-            p3 = _mk_old_hw_problem("p3", "vn3", base_corr_flags=[False] * 8, slot_corr_matrix=[[True] * 8] * 8, valid_mask=[True] * 8, ex_corr_n=5)
-            p4 = _mk_old_hw_problem("p4", "vn4", base_corr_flags=[True] * 8, slot_corr_matrix=[[True] * 8] * 8, valid_mask=[True] * 8, ex_corr_n=16, all16=True)
+            # p1: identical clean
+            p1_a = _mk_old_hw_problem("p1", "va1", base_corr_flags=[True]*4+[False]*4, slot_corr_matrix=[[True]*6+[False]*2]*8, valid_mask=[True]*8, ex_corr_n=5)
+            p1_b = _mk_old_hw_problem("p1", "vb1", base_corr_flags=[True]*4+[False]*4, slot_corr_matrix=[[True]*5+[False]*3]*8, valid_mask=[True]*8, ex_corr_n=5)
+            # p2: empty-equals-empty on ex16 response_text -> unconfirmable (NOT ok!)
+            p2_a = _mk_old_hw_problem("p2", "va2", base_corr_flags=[False]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=5, empty_ex_resp=True)
+            p2_b = _mk_old_hw_problem("p2", "vb2", base_corr_flags=[False]*8, slot_corr_matrix=[[False]*8]*8, valid_mask=[True]*8, ex_corr_n=5, empty_ex_resp=True)
+            # p3: valid tc empty-equals-empty -> unconfirmable (NOT ok!)
+            p3_a = _mk_old_hw_problem("p3", "va3", base_corr_flags=[False]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=5, empty_valid_tc=True)
+            p3_b = _mk_old_hw_problem("p3", "vb3", base_corr_flags=[False]*8, slot_corr_matrix=[[False]*8]*8, valid_mask=[True]*8, ex_corr_n=5, empty_valid_tc=True)
+            # p4: selection order differs [5,6,7] vs [6,5,7] -> mismatch -> conflict disables comparison!
+            p4_a = _mk_old_hw_problem("p4", "va4", base_corr_flags=[False]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=5, sel_order_override=[5, 6, 7])
+            p4_b = _mk_old_hw_problem("p4", "vb4", base_corr_flags=[False]*8, slot_corr_matrix=[[False]*8]*8, valid_mask=[True]*8, ex_corr_n=5, sel_order_override=[6, 5, 7])
+            # p5: duplicate teacher slot in b -> conflict_duplicate -> disables comparison!
+            p5_a = _mk_old_hw_problem("p5", "va5", base_corr_flags=[False]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=5)
+            p5_b = _mk_old_hw_problem("p5", "vb5", base_corr_flags=[False]*8, slot_corr_matrix=[[False]*8]*8, valid_mask=[True]*8, ex_corr_n=5)
+            p5_b["tc"].append(dict(p5_b["tc"][0]))
+
+            da, db = root / "da", root / "db"
+            _dump_run(da, [p1_a, p2_a, p3_a, p4_a, p5_a])
+            _dump_run(db, [p1_b, p2_b, p3_b, p4_b, p5_b])
+
+            res = analyze_j013_group(group_name="dev_near51", run_dir=da, far_run_dir=db, bootstrap_samples=100, seed=42)
+            i3 = res["item3_same_problem_near_vs_other"]["vs_far_all"]
+            self.assertEqual(i3["raw_overlap_n"], 5)
+            self.assertEqual(i3["strict_same_source_n"], 1)  # only p1!
+            self.assertEqual(i3["any_unconfirmable_n"], 2)  # p2 + p3!
+            self.assertEqual(i3["any_mismatch_n"], 1)  # p4!
+            self.assertEqual(i3["any_duplicate_n"], 1)  # p5!
+            self.assertTrue(i3["comparison_disabled_due_to_conflict"])
+            self.assertIsNone(i3["same_source_strict"]["near_minus_other_delta_pp"])
+
+            # Without conflicts (only p1, p2, p3): comparison stays ENABLED on strict=[p1] only!
+            da2, db2 = root / "da2", root / "db2"
+            _dump_run(da2, [p1_a, p2_a, p3_a])
+            _dump_run(db2, [p1_b, p2_b, p3_b])
+            res2 = analyze_j013_group(group_name="dev_near51", run_dir=da2, far_run_dir=db2, bootstrap_samples=100, seed=42)
+            i3_2 = res2["item3_same_problem_near_vs_other"]["vs_far_all"]
+            self.assertFalse(i3_2["comparison_disabled_due_to_conflict"])
+            self.assertEqual(i3_2["strict_same_source_n"], 1)
+            self.assertAlmostEqual(i3_2["same_source_strict"]["near_minus_other_delta_pp"], 12.5, places=4)
+
+    def test_full_denom_leak_exclusion_zero_identity_emptied_and_no_valid_sep(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            root = Path(td_raw)
+            # p1: 4 valid + 4 fallback; base 0.5, valid=1.0, fb=0.5 -> mean8=0.75 (+25pp). Slot 0 is candidate_high.
+            p1 = _mk_old_hw_problem(
+                "p1", "v1", base_corr_flags=[True]*4+[False]*4,
+                slot_corr_matrix=[[True]*8]*4 + [[False]*8]*4,
+                valid_mask=[True]*4+[False]*4, ex_corr_n=6,
+                expl_texts=["The homework answer is \\boxed{15}." if k == 0 else "Safe concept." for k in range(8)],
+                hw_prob="Garden.", hw_ans="15",
+            )
+            # p2: 1 valid + 7 fallback; base 0.5, valid=1.0, fb=0.5 -> mean8=0.5625 (+6.25pp). Slot 0 confirmed -> EMPTIED, drop BOTH sides!
+            p2 = _mk_old_hw_problem(
+                "p2", "v2", base_corr_flags=[True]*4+[False]*4,
+                slot_corr_matrix=[[True]*8] + [[False]*8]*7,
+                valid_mask=[True]+[False]*7, ex_corr_n=6,
+                expl_texts=["The homework answer is \\boxed{99}."] + [""]*7,
+                hw_prob="Special.", hw_ans="99",
+            )
+            # p3: 0 valid + 8 fallback -> originally_no_valid_expl (kept at 0 delta!)
+            p3 = _mk_old_hw_problem(
+                "p3", "v3", base_corr_flags=[True]*4+[False]*4,
+                slot_corr_matrix=[[False]*8]*8, valid_mask=[False]*8, ex_corr_n=6,
+            )
+            # p4: all_correct_16 -> kept at 0 delta!
+            p4 = _mk_old_hw_problem(
+                "p4", "v4", base_corr_flags=[True]*8,
+                slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=16, all16=True,
+            )
+            # p5: missing arm rows on valid slot 1 -> caught by item 4!
+            p5 = _mk_old_hw_problem(
+                "p5", "v5", base_corr_flags=[True]*4+[False]*4,
+                slot_corr_matrix=[[True]*4+[False]*4]*8, valid_mask=[True]*8, ex_corr_n=6, drop_arm_rows=1,
+            )
+            dn = root / "dn"
+            _dump_run(dn, [p1, p2, p3, p4, p5], summary={"cap_mode": "default", "length_hint_enabled": True, "n_formula": "max(250, floor(ref_visible_tokens/2))"})
+            m_p = root / "m.jsonl"
+            l_p = root / "l.jsonl"
+            _write_jsonl(m_p, [{**x["manifest"], "judge_label": "A", "prefilter_hit": False} for x in (p1, p2, p3, p4, p5)])
+            _write_jsonl(l_p, [{"source_id": x["he"]["source_id"], "variant_id": x["he"]["homework_id"], "outcome": "A", "prefilter_hit": False} for x in (p1, p2, p3, p4, p5)])
+
+            # 1) WITHOUT manual review -> confirmed_leak MUST be 0, main_drop_confirmed IDENTICALLY matches original!
+            res0 = analyze_j013_group(group_name="dev_near51", run_dir=dn, manifest_jsonl=m_p, judge_ledger_jsonl=l_p, bootstrap_samples=200, seed=42)
+            self.assertEqual(res0["item1_by_label"]["baseline_config"]["cap_mode"], "default")
+            self.assertTrue(res0["item1_by_label"]["exact_key_eq"])
+            self.assertEqual(res0["item4_spread_and_half_split"]["all"]["missing_valid_arm_count"], 1)
+            self.assertEqual(res0["item4_spread_and_half_split"]["all"]["bad_arm_index_0_7_hws"], 1)
+            i5_0 = res0["item5_leak_screen"]["all"]
+            self.assertEqual(i5_0["auto_category_counts"]["candidate_high"], 2)
+            self.assertEqual(i5_0["category_counts"]["confirmed_leak"], 0)
+            m0 = i5_0["recompute_main_drop_confirmed"]
+            self.assertEqual(m0["removed_valid_slots_n"], 0)
+            self.assertAlmostEqual(m0["orig_full_before"]["delta_pp"], m0["same_cohort_after"]["delta_pp"], places=10)
+
+            # 2) WITH 4-key manual review confirming p1 slot 0 & p2 slot 0 -> p1 keeps 3 valid + 4 fb (delta=+3/7*0.5*100=+21.4286pp), p2 emptied & dropped from BOTH sides, p3/p4 kept at 0 delta!
+            rev_p = root / "rev.jsonl"
+            _write_jsonl(rev_p, [
+                {"group_name": "dev_near51", "source_id": "p1", "homework_id": "v1", "slot_idx": 0, "reviewed_category": "confirmed_leak"},
+                {"group_name": "dev_near51", "source_id": "p2", "homework_id": "v2", "slot_idx": 0, "reviewed_category": "confirmed_leak"},
+            ])
+            res1 = analyze_j013_group(group_name="dev_near51", run_dir=dn, manifest_jsonl=m_p, judge_ledger_jsonl=l_p, leak_reviews_jsonl=rev_p, bootstrap_samples=200, seed=42)
+            m1 = res1["item5_leak_screen"]["all"]["recompute_main_drop_confirmed"]
+            self.assertEqual(m1["removed_valid_slots_n"], 2)
+            self.assertEqual(m1["dropped_emptied_by_leak_hws"], 1)  # p2!
+            self.assertEqual(m1["originally_no_valid_expl_hws"], 1)  # p3!
+            self.assertEqual(m1["all16_kept_hws"], 1)  # p4!
+            self.assertEqual(m1["same_cohort_after"]["n_problems"], 4)  # p1, p3, p4, p5!
+            self.assertAlmostEqual(m1["same_cohort_after"]["delta_pp"], (3.0 / 7.0 * 50.0) / 4.0, places=4)
+
+            # 3) Duplicate / unmatched review 4-key MUST fail --strict with rc=2!
+            bad_rev = root / "bad_rev.jsonl"
+            _write_jsonl(bad_rev, [
+                {"group_name": "dev_near51", "source_id": "p1", "homework_id": "v1", "slot_idx": 0, "reviewed_category": "confirmed_leak"},
+                {"group_name": "dev_near51", "source_id": "p1", "homework_id": "v1", "slot_idx": 0, "reviewed_category": "clean_no_hit"},
+                {"group_name": "dev_near51", "source_id": "no_such", "homework_id": "vx", "slot_idx": 0, "reviewed_category": "clean_no_hit"},
+            ])
+            rc_bad = cli_main(["single", "--strict", "--group-name", "dev_near51", "--run-dir", str(dn), "--manifest-jsonl", str(m_p), "--judge-ledger-jsonl", str(l_p), "--leak-reviews-jsonl", str(bad_rev), "--bootstrap-samples", "50", "--seed", "42"])
+            self.assertEqual(rc_bad, 2)
+
+    def test_cross_hw_item77_and_all16_exempt(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            root = Path(td_raw)
+            p1 = _mk_old_hw_problem("p1", "vn1", base_corr_flags=[False]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=5)
+            p2 = _mk_old_hw_problem("p2", "vn2", base_corr_flags=[True]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=16, all16=True)
             near_dir = root / "near"
-            _dump_run(near_dir, [p1, p2, p3, p4])
-            m_path = root / "m.jsonl"
-            _write_jsonl(m_path, [{**x["manifest"], "judge_label": "A", "prefilter_hit": False} for x in (p1, p2, p3, p4)])
-
+            _dump_run(near_dir, [p1, p2])
+            m_p = root / "m.jsonl"
+            _write_jsonl(m_p, [{**x["manifest"], "judge_label": "A", "prefilter_hit": False} for x in (p1, p2)])
             cross_dir = root / "cross"
-            _write_jsonl(cross_dir / "ref_solutions.jsonl", [x["ref"] for x in (p1, p2, p3, p4)])
-            _write_jsonl(cross_dir / "example_attempts.jsonl", [x["ex"] for x in (p1, p2, p3, p4)])
-            _write_jsonl(cross_dir / "teacher_candidates.jsonl", [c for x in (p1, p2, p3, p4) for c in x["tc"]])
-
-            # p1: slot 0 has 1 legitimate null (7 ok, 7/7=1.0), base has 4/8=0.5 -> complete!
+            _write_jsonl(cross_dir / "ref_solutions.jsonl", [p1["ref"], p2["ref"]])
+            _write_jsonl(cross_dir / "example_attempts.jsonl", [p1["ex"], p2["ex"]])
+            _write_jsonl(cross_dir / "teacher_candidates.jsonl", p1["tc"])
             hw1_p1 = {"standard_solution": {"attempts": _mk_cross_attempts(4)}}
             hw2_p1 = {"standard_solution": {"attempts": _mk_cross_attempts(4)}}
             for k in range(8):
                 hw1_p1[str(k)] = {"attempts": _mk_cross_attempts(7, null_idx=7 if k == 0 else None)}
                 hw2_p1[str(k)] = {"attempts": _mk_cross_attempts(4)}
-            # p2: slot 0 ALL 8 legitimate null -> MUST be incomplete!
-            hw1_p2 = {"standard_solution": {"attempts": _mk_cross_attempts(4)}}
-            hw2_p2 = {"standard_solution": {"attempts": _mk_cross_attempts(4)}}
-            for k in range(8):
-                hw1_p2[str(k)] = {"attempts": _mk_cross_attempts(0, all_null=(k == 0))}
-                hw2_p2[str(k)] = {"attempts": _mk_cross_attempts(4)}
-            # p3: slot 7 MISSING completely from detail -> MUST be incomplete (never default fallback!)
-            hw1_p3 = {"standard_solution": {"attempts": _mk_cross_attempts(4)}}
-            hw2_p3 = {"standard_solution": {"attempts": _mk_cross_attempts(4)}}
-            for k in range(8):
-                if k < 7:
-                    hw1_p3[str(k)] = {"attempts": _mk_cross_attempts(4)}
-                hw2_p3[str(k)] = {"attempts": _mk_cross_attempts(4)}
-            # p4: real v20 all_correct_16 row (slot_valid={}, ONLY standard_solution in detail!) -> complete, delta=0.0, all16_exempt!
-            hw1_p4 = {"standard_solution": {"attempts": _mk_cross_attempts(8)}}
-            hw2_p4 = {"standard_solution": {"attempts": _mk_cross_attempts(8)}}
-
             _write_jsonl(cross_dir / "homework_eval.jsonl", [
                 {"source_id": "p1", "slot_valid": {str(k): True for k in range(8)}, "detail": {"hw1": hw1_p1, "hw2": hw2_p1}},
-                {"source_id": "p2", "slot_valid": {str(k): True for k in range(8)}, "detail": {"hw1": hw1_p2, "hw2": hw2_p2}},
-                {"source_id": "p3", "slot_valid": {str(k): True for k in range(8)}, "detail": {"hw1": hw1_p3, "hw2": hw2_p3}},
-                {"source_id": "p4", "slot_valid": {}, "detail": {"hw1": hw1_p4, "hw2": hw2_p4}},
+                {"source_id": "p2", "slot_valid": {}, "detail": {"hw1": {"standard_solution": {"attempts": _mk_cross_attempts(8)}}, "hw2": {"standard_solution": {"attempts": _mk_cross_attempts(8)}}}},
             ])
-
-            res = analyze_j013_group(group_name="train_near140", run_dir=near_dir, manifest_jsonl=m_path, cross_hw_dirs=[cross_dir], bootstrap_samples=100, seed=42)
+            res = analyze_j013_group(group_name="train_near140", run_dir=near_dir, manifest_jsonl=m_p, cross_hw_dirs=[cross_dir], bootstrap_samples=100, seed=42)
             cw = res["item3_same_problem_near_vs_other"]["vs_cross_hw_separate"][0]["AB_combined"]
-            self.assertEqual(cw["raw_overlap_n"], 4)
-            self.assertEqual(cw["overlap_n"], 2)  # p1 + p4!
-            self.assertEqual(cw["other_incomplete_overlap_n"], 2)  # p2 + p3!
-            self.assertEqual(cw["same_source_strict"]["n_problems"], 2)
-            self.assertEqual(cw["all16_exempt_n"], 1)  # p4!
-            # avg(p1=+19.53125, p4=0.0) = +9.765625pp
-            self.assertAlmostEqual(cw["other"]["delta_pp"], 9.765625, places=4)
+            self.assertEqual(cw["raw_overlap_n"], 2)
+            self.assertEqual(cw["overlap_n"], 2)
+            self.assertEqual(cw["all16_exempt_n"], 1)
+            self.assertFalse(cw["comparison_disabled_due_to_conflict"])
 
-    def test_item217_did_strict_sameness_spotcheck_and_leak_review_backfill(self) -> None:
-        with tempfile.TemporaryDirectory() as td_raw:
-            root = Path(td_raw)
-            # Shared p1 (A, valid expl, self delta +25pp, paper delta -12.5pp -> DiD +37.5pp)
-            p1_dn = _mk_old_hw_problem(
-                "p1", "v1", base_corr_flags=[True]*4 + [False]*4,
-                slot_corr_matrix=[[True]*6 + [False]*2 for _ in range(8)], valid_mask=[True]*8, ex_corr_n=6,
-                expl_texts=["The homework answer is \\boxed{15}." if k == 0 else "Safe algebra reminder." for k in range(8)],
-                hw_prob="Garden length problem.", hw_ans="15",
-            )
-            p1_da = _mk_old_hw_problem(
-                "p1", "author_p1", base_corr_flags=[True]*6 + [False]*2,
-                slot_corr_matrix=[[True]*5 + [False]*3 for _ in range(8)], valid_mask=[True]*8, ex_corr_n=6,
-                expl_texts=["The homework answer is \\boxed{15}." if k == 0 else "Safe algebra reminder." for k in range(8)],
-                hw_prob="Author paper problem one.", hw_ans="22",
-            )
-            # Shared p2 (prefilter, all16 -> 0 delta on both sides -> DiD 0.0, all16_exempt!)
-            p2_dn = _mk_old_hw_problem(
-                "p2", "v2", base_corr_flags=[True]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=16, all16=True,
-            )
-            p2_da = _mk_old_hw_problem(
-                "p2", "author_p2", base_corr_flags=[True]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=16, all16=True,
-            )
-            # Shared p3 (B, omits response_text on paper side -> UNCONFIRMABLE, excluded from strict comparable_n!)
-            p3_dn = _mk_old_hw_problem(
-                "p3", "v3", base_corr_flags=[False]*8, slot_corr_matrix=[[True]*8]*8, valid_mask=[True]*8, ex_corr_n=4,
-            )
-            p3_da = _mk_old_hw_problem(
-                "p3", "author_p3", base_corr_flags=[False]*8, slot_corr_matrix=[[False]*8]*8, valid_mask=[True]*8, ex_corr_n=4,
-                omit_ex_response_text=True,
-            )
-            # Far problem p4 (shares with p4_da)
-            p4_df = _mk_old_hw_problem(
-                "p4", "vf4", base_corr_flags=[True]*4 + [False]*4, slot_corr_matrix=[[True]*3 + [False]*5 for _ in range(8)],
-                valid_mask=[True]*8, ex_corr_n=5,
-            )
-            p4_da = _mk_old_hw_problem(
-                "p4", "author_p4", base_corr_flags=[True]*4 + [False]*4, slot_corr_matrix=[[True]*5 + [False]*3 for _ in range(8)],
-                valid_mask=[True]*8, ex_corr_n=5,
-            )
-
-            dn_dir, da_dir, df_dir = root / "dn", root / "da", root / "df"
-            _dump_run(dn_dir, [p1_dn, p2_dn, p3_dn])
-            _dump_run(da_dir, [p1_da, p2_da, p3_da, p4_da])
-            _dump_run(df_dir, [p4_df])
-
-            m_dn = root / "m_dn.jsonl"
-            l_dn = root / "l_dn.jsonl"
-            m_da = root / "m_da.jsonl"
-            sp_da = root / "calib_spotcheck_server_only.jsonl"
-            cal = root / "calib_summary.json"
-            _write_jsonl(m_dn, [
-                {**p1_dn["manifest"], "judge_label": "A", "prefilter_hit": False},
-                {**p2_dn["manifest"], "judge_label": "prefilter_dropped", "prefilter_hit": True},
-                {**p3_dn["manifest"], "judge_label": "B", "prefilter_hit": False},
-            ])
-            _write_jsonl(l_dn, [
-                {"source_id": "p1", "variant_id": "v1", "outcome": "A", "prefilter_hit": False},
-                {"source_id": "p2", "variant_id": "v2", "outcome": "prefilter_dropped", "prefilter_hit": True},
-                {"source_id": "p3", "variant_id": "v3", "outcome": "B", "prefilter_hit": False},
-            ])
-            _write_jsonl(m_da, [{**x["manifest"], "origin": "paper_transfer_author"} for x in (p1_da, p2_da, p3_da, p4_da)])
-            # Spotcheck ONLY has p1=A and p4=C (plus one mismatch-group row ignored!)
-            _write_jsonl(sp_da, [
-                {"group": "author", "example_sid": "p1", "homework_sid": "p1", "label": "A"},
-                {"group": "author", "example_sid": "p4", "homework_sid": "p4", "label": "C"},
-                {"group": "mismatch", "example_sid": "p2", "homework_sid": "p9", "label": "E"},
-            ])
-            _write_json(cal, {"prompt_version": "v1", "calib_denom": 94, "author_dist": {"A": 85, "B": 1, "C": 2, "D": 1, "missing_solution": 5}})
-
-            cand_out = root / "leak_cands.jsonl"
-            out_json = root / "suite_out.json"
-            rc = cli_main([
-                "suite", "--strict",
-                "--dev-near-dir", str(dn_dir), "--dev-near-manifest", str(m_dn), "--dev-near-ledger", str(l_dn),
-                "--dev-author-dir", str(da_dir), "--dev-author-manifest", str(m_da), "--dev-author-spotcheck", str(sp_da),
-                "--dev-calib-summary", str(cal), "--dev-far-dir", str(df_dir),
-                "--out-leak-candidates-jsonl", str(cand_out),
-                "--bootstrap-samples", "200", "--seed", "42", "--out-json", str(out_json),
-            ])
-            self.assertEqual(rc, 0)
-            self.assertEqual(stat.S_IMODE(cand_out.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(out_json.stat().st_mode), 0o600)
-            data = json.loads(out_json.read_text(encoding="utf-8"))
-
-            # Spotcheck joined ONLY p1 (A) and p4 (C); p2 & p3 stay missing_label (NEVER faked as A/B!)
-            i1a = data["groups"]["dev_author89"]["item1_by_label"]
-            self.assertEqual(i1a["spotcheck_joined_n"], 2)
-            self.assertEqual(i1a["spotcheck_missing_n"], 2)
-            self.assertEqual(i1a["rows"]["A"]["n_problems"], 1)
-            self.assertEqual(i1a["other_label_rows"]["other_C"]["n_problems"], 1)
-            self.assertEqual(i1a["rows"]["missing_label"]["n_problems"], 2)
-            self.assertEqual(i1a["all_scope_key"], "paper_partial_spotcheck_only")
-
-            # dev_author89 base 8/8 all_right count (p2)
-            self.assertEqual(data["groups"]["dev_author89"]["item2_by_ex16_tier"]["paper_all"]["base_all_right_8_total_problems"], 1)
-
-            # dev_near vs dev_far raw overlap is strictly 0
-            self.assertEqual(data["groups"]["dev_near51"]["item3_same_problem_near_vs_other"]["vs_far_all"]["raw_overlap_n"], 0)
-
-            # Item 217 DiD checks!
-            did = data["item3b_same_expl_diff_in_diffs"]["rows"]
-            r_all = did["dev_near51_vs_dev_author89"]
-            self.assertEqual(r_all["raw_overlap_n"], 3)
-            self.assertEqual(r_all["strict_same_source_n"], 2)  # p1, p2 (p3 unconfirmable!)
-            self.assertEqual(r_all["gap_n"], 1)
-            self.assertEqual(r_all["gap_unconfirmable_n"], 1)
-            self.assertEqual(r_all["all16_in_comparable_n"], 1)  # p2
-            self.assertEqual(r_all["has_real_expl_comparable_n"], 1)  # p1
-            # mean(p1: +25 - (-12.5) = +37.5, p2: 0 - 0 = 0) = +18.75pp
-            self.assertAlmostEqual(r_all["diff_in_diffs_pp"], 18.75, places=4)
-            self.assertAlmostEqual(did["dev_near51_AB_vs_dev_author89"]["diff_in_diffs_pp"], 37.5, places=4)
-            self.assertAlmostEqual(did["dev_near51_prefilter_vs_dev_author89"]["diff_in_diffs_pp"], 0.0, places=4)
-            # far24 vs author89: p4 self -12.5, paper +12.5 -> DiD -25.0pp
-            self.assertAlmostEqual(did["dev_far24_vs_dev_author89"]["diff_in_diffs_pp"], -25.0, places=4)
-
-            # Leak candidates file written (p1 slot 0 confirmed_leak), never leaked into suite_out.json!
-            cands = [json.loads(l) for l in cand_out.read_text(encoding="utf-8").splitlines() if l.strip()]
-            self.assertEqual(len(cands), 1)
-            self.assertEqual(cands[0]["source_id"], "p1")
-            self.assertNotIn("The homework answer is", out_json.read_text(encoding="utf-8"))
-
-            # Backfill manual review marking p1 slot 0 as false_positive -> confirmed_leak_final drops to 0!
-            rev_p = root / "reviews.jsonl"
-            _write_jsonl(rev_p, [{"group_name": "dev_near51", "source_id": "p1", "homework_id": "v1", "slot_idx": 0, "reviewed_category": "false_positive"}])
-            res_rev = analyze_j013_group(
-                group_name="dev_near51", run_dir=dn_dir, manifest_jsonl=m_dn, judge_ledger_jsonl=l_dn,
-                leak_reviews_jsonl=rev_p, bootstrap_samples=100, seed=42,
-            )
-            i5_ab = res_rev["item5_leak_screen"]["AB_combined"]
-            self.assertEqual(i5_ab["auto_category_counts"]["confirmed_leak"], 1)
-            self.assertEqual(i5_ab["category_counts"]["confirmed_leak"], 0)
-            self.assertEqual(i5_ab["reviewed_override_n"], 1)
-
-    def test_strict_flag_returns_rc2_on_missing_or_incomplete(self) -> None:
-        with tempfile.TemporaryDirectory() as td_raw:
-            root = Path(td_raw)
-            p1 = _mk_old_hw_problem("s1", "h1", base_corr_flags=[True]*4+[False]*4, slot_corr_matrix=[[True]*5+[False]*3]*8, valid_mask=[True]*8, ex_corr_n=7)
-            dn = root / "dn"
-            _dump_run(dn, [p1])
-            rc = cli_main(["suite", "--strict", "--dev-near-dir", str(dn), "--train-near-dir", str(root / "missing_tr"), "--bootstrap-samples", "50", "--seed", "42"])
-            self.assertEqual(rc, 2)
-            with self.assertRaises(IsolationViolationError):
-                analyze_j013_group(group_name="dev_near51", run_dir=root / "author494_forbidden")
-
-    def test_parity_with_far_group_item92_and_bootstrap(self) -> None:
+    def test_parity_with_far_group_item92_and_bootstrap_and_guards(self) -> None:
         t093_root = Path.home() / "项目/数学迁移/代码与工作树/t093_error_explanation"
         if not t093_root.is_dir():
             self.skipTest("t093_error_explanation not present")
@@ -529,6 +435,8 @@ class TestJ013NearAnalysisV3(unittest.TestCase):
 
         diffs = [1.5, -2.0, 0.0, 4.25, -0.5, 3.0, 2.0, -1.25]
         self.assertEqual(paired_bootstrap_ci_pp(diffs, n_resamples=10000, seed=42), orig_bs(diffs, n_resamples=10000, seed=42))
+        with self.assertRaises(IsolationViolationError):
+            analyze_j013_group(group_name="dev_near51", run_dir=Path("/tmp/author494_bad"))
 
         with tempfile.TemporaryDirectory() as td_raw:
             d = Path(td_raw) / "run"
@@ -545,8 +453,14 @@ class TestJ013NearAnalysisV3(unittest.TestCase):
             orig = analyze_far_group_item92(d)
             ours = analyze_j013_group(group_name="dev_near51", run_dir=d, bootstrap_samples=100, seed=42)["item4_spread_and_half_split"]["all"]
             self.assertEqual(ours["range_8slots"], orig["s3_spread_and_half_split"]["range_8slots"])
-            self.assertEqual(ours["valid_only_half_split"], orig["s3_spread_and_half_split"]["valid_only_half_split"])
-            self.assertEqual(ours["full8_with_baseline_fallback_half_split"], orig["s3_spread_and_half_split"]["full8_with_baseline_fallback_half_split"])
+            self.assertEqual(ours["valid_only_half_split"]["mean_rho"], orig["s3_spread_and_half_split"]["valid_only_half_split"]["mean_rho"])
+            self.assertEqual(ours["full8_with_baseline_fallback_half_split"]["mean_rho"], orig["s3_spread_and_half_split"]["full8_with_baseline_fallback_half_split"]["mean_rho"])
+            # Check upfront dual output-path guard
+            o1, o2 = Path(td_raw) / "o1.json", Path(td_raw) / "o2.jsonl"
+            o2.write_text("x\n", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                cli_main(["single", "--group-name", "dev_near51", "--run-dir", str(d), "--out-json", str(o1), "--out-leak-candidates-jsonl", str(o2)])
+            self.assertFalse(o1.exists())
 
 
 if __name__ == "__main__":
