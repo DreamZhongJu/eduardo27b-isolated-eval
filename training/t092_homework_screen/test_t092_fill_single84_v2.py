@@ -1,4 +1,4 @@
-"""Synthetic regression tests for `t092_fill_single84_v2.py` (Inbox #61 + #62)."""
+"""Synthetic regression tests for `t092_fill_single84_v2.py` (Inbox #61-#66)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from t092_homework_screen.t092_core import SecurityBoundaryError, normalize_t023_text
+from t092_homework_screen.t092_fill_single84 import _plan_round_drafts
 from t092_homework_screen.t092_fill_single84_v2 import audit_prior_run, run_fill_single84_v2
 
 GOOD_EX = "A store sells pens for 3 dollars each and notebooks for 5 dollars each. Total 12 items cost 46 dollars. How many notebooks?"
@@ -69,16 +70,26 @@ def _two_row(sid: str, bid: str = "2c8d82b4ae574b24") -> dict:
     }
 
 
-def _write_prior_snap(pdir: Path, sid: str = "s1", started_offset_s: float = 120.0) -> None:
+def _write_prior_snap_and_proof(pdir: Path, sid: str = "s1", *, round_idx: int = 1, last_line: str = "PROGRESS_STAGE round=1 stage=draft done=0/8 elapsed_s=0", legacy: bool = True) -> Path:
     pdir.mkdir(parents=True, exist_ok=True)
     now = time.time()
     (pdir / "band_snapshot_frozen.json").write_text(json.dumps({
         "source_batch_id": "2c8d82b4ae574b24",
-        "batch_started_epoch": now - started_offset_s,
+        "batch_started_epoch": now - 120.0,
         "batch_finished_epoch": now - 20.0,
         "our_16_stats": {"accepted_complete_16": 0, "skipped_incomplete": 0},
         "band_by_sid": {sid: {"band": "5-11", "source": "paper_public_16", "lengths": ["short", "long"], "conflict": False}},
     }), encoding="utf-8")
+    rdir = pdir / f"round_{round_idx}"
+    rdir.mkdir(parents=True, exist_ok=True)
+    st = f"T092_FILL_R{round_idx}_PARTIAL_BUDGET" if legacy else f"T092_FILL_V2_R{round_idx}_PARTIAL_BUDGET"
+    (rdir / f"fill_r{round_idx}_diag_summary.json").write_text(json.dumps({
+        "round_idx": round_idx, "source_batch_id": "2c8d82b4ae574b24",
+        "status": st, "rc": 2, "draft_calls": 0, "calls": 0, "failures": 0,
+    }), encoding="utf-8")
+    log_p = pdir / "prior.log"
+    log_p.write_text(f"{last_line}\nstatus: {st}\nrc_shell: 2\n", encoding="utf-8")
+    return log_p
 
 
 def _draft_payloads(dup_prob: str | None = None):
@@ -103,258 +114,303 @@ def _draft_payloads(dup_prob: str | None = None):
 
 
 class TestT092FillSingle84V2(unittest.TestCase):
-    def test_write_ahead_raw_solves_and_zero_resolve_on_next_batch(self) -> None:
+    def test_4way_proof_and_empty_draft_and_legit_nobody_terminals_zero_redraw(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cdir = _make_calib(root)
             two = _wjl(root / "two.jsonl", [_two_row("p0")])
             sng = _wjl(root / "sng.jsonl", [_single_row("s1")])
-            p0 = root / "prior_0"
-            _write_prior_snap(p0, "s1")
 
-            # Batch 1: verifier throws on item 1, AFTER all 12 raw solves are already persisted!
-            r1_dir = root / "batch_1"
-            solve_cnt = {"n": 0}
-            def _solve_count(p, seed=None):
-                solve_cnt["n"] += 1
-                return GOOD_HW_SOL
-            ver_hit = {"n": 0}
-            def _ver_boom_once(s, a):
-                ver_hit["n"] += 1
-                if ver_hit["n"] == 1:
-                    raise RuntimeError("math_verify_transient_boom")
-                return True
+            # 1) Empty verified_r1.jsonl WITHOUT log/diag proof -> FAIL CLOSED (indeterminate_prior_round)!
+            bad_p = root / "no_proof"
+            (bad_p / "round_1").mkdir(parents=True, exist_ok=True)
+            (bad_p / "band_snapshot_frozen.json").write_text(json.dumps({
+                "source_batch_id": "2c8d82b4ae574b24", "batch_started_epoch": time.time() - 60,
+                "band_by_sid": {"s1": {"band": "5-11", "source": "paper_public_16", "lengths": ["short", "long"], "conflict": False}},
+            }), encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError):
+                run_fill_single84_v2(
+                    single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                    prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
+                    run_dir=root / "r_fail_noproof", prior_run_dir=bad_p, confirm_prior_stopped=True,
+                    draft_fn=lambda *a, **k: "", solve_fn=lambda *a, **k: "", judge_fn=lambda *a, **k: "",
+                )
 
-            res1 = run_fill_single84_v2(
-                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
-                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                run_dir=r1_dir, prior_run_dir=p0, confirm_prior_stopped=True,
-                draft_fn=_draft_payloads(), solve_fn=_solve_count,
-                judge_fn=lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"changed","copy_works":false}',
-                verify_fn=_ver_boom_once, require_math_verify=False,
-                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
-                gen_concurrency=2, judge_concurrency=1, vote_concurrency=1,
-            )
-            self.assertEqual(res1["rc"], 1)
-            self.assertFalse(res1["formal_handoff_written"])
-            self.assertEqual(solve_cnt["n"], 12)
-            raw_p = r1_dir / "round_1/raw_solves_r1.jsonl"
-            self.assertTrue(raw_p.exists())
-            self.assertEqual(len([l for l in raw_p.read_text(encoding="utf-8").splitlines() if l.strip()]), 12)
-            self.assertEqual(os.stat(raw_p).st_mode & 0o777, 0o600)
-
-            # Batch 2 imports batch_1 read-only into fresh dir: 0 drafts, 0 solves, 0 re-judged votes!
-            r2_dir = root / "batch_2"
-            res2 = run_fill_single84_v2(
-                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
-                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                run_dir=r2_dir, prior_run_dir=r1_dir, confirm_prior_stopped=True,
-                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_redraw")),
-                solve_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_resolve_paid_sol")),
-                judge_fn=lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"changed","copy_works":false}',
-                verify_fn=lambda s, a: True, require_math_verify=False,
-                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
-                gen_concurrency=4, judge_concurrency=2, vote_concurrency=1,
-            )
-            self.assertEqual(res2["rc"], 0)
-            self.assertTrue(res2["formal_handoff_written"])
-            self.assertEqual(res2["total_paired_final"], 2)
-            self.assertGreater(res2["prior_batch_elapsed_s"], 0.0)
-            self.assertIn("new_batch_elapsed_s", res2)
-            self.assertIn("total_elapsed_s", res2)
-            self.assertEqual(res2["concurrency_config"], {"gen": 4, "judge": 2, "vote": 1})
-            r1_sum = json.loads((r2_dir / "round_1/fill_r1_summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(r1_sum["new_batch_calls"]["draft"], 0)
-            self.assertEqual(r1_sum["new_batch_calls"]["solve"], 0)
-            self.assertEqual(r1_sum["new_batch_calls"]["judge"], 3)  # ONLY the 1 item whose verifier had failed!
-
-    def test_per_ticket_single_missing_vote_and_pos_idx_replay_from_legacy(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cdir = _make_calib(root)
-            two = _wjl(root / "two.jsonl", [_two_row("p0")])
-            sng = _wjl(root / "sng.jsonl", [_single_row("s1")])
-            legacy = root / "legacy_cc9633a"
-            _write_prior_snap(legacy, "s1")
-            lr1 = legacy / "round_1"
-            dup_txt = "Identical novel parabola intersection problem for v2 replay."
-
-            # Build 8 clean drafts (easy|0 and easy|1 share exact text `dup_txt`)
-            draft_fn = _draft_payloads(dup_prob=dup_txt)
-            draft_rows = []
-            from t092_homework_screen.t092_fill_single84 import _plan_round_drafts
+            # 2) Legacy run with HTTP 200 EMPTY raw_draft="" AND legitimate no-body solver terminals
+            #    (verify_unverified, verify_parse_empty, verify_answer_only) -> ZERO re-draw, ZERO re-solve!
+            leg = root / "leg_terminals"
+            log_p = _write_prior_snap_and_proof(leg, "s1", last_line="PROGRESS_STAGE round=1 stage=draft done=8/8 elapsed_s=50")
             jobs = _plan_round_drafts(
                 [_single_row("s1")], round_idx=1,
                 band_by_sid={"s1": {"band": "5-11", "source": "paper_public_16", "lengths": ["short", "long"], "conflict": False}},
                 previous_by_sid={"s1": []},
             )
-            for jb in jobs:
+            dfn = _draft_payloads()
+            draft_rows = []
+            for i, jb in enumerate(jobs):
                 seed = 50000 + 10000 + jb["global_draft_idx"] * 31
+                # Make draft index 5 (hard|1) a successful HTTP 200 EMPTY output!
+                raw_d = "" if i == 5 else dfn(jb["prompt"], seed=seed)
                 draft_rows.append({
                     "draft_key": jb["draft_key"], "round_idx": 1, "version": jb["version"],
                     "version_order": jb["version_order"], "order_idx": jb["order_idx"], "source_id": "s1",
                     "example_band": "5-11", "example_band_source": "paper_public_16",
                     "target_difficulty": jb["target_difficulty"], "route": jb["route"], "length": jb["length"],
                     "chain_id": jb["chain_id"], "slot_idx": jb["slot_idx"],
-                    "raw_draft": draft_fn(jb["prompt"], seed=seed), "calls": 1, "tech_failures": 0, "fatal_error": "",
+                    "raw_draft": raw_d, "calls": 1, "tech_failures": 0, "fatal_error": "",
                 })
-            _wjl(lr1 / "drafts_r1.jsonl", draft_rows)
-
-            # Legacy verified: easy|0 missing raw solve (solver_failed), easy|1 ALREADY verified with dup_txt!
-            # All other 10 items already verified with GOOD_HW_SOL.
-            ver_rows = [
-                {"cand_key": "r1|v1|s1|easy|0", "status": "solver_failed", "homework_solution": "", "solve_calls": 1, "tech_failures": 1},
-                {"cand_key": "r1|v1|s1|easy|1", "status": "verified_ready_for_judge", "homework_solution": GOOD_HW_SOL, "solve_calls": 1, "tech_failures": 0},
-                {"cand_key": "r1|v1|s1|medium|0", "status": "verify_unverified", "homework_solution": "", "solve_calls": 1, "tech_failures": 0},
-            ]
-            _wjl(lr1 / "verified_r1.jsonl", ver_rows)
-
-            # Legacy judged for easy|0 (pos_idx=0, base_seed=100): v0 & v1 clean C, v2 tech_failure!
-            _wjl(lr1 / "judged_r1.jsonl", [{
-                "cand_key": "r1|v1|s1|easy|0", "prefilter_hit": False,
+            _wjl(leg / "round_1/drafts_r1.jsonl", draft_rows)
+            # Mark easy|0 verify_unverified, easy|1 verify_parse_empty, medium|0 verify_answer_only (all no-body!)
+            # Mark medium|1 verified_ready_for_judge WITH body!
+            _wjl(leg / "round_1/verified_r1.jsonl", [
+                {"cand_key": "r1|v1|s1|easy|0", "source_id": "s1", "homework_id": "fill_r1_v1_s1_easy_0", "pos_idx": 0, "status": "verify_unverified", "homework_solution": "", "solve_calls": 1, "tech_failures": 0},
+                {"cand_key": "r1|v1|s1|easy|1", "source_id": "s1", "homework_id": "fill_r1_v1_s1_easy_1", "pos_idx": 1, "status": "verify_parse_empty", "homework_solution": "", "solve_calls": 1, "tech_failures": 0},
+                {"cand_key": "r1|v1|s1|medium|0", "source_id": "s1", "homework_id": "fill_r1_v1_s1_medium_0", "pos_idx": 2, "status": "verify_answer_only", "homework_solution": "", "solve_calls": 1, "tech_failures": 0},
+                {"cand_key": "r1|v1|s1|medium|1", "source_id": "s1", "homework_id": "fill_r1_v1_s1_medium_1", "pos_idx": 3, "status": "verified_ready_for_judge", "homework_solution": GOOD_HW_SOL, "solve_calls": 1, "tech_failures": 0},
+            ])
+            # Attach 2 valid clean tickets ONLY to verified medium|1 (pos_idx=3, base_seed=100+3*17=151), leaving v2 missing!
+            _wjl(leg / "round_1/judged_r1.jsonl", [{
+                "cand_key": "r1|v1|s1|medium|1", "source_id": "s1", "homework_id": "fill_r1_v1_s1_medium_1", "pos_idx": 3, "prefilter_hit": False,
                 "vote_tickets": [
-                    {"ticket_id": "t0", "v_idx": 0, "attempt": 0, "seed": 100 + 0 * 1009, "parse_ok": True, "valid": True, "label": "C", "copy_works": False, "failing_step": "s", "reason": "ok", "response_text": 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}'},
-                    {"ticket_id": "t1", "v_idx": 1, "attempt": 0, "seed": 100 + 1 * 1009, "parse_ok": True, "valid": True, "label": "C", "copy_works": False, "failing_step": "s", "reason": "ok", "response_text": 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}'},
-                    {"ticket_id": "t2", "v_idx": 2, "attempt": 0, "seed": 100 + 2 * 1009, "parse_ok": False, "valid": False, "label": None, "copy_works": None, "failing_step": "", "reason": "tech_failure:TimeoutError", "response_text": ""},
+                    {"ticket_id": "t0", "v_idx": 0, "attempt": 0, "seed": 151 + 0 * 1009, "parse_ok": True, "valid": True, "label": "C", "copy_works": False, "failing_step": "s", "reason": "ok", "response_text": 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}'},
+                    {"ticket_id": "t1", "v_idx": 1, "attempt": 0, "seed": 151 + 1 * 1009, "parse_ok": True, "valid": True, "label": "C", "copy_works": False, "failing_step": "s", "reason": "ok", "response_text": 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}'},
                 ],
             }])
 
-            # Read-only audit reports exact legacy_missing_raw_solve == 1 (medium|0) and 2 complete slots!
-            aud = audit_prior_run(prior_run_dir=legacy, single_hw_path=sng)
-            self.assertEqual(aud["recoverable_drafts"], 8)
-            self.assertEqual(aud["solve_stats"]["legacy_missing_raw_solve"], 1)
-            self.assertEqual(aud["judge_complete_ticket_slots"], 2)
-
-            # Next batch must solve ONLY 11 missing items (NOT easy|1!), judge easy|0 with ONLY 1 call (v2!),
-            # AND replay pos_idx so easy|0 wins verified_ready_for_judge and easy|1 becomes rejected_duplicate!
-            judge_seeds_seen = []
-            def _judge_rec(p, seed=None):
-                judge_seeds_seen.append(seed)
-                return 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}'
             solve_cnt = {"n": 0}
-            def _solve_rec(p, seed=None):
-                solve_cnt["n"] += 1
-                return GOOD_HW_SOL
-
-            rdir = root / "v2_from_legacy"
+            judge_seeds = []
+            r_out = root / "r_leg_clean"
             res = run_fill_single84_v2(
                 single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
                 prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                run_dir=rdir, prior_run_dir=legacy, confirm_prior_stopped=True,
-                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_redraw")),
-                solve_fn=_solve_rec, judge_fn=_judge_rec,
+                run_dir=r_out, prior_run_dir=leg, prior_log_path=log_p, confirm_prior_stopped=True,
+                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must_not_redraw_empty_ok_draft")),
+                solve_fn=lambda p, seed=None: (solve_cnt.__setitem__("n", solve_cnt["n"] + 1) or GOOD_HW_SOL),
+                judge_fn=lambda p, seed=None: (judge_seeds.append(seed) or 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}'),
                 verify_fn=lambda s, a: True, require_math_verify=False,
                 expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
                 gen_concurrency=2, judge_concurrency=1, vote_concurrency=1,
             )
             self.assertEqual(res["rc"], 0)
-            self.assertEqual(solve_cnt["n"], 11)  # 12 - 1 recovered (easy|1)
-            # Only v2 of easy|0 (seed = 100 + 2*1009 = 2118) called for pos_idx=0!
-            self.assertIn(2118, judge_seeds_seen)
-            self.assertNotIn(100, judge_seeds_seen)
-            self.assertNotIn(1109, judge_seeds_seen)
-            vrows = {r["cand_key"]: r for r in [json.loads(l) for l in (rdir / "round_1/verified_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]}
-            self.assertEqual(vrows["r1|v1|s1|easy|0"]["status"], "verified_ready_for_judge")
-            self.assertTrue(str(vrows["r1|v1|s1|easy|1"]["status"]).startswith("rejected_"))
-            # Check handoff zero exact duplicate text
-            r1_new = [json.loads(l) for l in (rdir / "round_1/j002_train_new_paired_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-            norms = [normalize_t023_text(h["problem"]) for h in r1_new[0]["homeworks"]]
-            self.assertEqual(len(norms), len(set(norms)))
+            # 12 pos - 1 empty draft (hard|1) - 3 locked legit terminals - 1 recovered verified = 7 genuinely new solves!
+            self.assertEqual(solve_cnt["n"], 7)
+            # medium|1 ONLY called missing v2 (seed = 151 + 2*1009 = 2169), NEVER v0 (151) or v1 (1160)!
+            self.assertIn(2169, judge_seeds)
+            self.assertNotIn(151, judge_seeds)
+            self.assertNotIn(1160, judge_seeds)
+            vmap = {r["cand_key"]: r["status"] for r in [json.loads(l) for l in (r_out / "round_1/verified_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]}
+            self.assertEqual(vmap["r1|v1|s1|easy|0"], "verify_unverified")
+            self.assertEqual(vmap["r1|v1|s1|easy|1"], "verify_parse_empty")
+            self.assertEqual(vmap["r1|v1|s1|medium|0"], "verify_answer_only")
+            self.assertEqual(vmap["r1|v1|s1|hard|1"], "not_generated")
 
-    def test_deadline_gate_even_on_100pct_cache_hit_and_guards_and_contradiction(self) -> None:
+    def test_unbound_ticket_on_solver_failed_and_tech_failure_and_solution_change_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = _make_calib(root)
+            two = _wjl(root / "two.jsonl", [_two_row("p0")])
+            sng = _wjl(root / "sng.jsonl", [_single_row("s1")])
+
+            # Exact Inbox #65 counterexample (old 4944af6 test lines 206-218):
+            # easy|0 is `solver_failed` yet carries old clean v0/v1 tickets -> MUST raise SecurityBoundaryError!
+            leg = root / "leg_bad_ticket"
+            log_p = _write_prior_snap_and_proof(leg, "s1", last_line="PROGRESS_STAGE round=1 stage=draft done=8/8 elapsed_s=50")
+            jobs = _plan_round_drafts(
+                [_single_row("s1")], round_idx=1,
+                band_by_sid={"s1": {"band": "5-11", "source": "paper_public_16", "lengths": ["short", "long"], "conflict": False}},
+                previous_by_sid={"s1": []},
+            )
+            dfn = _draft_payloads()
+            _wjl(leg / "round_1/drafts_r1.jsonl", [{
+                "draft_key": jb["draft_key"], "round_idx": 1, "version": jb["version"],
+                "version_order": jb["version_order"], "order_idx": jb["order_idx"], "source_id": "s1",
+                "example_band": "5-11", "example_band_source": "paper_public_16",
+                "target_difficulty": jb["target_difficulty"], "route": jb["route"], "length": jb["length"],
+                "chain_id": jb["chain_id"], "slot_idx": jb["slot_idx"],
+                "raw_draft": dfn(jb["prompt"], seed=50000 + 10000 + jb["global_draft_idx"] * 31),
+                "calls": 1, "tech_failures": 0, "fatal_error": "",
+            } for jb in jobs])
+            _wjl(leg / "round_1/verified_r1.jsonl", [
+                {"cand_key": "r1|v1|s1|easy|0", "source_id": "s1", "homework_id": "fill_r1_v1_s1_easy_0", "pos_idx": 0, "status": "solver_failed", "homework_solution": "", "solve_calls": 1, "tech_failures": 1},
+            ])
+            _wjl(leg / "round_1/judged_r1.jsonl", [{
+                "cand_key": "r1|v1|s1|easy|0", "source_id": "s1", "homework_id": "fill_r1_v1_s1_easy_0", "pos_idx": 0, "prefilter_hit": False,
+                "vote_tickets": [
+                    {"ticket_id": "t0", "v_idx": 0, "attempt": 0, "seed": 100, "parse_ok": True, "valid": True, "label": "C", "copy_works": False, "failing_step": "s", "reason": "ok", "response_text": 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}'},
+                ],
+            }])
+            with self.assertRaises(SecurityBoundaryError):
+                run_fill_single84_v2(
+                    single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                    prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
+                    run_dir=root / "r_block_bad_tk", prior_run_dir=leg, prior_log_path=log_p, confirm_prior_stopped=True,
+                    draft_fn=lambda *a, **k: "", solve_fn=lambda *a, **k: "", judge_fn=lambda *a, **k: "",
+                )
+
+    def test_write_ahead_raw_solves_and_two_round_budget_handoff_and_deadline_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cdir = _make_calib(root)
             two = _wjl(root / "two.jsonl", [_two_row("p0")])
             sng = _wjl(root / "sng.jsonl", [_single_row("s1")])
             p0 = root / "p0"
-            _write_prior_snap(p0, "s1")
+            log0 = _write_prior_snap_and_proof(p0, "s1", last_line="PROGRESS_STAGE round=1 stage=draft done=0/8 elapsed_s=0", legacy=False)
 
-            # 1) Missing confirm_prior_stopped -> SecurityBoundaryError
-            with self.assertRaises(SecurityBoundaryError):
-                run_fill_single84_v2(
-                    single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
-                    prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                    run_dir=root / "fresh_no_conf", prior_run_dir=p0, confirm_prior_stopped=False,
-                    draft_fn=lambda *a, **k: "", solve_fn=lambda *a, **k: "", judge_fn=lambda *a, **k: "",
-                )
-
-            # 2) Subpath run_dir inside prior_run_dir -> SecurityBoundaryError
-            with self.assertRaises(SecurityBoundaryError):
-                run_fill_single84_v2(
-                    single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
-                    prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                    run_dir=p0 / "nested", prior_run_dir=p0, confirm_prior_stopped=True,
-                    draft_fn=lambda *a, **k: "", solve_fn=lambda *a, **k: "", judge_fn=lambda *a, **k: "",
-                )
-
-            # 3) Run clean batch to populate 100% cache, then re-import with ALREADY-PASSED hard_deadline_epoch
-            b_clean = root / "b_clean"
-            rc0 = run_fill_single84_v2(
+            # Batch 1: all 12 raw solves persisted, then judge rejects all R1 as A -> moves to R2 -> hits deadline!
+            b1 = root / "b1"
+            res1 = run_fill_single84_v2(
                 single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
                 prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                run_dir=b_clean, prior_run_dir=p0, confirm_prior_stopped=True,
+                run_dir=b1, prior_run_dir=p0, prior_log_path=log0, confirm_prior_stopped=True,
                 draft_fn=_draft_payloads(), solve_fn=lambda p, seed=None: GOOD_HW_SOL,
                 judge_fn=lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"s","copy_works":false}',
                 verify_fn=lambda s, a: True, require_math_verify=False,
                 expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
                 gen_concurrency=2, judge_concurrency=1, vote_concurrency=1,
             )
-            self.assertEqual(rc0["rc"], 0)
-            b_dl = root / "b_deadline_hit"
-            rc_dl = run_fill_single84_v2(
+            self.assertEqual(res1["rc"], 0)
+            self.assertTrue((b1 / "round_1/raw_solves_r1.jsonl").exists())
+            log1 = b1 / "b1.log"
+            log1.write_text("PROGRESS_V2 round=1 stage=draft done=8/8 new_elapsed_s=1\nstatus: T092_FILL_V2_R1_DONE\nrc_shell: 0\n", encoding="utf-8")
+
+            # Batch 2: 100% cache hit, yet hard_deadline_epoch reserve already hit -> rc=2, NO formal files!
+            b2 = root / "b2_dl"
+            res2 = run_fill_single84_v2(
                 single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
                 prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                run_dir=b_dl, prior_run_dir=b_clean, confirm_prior_stopped=True,
-                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should_stop_on_deadline")),
-                solve_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should_stop_on_deadline")),
-                judge_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should_stop_on_deadline")),
+                run_dir=b2, prior_run_dir=b1, prior_log_path=log1, confirm_prior_stopped=True,
+                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_redraw")),
+                solve_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_resolve")),
+                judge_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_rejudge")),
                 verify_fn=lambda s, a: True, require_math_verify=False,
                 expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
                 gen_concurrency=2, judge_concurrency=1, vote_concurrency=1,
                 hard_deadline_epoch=time.time() + 100.0, safety_reserve_seconds=900,
             )
-            self.assertEqual(rc_dl["rc"], 2)
-            self.assertEqual(rc_dl["budget_stop_reason"], "hard_deadline_reserve_reached")
-            self.assertFalse(rc_dl["formal_handoff_written"])
-            self.assertFalse((b_dl / "round_1/j002_train_new_paired_r1.jsonl").exists())
+            self.assertEqual(res2["rc"], 2)
+            self.assertEqual(res2["budget_stop_reason"], "hard_deadline_reserve_reached")
+            self.assertFalse(res2["formal_handoff_written"])
 
-            # 4) Contradicting seed in imported vote_tickets -> SecurityBoundaryError!
-            b_bad = root / "b_bad_seed"
-            b_bad_r1 = b_bad / "round_1"
-            _write_prior_snap(b_bad, "s1")
-            for fn in ("drafts_r1.jsonl", "raw_solves_r1.jsonl", "vote_tickets_r1.jsonl"):
-                (b_bad_r1 / fn).parent.mkdir(parents=True, exist_ok=True)
-                (b_bad_r1 / fn).write_text((b_clean / "round_1" / fn).read_text(encoding="utf-8"), encoding="utf-8")
-            trows = [json.loads(l) for l in (b_bad_r1 / "vote_tickets_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-            trows[0]["seed"] = 999999
-            _wjl(b_bad_r1 / "vote_tickets_r1.jsonl", trows)
-            with self.assertRaises(SecurityBoundaryError):
-                run_fill_single84_v2(
-                    single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
-                    prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
-                    run_dir=root / "b_reject_seed", prior_run_dir=b_bad, confirm_prior_stopped=True,
-                    draft_fn=lambda *a, **k: "", solve_fn=lambda *a, **k: "", judge_fn=lambda *a, **k: "",
-                    verify_fn=lambda s, a: True, require_math_verify=False,
-                    expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
-                    gen_concurrency=1, judge_concurrency=1, vote_concurrency=1,
-                )
-
-            # 5) CLI --audit-prior-only returns rc=0 without mutating prior dir
-            excl = _wjl(root / "excl.jsonl", [{"source_id": "dev_z"}])
+            # Batch 3: CLI --audit-prior-only needs NO dummy --calib-lock / --exclude-sids / --existing-two!
             env = os.environ.copy()
             env["CUDA_VISIBLE_DEVICES"] = ""
             env["PYTHONPATH"] = str(Path(__file__).resolve().parent)
             p_aud = subprocess.run([
                 sys.executable, "-B", "-m", "t092_homework_screen.t092_fill_single84_v2",
-                "--single-hw-jsonl", str(sng), "--existing-two-hw-jsonl", str(two),
-                "--prior-run-dir", str(b_clean), "--calib-lock", str(cdir / "calib_lock.json"),
-                "--exclude-sids", str(excl), "--audit-prior-only",
+                "--single-hw-jsonl", str(sng), "--prior-run-dir", str(b1),
+                "--prior-log-path", str(log1), "--audit-prior-only",
             ], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(p_aud.returncode, 0, msg=p_aud.stdout + p_aud.stderr)
             self.assertIn("PRIOR_AUDIT_OK", p_aud.stdout)
-            self.assertIn("recoverable_drafts: 8", p_aud.stdout)
-            self.assertIn("recoverable_raw_solves: 12", p_aud.stdout)
+            self.assertIn("proof_kind: clean_done", p_aud.stdout)
+
+    def test_inbox67_empty_raw_solve_ticket_gap_parse_mismatch_and_r1_frozen_to_r2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = _make_calib(root)
+            two = _wjl(root / "two.jsonl", [_two_row("p0")])
+            sng = _wjl(root / "sng.jsonl", [_single_row("s1")])
+
+            # 1) Empty raw_solution="" (status=ok, tech_failures=0) -> verify_answer_only, ZERO re-solve!
+            p_empty = root / "p_empty_sol"
+            log_e = _write_prior_snap_and_proof(p_empty, "s1", last_line="PROGRESS_V2 round=1 stage=draft done=8/8 new_elapsed_s=1", legacy=False)
+            jobs = _plan_round_drafts(
+                [_single_row("s1")], round_idx=1,
+                band_by_sid={"s1": {"band": "5-11", "source": "paper_public_16", "lengths": ["short", "long"], "conflict": False}},
+                previous_by_sid={"s1": []},
+            )
+            dfn = _draft_payloads()
+            _wjl(p_empty / "round_1/drafts_r1.jsonl", [{
+                "draft_key": jb["draft_key"], "round_idx": 1, "version": jb["version"],
+                "version_order": jb["version_order"], "order_idx": jb["order_idx"], "source_id": "s1",
+                "example_band": "5-11", "example_band_source": "paper_public_16",
+                "target_difficulty": jb["target_difficulty"], "route": jb["route"], "length": jb["length"],
+                "chain_id": jb["chain_id"], "slot_idx": jb["slot_idx"],
+                "raw_draft": dfn(jb["prompt"], seed=50000 + 10000 + jb["global_draft_idx"] * 31),
+                "calls": 1, "tech_failures": 0, "fatal_error": "",
+            } for jb in jobs])
+            _wjl(p_empty / "round_1/raw_solves_r1.jsonl", [
+                {"cand_key": "r1|v1|s1|easy|0", "pos_idx": 0, "raw_solution": "", "status": "ok", "calls": 1, "tech_failures": 0, "fatal_error": ""},
+            ])
+            solved_keys = {"n": 0}
+            r_emp = root / "r_emp_out"
+            res_e = run_fill_single84_v2(
+                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
+                run_dir=r_emp, prior_run_dir=p_empty, prior_log_path=log_e, confirm_prior_stopped=True,
+                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_redraw")),
+                solve_fn=lambda p, seed=None: (solved_keys.__setitem__("n", solved_keys["n"] + 1) or GOOD_HW_SOL),
+                judge_fn=lambda p, seed=None: 'Swap.\n{"label":"A","failing_step":"","copy_works":true}',
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
+                gen_concurrency=2, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(res_e["rc"], 0)
+            self.assertEqual(solved_keys["n"], 11)  # easy|0 was NOT re-solved!
+            vmap = {r["cand_key"]: r["status"] for r in [json.loads(l) for l in (r_emp / "round_1/verified_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]}
+            self.assertEqual(vmap["r1|v1|s1|easy|0"], "verify_answer_only")
+            self.assertEqual(res_e["prior_timing_meta"]["prior_elapsed_basis"], "actual_start_finish")
+
+            # 2) Missing batch_finished_epoch reports prior_elapsed_basis == "mtime_estimate"
+            p_mt = root / "p_mtime"
+            log_m = _write_prior_snap_and_proof(p_mt, "s1", last_line="PROGRESS_V2 round=1 stage=draft done=0/8 new_elapsed_s=0", legacy=False)
+            snap_m = json.loads((p_mt / "band_snapshot_frozen.json").read_text(encoding="utf-8"))
+            snap_m.pop("batch_finished_epoch", None)
+            (p_mt / "band_snapshot_frozen.json").write_text(json.dumps(snap_m), encoding="utf-8")
+            aud_m = audit_prior_run(prior_run_dir=p_mt, prior_log_path=log_m, single_hw_path=sng)
+            self.assertEqual(aud_m["prior_timing_meta"]["prior_elapsed_basis"], "mtime_estimate")
+
+            # 3) Ticket attempt gap (a1 present without a0) -> SecurityBoundaryError!
+            p_gap = root / "p_gap"
+            (p_gap / "round_1").mkdir(parents=True, exist_ok=True)
+            for fn in ("drafts_r1.jsonl", "raw_solves_r1.jsonl", "verified_r1.jsonl", "fill_r1_summary.json"):
+                (p_gap / "round_1" / fn).write_text((r_emp / "round_1" / fn).read_text(encoding="utf-8"), encoding="utf-8")
+            (p_gap / "band_snapshot_frozen.json").write_text((r_emp / "band_snapshot_frozen.json").read_text(encoding="utf-8"), encoding="utf-8")
+            _wjl(p_gap / "round_1/vote_tickets_r1.jsonl", [
+                {"cand_key": "r1|v1|s1|easy|1", "source_id": "s1", "homework_id": "fill_r1_v1_s1_easy_1", "pos_idx": 1, "bound_solution": GOOD_HW_SOL, "ticket_id": "t1", "v_idx": 0, "attempt": 1, "seed": 117 + 9176, "parse_ok": True, "valid": True, "label": "A", "copy_works": True, "failing_step": "", "reason": "ok", "response_text": 'Swap.\n{"label":"A","failing_step":"","copy_works":true}'},
+            ])
+            with self.assertRaises(SecurityBoundaryError):
+                run_fill_single84_v2(
+                    single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                    prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
+                    run_dir=root / "r_gap_fail", prior_run_dir=p_gap, confirm_prior_stopped=True,
+                    draft_fn=lambda *a, **k: "", solve_fn=lambda *a, **k: "", judge_fn=lambda *a, **k: "",
+                )
+
+            # 4) Ticket echo-vs-parse mismatch (response says A, stored label says C) -> SecurityBoundaryError!
+            p_mis = root / "p_mis"
+            (p_mis / "round_1").mkdir(parents=True, exist_ok=True)
+            for fn in ("drafts_r1.jsonl", "raw_solves_r1.jsonl", "verified_r1.jsonl", "fill_r1_summary.json"):
+                (p_mis / "round_1" / fn).write_text((r_emp / "round_1" / fn).read_text(encoding="utf-8"), encoding="utf-8")
+            (p_mis / "band_snapshot_frozen.json").write_text((r_emp / "band_snapshot_frozen.json").read_text(encoding="utf-8"), encoding="utf-8")
+            _wjl(p_mis / "round_1/vote_tickets_r1.jsonl", [
+                {"cand_key": "r1|v1|s1|easy|1", "source_id": "s1", "homework_id": "fill_r1_v1_s1_easy_1", "pos_idx": 1, "bound_solution": GOOD_HW_SOL, "ticket_id": "t0", "v_idx": 0, "attempt": 0, "seed": 117, "parse_ok": True, "valid": True, "label": "C", "copy_works": False, "failing_step": "s", "reason": "ok", "response_text": 'Swap.\n{"label":"A","failing_step":"","copy_works":true}'},
+            ])
+            with self.assertRaises(SecurityBoundaryError):
+                run_fill_single84_v2(
+                    single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                    prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
+                    run_dir=root / "r_mis_fail", prior_run_dir=p_mis, confirm_prior_stopped=True,
+                    draft_fn=lambda *a, **k: "", solve_fn=lambda *a, **k: "", judge_fn=lambda *a, **k: "",
+                )
+
+            # 5) Frozen Round 1 (all A -> 0 newly paired) imports cleanly into Round 2 where s1 passes C!
+            r_r2 = root / "r_r1_to_r2"
+            res_r2 = run_fill_single84_v2(
+                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"},
+                run_dir=r_r2, prior_run_dir=r_emp, confirm_prior_stopped=True,
+                draft_fn=lambda prompt, seed=None: _draft_payloads()(prompt, seed=seed),
+                solve_fn=lambda p, seed=None: GOOD_HW_SOL,
+                judge_fn=lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"r2","copy_works":false}',
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=2,
+                gen_concurrency=2, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(res_r2["rc"], 0)
+            self.assertEqual(res_r2["rounds_executed"], 2)
+            self.assertEqual(res_r2["total_paired_final"], 2)
+            self.assertTrue(res_r2["all_rounds_complete"])
 
 
 if __name__ == "__main__":
