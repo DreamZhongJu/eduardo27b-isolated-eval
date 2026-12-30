@@ -431,22 +431,28 @@ def _render_new235_table1_markdown(
         od = int(old_ledger_dist.get("D", 0))
         oe = int(old_ledger_dist.get("E", 0))
         onm = int(old_ledger_dist.get("no_majority", 0))
-        om = int(old_ledger_dist.get("missing_sol_dropped", 0))
+        ofail = int(old_ledger_dist.get("failed", 0))
+        om = int(old_ledger_dist.get("missing_sol_dropped", 0)) + int(old_ledger_dist.get("answer_only_dropped", 0))
+        o_tot = int(old_meta.get("old_ledger_self_total", op + oa + ob + oc + od + oe + onm + om + ofail))
+        o_solved = int(old_meta.get("old_ledger_self_solved", o_tot - om))
+        o_paper = int(old_meta.get("old_ledger_paper_excluded", 0))
+        o_other_excl = int(old_ledger_dist.get("excluded_overlap_sids", 0)) + int(old_ledger_dist.get("excluded_unverified_origin", 0))
+        o_excl_str = f"{o_paper}（原论文）" + (f"＋{o_other_excl}" if o_other_excl else "")
         old_line = (
-            f"| 训练首批老自建（已锁不重判） | 288（齐解 226） | {op} | {oa} | {ob} | {op+oa+ob} "
-            f"| {oc} | {od} | {oc+od} | {oe} | {om} | {onm} | 0 | 241（原论文） | {int(summary['old_far_joined'])} |"
+            f"| 训练首批老自建（已锁不重判） | {o_tot}（齐解 {o_solved}） | {op} | {oa} | {ob} | {op+oa+ob} "
+            f"| {oc} | {od} | {_cell(oc+od)} | {oe} | {om} | {onm} | {ofail} | {o_excl_str} | {int(summary['old_far_joined'])} |"
         )
     else:
         oc = int(old_meta.get("old_far_c", 0))
         od = int(old_meta.get("old_far_d", 0))
         old_line = (
-            f"| 训练首批老合格远作业（只读联接） | 55 | — | — | — | — "
-            f"| {oc} | {od} | {oc+od} | — | — | — | — | — | {int(summary['old_far_joined'])} |"
+            f"| 训练首批老合格远作业（只读联接） | {int(summary['old_far_joined'])} | — | — | — | — "
+            f"| {oc} | {od} | {_cell(oc+od)} | — | — | — | — | — | {int(summary['old_far_joined'])} |"
         )
 
     new_line = (
         f"| 训练首批补出新作业（本轮筛） | {new_tot}（送判 {judged_new}） | {new_pre} | {new_a} | {new_b} | {near_new} "
-        f"| {new_c} | {new_d} | {far_new} | {new_e} | {new_drop_sol} | {new_nm} | {new_fail} | {new_excl} | {int(summary['new_kept_after_dedup'])} |"
+        f"| {new_c} | {new_d} | {_cell(far_new)} | {new_e} | {new_drop_sol} | {new_nm} | {new_fail} | {new_excl} | {_cell(int(summary['new_kept_after_dedup']))} |"
     )
 
     bd = summary["two_hw_source_breakdown"]
@@ -471,11 +477,16 @@ def _render_new235_table1_markdown(
         f"- **每题合格远作业数分布**（只计联接到的候选例题 `total_eligible_problems={summary['eligible_problems']}`）：" + "、".join(f"{k} 道：{v} 题" for k, v in sorted(hist.items())) + "。",
         f"- **两道齐题数（双向验收交接）**：**{_cell(ge2)} 题**{below_note}，其中：",
         f"  - 老合格作第一道 + 新合格作第二道：**{bd['old_plus_new']}** 题；",
-        f"  - 旧不合格时两道新合格：**{bd['new_plus_new']}** 题。",
+        f"  - 旧不合格时两道新合格：**{bd['new_plus_new']}** 题；",
+        f"  - 老合格两道（如有）：**{bd.get('old_plus_old', 0)}** 题。",
         f"- **仅 1 道合格远作业（单列不混双题交接）**：`{summary['single_hw_problems']}` 题。",
         f"- **保留全部不同合格库存（不截断为 2 道）**：`{summary['full_inventory_total_hw']}` 道（覆盖 `{summary['full_inventory_problems']}` 题，其中主考锁定 `{ge2 * 2}` 道，余 `{summary['extra_inventory_hw']}` 道留后段）。",
         f"- **训练与开发交集**：`{summary['train_dev_overlap']}`（严核为 0）。",
-        f"- **上限 150 封顶名单**：`{summary['capped_150_problems']}` 题（`capped_out_over_150: {summary['capped_out_over_150']}`）。",
+        (
+            f"- **上限 150 封顶名单**：`{summary['capped_150_problems']}` 题（`capped_out_over_150: {summary['capped_out_over_150']}`）。"
+            if summary.get("capped_150_written")
+            else "- **上限 150 封顶名单**：未生成（不足 100 题，不封顶截取，不扩池、不造题）。"
+        ),
         "",
         "> 说明：明细与裁判票号/判据原文仅留服务器本机 `0600` 文件；外部汇总不含原文与题号。",
     ]
@@ -525,10 +536,20 @@ def run_screen_new235(
     old_ledger_dist: Optional[Dict[str, int]] = None
     if old_train_ledger_path is not None and old_train_ledger_path.exists():
         c_old: Counter = Counter()
+        o_paper_excl = 0
         for r in read_jsonl(old_train_ledger_path):
-            if str(r.get("origin") or "") == "self_generated":
-                c_old[str(r.get("outcome") or "")] += 1
+            orig_r = str(r.get("origin") or "")
+            out_r = str(r.get("outcome") or "")
+            if orig_r == "self_generated":
+                c_old[out_r] += 1
+            elif out_r == "excluded_paper_transfer" or orig_r == "paper_transfer":
+                o_paper_excl += 1
         old_ledger_dist = dict(c_old)
+        o_self_tot = sum(old_ledger_dist.values())
+        o_miss_ao = int(old_ledger_dist.get("missing_sol_dropped", 0)) + int(old_ledger_dist.get("answer_only_dropped", 0))
+        old_meta["old_ledger_self_total"] = o_self_tot
+        old_meta["old_ledger_self_solved"] = max(0, o_self_tot - o_miss_ao)
+        old_meta["old_ledger_paper_excluded"] = o_paper_excl
 
     # Load new 235 verified records
     new_records = read_jsonl(new_records_path)
@@ -877,6 +898,7 @@ def run_screen_new235(
     full_inv_rows: List[Dict[str, Any]] = []
     two_hw_rows: List[Dict[str, Any]] = []
     single_hw_rows: List[Dict[str, Any]] = []
+    bd_old_old = 0
     bd_old_new = 0
     bd_new_new = 0
     hist: Counter = Counter()
@@ -952,7 +974,9 @@ def run_screen_new235(
             ex_row["main_exam_order"] = [kl[0]["variant_id"], kl[1]["variant_id"]]
             ex_row["main_exam_origins"] = [s1_orig, s2_orig]
             ex_row["has_old_slot1"] = bool(kl[0]["is_old_reused"])
-            if kl[0]["is_old_reused"]:
+            if kl[0]["is_old_reused"] and kl[1]["is_old_reused"]:
+                bd_old_old += 1
+            elif kl[0]["is_old_reused"]:
                 bd_old_new += 1
             else:
                 bd_new_new += 1
@@ -995,10 +1019,10 @@ def run_screen_new235(
         status = "T092_NEW235_DONE_WITH_FAILURES"
         rc = 1
     elif below_100:
-        status = "T092_NEW235_DONE_BELOW_100"
+        status = "T092_NEW235_DONE_BELOW_100_WITH_VOTE_ERR" if total_failures > 0 else "T092_NEW235_DONE_BELOW_100"
         rc = 0
     else:
-        status = "T092_NEW235_DONE_READY"
+        status = "T092_NEW235_DONE_READY_WITH_VOTE_ERR" if total_failures > 0 else "T092_NEW235_DONE_READY"
         rc = 0
 
     summary: Dict[str, Any] = {
@@ -1031,7 +1055,8 @@ def run_screen_new235(
         "remaining_cd_per_problem_hist": {str(k): int(v) for k, v in sorted(hist.items())},
         "two_hw_problems_total": len(two_hw_rows),
         "two_hw_below_100": below_100,
-        "two_hw_source_breakdown": {"old_plus_new": bd_old_new, "new_plus_new": bd_new_new},
+        "two_hw_source_breakdown": {"old_plus_new": bd_old_new, "new_plus_new": bd_new_new, "old_plus_old": bd_old_old},
+        "has_nonfatal_vote_failures": bool(total_failures > 0 and int(new_outcomes.get("failed", 0)) == 0),
         "single_hw_problems": len(single_hw_rows),
         "full_inventory_problems": len({r["source_id"] for r in full_inv_rows}),
         "full_inventory_total_hw": len(full_inv_rows),

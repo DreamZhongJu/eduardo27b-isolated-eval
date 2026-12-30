@@ -131,7 +131,8 @@ class TestT092ScreenNew235(unittest.TestCase):
             self.assertEqual(res["new_outcomes"]["no_majority"], 2)  # t4 + t5
             self.assertEqual(res["dedup_reasons"]["duplicate_normalized_text"], 1)
             self.assertEqual(res["two_hw_problems_total"], 2)
-            self.assertEqual(res["two_hw_source_breakdown"], {"old_plus_new": 1, "new_plus_new": 1})
+            self.assertEqual(res["two_hw_source_breakdown"], {"old_plus_new": 1, "new_plus_new": 1, "old_plus_old": 0})
+            self.assertFalse(res["has_nonfatal_vote_failures"])
             self.assertEqual(res["single_hw_problems"], 1)  # t6
             self.assertEqual(res["full_inventory_total_hw"], 6)  # t1(3) + t2(2) + t6(1)
             self.assertEqual(res["extra_inventory_hw"], 1)  # t1's n2_d preserved!
@@ -159,6 +160,7 @@ class TestT092ScreenNew235(unittest.TestCase):
             # Verify Table 1 markdown flags < 100 and < 20 and avoids raw text/IDs
             t1_md = (rdir / "new235_table1_zh.md").read_text(encoding="utf-8")
             self.assertIn("不足 100 题", t1_md)
+            self.assertIn("未生成（不足 100 题", t1_md)
             self.assertIn("题少，只看方向", t1_md)
             self.assertNotIn("old distinct homework", t1_md)
 
@@ -262,6 +264,55 @@ class TestT092ScreenNew235(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_dynamic_old_ledger_table_and_nonfatal_vote_error_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = _make_calib_dir(root, passed=True, is_mock=False)
+            old_far = _write_jl(root / "old_far.jsonl", [
+                {"source_id": "t1", "variant_id": "old_c1", "origin": "self_generated", "judge_label": "C", "difficulty": "easy", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Old distinct homework problem about boxes and crates with a changed step.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                {"source_id": "t1", "variant_id": "old_c2", "origin": "self_generated", "judge_label": "D", "difficulty": "hard", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Second old distinct homework problem solved by induction over integers.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+            ])
+            old_led = _write_jl(root / "old_led.jsonl", [
+                {"origin": "self_generated", "outcome": "A"},
+                {"origin": "self_generated", "outcome": "C"},
+                {"origin": "self_generated", "outcome": "D"},
+                {"origin": "self_generated", "outcome": "missing_sol_dropped"},
+                {"origin": "self_generated", "outcome": "answer_only_dropped"},
+                {"origin": "paper_transfer", "outcome": "excluded_paper_transfer"},
+                {"origin": "paper_transfer", "outcome": "excluded_paper_transfer"},
+            ])
+            new_recs = _write_jl(root / "new_recs.jsonl", [
+                {"source_id": "t2", "variant_id": "n1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique new geometry task reversing given side length.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+            ])
+
+            def _one_vote_err(prompt: str, *, seed=None) -> str:
+                v_idx = ((int(seed or 0) - 10000) // 1009) % 3
+                if v_idx == 2:
+                    raise RuntimeError("transient_http_500")
+                return 'Step diff.\n{"label":"C","failing_step":"reversed constraint","copy_works":false}'
+
+            rdir = root / "run_dyn"
+            res = run_screen_new235(
+                new_records_path=new_recs,
+                old_train_far_path=old_far,
+                old_train_ledger_path=old_led,
+                old_train_records_path=None,
+                calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=None,
+                exclude_sids={"dev_only"},
+                run_dir=rdir,
+                complete_fn=_one_vote_err,
+            )
+            self.assertEqual(res["status"], "T092_NEW235_DONE_BELOW_100_WITH_VOTE_ERR")
+            self.assertEqual(res["rc"], 0)
+            self.assertEqual(res["failures"], 1)
+            self.assertTrue(res["has_nonfatal_vote_failures"])
+            self.assertEqual(res["two_hw_source_breakdown"]["old_plus_old"], 1)
+            t1_md = (rdir / "new235_table1_zh.md").read_text(encoding="utf-8")
+            self.assertIn("5（齐解 3）", t1_md)
+            self.assertIn("2（原论文）", t1_md)
+            self.assertNotIn("288（齐解 226）", t1_md)
 
 
 if __name__ == "__main__":
