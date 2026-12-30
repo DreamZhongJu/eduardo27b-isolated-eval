@@ -427,6 +427,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_prep.add_argument("--allow-fallback-equiv", action="store_true")
     p_prep.add_argument("--allow-overwrite", action="store_true")
 
+    p_pa = sub.add_parser("prepare-all", help="Build score-stripped base JSONLs and deduplicated solve queue")
+    p_pa.add_argument("--val-path", required=True)
+    p_pa.add_argument("--dev-ref-path", required=True)
+    p_pa.add_argument("--author-lookup", required=True)
+    p_pa.add_argument("--train-path", required=True)
+    p_pa.add_argument("--t065-ref-path", required=True)
+    p_pa.add_argument("--t023-measured", required=True)
+    p_pa.add_argument("--dev500-ids", required=True)
+    p_pa.add_argument("--out-dir", required=True)
+    p_pa.add_argument("--allow-overwrite", action="store_true")
+
+    p_bs = sub.add_parser("batch-solve", help="Concurrently solve queued items and verify with math-verify 0.8.0")
+    p_bs.add_argument("--queue", required=True)
+    p_bs.add_argument("--out-jsonl", required=True)
+    p_bs.add_argument("--summary-json", required=True)
+    p_bs.add_argument("--solver-vllm-urls", default="")
+    p_bs.add_argument("--solver-model", default="qwen3.6-27b")
+    p_bs.add_argument("--solver-max-tokens", type=int, default=2048)
+    p_bs.add_argument("--solver-enable-thinking", action="store_true")
+    p_bs.add_argument("--mock-solver", default=None)
+    p_bs.add_argument("--concurrency", type=int, default=32)
+    p_bs.add_argument("--max-wall-seconds", type=int, default=10800)
+    p_bs.add_argument("--resume", action="store_true")
+    p_bs.add_argument("--allow-fallback-equiv", action="store_true")
+
+    p_at = sub.add_parser("attach-solved", help="Attach verified supplemented solutions to base JSONL")
+    p_at.add_argument("--in-jsonl", required=True)
+    p_at.add_argument("--solved-jsonl", required=True)
+    p_at.add_argument("--out-jsonl", required=True)
+    p_at.add_argument("--allow-overwrite", action="store_true")
+
+    p_t1 = sub.add_parser("gen-table1", help="Render Section 6 Table 1 markdown from summary JSONs")
+    p_t1.add_argument("--calib-summary", required=True)
+    p_t1.add_argument("--dev-summary", required=True)
+    p_t1.add_argument("--train-summary", required=True)
+    p_t1.add_argument("--out-md", required=True)
+
     args = ap.parse_args(argv)
     try:
         if args.cmd == "inventory":
@@ -437,6 +474,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_screen(args)
         if args.cmd == "test-tag":
             return _cmd_test_tag(args)
+        if args.cmd == "prepare-all":
+            from t092_homework_screen.t092_supplement import build_solve_queue_and_base_records
+            res = build_solve_queue_and_base_records(
+                val_path=Path(args.val_path),
+                dev_ref_path=Path(args.dev_ref_path),
+                author_lookup_path=Path(args.author_lookup),
+                train_path=Path(args.train_path),
+                t065_ref_path=Path(args.t065_ref_path),
+                t023_measured_path=Path(args.t023_measured),
+                dev500_ids_path=Path(args.dev500_ids),
+                out_dir=Path(args.out_dir),
+                allow_overwrite=bool(args.allow_overwrite),
+            )
+            print(format_machine_summary(res))
+            return int(res["rc"])
+        if args.cmd == "batch-solve":
+            from t092_homework_screen.t092_supplement import run_batch_solve
+            solver_fn = _make_solver(args)
+            if solver_fn is None:
+                raise ValueError("solver_vllm_urls_or_mock_solver_required")
+            verify_fn = None if (args.mock_solver or args.allow_fallback_equiv) else (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
+            res = run_batch_solve(
+                queue_path=Path(args.queue),
+                out_path=Path(args.out_jsonl),
+                summary_path=Path(args.summary_json),
+                solver_fn=solver_fn,
+                verify_fn=verify_fn,
+                concurrency=max(1, int(args.concurrency)),
+                max_wall_seconds=int(args.max_wall_seconds),
+                resume=bool(args.resume),
+            )
+            print(format_machine_summary(res))
+            return int(res["rc"])
+        if args.cmd == "attach-solved":
+            from t092_homework_screen.t092_supplement import attach_solved_solutions
+            res = attach_solved_solutions(
+                in_jsonl=Path(args.in_jsonl),
+                solved_jsonl=Path(args.solved_jsonl),
+                out_jsonl=Path(args.out_jsonl),
+                allow_overwrite=bool(args.allow_overwrite),
+            )
+            print(format_machine_summary(res))
+            return int(res["rc"])
+        if args.cmd == "gen-table1":
+            from t092_homework_screen.t092_supplement import render_table1_markdown
+            cs = json.loads(Path(args.calib_summary).read_text(encoding="utf-8"))
+            ds = json.loads(Path(args.dev_summary).read_text(encoding="utf-8"))
+            ts = json.loads(Path(args.train_summary).read_text(encoding="utf-8"))
+            md = render_table1_markdown(calib_summary=cs, dev_summary=ds, train_summary=ts)
+            out_p = Path(args.out_md)
+            assert_not_test_path(out_p)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(md, encoding="utf-8")
+            print(format_machine_summary({"status": "T092_TABLE1_OK", "rc": 0, "calls": 0, "failures": 0}))
+            return 0
         if args.cmd == "prepare-calib":
             from t092_homework_screen.t092_prepare import prepare_calibration_inputs
             solver_fn = _make_solver(args)

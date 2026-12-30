@@ -580,6 +580,84 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
                     is_mock=True,
                 )
 
+    def test_v5_supplement_ledger_and_table1(self) -> None:
+        from t092_homework_screen.t092_supplement import (
+            attach_solved_solutions,
+            build_solve_queue_and_base_records,
+            render_table1_markdown,
+            run_batch_solve,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            val_p = root / "val.jsonl"
+            val_p.write_text(json.dumps({
+                "source_id": "d1", "problem": GOOD_EX, "answer": "5",
+                "variants": json.dumps([
+                    {"variant_id": "v_self", "problem": "CHANGED_KEY self hw", "answer": "4", "ladder_rank": 0},
+                    {"variant_id": "v_pt", "problem": "paper hw", "answer": "5", "ladder_rank": 0},
+                ]),
+            }) + "\n", encoding="utf-8")
+            dev_ref_p = root / "dev_ref.jsonl"
+            dev_ref_p.write_text(json.dumps({
+                "problem_id": "d1", "ground_truth_solution": GOOD_EX_SOL, "ground_truth_answer": "5", "verified_attempt": 0,
+            }) + "\n", encoding="utf-8")
+            auth_p = root / "auth.json"
+            auth_p.write_text(json.dumps({"d1": {"transfer_problem": "tea and cake", "transfer_answer": "6"}}), encoding="utf-8")
+            train_p = root / "train.jsonl"
+            train_p.write_text(json.dumps({
+                "source_id": "t1", "problem": GOOD_EX, "answer": "5",
+                "variants": json.dumps([
+                    {"variant_id": "tv_self", "problem": "DIFF_METHOD train hw", "answer": "7", "ladder_rank": 2},
+                    {"variant_id": "tv_pt", "problem": "train pt", "answer": "5", "ladder_rank": 0},
+                ]),
+            }) + "\n", encoding="utf-8")
+            t65_p = root / "t65_ref.jsonl"
+            t65_p.write_text(json.dumps({"source_id": "t1", "verified": True, "ref_solution": GOOD_EX_SOL, "source_answer": "5"}) + "\n", encoding="utf-8")
+            t23_p = root / "t23.jsonl"
+            t23_p.write_text(
+                json.dumps({"source_id": "d1", "variants": [{"variant_id": "v_self", "origin": "self_generated"}, {"variant_id": "v_pt", "origin": "paper_transfer"}]}) + "\n"
+                + json.dumps({"source_id": "t1", "variants": [{"variant_id": "tv_self", "origin": "self_generated"}, {"variant_id": "tv_pt", "origin": "paper_transfer"}]}) + "\n",
+                encoding="utf-8",
+            )
+            d5_p = root / "d5.jsonl"
+            d5_p.write_text(json.dumps({"source_id": "other_d5"}) + "\n", encoding="utf-8")
+
+            prep_dir = root / "prep"
+            pa = build_solve_queue_and_base_records(
+                val_path=val_p, dev_ref_path=dev_ref_p, author_lookup_path=auth_p,
+                train_path=train_p, t065_ref_path=t65_p, t023_measured_path=t23_p,
+                dev500_ids_path=d5_p, out_dir=prep_dir,
+            )
+            self.assertEqual(pa["status"], "T092_PREPARE_ALL_OK")
+            self.assertEqual(pa["solve_queue_total"], 3)  # auth_hw|d1, dev_hw|d1|v_self, train_hw|t1|tv_self
+
+            sol_out = root / "solved.jsonl"
+            bs = run_batch_solve(
+                queue_path=prep_dir / "solve_queue.jsonl",
+                out_path=sol_out,
+                summary_path=root / "solve_sum.json",
+                solver_fn=lambda p: "Step 1: Analyze carefully. Step 2: Compute result. Final answer: \\boxed{6}." if "tea and cake" in p else (
+                    "Step 1: Analyze carefully. Step 2: Compute result. Final answer: \\boxed{4}." if "self hw" in p else
+                    "Step 1: Analyze carefully. Step 2: Compute result. Final answer: \\boxed{7}."
+                ),
+                verify_fn=lambda s, g: f"\\boxed{{{g}}}" in s,
+                concurrency=2,
+            )
+            self.assertEqual(bs["verified_total"], 3)
+            att = attach_solved_solutions(in_jsonl=prep_dir / "dev_author_94_base.jsonl", solved_jsonl=sol_out, out_jsonl=root / "auth_ready.jsonl")
+            self.assertEqual(att["ready_both_sol"], 1)
+
+            md = render_table1_markdown(
+                calib_summary={"calib_passed": True, "calib_denom": 94, "author_ab": 90, "mismatch_e": 92},
+                dev_summary={"outcomes": {"A": 10, "prefilter_dropped": 2, "B": 5, "C": 25, "D": 3, "E": 1}, "duplicate_kept_deduped": 0, "allocation": {"qualified_ge1_problems": 28}},
+                train_summary={"outcomes": {"A": 100, "prefilter_dropped": 50, "B": 20, "C": 300, "D": 40, "E": 10, "excluded_paper_transfer": 1105}, "duplicate_kept_deduped": 0, "allocation": {"qualified_ge2_problems": 0, "qualified_ge2_t065_intersection": 0}},
+            )
+            self.assertIn("90 / 94", md)
+            self.assertIn("92 / 94", md)
+            self.assertIn("题少，只看方向", md)
+            self.assertNotIn("T-065", md)
+            self.assertNotIn("t061", md)
+
     def test_test_tag_gate_blocked(self) -> None:
         with self.assertRaises(SecurityBoundaryError):
             assert_test_tag_gate(freeze_manifest_path=None, dual_review_approved=False, owner_approved_test_tag=False)

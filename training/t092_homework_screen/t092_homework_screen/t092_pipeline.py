@@ -542,14 +542,14 @@ def run_screening(
             total_failures += int(d.get("tech_failures") or 0)
             parse_failures += int(d.get("parse_failures") or 0)
             retries += int(d.get("retries") or 0)
-            if out not in ("excluded_overlap_sids", "excluded_paper_transfer"):
+            if out not in ("excluded_overlap_sids", "excluded_paper_transfer", "excluded_unverified_origin"):
                 eligible_sids.add(sid)
             if out in LABELS:
                 decided_count += 1
                 if d.get("unanimous"):
                     unanimous_count += 1
             if out in KEEP_LABELS:
-                kept_by_sid[sid].append({"variant_id": vid, "label": out, "difficulty": diff})
+                kept_by_sid[sid].append({"variant_id": vid, "label": out, "difficulty": diff, "origin": orig})
                 kept_diff_by_sid[sid].add(diff)
             continue
         pending.append((idx, rec, item_key))
@@ -701,14 +701,14 @@ def run_screening(
         total_failures += int(d["tech_failures"])
         parse_failures += int(d["parse_failures"])
         retries += int(d["retries"])
-        if out not in ("excluded_overlap_sids", "excluded_paper_transfer"):
+        if out not in ("excluded_overlap_sids", "excluded_paper_transfer", "excluded_unverified_origin"):
             eligible_sids.add(sid)
         if out in LABELS:
             decided_count += 1
             if d.get("unanimous"):
                 unanimous_count += 1
         if out in KEEP_LABELS:
-            kept_by_sid[sid].append({"variant_id": vid, "label": out, "difficulty": diff})
+            kept_by_sid[sid].append({"variant_id": vid, "label": out, "difficulty": diff, "origin": orig})
             kept_diff_by_sid[sid].add(diff)
         spot = res_obj.get("spot")
         if spot is not None:
@@ -774,19 +774,26 @@ def run_screening(
 
     dedup_kept_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     dedup_diff_by_sid: Dict[str, Set[str]] = defaultdict(set)
+    dedup_info_by_key: Dict[Tuple[str, str], Dict[str, str]] = {}
     dedup_dup_count = 0
     for sid, items in kept_by_sid.items():
-        seen_norms: Set[str] = set()
+        seen_norms: Dict[str, str] = {}
         seen_vids: Set[str] = set()
         for it in items:
             vid = str(it["variant_id"])
             norm_hw = hw_text_by_key.get((sid, vid), "")
-            if vid in seen_vids or (norm_hw and norm_hw in seen_norms):
+            if vid in seen_vids:
                 dedup_dup_count += 1
+                dedup_info_by_key[(sid, vid)] = {"dedup_status": "duplicate_dropped", "duplicate_reason": "duplicate_variant_id", "duplicate_of": vid}
+                continue
+            if norm_hw and norm_hw in seen_norms:
+                dedup_dup_count += 1
+                dedup_info_by_key[(sid, vid)] = {"dedup_status": "duplicate_dropped", "duplicate_reason": "duplicate_normalized_text", "duplicate_of": seen_norms[norm_hw]}
                 continue
             seen_vids.add(vid)
             if norm_hw:
-                seen_norms.add(norm_hw)
+                seen_norms[norm_hw] = vid
+            dedup_info_by_key[(sid, vid)] = {"dedup_status": "kept", "duplicate_reason": "", "duplicate_of": ""}
             dedup_kept_by_sid[sid].append(it)
             dedup_diff_by_sid[sid].add(str(it["difficulty"]))
     kept_by_sid = dedup_kept_by_sid
@@ -820,7 +827,38 @@ def run_screening(
             "need_dev500_supplement": len(ge1_sids) < DEV_MIN_PROBLEMS,
         }
 
-    # Save server-local manifest (IDs + labels only; no raw text) and spotcheck (0600)
+    # Save server-local per-item ledger (Inbox #15: identity, origin, split, outcome, difficulty, dedup/exclusion info)
+    ledger_rows: List[Dict[str, Any]] = []
+    for d in all_decisions:
+        lsid = str(d.get("source_id") or "")
+        lvid = str(d.get("variant_id") or "")
+        lout = str(d.get("outcome") or "")
+        dinfo = dedup_info_by_key.get((lsid, lvid), {"dedup_status": "na", "duplicate_reason": "", "duplicate_of": ""})
+        excl_reason = lout if lout in ("excluded_paper_transfer", "excluded_unverified_origin", "excluded_overlap_sids") else ""
+        ledger_rows.append(
+            {
+                "split": split_norm,
+                "source_id": lsid,
+                "variant_id": lvid,
+                "origin": str(d.get("origin") or ""),
+                "difficulty": str(d.get("difficulty") or ""),
+                "outcome": lout,
+                "unanimous": bool(d.get("unanimous", False)),
+                "prefilter_hit": bool(d.get("prefilter_hit", False)),
+                "vote_labels": list(d.get("vote_labels") or []),
+                "dedup_status": dinfo["dedup_status"],
+                "duplicate_reason": dinfo["duplicate_reason"],
+                "duplicate_of": dinfo["duplicate_of"],
+                "exclusion_reason": excl_reason,
+            }
+        )
+    write_jsonl_0600(
+        run_dir / f"screen_{split_norm}_per_item_ledger.jsonl",
+        ledger_rows,
+        allow_overwrite=True if resume else allow_overwrite,
+    )
+
+    # Save server-local manifest (IDs + labels + difficulty + origin; no raw text) and spotcheck (0600)
     manifest_rows = [
         {"split": split_norm, "source_id": sid, "qualified": kept_by_sid[sid]}
         for sid in sorted(kept_by_sid)
@@ -955,6 +993,7 @@ def export_j002_manifest(
     skipped_empty_hw_answer = 0
     skipped_unverified_origin = 0
     skipped_excluded_sid = 0
+    export_audit_rows: List[Dict[str, Any]] = []
 
     for entry in read_jsonl(screen_manifest_path):
         sid = str(entry.get("source_id") or "").strip()
@@ -962,6 +1001,7 @@ def export_j002_manifest(
             continue
         if sid in excl:
             skipped_excluded_sid += 1
+            export_audit_rows.append({"split": split_norm, "source_id": sid, "variant_id": "", "action": "skipped_excluded_sid"})
             continue
         entry_split = str(entry.get("split") or "").strip().lower()
         if entry_split and entry_split != split_norm:
@@ -983,14 +1023,17 @@ def export_j002_manifest(
                 continue
             if classify_origin(rec, sid=sid, origin_map=origin_map) != "self_generated":
                 skipped_unverified_origin += 1
+                export_audit_rows.append({"split": split_norm, "source_id": sid, "variant_id": vid, "action": "skipped_unverified_origin"})
                 continue
             hw_text = str(rec.get("homework") or "").strip()
             hw_norm = normalize_t023_text(hw_text)
             if not hw_norm or hw_norm in seen_hw_texts:
+                export_audit_rows.append({"split": split_norm, "source_id": sid, "variant_id": vid, "action": "duplicate_normalized_text"})
                 continue
             hw_ans = "" if rec.get("homework_answer") is None else str(rec.get("homework_answer")).strip()
             if not hw_ans:
                 skipped_empty_hw_answer += 1
+                export_audit_rows.append({"split": split_norm, "source_id": sid, "variant_id": vid, "action": "skipped_empty_hw_answer"})
                 continue
             if not source_problem:
                 source_problem = str(rec.get("example") or "").strip()
@@ -1043,6 +1086,9 @@ def export_j002_manifest(
         "skipped_unverified_origin": skipped_unverified_origin,
         "skipped_excluded_sid": skipped_excluded_sid,
     }
+    audit_path = out_jsonl_path.parent / f"j002_{split_norm}_export_audit_server_only.jsonl"
+    write_jsonl_0600(audit_path, export_audit_rows, allow_overwrite=True)
+
     if below_min and enforce_min_threshold:
         summary = {
             "status": "T092_EXPORT_J002_BELOW_MIN_NEED_SUPPLEMENT",
