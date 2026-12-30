@@ -415,6 +415,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_exp.add_argument("--exclude-sids", default=None)
     p_exp.add_argument("--allow-empty-exclude", action="store_true")
     p_exp.add_argument("--allow-supplement-origin", action="store_true")
+    p_exp.add_argument("--max-problems", type=int, default=None)
     p_exp.add_argument("--allow-below-min", action="store_true")
     p_exp.add_argument("--allow-overwrite", action="store_true")
 
@@ -483,6 +484,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_shg.add_argument("--drafter-max-tokens", type=int, default=1536)
     p_shg.add_argument("--candidates-per-problem", type=int, default=2)
     p_shg.add_argument("--exclude-sids", default=None)
+    p_shg.add_argument("--allow-empty-exclude", action="store_true")
     p_shg.add_argument("--concurrency", type=int, default=32)
     p_shg.add_argument("--max-wall-seconds", type=int, default=3600)
     p_shg.add_argument("--resume", action="store_true")
@@ -590,7 +592,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 temperature=0.0,
                 enable_thinking=bool(args.solver_enable_thinking),
             )
-            excl_sids = _load_id_set(Path(args.exclude_sids), required=True) if args.exclude_sids else set()
+            if not args.exclude_sids and not args.allow_empty_exclude:
+                raise SecurityBoundaryError("supp_hw_gen_requires_exclude_sids")
+            excl_sids = _load_id_set(Path(args.exclude_sids), required=not bool(args.allow_empty_exclude)) if args.exclude_sids else set()
             res = run_supplement_hw_generation(
                 targets=_load_records(Path(args.targets)),
                 drafter_fn=lambda p: drafter_client.complete(p),
@@ -735,6 +739,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 exclude_sids=excl_sids,
                 enforce_min_threshold=not bool(args.allow_below_min),
                 allow_supplement_origin=bool(args.allow_supplement_origin),
+                max_problems=int(args.max_problems) if args.max_problems else None,
                 allow_overwrite=bool(args.allow_overwrite),
             )
             print(format_machine_summary(res))

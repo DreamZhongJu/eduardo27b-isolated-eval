@@ -101,6 +101,8 @@ def run_supplement_hw_generation(
             vid = str(r.get("variant_id") or "")
             sid = str(r.get("source_id") or "")
             if sid and vid:
+                if sid in excl:
+                    continue
                 done_keys.add(f"{sid}|{vid}")
                 existing_rows.append(r)
 
@@ -237,7 +239,9 @@ def run_supplement_hw_generation(
                 "source_id": job["source_id"],
                 "variant_id": job["variant_id"],
                 "origin": "supplement_self_generated",
-                "difficulty": job["difficulty"],
+                "difficulty": "unmeasured",
+                "difficulty_source": "new_hw_unmeasured",
+                "parent_difficulty": job["difficulty"],
                 "example": job["example"],
                 "example_solution": job["example_solution"],
                 "example_answer": job["example_answer"],

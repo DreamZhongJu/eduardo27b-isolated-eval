@@ -980,6 +980,7 @@ def export_j002_manifest(
     exclude_sids: Optional[Set[str]] = None,
     enforce_min_threshold: bool = True,
     allow_supplement_origin: bool = False,
+    max_problems: Optional[int] = None,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
     """Export server-local 0600 JSONL matching J-002 (t093_error_explanation) exact contract.
@@ -1169,9 +1170,19 @@ def export_j002_manifest(
             row["ref_solution_source"] = "t065_reused"
         exported.append(row)
 
+    total_qualified_before_cap = len(exported)
+    capped_out = 0
+    if max_problems is not None and int(max_problems) > 0 and len(exported) > int(max_problems):
+        # Deterministic cap (prioritize problems that already have reused t065 verified reference solutions first!)
+        exported.sort(key=lambda r: (0 if r.get("ref_solution_source") == "t065_reused" else 1, str(r.get("source_id") or "")))
+        capped_out = len(exported) - int(max_problems)
+        exported = exported[: int(max_problems)]
+
     min_problems = TRAIN_MIN_PROBLEMS if split_norm == "train" else DEV_MIN_PROBLEMS
     below_min = len(exported) < min_problems
     extra_counts = {
+        "total_qualified_before_cap": total_qualified_before_cap,
+        "capped_out_over_max": capped_out,
         "skipped_insufficient_hw": skipped_insufficient_hw,
         "skipped_missing_source": skipped_missing_source,
         "skipped_empty_hw_answer": skipped_empty_hw_answer,

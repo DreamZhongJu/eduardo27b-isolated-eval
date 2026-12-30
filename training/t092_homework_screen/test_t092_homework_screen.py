@@ -1113,6 +1113,8 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             self.assertTrue(all(t == main_tid for t in seen_verify_tids))
             supp_row = json.loads((root / "supp_hw.jsonl").read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(supp_row["origin"], "supplement_self_generated")
+            self.assertEqual(supp_row["difficulty"], "unmeasured")
+            self.assertEqual(supp_row["parent_difficulty"], "medium")
 
             # Table 1 from per-item ledgers (Inbox #18 + #19 + #23)
             dl = root / "dev_l.jsonl"
