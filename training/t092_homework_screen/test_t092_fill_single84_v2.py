@@ -502,6 +502,14 @@ class TestT092FillSingle84V2(unittest.TestCase):
             l_dr.write_text("PROGRESS_STAGE round=1 stage=draft done=4/8 elapsed_s=1\nPROGRESS_STAGE round=1 stage=verify done=0/4 elapsed_s=1\nstatus: T092_FILL_R1_PARTIAL_BUDGET\nrc_shell: 2\n", encoding="utf-8")
             aud_dr = audit_prior_run(prior_run_dir=p_dr, prior_log_path=l_dr, single_hw_path=sng)
             self.assertEqual(aud_dr["recoverable_drafts"], 4)
+            # Draft stop with verify done=0/4 MUST still reject draft_calls mismatch!
+            (p_dr / "round_1/fill_r1_diag_summary.json").write_text(json.dumps({
+                "round_idx": 1, "source_batch_id": "2c8d82b4ae574b24",
+                "status": "T092_FILL_R1_PARTIAL_BUDGET", "rc": 2,
+                "draft_calls": 99, "solve_calls": 0, "calls": 99, "failures": 0,
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(SecurityBoundaryError, "draft_calls_mismatch"):
+                audit_prior_run(prior_run_dir=p_dr, prior_log_path=l_dr, single_hw_path=sng)
 
     def test_inbox70_consecutive_budget_stops_preserves_terminals_and_tickets(self) -> None:
         from unittest import mock
@@ -755,6 +763,15 @@ class TestT092FillSingle84V2(unittest.TestCase):
             pj_ovbad, lj_ovbad = _mk_leg_judge("lj_ovbad", tks=tks_4, jlog=jlog_ok, overall_calls=999)
             with self.assertRaisesRegex(SecurityBoundaryError, "overall_calls_mismatch"):
                 audit_prior_run(prior_run_dir=pj_ovbad, prior_log_path=lj_ovbad, single_hw_path=sng)
+
+            # Prefilter row carrying unexpected vote_tickets MUST fail closed!
+            pj_pf, lj_pf = _mk_leg_judge("lj_pf", tks=tks_4, jlog=jlog_ok)
+            _wjl(pj_pf / "round_1/judged_r1.jsonl", [
+                {"cand_key": all_keys[0][0], "source_id": "s1", "homework_id": all_keys[0][1], "pos_idx": 0, "prefilter_hit": False, "calls": len(tks_4), "vote_tickets": tks_4},
+                {"cand_key": all_keys[1][0], "source_id": "s1", "homework_id": all_keys[1][1], "pos_idx": 1, "prefilter_hit": True, "calls": 0, "vote_tickets": [{"ticket_id": "bogus", "v_idx": 0, "attempt": 0}]},
+            ])
+            with self.assertRaisesRegex(SecurityBoundaryError, "legacy_judge_unexpected_calls_nonverified"):
+                audit_prior_run(prior_run_dir=pj_pf, prior_log_path=lj_pf, single_hw_path=sng)
 
 
 if __name__ == "__main__":

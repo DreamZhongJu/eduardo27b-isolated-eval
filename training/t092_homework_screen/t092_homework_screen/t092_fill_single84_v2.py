@@ -249,7 +249,7 @@ def _parse_prior_round_proof(
     ov_p = prior_run_dir / "fill_overall_summary.json"
     if ov_p.exists():
         ov = json.loads(ov_p.read_text(encoding="utf-8"))
-        if is_legacy_budget and round_idx == 1 and int(ov.get("rounds_executed") or 0) == 1:
+        if round_idx == 1 and int(ov.get("rounds_executed") or 0) == 1:
             if int(ov.get("rc", -1)) != 2 or str(ov.get("status") or "") != st:
                 raise SecurityBoundaryError("indeterminate_prior_round:overall_summary_mismatch")
             if "calls" in ov and "calls" in summ and int(ov["calls"]) != int(summ["calls"]):
@@ -288,7 +288,9 @@ def _assert_clean_done_round_artifacts(
             raise SecurityBoundaryError(f"indeterminate_prior_round:missing_clean_done_artifact:{fn}")
     new_paired = read_jsonl(prior_rdir / f"j002_train_new_paired_r{round_idx}.jsonl")
     still_single = read_jsonl(prior_rdir / f"j002_train_still_single_r{round_idx}.jsonl")
-    read_jsonl(prior_rdir / f"j002_train_merged_paired_r{round_idx}.jsonl")
+    merged_paired = read_jsonl(prior_rdir / f"j002_train_merged_paired_r{round_idx}.jsonl")
+    if len(merged_paired) < len(new_paired):
+        raise SecurityBoundaryError(f"indeterminate_prior_round:clean_done_merged_lt_new:r{round_idx}")
     np_sids = {str(r.get("source_id") or "") for r in new_paired}
     ss_sids = {str(r.get("source_id") or "") for r in still_single}
     if "" in np_sids or "" in ss_sids or (np_sids & ss_sids):
@@ -754,7 +756,13 @@ def _check_prefix_closure(
             dk = str(draft_jobs[i]["draft_key"])
             if dk not in done_drafts:
                 raise SecurityBoundaryError(f"indeterminate_prior_round:draft_prefix_gap:{dk}")
-        if pk == "legacy_clean_budget" and "verify_http" not in sld and "verify" not in sld and "judge" not in sld:
+        is_draft_only_stop = (
+            pk == "legacy_clean_budget"
+            and "verify_http" not in sld
+            and "judge" not in sld
+            and ("verify" not in sld or int(sld["verify"][0]) == 0)
+        )
+        if is_draft_only_stop:
             if len(done_drafts) != k_d:
                 raise SecurityBoundaryError(f"indeterminate_prior_round:draft_out_of_range_items:{len(done_drafts)}!={k_d}")
             if "draft_calls" in summ:
@@ -840,7 +848,7 @@ def _check_prefix_closure(
                     if "calls" in jr and int(jr["calls"]) != row_tk_cnt:
                         raise SecurityBoundaryError(f"indeterminate_prior_round:legacy_judge_row_calls_mismatch:{ck}:{jr['calls']}!={row_tk_cnt}")
                     j_calls_sum += row_tk_cnt
-                elif int(jr.get("calls") or 0) != 0:
+                elif int(jr.get("calls") or 0) != 0 or bool(jr.get("vote_tickets")):
                     raise SecurityBoundaryError(f"indeterminate_prior_round:legacy_judge_unexpected_calls_nonverified:{ck}")
             extra_j = set(leg_j.keys()) - j_prefix_keys
             if extra_j:
