@@ -150,6 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--verified-refs-jsonl", type=Path, default=None)
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--deadline-epoch", type=int, default=None)
+    ap.add_argument("--judge-use-completions", action="store_true")
     ap.add_argument("--force-near-author-paper", action="store_true")
     ap.add_argument("--limit-problems", type=int, default=None)
     ap.add_argument("--teacher-url", type=str, default=None)
@@ -190,6 +191,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         j_backend = OpenAIChatBackend(base_url=args.judge_url, model=args.judge_model)
 
         async def _llm_judge(msgs: list[dict[str, str]]) -> str:
+            if args.judge_use_completions:
+                return await j_backend.complete_chat_via_completions(
+                    messages=msgs, temperature=0.0, top_p=1.0, max_tokens=256, enable_thinking=False,
+                )
             res = await j_backend.chat_n(
                 messages=msgs, n=1, temperature=0.0, top_p=1.0, max_tokens=256, enable_thinking=False,
             )

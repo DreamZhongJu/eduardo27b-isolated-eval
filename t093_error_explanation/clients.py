@@ -112,5 +112,47 @@ class OpenAIChatBackend:
                     await asyncio.sleep(0.2 * (2 ** attempt))
         raise RuntimeError(f"vllm_chat_failed:{type(last_exc).__name__}") from last_exc
 
+
+    async def complete_chat_via_completions(
+        self,
+        *,
+        messages: Sequence[Mapping[str, str]],
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_tokens: int = 256,
+        enable_thinking: bool = False,
+    ) -> str:
+        """Send Qwen chat-framed prompt to /v1/completions (for servers without native chat mode)."""
+        parts: list[str] = []
+        for m in messages:
+            role = str(m.get("role") or "user").strip()
+            content = (
+                str(m.get("content") or "")
+                .replace("<|im_start|>", "[im_start]")
+                .replace("<|im_end|>", "[im_end]")
+                .replace("<|endoftext|>", "[endoftext]")
+            )
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        parts.append("<|im_start|>assistant\n" + ("" if enable_thinking else "<think>\n\n</think>\n\n"))
+        prompt = "".join(parts)
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "prompt": prompt,
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "max_tokens": int(max_tokens),
+            "stop": ["<|im_end|>", "<|endoftext|>"],
+        }
+        last_exc: Optional[BaseException] = None
+        for attempt in range(self._max_retries):
+            try:
+                resp = await self._client.completions.create(**kwargs)
+                return str(resp.choices[0].text or "")
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self._max_retries:
+                    await asyncio.sleep(0.2 * (2 ** attempt))
+        raise RuntimeError(f"vllm_completion_failed:{type(last_exc).__name__}") from last_exc
+
     async def close(self) -> None:
         await self._client.close()
