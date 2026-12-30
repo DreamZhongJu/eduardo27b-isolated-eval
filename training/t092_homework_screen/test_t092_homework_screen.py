@@ -1,0 +1,801 @@
+"""CPU unit, boundary, negative, and formal CLI subprocess tests for T-092 Stage 0."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Optional
+
+from t092_homework_screen.t092_client import JudgeRunner, MockJudgeClient, VLLMChatClient, extract_last_boxed, supplement_solve_one
+from t092_homework_screen.t092_core import (
+    CALIB_DENOM,
+    CALIB_MIN_PASS,
+    JUDGE_PROMPT_V0,
+    SecurityBoundaryError,
+    aggregate_votes,
+    assert_no_text_leak_in_summary,
+    assert_not_test_path,
+    assert_resource_limits,
+    build_judge_prompt,
+    check_author_overlap_3way,
+    check_prefilter_similar,
+    is_answer_only_solution,
+    jaccard_5gram_ge_08,
+    normalize_digits_for_prefilter,
+    parse_judge_vote,
+    parse_variants_field,
+    write_json_0600,
+)
+from t092_homework_screen.t092_inventory import parse_quota_net_free_gib, run_inventory
+from t092_homework_screen.t092_pipeline import (
+    assert_test_tag_gate,
+    build_mismatch_pairs,
+    export_j002_manifest,
+    run_calibration,
+    run_screening,
+)
+
+
+GOOD_EX = "A store sells pens for 3 dollars and notebooks for 5 dollars. Total 12 items cost 46 dollars. How many notebooks?"
+GOOD_EX_SOL = "Step 1: Let x be pens and y be notebooks. Step 2: x + y = 12 and 3x + 5y = 46. Step 3: Subtract 3(x+y)=36 to get 2y = 10, so y = 5. Answer: \\boxed{5}."
+
+
+def _make_author_pairs(n: int = 94) -> list:
+    out = []
+    for i in range(n):
+        out.append(
+            {
+                "pair_id": f"auth_{i:03d}",
+                "source_id": f"s{i:03d}",
+                "example_sid": f"s{i:03d}",
+                "homework_sid": f"s{i:03d}",
+                "example": f"Example {i}: buy {i+2} pens and {i+3} notebooks for total {2*i+10} items costing {5*i+20} dollars.",
+                "example_solution": GOOD_EX_SOL,
+                "homework": f"Homework {i}: buy {i+4} teas and {i+5} cakes for total {2*i+14} items costing {5*i+30} dollars.",
+                "homework_solution": "Step 1: Set variables a and b. Step 2: Write total count and cost equations. Step 3: Eliminate a to find b. Answer: \\boxed{6}.",
+                "homework_answer": "6",
+            }
+        )
+    return out
+
+
+class TestT092CoreRules(unittest.TestCase):
+    def test_prompt_exact_and_blinding(self) -> None:
+        self.assertIn("You compare a HOMEWORK problem with a worked EXAMPLE.", JUDGE_PROMPT_V0)
+        self.assertIn('{"label":"A|B|C|D|E","failing_step":"...","copy_works":true|false}', JUDGE_PROMPT_V0)
+        rendered = build_judge_prompt(
+            example="Solve {x} + 1 = 2.",
+            example_solution="Step 1: subtract 1 so x = 1.",
+            homework="Solve {y} + 3 = 5.",
+            homework_solution="Step 1: subtract 3 so y = 2.",
+        )
+        self.assertIn("{x}", rendered)
+        self.assertNotIn("{example}", rendered)
+        for banned in ("origin", "paper_transfer", "student_score", "p_new", "ladder_rank"):
+            self.assertNotIn(banned, rendered.lower())
+
+    def test_digit_placeholder_and_jaccard_boundary(self) -> None:
+        a = "Buy 3 pens and 5 notebooks for 46 dollars total."
+        b = "Buy 7 pens and 9 notebooks for 82 dollars total."
+        self.assertEqual(normalize_digits_for_prefilter(a), normalize_digits_for_prefilter(b))
+        self.assertTrue(check_prefilter_similar(a, b)["prefilter_hit"])
+        # Exact 4/5 = 0.8 boundary via 5-grams: construct two strings with known n-gram counts
+        # "abcde" -> {abcde}; test exact 0.8 (inter=4, union=5) vs 0.75 (inter=3, union=4)
+        self.assertTrue(jaccard_5gram_ge_08("abcdefghi", "abcdefgh"))  # 4/5 == 0.8 exact!
+        self.assertFalse(jaccard_5gram_ge_08("abcdefgh", "abcdefg"))  # 3/4 == 0.75 < 0.8!
+        diff = "Find the area of a right triangle with legs 3 and 4."
+        self.assertFalse(check_prefilter_similar(a, diff)["prefilter_hit"])
+
+    def test_vote_parser_and_cd_invalidation(self) -> None:
+        v_a = parse_judge_vote('1. Match.\n{"label":"A","failing_step":"","copy_works":true}')
+        self.assertTrue(v_a.valid and v_a.label == "A")
+        v_c_ok = parse_judge_vote('1. New step.\n{"label":"C","failing_step":"Step 2 needs ratio","copy_works":false}')
+        self.assertTrue(v_c_ok.valid and v_c_ok.label == "C")
+        v_d_copy = parse_judge_vote('{"label":"D","failing_step":"Step 2","copy_works":true}')
+        self.assertFalse(v_d_copy.valid)
+        self.assertTrue(v_d_copy.parse_ok)
+        self.assertEqual(v_d_copy.reason, "invalid_cd_copy_works_true")
+        v_c_empty = parse_judge_vote('{"label":"C","failing_step":"   ","copy_works":false}')
+        self.assertFalse(v_c_empty.valid)
+        self.assertEqual(v_c_empty.reason, "invalid_cd_empty_failing_step")
+        v_bad = parse_judge_vote("not json at all")
+        self.assertFalse(v_bad.parse_ok)
+        v_fenced = parse_judge_vote('Reasoning...\n```json\n{"label":"B","failing_step":"","copy_works":false}\n```')
+        self.assertTrue(v_fenced.valid and v_fenced.label == "B")
+
+    def test_vote_aggregation_majority_and_three_distinct(self) -> None:
+        va = parse_judge_vote('{"label":"A","failing_step":"","copy_works":true}')
+        vb = parse_judge_vote('{"label":"B","failing_step":"","copy_works":false}')
+        vc = parse_judge_vote('{"label":"C","failing_step":"step 2","copy_works":false}')
+        res_split = aggregate_votes([va, vb, vc])
+        self.assertIsNone(res_split["final_label"])
+        self.assertEqual(res_split["status"], "no_majority")
+        res_maj = aggregate_votes([vc, vc, va])
+        self.assertEqual(res_maj["final_label"], "C")
+        self.assertFalse(res_maj["unanimous"])
+        res_uni = aggregate_votes([vc, vc, vc])
+        self.assertEqual(res_uni["final_label"], "C")
+        self.assertTrue(res_uni["unanimous"])
+
+    def test_parse_retry_limit_at_most_once(self) -> None:
+        calls = {"n": 0}
+
+        def always_bad(prompt: str, seed: Optional[int]) -> str:
+            calls["n"] += 1
+            return "garbage output"
+
+        jr = JudgeRunner(always_bad)
+        res = jr.judge_pair("p")
+        # 3 votes * (1 initial + 1 retry) = 6 max calls
+        self.assertEqual(calls["n"], 6)
+        self.assertEqual(res["retries"], 3)
+        self.assertIsNone(res["final_label"])
+        self.assertEqual(res["status"], "no_majority")
+
+    def test_real_vllm_adapter_sends_3_keyword_seed_requests(self) -> None:
+        import io
+        import urllib.request as ur
+
+        captured = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=180):
+            body = json.loads(req.data.decode("utf-8"))
+            captured.append(body)
+            payload = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '1. Same steps.\n{"label":"A","failing_step":"","copy_works":true}'
+                        }
+                    }
+                ]
+            }
+            return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+        orig_open = ur.urlopen
+        ur.urlopen = _fake_urlopen
+        try:
+            client = VLLMChatClient(["http://127.0.0.1:18410"], model="qwen4-35b-a3b", enable_thinking=False)
+            jr = JudgeRunner(client.complete, concurrency=1)
+            res = jr.judge_pair("test prompt", base_seed=42)
+        finally:
+            ur.urlopen = orig_open
+
+        self.assertEqual(len(captured), 3)
+        self.assertEqual(res["calls"], 3)
+        self.assertEqual(res["tech_failures"], 0)
+        self.assertEqual(res["final_label"], "A")
+        self.assertTrue(res["unanimous"])
+        seeds = [b["seed"] for b in captured]
+        self.assertEqual(len(set(seeds)), 3)
+        for b in captured:
+            self.assertIs(b["chat_template_kwargs"]["enable_thinking"], False)
+            self.assertEqual(b["max_tokens"], 4096)
+
+    def test_nested_boxed_extraction(self) -> None:
+        self.assertEqual(extract_last_boxed(r"Thus the result is \boxed{\frac{1}{2}}."), r"\frac{1}{2}")
+        self.assertEqual(extract_last_boxed(r"First \boxed{3}, final \boxed{a + \frac{b}{c+1}}"), r"a + \frac{b}{c+1}")
+        self.assertIsNone(extract_last_boxed("no boxed answer here"))
+
+    def test_answer_only_and_supplement_solver(self) -> None:
+        self.assertTrue(is_answer_only_solution("\\boxed{42}", "42"))
+        self.assertTrue(is_answer_only_solution("42", "42"))
+        self.assertTrue(is_answer_only_solution("The final answer is 42.", "42"))
+        self.assertTrue(is_answer_only_solution("Answer: 5", None))
+        self.assertFalse(is_answer_only_solution(GOOD_EX_SOL, "5"))
+
+        r_ok = supplement_solve_one(
+            problem_text="Solve x + 2 = 7.",
+            known_answer="5",
+            solver_fn=lambda p: "Step 1: Subtract 2 from both sides to get x = 5. Final answer: \\boxed{5}.",
+        )
+        self.assertEqual(r_ok["status"], "verified")
+
+        r_mismatch = supplement_solve_one(
+            problem_text="Solve x + 2 = 7.",
+            known_answer="5",
+            solver_fn=lambda p: "Step 1: Add 2 to both sides to get x = 9. Final answer: \\boxed{9}.",
+        )
+        self.assertEqual(r_mismatch["status"], "unverified")
+
+        r_ans_only = supplement_solve_one(
+            problem_text="Solve x + 2 = 7.",
+            known_answer="5",
+            solver_fn=lambda p: "\\boxed{5}",
+        )
+        self.assertEqual(r_ans_only["status"], "answer_only")
+
+    def test_security_guards_and_resource_limits(self) -> None:
+        for bad in ("/data/author494/x", "/data/t049_test/a", "/data/t056_test500/b", "/data/test.parquet", "/data/test.jsonl"):
+            with self.assertRaises(SecurityBoundaryError):
+                assert_not_test_path(bad)
+        self.assertEqual(len(parse_variants_field(json.dumps([{"variant_id": "v1", "problem": "p"}]))), 1)
+        self.assertEqual(parse_variants_field(""), [])
+        with self.assertRaises(SecurityBoundaryError):
+            assert_resource_limits(num_gpus=9, max_wall_seconds=100)
+        with self.assertRaises(SecurityBoundaryError):
+            assert_resource_limits(num_gpus=8, max_wall_seconds=10801)
+        with self.assertRaises(SecurityBoundaryError):
+            assert_resource_limits(num_gpus=2, max_wall_seconds=601, smoke=True)
+        with self.assertRaises(SecurityBoundaryError):
+            assert_no_text_leak_in_summary({"example": "secret problem text"})
+        with self.assertRaises(SecurityBoundaryError):
+            assert_no_text_leak_in_summary({"p_new": 0.5})
+        # vLLM client enforces enable_thinking=False
+        client = VLLMChatClient(["http://127.0.0.1:18410"])
+        payload = client.build_payload("hi")
+        self.assertIs(payload["chat_template_kwargs"]["enable_thinking"], False)
+
+    def test_output_protection_0600_no_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "out.json"
+            write_json_0600(p, {"ok": True})
+            mode = stat.S_IMODE(os.stat(p).st_mode)
+            self.assertEqual(mode, 0o600)
+            with self.assertRaises(FileExistsError):
+                write_json_0600(p, {"ok": False})
+
+
+class TestT092CalibrationAndScreening(unittest.TestCase):
+    def test_calibration_84_fail_vs_85_pass_both_groups(self) -> None:
+        author = _make_author_pairs(CALIB_DENOM)
+        mismatch = build_mismatch_pairs(author, seed=42)
+        # Guarantee zero self-pairs and example_answer preserved
+        for mp in mismatch:
+            self.assertNotEqual(mp["example_sid"], mp["homework_sid"])
+            self.assertIn("example_answer", mp)
+
+        # Helper to simulate exact counts: k_ab author A/B, k_e mismatch E
+        def make_judge(k_ab: int, k_e: int) -> JudgeRunner:
+            author_idx = {}
+            for i, p in enumerate(author):
+                author_idx[p["homework"]] = i
+            mismatch_map = {}
+            for i, p in enumerate(mismatch):
+                mismatch_map[(p["example"], p["homework"])] = i
+
+            def script(prompt: str, seed: Optional[int], call_idx: int) -> str:
+                # Extract [EXAMPLE] and [HOMEWORK] blocks
+                ex_part = prompt.split("[EXAMPLE] ", 1)[1].split("\n[EXAMPLE SOLUTION]", 1)[0]
+                hw_part = prompt.split("[HOMEWORK] ", 1)[1].split("\n[HOMEWORK SOLUTION]", 1)[0]
+                if (ex_part, hw_part) in mismatch_map:
+                    idx = mismatch_map[(ex_part, hw_part)]
+                    if idx < k_e:
+                        return '{"label":"E","failing_step":"different concept","copy_works":false}'
+                    return '{"label":"C","failing_step":"bad miss","copy_works":false}'
+                idx = author_idx[hw_part]
+                if idx < k_ab:
+                    return '{"label":"A","failing_step":"","copy_works":true}'
+                return '{"label":"C","failing_step":"step 2","copy_works":false}'
+
+            return JudgeRunner(MockJudgeClient(script))
+
+        with tempfile.TemporaryDirectory() as td:
+            # 84/94 author -> FAIL (can revise once)
+            r84a = run_calibration(
+                author_pairs=author,
+                mismatch_pairs=mismatch,
+                judge=make_judge(84, 94),
+                run_dir=Path(td) / "r84a",
+            )
+            self.assertFalse(r84a["calib_passed"])
+            self.assertFalse(r84a["author_passed"])
+            self.assertTrue(r84a["mismatch_passed"])
+            self.assertEqual(r84a["status"], "T092_CALIB_FAIL_CAN_REVISE_ONCE")
+
+            # 84/94 mismatch -> FAIL (must follow prior rev 0 failure in same run_dir or fresh rev 0)
+            r84m_dir = Path(td) / "r84m"
+            run_calibration(
+                author_pairs=author,
+                mismatch_pairs=mismatch,
+                judge=make_judge(94, 84),
+                run_dir=r84m_dir,
+                prompt_revision=0,
+            )
+            r84m = run_calibration(
+                author_pairs=author,
+                mismatch_pairs=mismatch,
+                judge=make_judge(94, 84),
+                run_dir=r84m_dir,
+                prompt_revision=1,
+                allow_overwrite=True,
+            )
+            self.assertFalse(r84m["calib_passed"])
+            self.assertEqual(r84m["status"], "T092_CALIB_STOP_FAILED")
+            # Re-running rev 0 in same run_dir without allow_overwrite refused!
+            with self.assertRaises(SecurityBoundaryError):
+                run_calibration(
+                    author_pairs=author,
+                    mismatch_pairs=mismatch,
+                    judge=make_judge(94, 94),
+                    run_dir=r84m_dir,
+                    prompt_revision=0,
+                )
+
+            # Prompt revision >= 2 refused!
+            with self.assertRaises(SecurityBoundaryError):
+                run_calibration(
+                    author_pairs=author,
+                    mismatch_pairs=mismatch,
+                    judge=make_judge(94, 94),
+                    run_dir=Path(td) / "rrev2",
+                    prompt_revision=2,
+                )
+
+            # 85/94 & 85/94 -> PASS!
+            r85 = run_calibration(
+                author_pairs=author,
+                mismatch_pairs=mismatch,
+                judge=make_judge(85, 85),
+                run_dir=Path(td) / "r85",
+                old_changed_pairs=author[:3],
+            )
+            self.assertTrue(r85["calib_passed"])
+            self.assertEqual(r85["status"], "T092_CALIB_PASS")
+            self.assertEqual(r85["author_ab"], CALIB_MIN_PASS)
+            self.assertEqual(r85["mismatch_e"], CALIB_MIN_PASS)
+            self.assertTrue(r85["old_changed_descriptive"]["descriptive_only"])
+            # Spotcheck capped at 5 per A-D
+            self.assertLessEqual(r85["spotcheck_counts"]["A"], 5)
+
+    def test_screening_isolation_prefilter_reconcile_resume_and_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cal_dir = root / "cal"
+            author = _make_author_pairs(4)
+            mismatch = build_mismatch_pairs(author, seed=42)
+
+            def pass_script(prompt: str, seed: Optional[int], call_idx: int) -> str:
+                if "Homework" in prompt and "Example" in prompt:
+                    ex_i = prompt.split("Example ", 1)[1].split(":", 1)[0]
+                    hw_i = prompt.split("Homework ", 1)[1].split(":", 1)[0]
+                    if ex_i == hw_i:
+                        return '{"label":"A","failing_step":"","copy_works":true}'
+                    return '{"label":"E","failing_step":"diff","copy_works":false}'
+                return '{"label":"A","failing_step":"","copy_works":true}'
+
+            run_calibration(
+                author_pairs=author,
+                mismatch_pairs=mismatch,
+                judge=JudgeRunner(MockJudgeClient(pass_script)),
+                run_dir=cal_dir,
+                expected_denom=4,
+                min_pass=4,
+            )
+
+            records = [
+                # 1. paper_transfer blocked from main exam
+                {
+                    "source_id": "t1",
+                    "variant_id": "v_pt",
+                    "origin": "paper_transfer",
+                    "ladder_rank": 0,
+                    "example": GOOD_EX,
+                    "example_solution": GOOD_EX_SOL,
+                    "homework": "Different problem entirely about geometry triangles and angles.",
+                    "homework_solution": GOOD_EX_SOL,
+                },
+                # 2. author overlap text blocked even if mislabeled self_generated
+                {
+                    "source_id": "t1",
+                    "variant_id": "v_ov",
+                    "origin": "self_generated",
+                    "ladder_rank": 1,
+                    "example": GOOD_EX,
+                    "example_solution": GOOD_EX_SOL,
+                    "homework": "Author transfer text about apples and pears costing 10 dollars.",
+                    "homework_solution": GOOD_EX_SOL,
+                },
+                # 3. digit-swap prefilter hit
+                {
+                    "source_id": "t1",
+                    "variant_id": "v_numswap",
+                    "origin": "self_generated",
+                    "ladder_rank": 0,
+                    "example": GOOD_EX,
+                    "example_solution": GOOD_EX_SOL,
+                    "homework": "A store sells pens for 7 dollars and notebooks for 9 dollars. Total 20 items cost 156 dollars. How many notebooks?",
+                    "homework_solution": GOOD_EX_SOL,
+                },
+                # 4. qualified C
+                {
+                    "source_id": "t1",
+                    "variant_id": "v_c",
+                    "origin": "self_generated",
+                    "ladder_rank": 0,
+                    "example": GOOD_EX,
+                    "example_solution": GOOD_EX_SOL,
+                    "homework": "CHANGED_KEY Folders are twice the pens. Write a three-variable system and solve.",
+                    "homework_solution": "Step 1: Let f be folders. Step 2: x=2f. Step 3: Solve 3f+y=12 and 11f+5y=46. Answer: \\boxed{4}.",
+                },
+                # 5. qualified D
+                {
+                    "source_id": "t1",
+                    "variant_id": "v_d",
+                    "origin": "self_generated",
+                    "ladder_rank": 2,
+                    "example": GOOD_EX,
+                    "example_solution": GOOD_EX_SOL,
+                    "homework": "DIFF_METHOD Find all nonnegative integer pairs buying pens and notebooks summing to 46.",
+                    "homework_solution": "Step 1: Solve linear Diophantine 3x+5y=46. Step 2: List valid pairs. Answer: \\boxed{3}.",
+                },
+                # 6. missing solution with failed supplement
+                {
+                    "source_id": "t2",
+                    "variant_id": "v_miss",
+                    "origin": "self_generated",
+                    "ladder_rank": 1,
+                    "example": GOOD_EX,
+                    "example_solution": GOOD_EX_SOL,
+                    "homework": "UNIQUE_MISSING Compute something with unknown steps and check.",
+                    "homework_solution": "",
+                    "homework_answer": "99",
+                },
+                # 7. excluded Dev-500 overlap
+                {
+                    "source_id": "dev_excl",
+                    "variant_id": "v_ex",
+                    "origin": "self_generated",
+                    "ladder_rank": 1,
+                    "example": GOOD_EX,
+                    "example_solution": GOOD_EX_SOL,
+                    "homework": "Should be skipped due to dev exclusion.",
+                    "homework_solution": GOOD_EX_SOL,
+                },
+            ]
+
+            def scr_script(prompt: str, seed: Optional[int], call_idx: int) -> str:
+                if "DIFF_METHOD" in prompt:
+                    return '{"label":"D","failing_step":"must use Diophantine method","copy_works":false}'
+                if "CHANGED_KEY" in prompt:
+                    return '{"label":"C","failing_step":"new relation x=2f","copy_works":false}'
+                return '{"label":"A","failing_step":"","copy_works":true}'
+
+            out_dir = root / "scr"
+            res = run_screening(
+                split="train",
+                records=records,
+                judge=JudgeRunner(MockJudgeClient(scr_script)),
+                run_dir=out_dir,
+                calib_lock_path=cal_dir / "calib_lock.json",
+                author_transfer_by_sid={"t1": "Author transfer text about apples and pears costing 10 dollars."},
+                exclude_sids={"dev_excl"},
+                t065_ref_sids={"t1"},
+                is_mock=True,
+            )
+            self.assertEqual(res["rc"], 0)
+            self.assertTrue(res["reconcile_ok"])
+            self.assertEqual(res["outcomes"]["excluded_paper_transfer"], 2)
+            self.assertEqual(res["outcomes"]["excluded_overlap_sids"], 1)
+            self.assertEqual(res["outcomes"]["prefilter_dropped"], 1)
+            self.assertEqual(res["outcomes"]["missing_sol_dropped"], 1)
+            self.assertEqual(res["kept_c"], 1)
+            self.assertEqual(res["kept_d"], 1)
+            self.assertEqual(res["allocation"]["qualified_ge2_problems"], 1)
+            self.assertEqual(res["allocation"]["qualified_ge2_t065_intersection"], 1)
+            self.assertTrue(res["allocation"]["need_supplement_gen"])
+
+            # 5) Test resume preserves spotcheck and accumulates calls
+            res_r1 = run_screening(
+                split="train",
+                records=records,
+                judge=JudgeRunner(MockJudgeClient(scr_script)),
+                run_dir=root / "scr_resume",
+                calib_lock_path=cal_dir / "calib_lock.json",
+                author_transfer_by_sid={"t1": "Author transfer text about apples and pears costing 10 dollars."},
+                exclude_sids={"dev_excl"},
+                t065_ref_sids={"t1"},
+                is_mock=True,
+            )
+            spot_before = (root / "scr_resume" / "screen_train_spotcheck_server_only.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(spot_before), 2)
+            extra = list(records) + [{
+                "source_id": "t3",
+                "variant_id": "v_c2",
+                "origin": "self_generated",
+                "ladder_rank": 0,
+                "example": GOOD_EX,
+                "example_solution": GOOD_EX_SOL,
+                "homework": "CHANGED_KEY New constraint on folders.",
+                "homework_solution": "Step 1: Let f be folders. Step 2: Solve for f. Answer: \\boxed{2}.",
+            }]
+            res_r2 = run_screening(
+                split="train",
+                records=extra,
+                judge=JudgeRunner(MockJudgeClient(scr_script)),
+                run_dir=root / "scr_resume",
+                calib_lock_path=cal_dir / "calib_lock.json",
+                author_transfer_by_sid={"t1": "Author transfer text about apples and pears costing 10 dollars."},
+                exclude_sids={"dev_excl"},
+                t065_ref_sids={"t1"},
+                resume=True,
+                concurrency=2,
+                is_mock=True,
+            )
+            spot_after = (root / "scr_resume" / "screen_train_spotcheck_server_only.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(spot_after), 3)
+            self.assertEqual(res_r2["calls"], res_r1["calls"] + 3)
+            self.assertEqual(res_r2["remaining_per_problem_hist"], {"0": 1, "1": 1, "2": 1})  # t2=0, t3=1, t1=2; dev_excl excluded!
+
+            # Also test is_mock=False refuses calib_lock created with expected_denom != 94
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(
+                    split="train",
+                    records=records,
+                    judge=JudgeRunner(MockJudgeClient(scr_script)),
+                    run_dir=root / "scr_mock_refused",
+                    calib_lock_path=cal_dir / "calib_lock.json",
+                    exclude_sids={"dev_excl"},
+                    is_mock=False,
+                    allow_mock_calib=False,
+                )
+
+            # Prompt tampering rejected even if version matches!
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(
+                    split="train",
+                    records=records,
+                    judge=JudgeRunner(MockJudgeClient(scr_script)),
+                    run_dir=root / "scr_tamper",
+                    calib_lock_path=cal_dir / "calib_lock.json",
+                    prompt_template=JUDGE_PROMPT_V0 + "\nExtra line",
+                    allow_mock_calib=True,
+                )
+
+            # Resume meta mismatch rejected!
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(
+                    split="train",
+                    records=records,
+                    judge=JudgeRunner(MockJudgeClient(scr_script)),
+                    run_dir=root / "scr_resume",
+                    calib_lock_path=cal_dir / "calib_lock.json",
+                    prompt_version="v_other",
+                    resume=True,
+                    allow_mock_calib=True,
+                )
+
+            # Test split rejected!
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(
+                    split="test",
+                    records=records,
+                    judge=JudgeRunner(MockJudgeClient(scr_script)),
+                    run_dir=root / "scr_test",
+                    calib_lock_path=cal_dir / "calib_lock.json",
+                    is_mock=True,
+                )
+
+    def test_test_tag_gate_blocked(self) -> None:
+        with self.assertRaises(SecurityBoundaryError):
+            assert_test_tag_gate(freeze_manifest_path=None, dual_review_approved=False, owner_approved_test_tag=False)
+
+    def test_inventory_synthetic_no_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t065_ref = root / "ref_solutions_300.jsonl"
+            t065_ref.write_text(
+                json.dumps({"source_id": "s1", "verified": True, "ref_solution": GOOD_EX_SOL}) + "\n"
+                + json.dumps({"source_id": "s2", "verified": True, "ref_solution": "\\boxed{5}"}) + "\n"
+                + json.dumps({"source_id": "s3_nover", "ref_solution": GOOD_EX_SOL}) + "\n"
+                + json.dumps({"source_id": "s4_false", "verified": False, "ref_solution": GOOD_EX_SOL}) + "\n",
+                encoding="utf-8",
+            )
+            train_j = root / "train.jsonl"
+            train_j.write_text(
+                json.dumps({"source_id": "s1", "problem": GOOD_EX, "variants": [{"variant_id": "v1", "problem": "hw1"}]}) + "\n"
+                + json.dumps({"source_id": "s_str", "problem": GOOD_EX, "variants": json.dumps([{"variant_id": "v2", "problem": "hw2"}])}) + "\n",
+                encoding="utf-8",
+            )
+            inv = run_inventory(base_dir=root, shm_dir=root, train_path=train_j, t065_ref_path=t065_ref)
+            self.assertEqual(inv["status"], "T092_INVENTORY_OK")
+            self.assertEqual(inv["rc"], 0)
+            self.assertEqual(inv["t065_ref_solutions"]["verified_complete_sids"], 1)
+            self.assertEqual(inv["t065_ref_solutions"]["missing_verified_rows"], 1)
+            self.assertEqual(inv["t065_ref_solutions"]["verified_false_rows"], 1)
+            self.assertEqual(inv["t065_ref_solutions"]["answer_only_rows"], 1)
+            self.assertEqual(inv["train_pool"]["joinable_with_t065_ref"], 1)
+            self.assertEqual(inv["train_pool"]["total_variants"], 2)
+
+            # Corrupt JSONL -> load_error MUST fail inventory (never report OK!)
+            bad_train = root / "bad_train.jsonl"
+            bad_train.write_text("{corrupt json\n", encoding="utf-8")
+            inv_bad = run_inventory(base_dir=root, shm_dir=root, train_path=bad_train, t065_ref_path=t065_ref)
+            self.assertEqual(inv_bad["status"], "T092_INVENTORY_FAILED")
+            self.assertEqual(inv_bad["rc"], 1)
+            self.assertGreaterEqual(inv_bad["failures"], 1)
+
+            # Quota parser
+            q = parse_quota_net_free_gib("Filesystem space quota limit\n/dev/nvme1n1 294G 300G 500G\n")
+            self.assertTrue(q["parsed"])
+            self.assertEqual(q["soft_net_free_gib"], 6.0)
+            self.assertTrue(q["under_15gib_soft_warn"])
+
+    def test_inventory_missing_extra_info_blocks_full_read(self) -> None:
+        import sys
+        import types
+        fake_pq = types.ModuleType("pyarrow.parquet")
+
+        class _FakeSchema:
+            names = ["source_id", "p_new", "student_score"]
+
+        fake_pq.read_schema = lambda _p: _FakeSchema()
+        called_cols = []
+        fake_pq.read_table = lambda _p, columns=None: called_cols.append(columns)
+        fake_pa = types.ModuleType("pyarrow")
+        fake_pa.parquet = fake_pq
+        old_pa, old_pq = sys.modules.get("pyarrow"), sys.modules.get("pyarrow.parquet")
+        sys.modules["pyarrow"] = fake_pa
+        sys.modules["pyarrow.parquet"] = fake_pq
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                pq_file = root / "no_extra_info.parquet"
+                pq_file.write_bytes(b"PAR1")
+                inv = run_inventory(base_dir=root, shm_dir=root, train_path=pq_file)
+                self.assertEqual(inv["status"], "T092_INVENTORY_FAILED")
+                self.assertEqual(inv["rc"], 1)
+                self.assertEqual(inv["train_pool"]["load_error"], "ValueError")
+                self.assertEqual(called_cols, [])  # MUST NOT fall back to read_table(columns=None)!
+        finally:
+            if old_pa is None:
+                sys.modules.pop("pyarrow", None)
+            else:
+                sys.modules["pyarrow"] = old_pa
+            if old_pq is None:
+                sys.modules.pop("pyarrow.parquet", None)
+            else:
+                sys.modules["pyarrow.parquet"] = old_pq
+
+    def test_export_j002_manifest_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            man_in = root / "screen_train_manifest.jsonl"
+            man_in.write_text(
+                json.dumps({
+                    "split": "train",
+                    "source_id": "t1",
+                    "qualified": [
+                        {"variant_id": "v_c", "label": "C", "difficulty": "easy"},
+                        {"variant_id": "v_d", "label": "D", "difficulty": "hard"},
+                    ],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            recs = [
+                {"source_id": "t1", "variant_id": "v_c", "example": GOOD_EX, "example_answer": "5", "homework": "hw C", "homework_answer": "4"},
+                {"source_id": "t1", "variant_id": "v_d", "example": GOOD_EX, "example_answer": "5", "homework": "hw D", "homework_answer": "3"},
+            ]
+            out_j = root / "j002_train.jsonl"
+            res_below = export_j002_manifest(
+                split="train",
+                screen_manifest_path=man_in,
+                records=recs,
+                out_jsonl_path=root / "j002_blocked.jsonl",
+                t065_ref_map={"t1": GOOD_EX_SOL},
+                enforce_min_threshold=True,
+            )
+            self.assertEqual(res_below["status"], "T092_EXPORT_J002_BELOW_MIN_NEED_SUPPLEMENT")
+            self.assertEqual(res_below["rc"], 2)
+            self.assertFalse(res_below["manifest_written"])
+            self.assertFalse((root / "j002_blocked.jsonl").exists())
+
+            res = export_j002_manifest(
+                split="train",
+                screen_manifest_path=man_in,
+                records=recs,
+                out_jsonl_path=out_j,
+                t065_ref_map={"t1": GOOD_EX_SOL},
+                enforce_min_threshold=False,
+            )
+            self.assertEqual(res["status"], "T092_EXPORT_J002_OK")
+            self.assertEqual(res["exported_problems"], 1)
+            self.assertEqual(res["exported_with_t065_ref"], 1)
+            row = json.loads(out_j.read_text(encoding="utf-8").strip())
+            self.assertEqual(row["split"], "train")
+            self.assertEqual(row["ref_solution_source"], "t065_reused")
+            self.assertEqual(len(row["homeworks"]), 2)
+            self.assertEqual(row["homeworks"][0]["source_type"], "self_built")
+            self.assertEqual(row["homeworks"][0]["grade_label"], "C")
+
+    def test_cli_end_to_end_subprocess(self) -> None:
+        repo_root = Path(__file__).resolve().parent
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONPATH"] = str(repo_root)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            author_path = root / "author.jsonl"
+            author_path.write_text(
+                "\n".join(json.dumps(r) for r in _make_author_pairs(4)) + "\n",
+                encoding="utf-8",
+            )
+            mismatch_pairs = build_mismatch_pairs(_make_author_pairs(4), seed=42)
+            for mp in mismatch_pairs:
+                mp["homework"] = "MISMATCH_TAG " + mp["homework"]
+            mismatch_path = root / "mismatch.jsonl"
+            mismatch_path.write_text(
+                "\n".join(json.dumps(r) for r in mismatch_pairs) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1) CLI inventory
+            p_inv = subprocess.run(
+                [sys.executable, "-B", "-m", "t092_homework_screen.t092_cli", "inventory", "--base-dir", str(root), "--shm-dir", str(root)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_inv.returncode, 0, msg=p_inv.stdout + p_inv.stderr)
+            self.assertIn("status: T092_INVENTORY_OK", p_inv.stdout)
+
+            # 2) CLI calibrate (pass)
+            cal_dir = root / "cal"
+            p_cal = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "t092_homework_screen.t092_cli", "calibrate",
+                    "--author-pairs", str(author_path),
+                    "--mismatch-pairs", str(mismatch_path),
+                    "--run-dir", str(cal_dir),
+                    "--expected-denom", "4",
+                    "--min-pass", "4",
+                    "--mock-mode", "calib_pass",
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_cal.returncode, 0, msg=p_cal.stdout + p_cal.stderr)
+            self.assertIn("status: T092_CALIB_PASS", p_cal.stdout)
+
+            # 3) CLI screen (mix + mock-solver + concurrency)
+            rec_path = root / "train_records.jsonl"
+            rec_path.write_text(
+                json.dumps({
+                    "source_id": "s1", "variant_id": "v1", "origin": "self_generated", "ladder_rank": 0,
+                    "example": GOOD_EX, "example_solution": GOOD_EX_SOL,
+                    "homework": "CHANGED_KEY Add folders relation and solve system.", "homework_solution": "", "homework_answer": "5",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            p_scr = subprocess.run(
+                [
+                    sys.executable, "-B", "-m", "t092_homework_screen.t092_cli", "screen",
+                    "--split", "train",
+                    "--records", str(rec_path),
+                    "--run-dir", str(root / "scr"),
+                    "--calib-lock", str(cal_dir / "calib_lock.json"),
+                    "--mock-mode", "screen_mix",
+                    "--mock-solver", "verified",
+                    "--allow-empty-exclude",
+                    "--allow-mock-calib",
+                    "--concurrency", "2",
+                    "--vote-concurrency", "2",
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_scr.returncode, 0, msg=p_scr.stdout + p_scr.stderr)
+            self.assertIn("status: T092_SCREEN_TRAIN_DONE", p_scr.stdout)
+            self.assertIn("kept_c: 1", p_scr.stdout)
+
+            # 4) CLI test-tag hard blocked
+            p_tst = subprocess.run(
+                [sys.executable, "-B", "-m", "t092_homework_screen.t092_cli", "test-tag"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_tst.returncode, 4)
+            self.assertIn("T092_TEST_ACCESS_BLOCKED", p_tst.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
