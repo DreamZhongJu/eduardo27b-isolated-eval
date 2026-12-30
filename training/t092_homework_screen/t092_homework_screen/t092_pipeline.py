@@ -150,6 +150,7 @@ def run_calibration(
     allow_mock_calib: bool = False,
     allow_supplement_origin: bool = False,
     allow_c_only_fallback: bool = False,
+    allow_relaxed_mismatch_70: bool = False,
     history_file: Optional[Path] = None,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
@@ -456,6 +457,7 @@ def run_screening(
     allow_mock_calib: bool = False,
     allow_supplement_origin: bool = False,
     allow_c_only_fallback: bool = False,
+    allow_relaxed_mismatch_70: bool = False,
     history_file: Optional[Path] = None,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
@@ -478,6 +480,20 @@ def run_screening(
     if calib_dual_passed:
         active_keep_labels: FrozenSet[str] = KEEP_LABELS
         keep_labels_policy = "CD_dual_pass"
+    elif allow_relaxed_mismatch_70:
+        # Inbox #31 (owner decision 2026-12-30): author MUST stay >= 85/94; mismatch relaxed 85 -> 70 (C+D if >=70, C-only if <70).
+        _auth_ab = int(calib_lock.get("author_ab", -1))
+        _min_p = int(calib_lock.get("min_pass", CALIB_MIN_PASS))
+        _mis_e = int(calib_lock.get("mismatch_e", -1))
+        if _auth_ab < _min_p:
+            raise SecurityBoundaryError(f"relaxed_policy_author_below_85:auth_ab={_auth_ab},min_pass={_min_p}")
+        if _mis_e >= 70:
+            active_keep_labels = KEEP_LABELS
+            keep_labels_policy = "CD_relaxed_mismatch_70"
+        else:
+            active_keep_labels = frozenset(("C",))
+            keep_labels_policy = "C_only_mismatch_below_70"
+            c_only_policy_active = True
     elif allow_c_only_fallback:
         # Inbox #30: verify STRICTLY from recorded numbers (never fake dual-line pass!)
         _auth_ab = int(calib_lock.get("author_ab", -1))
@@ -1067,7 +1083,7 @@ def export_j002_manifest(
     if not expected_batch_id:
         raise SecurityBoundaryError("j002_missing_summary_run_batch_id")
     exp_policy = str(scr_sum.get("keep_labels_policy") or "CD_dual_pass")
-    if exp_policy == "C_only_fallback" or list(scr_sum.get("allowed_keep_labels") or []) == ["C"]:
+    if exp_policy in ("C_only_fallback", "C_only_mismatch_below_70") or list(scr_sum.get("allowed_keep_labels") or []) == ["C"]:
         export_keep_labels: FrozenSet[str] = frozenset(("C",))
     else:
         export_keep_labels = KEEP_LABELS

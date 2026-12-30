@@ -625,6 +625,7 @@ def render_table1_from_ledgers(
     dev_records_paths: Optional[Sequence[Path]] = None,
     calib_rev0_summary: Optional[Mapping[str, Any]] = None,
     c_only_policy: bool = False,
+    relaxed_mismatch_70: bool = False,
 ) -> str:
     """Recompute Section 6 Table 1 directly from per-item deduplicated ledgers (Inbox #15, #18, #19, #23).
 
@@ -804,9 +805,13 @@ def render_table1_from_ledgers(
     mis_c = int(calib_summary.get("mismatch_c", (calib_summary.get("mismatch_dist") or {}).get("C", 0)))
     cal_pass = "通过" if calib_summary.get("calib_passed") else "未通过"
     branch_note = (
-        f"- 判决分支：**只收“步骤变”（C），全部淘汰“换方法”（D）**（错配组没过原线，因此只收关键步骤变的作业；原论文组 {auth_ab}/{denom} ≥ 85，错配误判为 C 仅 {mis_c} ≤ 5，原双线结果仍记未通过）。"
+        f"- 判决分支：**只收“步骤变”（C），全部淘汰“换方法”（D）**（原论文组 {auth_ab}/{denom} ≥ 85，错配未达线，因此只收关键步骤变的作业；原双 85 结果仍记未通过）。"
         if c_only_policy
-        else f"- 判决分支：**原双线通过，保留“步骤变”（C）与“换方法”（D）**。"
+        else (
+            f"- 判决分支：**错配线原定 85，首轮出数后由主人放松到 70**（原论文组 {auth_ab}/{denom} ≥ 85，错配 {mis_e}/{denom} ≥ 70；原双 85 结果仍记未通过；按原方案保留“步骤变”C 与“换方法”D，两者分列）。"
+            if relaxed_mismatch_70
+            else f"- 判决分支：**原双线通过，保留“步骤变”（C）与“换方法”（D）**。"
+        )
     )
     rev0_line = ""
     if calib_rev0_summary is not None:
@@ -933,6 +938,7 @@ def render_table1_markdown(
     train_summary: Mapping[str, Any],
     calib_rev0_summary: Optional[Mapping[str, Any]] = None,
     c_only_policy: bool = False,
+    relaxed_mismatch_70: bool = False,
 ) -> str:
     """Render Section 6 Table 1 in plain Chinese (no old codenames, no problem IDs, `<20` flagged)."""
     def _fmt_cell(n: int) -> str:
@@ -977,9 +983,13 @@ def render_table1_markdown(
     mis_c = int(calib_summary.get("mismatch_c", (calib_summary.get("mismatch_dist") or {}).get("C", 0)))
     cal_pass = "通过" if calib_summary.get("calib_passed") else "未通过"
     branch_note = (
-        f"- 判决分支：**只收“步骤变”（C），全部淘汰“换方法”（D）**（错配组没过原线，因此只收关键步骤变的作业；原论文组 {auth_ab}/{denom} ≥ 85，错配误判为 C 仅 {mis_c} ≤ 5，原双线结果仍记未通过）。"
+        f"- 判决分支：**只收“步骤变”（C），全部淘汰“换方法”（D）**（原论文组 {auth_ab}/{denom} ≥ 85，错配未达线，因此只收关键步骤变的作业；原双 85 结果仍记未通过）。"
         if c_only_policy
-        else f"- 判决分支：**原双线通过，保留“步骤变”（C）与“换方法”（D）**。"
+        else (
+            f"- 判决分支：**错配线原定 85，首轮出数后由主人放松到 70**（原论文组 {auth_ab}/{denom} ≥ 85，错配 {mis_e}/{denom} ≥ 70；原双 85 结果仍记未通过；按原方案保留“步骤变”C 与“换方法”D，两者分列）。"
+            if relaxed_mismatch_70
+            else f"- 判决分支：**原双线通过，保留“步骤变”（C）与“换方法”（D）**。"
+        )
     )
     rev0_line = ""
     if calib_rev0_summary is not None:

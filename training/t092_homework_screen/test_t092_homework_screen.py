@@ -1319,7 +1319,7 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
                 calib_rev0_summary={"author_ab": 86, "mismatch_e": 73, "author_dist": {"A": 82, "B": 4}, "mismatch_dist": {"C": 3, "D": 12, "E": 73}},
                 c_only_policy=True,
             )
-            self.assertIn("错配组没过原线，因此只收关键步骤变的作业", md)
+            self.assertIn("错配未达线，因此只收关键步骤变的作业", md)
             self.assertIn("首轮校准", md)
             # Export refuses smuggled D row under C_only_fallback policy!
             smug_man = root / "smug_man.jsonl"
@@ -1336,6 +1336,26 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaises(SecurityBoundaryError):
                 run_screening(split="train", records=recs, judge=cd_judge, run_dir=root / "s_stop", calib_lock_path=stop_lock, prompt_version="v1", is_mock=True, allow_c_only_fallback=True)
+
+            # 3) Inbox #31 owner rule: author>=85 & mismatch>=70 -> keeps C+D under CD_relaxed_mismatch_70 (dual 85 stays False!)
+            r31_lock = root / "r31_lock.json"
+            r31_lock.write_text(json.dumps({
+                "passed": False, "is_mock": True, "is_smoke": False, "prompt_version": "v1",
+                "expected_denom": 94, "min_pass": 85, "author_ab": 86, "mismatch_e": 73, "mismatch_c": 3,
+            }), encoding="utf-8")
+            r31_res = run_screening(split="train", records=recs, judge=cd_judge, run_dir=root / "s_r31", calib_lock_path=r31_lock, prompt_version="v1", is_mock=True, allow_relaxed_mismatch_70=True)
+            self.assertFalse(r31_res["calib_dual_passed"])
+            self.assertEqual(r31_res["keep_labels_policy"], "CD_relaxed_mismatch_70")
+            self.assertEqual(r31_res["kept_c_dedup"], 1)
+            self.assertEqual(r31_res["kept_d_dedup"], 1)
+            # Author < 85 STILL blocked even with allow_relaxed_mismatch_70=True!
+            bad_auth_lock = root / "bad_auth_lock.json"
+            bad_auth_lock.write_text(json.dumps({
+                "passed": False, "is_mock": True, "is_smoke": False, "prompt_version": "v1",
+                "expected_denom": 94, "min_pass": 85, "author_ab": 84, "mismatch_e": 90, "mismatch_c": 0,
+            }), encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError):
+                run_screening(split="train", records=recs, judge=cd_judge, run_dir=root / "s_bad_auth", calib_lock_path=bad_auth_lock, prompt_version="v1", is_mock=True, allow_relaxed_mismatch_70=True)
 
 
 if __name__ == "__main__":
