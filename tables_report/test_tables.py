@@ -81,9 +81,84 @@ class TestTablesReportItem17(unittest.TestCase):
             for forbidden in ("SECRET_SID_", "HW_ID_", "SECRET_EX_PROBLEM_", "SECRET_HW_A_"):
                 self.assertNotIn(forbidden, blob)
             # Table 10 gate MUST block when cross_delta_pp <= 0
-            t10_off = build_table10_gate({"comparison_complete": True, "cross_delta_pp": 0.0}, bundle["table2"])
+            t10_off = build_table10_gate({"mode": "full", "rc": 0, "problems_ref_failed_4x": 0, "proceed_to_step4": False}, bundle["table2"])
             self.assertFalse(t10_off["enabled"])
 
+
+    def test_live_qwen4_classify_runner_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            manifest = td / "train.jsonl"
+            run_dir = td / "s23_out"
+            out_dir = td / "live_tables"
+            rows = [{
+                "source_id": f"LIVE_SID_{i}", "split": "train", "source_problem": f"LIVE_EX_{i}", "source_answer": "42",
+                "ref_solution": "Step 1: solve. \\boxed{42}", "ref_solution_verified": True, "ref_solution_source": "t065_reused",
+                "homeworks": [
+                    {"homework_id": f"LH_{i}_A", "problem": f"LHA_{i}", "answer": "99", "grade_label": "C", "source_type": "self_built", "difficulty": "easy"},
+                    {"homework_id": f"LH_{i}_B", "problem": f"LHB_{i}", "answer": "99", "grade_label": "D", "source_type": "self_built", "difficulty": "hard"},
+                ],
+            } for i in range(2)]
+            manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+            r1 = subprocess.run([sys.executable, "-B", "-m", "t093_error_explanation.cli", "--mode", "full", "--manifest", str(manifest), "--run-dir", str(run_dir), "--bootstrap-samples", "100", "--synthetic-backend", "--skip-pkg-check"], capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            r2 = subprocess.run([sys.executable, "-B", "-m", "tables_report.run_qwen4_classify", "--run-dir", str(run_dir), "--out-dir", str(out_dir), "--synthetic-backend", "--bootstrap-samples", "100"], capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            self.assertIn("status: QWEN4_CLASSIFY_AND_TABLES_OK", r2.stdout)
+            md = (out_dir / "tables_2_to_10.md").read_text(encoding="utf-8")
+            self.assertNotIn("LIVE_SID_", md)
+            self.assertNotIn("LIVE_EX_", md)
+            self.assertIn("讲太多", md)
+            self.assertIn("算错", md)
+
+    def test_items22_23_contradiction_smoke_t10_t7_split_t8_partial_and_blank(self) -> None:
+        from t093_error_explanation.isolation import parse_teacher_two_part
+        p_blank = parse_teacher_two_part("   \n  ")
+        self.assertEqual(p_blank["reasons"], ["empty_output"])
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            manifest = td / "train.jsonl"
+            run_dir = td / "s23_out"
+            rows = [{
+                "source_id": f"C_SID_{i}", "split": "train", "source_problem": f"EX_{i}", "source_answer": "42",
+                "ref_solution": "Step 1. \\boxed{42}", "ref_solution_verified": True, "ref_solution_source": "t065_reused",
+                "homeworks": [
+                    {"homework_id": f"CH_{i}_A", "problem": f"HA_{i}", "answer": "99", "grade_label": "C", "source_type": "self_built", "difficulty": "easy"},
+                    {"homework_id": f"CH_{i}_B", "problem": f"HB_{i}", "answer": "99", "grade_label": "D", "source_type": "self_built", "difficulty": "hard"},
+                ],
+            } for i in range(3)]
+            manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+            r = subprocess.run([sys.executable, "-B", "-m", "t093_error_explanation.cli", "--mode", "full", "--manifest", str(manifest), "--run-dir", str(run_dir), "--bootstrap-samples", "100", "--synthetic-backend", "--skip-pkg-check"], capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            # Table 7 split & Table 8 partial (only 1 of 3 classified)
+            t7_p = td / "t7.jsonl"
+            t8_p = td / "t8.jsonl"
+            t7_p.write_text("\n".join([
+                json.dumps({"source_id": "C_SID_0", "error_category": "CALC_ERROR", "addressed_error": True}),
+                json.dumps({"source_id": "C_SID_1", "error_category": "CALC_ERROR", "addressed_error": False}),
+            ]) + "\n", encoding="utf-8")
+            t8_p.write_text(json.dumps({"source_id": "C_SID_0", "reason": "TOO_VERBOSE"}) + "\n", encoding="utf-8")
+            b, md = build_all_tables(run_dir, qwen4_table7_jsonl=t7_p, qwen4_table8_jsonl=t8_p, bootstrap_samples=100)
+            calc_row = next(x for x in b["table7"]["rows"] if x["category"] == "算错")
+            self.assertEqual(calc_row["addressed_n"], 1)
+            self.assertEqual(calc_row["not_addressed_n"], 1)
+            self.assertEqual(b["table8"]["status"], "PARTIAL_CLASSIFIED")
+            self.assertEqual(b["table8"]["unclassified"], 2)
+            self.assertIn("已分类：1 / 3（未分类：2", md)
+            # Smoke mode MUST block Table 10 even if positive delta!
+            t10_smk = build_table10_gate({"mode": "smoke", "status": "SMOKE_DONE", "rc": 0, "problems_ref_failed_4x": 0, "proceed_to_step4": True}, b["table2"])
+            self.assertFalse(t10_smk["enabled"])
+            # Tamper cached score in homework_eval.jsonl -> contradiction detected, comparison_complete=False!
+            hw_p = run_dir / "homework_eval.jsonl"
+            hw_lines = [json.loads(x) for x in hw_p.read_text().splitlines() if x.strip()]
+            hw_lines[0]["detail"]["hw1"]["standard_solution"]["score"] = 0.9999
+            hw_p.write_text("\n".join(json.dumps(x) for x in hw_lines) + "\n", encoding="utf-8")
+            b_bad, _ = build_all_tables(run_dir, bootstrap_samples=100)
+            self.assertFalse(b_bad["table2"]["comparison_complete"])
+            self.assertIn("baseline_cache_contradiction", b_bad["table2"]["reconciliation_errors"])
+            self.assertFalse(b_bad["table10"]["enabled"])
 
 if __name__ == "__main__":
     unittest.main()

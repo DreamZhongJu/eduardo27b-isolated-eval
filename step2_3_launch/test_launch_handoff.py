@@ -65,6 +65,8 @@ class TestLaunchHandoffItem16(unittest.TestCase):
             r = subprocess.run(["bash", str(SH), "--dry-run", "--mode", "smoke", "--manifest", str(tr), "--dev-manifest", str(dv), "--run-dir", "/dev/shm/zhujie_a_group/j002_i16_dry", "--deadline-epoch", str(dl)], capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 0, msg=r.stderr)
             self.assertIn(f"deadline_epoch: {dl}", r.stdout)
+            self.assertIn("fast_ld_library_prefix:", r.stdout)
+            self.assertIn("qwen4_ld_library_prefix:", r.stdout)
 
             # mode=full WITHOUT shared deadline_epoch MUST FAIL
             tm_no_dl = td / "timing_no_dl.json"
@@ -121,6 +123,10 @@ class TestLaunchHandoffItem16(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(repl_p.stat().st_mode), 0o600)
             sids = [json.loads(x)["source_id"] for x in repl_p.read_text().splitlines() if x.strip()]
             self.assertEqual(sids, ["t_ok", "t_rep"])
+            oc_j = json.loads((out / "outcome_check.json").read_text())
+            self.assertTrue(oc_j["verified_in_first_n"])
+            self.assertEqual(oc_j["replaced_positions"], [1])
+            self.assertFalse(oc_j["formal_admission_ok"])
             # deadline_epoch stamped into timing.json
             tm_after = json.loads((cli_dir / "timing.json").read_text())
             self.assertEqual(tm_after["deadline_epoch"], dl)

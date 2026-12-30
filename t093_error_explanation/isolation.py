@@ -265,6 +265,17 @@ def parse_teacher_two_part(
         reasons.append("unexpected_reasoning_content")
     if has_think_tag:
         reasons.append("unexpected_thinking_tag")
+    if not raw.strip():
+        reasons.append("empty_output")
+        return {
+            "ok": False,
+            "reasons": reasons,
+            "diagnosis": "",
+            "explanation": "",
+            "unexpected_thinking": has_think_tag,
+            "has_reasoning_content": has_reasoning,
+            "sft_target": "",
+        }
 
     # Reject duplicated tags
     diag_opens = list(_DIAG_OPEN_RE.finditer(raw))

@@ -34,11 +34,20 @@ MIN_LARGE_FILE_FREE_GIB = 15.0
 EST_STEP4_SHM_PEAK_GIB = 65.0  # ~51 GiB merged 27B + fp32 LoRA/optimizer + temp buffer
 
 
-def assert_step3_passed(summary: Mapping[str, Any], sft_rows: Sequence[Mapping[str, Any]]) -> None:
-    """Hard gate: forbid Step 4 LoRA unless same-run formal Step 3 passed cleanly."""
+def assert_step3_passed(
+    summary: Mapping[str, Any],
+    sft_rows: Sequence[Mapping[str, Any]],
+    outcome_check: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Hard gate: forbid Step 4 LoRA unless same-run formal Step 3 passed ALL final checks."""
     st = str(summary.get("status") or "")
-    if st.upper().startswith("SMOKE"):
-        raise RuntimeError(f"STEP4_BLOCKED: smoke run status={st!r} cannot enter Step 4 training")
+    mode = str(summary.get("mode") or "").strip().lower()
+    if mode == "smoke" or st.upper().startswith("SMOKE"):
+        raise RuntimeError(f"STEP4_BLOCKED: smoke run mode={mode!r} status={st!r} cannot enter Step 4 training")
+    if summary.get("rc") is not None and summary.get("rc") != 0:
+        raise RuntimeError(f"STEP4_BLOCKED: step3 rc={summary.get('rc')!r} != 0")
+    if int(summary.get("problems_ref_failed_4x", 0) or 0) > 0:
+        raise RuntimeError(f"STEP4_BLOCKED: problems_ref_failed_4x={summary.get('problems_ref_failed_4x')} > 0")
     if summary.get("comparison_complete") is not True:
         raise RuntimeError("STEP4_BLOCKED: step3 comparison_complete is not True")
     if summary.get("proceed_to_step4") is not True:
@@ -48,10 +57,19 @@ def assert_step3_passed(summary: Mapping[str, Any], sft_rows: Sequence[Mapping[s
         raise RuntimeError(f"STEP4_BLOCKED: step3 cross_delta_pp={delta!r} <= 0")
     if summary.get("stop_reason") is not None:
         raise RuntimeError(f"STEP4_BLOCKED: step3 stop_reason={summary.get('stop_reason')!r}")
+    if outcome_check is not None:
+        if outcome_check.get("rc") != 0:
+            raise RuntimeError(f"STEP4_BLOCKED: outcome_check rc={outcome_check.get('rc')!r} != 0")
+        if int(outcome_check.get("problems_ref_failed_4x", 0) or 0) > 0:
+            raise RuntimeError("STEP4_BLOCKED: outcome_check reports problems_ref_failed_4x > 0")
+        if outcome_check.get("effect_valid") is not True or outcome_check.get("formal_admission_ok") is not True:
+            raise RuntimeError("STEP4_BLOCKED: outcome_check did not confirm formal admission")
     if not sft_rows:
         raise RuntimeError("STEP4_BLOCKED: sft_selected.jsonl is empty")
     expected_cnt = summary.get("sft_selected_count")
-    if expected_cnt is not None and int(expected_cnt) != len(sft_rows):
+    if not isinstance(expected_cnt, int) or isinstance(expected_cnt, bool):
+        raise RuntimeError(f"STEP4_BLOCKED: missing explicit integer sft_selected_count in summary (got {expected_cnt!r})")
+    if expected_cnt != len(sft_rows):
         raise RuntimeError(
             f"STEP4_BLOCKED: same-run mismatch summary.sft_selected_count={expected_cnt} != len(sft_selected)={len(sft_rows)}"
         )
@@ -98,11 +116,12 @@ def build_step4_sft_datasets(
     *,
     sft_selected_rows: Sequence[Mapping[str, Any]],
     step3_summary: Mapping[str, Any],
+    outcome_check: Optional[Mapping[str, Any]] = None,
     val_ratio: float = 0.05,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Convert Step 3 selected winners (max 2/problem) into thinking-off LoRA SFT records."""
-    assert_step3_passed(step3_summary, sft_selected_rows)
+    assert_step3_passed(step3_summary, sft_selected_rows, outcome_check=outcome_check)
     per_prob_cnt: dict[str, int] = {}
     clean: list[dict[str, Any]] = []
     for row in sft_selected_rows:
@@ -309,7 +328,10 @@ def evaluate_dev_unpicked(
         baseline_complete = (std_inc == 0 and std_ok == int(expected_attempts))
         std_acc = (std_corr / int(expected_attempts)) if baseline_complete else None
 
-        if bool(rec.get("example_all_correct")):
+        raw_ac = rec.get("example_all_correct")
+        if not isinstance(raw_ac, bool):
+            raise ValueError(f"{sid}: example_all_correct must be a strict JSON boolean, got {raw_ac!r}")
+        if raw_ac:
             fallback_all_correct_probs += 1
             accounted_slots += int(expected_slots)
             if not baseline_complete:
@@ -333,26 +355,43 @@ def evaluate_dev_unpicked(
             continue
 
         slots = list(rec.get("slots") or ())
-        present_cnt = len(slots)
-        prob_missing = max(0, int(expected_slots) - present_cnt)
-        prob_extra = max(0, present_cnt - int(expected_slots))
+        # Item 22: verify unique slot_idx in 0..expected_slots-1 when slot_idx is provided
+        seen_slot_idxs: set[int] = set()
+        dup_slot_cnt = 0
+        out_of_range_slot_cnt = 0
+        for s_pos, sl in enumerate(slots):
+            if "slot_idx" in sl and sl["slot_idx"] is not None:
+                sidx = sl["slot_idx"]
+                if not isinstance(sidx, int) or isinstance(sidx, bool) or sidx < 0 or sidx >= int(expected_slots):
+                    out_of_range_slot_cnt += 1
+                elif sidx in seen_slot_idxs:
+                    dup_slot_cnt += 1
+                else:
+                    seen_slot_idxs.add(sidx)
+            else:
+                seen_slot_idxs.add(s_pos)
+        valid_unique_cnt = len(seen_slot_idxs) if (len(seen_slot_idxs) <= int(expected_slots)) else int(expected_slots)
+        prob_missing = max(0, int(expected_slots) - valid_unique_cnt)
+        prob_extra = max(0, len(slots) - int(expected_slots)) + out_of_range_slot_cnt
         missing_slots_total += prob_missing
         extra_slots_total += prob_extra
 
-        # Traverse EVERY present slot even when present_cnt != expected_slots so known
-        # invalid fallbacks (e.g., 1 invalid out of 3 present -> 1/4 fallback + 1 missing) are recorded!
+        # Traverse EVERY present slot even when incomplete so known invalid fallbacks are recorded!
         slot_accs: list[float] = []
         prob_inv = 0
-        prob_inc_slots = prob_missing + prob_extra
-        incomplete_slots += prob_missing + prob_extra
+        prob_inc_slots = prob_missing + prob_extra + dup_slot_cnt
+        incomplete_slots += prob_missing + prob_extra + dup_slot_cnt
         for sl in slots:
             accounted_slots += 1
+            raw_tf = sl.get("technical_failure", False)
+            if not isinstance(raw_tf, bool):
+                raise ValueError(f"{sid}: slot technical_failure must be a strict JSON boolean, got {raw_tf!r}")
             v = validate_teacher_candidate(
                 raw_content=sl.get("raw_content"),
                 reasoning_content=sl.get("reasoning_content"),
                 ref_visible_tokens=int(rec["ref_visible_tokens"]),
                 count_tokens_fn=count_tokens_fn,
-                technical_failure=bool(sl.get("technical_failure", False)),
+                technical_failure=raw_tf,
             )
             if not v["valid"]:
                 prob_inv += 1
@@ -383,19 +422,21 @@ def evaluate_dev_unpicked(
                 continue
             slot_accs.append(int(sl["correct"]) / int(expected_attempts))
 
-        if (not baseline_complete) or prob_missing > 0 or prob_extra > 0 or prob_inc_slots > 0:
+        if (not baseline_complete) or prob_missing > 0 or prob_extra > 0 or dup_slot_cnt > 0 or prob_inc_slots > 0:
             incomplete_probs += 1
             reason = (
-                "slot_count_mismatch" if (prob_missing > 0 or prob_extra > 0)
-                else ("baseline_incomplete" if not baseline_complete else "slot_incomplete")
+                "duplicate_or_oob_slot" if (dup_slot_cnt > 0 or out_of_range_slot_cnt > 0)
+                else ("slot_count_mismatch" if (prob_missing > 0 or prob_extra > 0)
+                      else ("baseline_incomplete" if not baseline_complete else "slot_incomplete"))
             )
             per_problem.append({
                 "source_id": sid, "status": "incomplete_eval",
                 "reason": reason,
                 "all_correct_fallback": False,
-                "present_slots": present_cnt,
+                "present_slots": len(slots),
                 "missing_slots": prob_missing,
                 "extra_slots": prob_extra,
+                "duplicate_slots": dup_slot_cnt,
                 "invalid_slot_fallbacks": prob_inv,
                 "invalid_slot_rate_over_expected": prob_inv / int(expected_slots),
                 "incomplete_slots": prob_inc_slots,

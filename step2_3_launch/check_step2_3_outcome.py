@@ -92,11 +92,22 @@ def check_outcome(
     reported_failed = int(summary.get("problems_ref_failed_4x", 0) or 0)
     failed_count = max(reported_failed, len(failed_ids))
 
+    s_rc = summary.get("rc")
+    s_mode = str(summary.get("mode") or "").strip().lower()
+    s_status = str(summary.get("status") or "")
+    s_comp = summary.get("comparison_complete") is True
+    s_is_smoke = (s_mode == "smoke" or s_status.upper().startswith("SMOKE"))
+    eff_ok = (s_rc == 0 and failed_count == 0 and s_comp and not s_is_smoke)
+    adm_ok = (eff_ok and summary.get("proceed_to_step4") is True and summary.get("stop_reason") is None)
     result: dict[str, Any] = {
-        "status": "OUTCOME_OK",
-        "rc": 0,
-        "effect_valid": True,
-        "proceed_to_step4": bool(summary.get("proceed_to_step4", False)),
+        "status": "OUTCOME_OK" if eff_ok else ("STOP_INCOMPLETE_OR_INVALID_BATCH" if not s_is_smoke else "SMOKE_NOT_FORMAL_ADMISSION"),
+        "rc": 0 if (s_rc == 0 and failed_count == 0) else (int(s_rc) if isinstance(s_rc, int) and s_rc != 0 else 5),
+        "summary_rc": s_rc,
+        "summary_mode": s_mode or None,
+        "comparison_complete": s_comp,
+        "effect_valid": eff_ok,
+        "formal_admission_ok": adm_ok,
+        "proceed_to_step4": adm_ok,
         "problems_ref_failed_4x": failed_count,
         "failed_source_ids_count": len(failed_ids),
         "failed_source_ids": sorted(set(failed_ids)),
@@ -111,6 +122,7 @@ def check_outcome(
         result["status"] = "STOP_REF_FAILED_4X_NEEDS_REPLACEMENT"
         result["rc"] = 5
         result["effect_valid"] = False
+        result["formal_admission_ok"] = False
         result["proceed_to_step4"] = False
 
         if reserve_manifest is not None:
@@ -128,8 +140,8 @@ def check_outcome(
             used_ids = {str(r["source_id"]) for r in train_rows}
             failed_set = set(failed_ids)
             dev_ids = {str(r["source_id"]) for r in dev_rows}
-            kept_train = [r for r in read_jsonl(train_manifest) if str(r.get("source_id") or "") not in failed_set]
-
+            raw_train = read_jsonl(train_manifest)
+            chosen_n = int(summary.get("chosen_problems") or summary.get("problems_total") or len(raw_train))
             candidates = []
             for rr in raw_reserve:
                 rsid = str(rr.get("source_id") or "").strip()
@@ -137,11 +149,30 @@ def check_outcome(
                     continue
                 candidates.append(rr)
             picked = candidates[:failed_count]
+            pick_iter = iter(picked)
+            replaced_rows = []
+            replaced_positions = []
+            picked_ids_placed = []
+            for idx, orig in enumerate(raw_train):
+                if str(orig.get("source_id") or "") in failed_set:
+                    repl = next(pick_iter, None)
+                    if repl is not None:
+                        replaced_rows.append(repl)
+                        replaced_positions.append(idx)
+                        picked_ids_placed.append(str(repl.get("source_id") or ""))
+                else:
+                    replaced_rows.append(orig)
+            for rem_r in pick_iter:
+                replaced_rows.append(rem_r)
+                picked_ids_placed.append(str(rem_r.get("source_id") or ""))
+            first_n_ids = {str(r.get("source_id") or "") for r in replaced_rows[:chosen_n]}
             result["replacement_selected_count"] = len(picked)
             result["reserve_shortfall"] = max(0, failed_count - len(picked))
+            result["replaced_positions"] = replaced_positions
+            result["verified_in_first_n"] = all(pid in first_n_ids for pid in picked_ids_placed)
 
             repl_path = out_dir / "train_replacement_manifest.jsonl"
-            _write_jsonl_excl_0600(repl_path, kept_train + picked)
+            _write_jsonl_excl_0600(repl_path, replaced_rows)
             result["replacement_manifest_path"] = str(repl_path)
         else:
             result["reserve_shortfall"] = failed_count

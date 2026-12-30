@@ -1,0 +1,150 @@
+{
+  "card": "J-002",
+  "step": "full_bundle_v3",
+  "inbox_covered": "items 16-23",
+  "zip_name": "j002-bundle-v3.zip",
+  "zip_bytes": 108336,
+  "member_count": 35,
+  "members": [
+    {
+      "path": "README.md",
+      "bytes": 2764
+    },
+    {
+      "path": "run_t093_step2_3.sh",
+      "bytes": 2260
+    },
+    {
+      "path": "t093_error_explanation/__init__.py",
+      "bytes": 107
+    },
+    {
+      "path": "t093_error_explanation/constants.py",
+      "bytes": 5908
+    },
+    {
+      "path": "t093_error_explanation/isolation.py",
+      "bytes": 22454
+    },
+    {
+      "path": "t093_error_explanation/manifest.py",
+      "bytes": 7570
+    },
+    {
+      "path": "t093_error_explanation/grading.py",
+      "bytes": 9592
+    },
+    {
+      "path": "t093_error_explanation/clients.py",
+      "bytes": 3954
+    },
+    {
+      "path": "t093_error_explanation/selection.py",
+      "bytes": 19065
+    },
+    {
+      "path": "t093_error_explanation/servers.py",
+      "bytes": 3724
+    },
+    {
+      "path": "t093_error_explanation/pipeline.py",
+      "bytes": 33563
+    },
+    {
+      "path": "t093_error_explanation/cli.py",
+      "bytes": 10135
+    },
+    {
+      "path": "t093_error_explanation/test_t093.py",
+      "bytes": 37150
+    },
+    {
+      "path": "step2_3_launch/preflight_handoff_check.py",
+      "bytes": 9878
+    },
+    {
+      "path": "step2_3_launch/check_step2_3_outcome.py",
+      "bytes": 9523
+    },
+    {
+      "path": "step2_3_launch/launch_step2_3_handoff.sh",
+      "bytes": 15302
+    },
+    {
+      "path": "step2_3_launch/test_launch_handoff.py",
+      "bytes": 8980
+    },
+    {
+      "path": "step4_lora/__init__.py",
+      "bytes": 173
+    },
+    {
+      "path": "step4_lora/j001_join.py",
+      "bytes": 7617
+    },
+    {
+      "path": "step4_lora/step4_pipeline.py",
+      "bytes": 25169
+    },
+    {
+      "path": "step4_lora/dev_runner.py",
+      "bytes": 11852
+    },
+    {
+      "path": "step4_lora/step4_cli.py",
+      "bytes": 16593
+    },
+    {
+      "path": "step4_lora/run_t093_step4.sh",
+      "bytes": 3570
+    },
+    {
+      "path": "step4_lora/test_step4.py",
+      "bytes": 14554
+    },
+    {
+      "path": "tables_report/__init__.py",
+      "bytes": 94
+    },
+    {
+      "path": "tables_report/qwen4_classify_hook.py",
+      "bytes": 3622
+    },
+    {
+      "path": "tables_report/build_tables.py",
+      "bytes": 39683
+    },
+    {
+      "path": "tables_report/run_qwen4_classify.py",
+      "bytes": 9907
+    },
+    {
+      "path": "tables_report/test_tables.py",
+      "bytes": 11037
+    },
+    {
+      "path": "step5_grpo/__init__.py",
+      "bytes": 87
+    },
+    {
+      "path": "step5_grpo/grpo_reward.py",
+      "bytes": 4848
+    },
+    {
+      "path": "step5_grpo/verl_config.py",
+      "bytes": 4973
+    },
+    {
+      "path": "step5_grpo/step5_cli.py",
+      "bytes": 4496
+    },
+    {
+      "path": "step5_grpo/run_t093_step5.sh",
+      "bytes": 2237
+    },
+    {
+      "path": "step5_grpo/test_step5.py",
+      "bytes": 7921
+    }
+  ]
+}

@@ -723,5 +723,25 @@ class TestAuditReworkMissingDataParity(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_manifest(p3, expected_split="train")
 
+    def test_item21_grader_pos_neg_exception_and_concurrent(self) -> None:
+        import asyncio
+        from t093_error_explanation.grading import HybridMathGrader
+        def _rv(p: str, g: str) -> bool:
+            if p == "BOOM":
+                raise RuntimeError("boom")
+            return p.strip() == g.strip()
+        gr = HybridMathGrader(rule_verify_fn=_rv)
+        async def _run():
+            return await asyncio.gather(
+                gr.grade(question="q", gold_answer="42", response_text="\\boxed{42}"),
+                gr.grade(question="q", gold_answer="42", response_text="\\boxed{7}"),
+                gr.grade(question="q", gold_answer="42", response_text="\\boxed{BOOM}"),
+            )
+        r_pos, r_neg, r_exc = asyncio.run(_run())
+        self.assertEqual((r_pos["status"], r_pos["is_correct"]), ("ok", True))
+        self.assertEqual((r_neg["status"], r_neg["is_correct"]), ("ok", False))
+        self.assertEqual((r_exc["status"], r_exc["is_correct"]), ("unknown", None))
+        self.assertIn("rule_exception:RuntimeError", r_exc["reason"])
+
 if __name__ == "__main__":
     unittest.main()

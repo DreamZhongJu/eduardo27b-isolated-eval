@@ -137,6 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hw-attempts", type=int, default=HOMEWORK_ATTEMPTS_PER_CANDIDATE)
     ap.add_argument("--bootstrap-samples", type=int, default=DEFAULT_BOOTSTRAP_SAMPLES)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    ap.add_argument("--max-budget-s", type=float, default=None)
     ap.add_argument("--synthetic-backend", action="store_true", help="CPU-only synthetic transport for cu04 self-test")
     ap.add_argument("--skip-pkg-check", action="store_true", help="Only for cu04 synthetic testing")
     return ap
@@ -231,6 +232,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 student_max_tokens=STUDENT_MAX_TOKENS,
                 bootstrap_samples=args.bootstrap_samples,
                 seed=args.seed,
+                max_budget_s=args.max_budget_s,
             )
         finally:
             for b in closables:

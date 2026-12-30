@@ -56,6 +56,9 @@ def normalize_answer_key(expr: str) -> str:
     return _WS_RE.sub("", s).lower()
 
 
+_MV_LOCK = threading.Lock()
+
+
 def _verify_with_math_verify(pred: str, gold: str, *, timeout_s: int = 5) -> bool:
     from math_verify import parse as mv_parse, verify as mv_verify
 
@@ -73,11 +76,13 @@ def _verify_with_math_verify(pred: str, gold: str, *, timeout_s: int = 5) -> boo
         old = signal.signal(signal.SIGALRM, _handler)
         signal.alarm(int(timeout_s))
         try:
-            return _run()
+            with _MV_LOCK:
+                return _run()
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, old)
-    return _run()
+    with _MV_LOCK:
+        return _run()
 
 
 class DuplicateJSONKey(ValueError):
@@ -182,6 +187,7 @@ class HybridMathGrader:
                 "reason": "student_generation_failed",
             }
         pred = str(self._boxed_extract(response_text) or "").strip()
+        rule_exc_name: Optional[str] = None
         if pred:
             try:
                 if bool(self._rule_verify(pred, str(gold_answer or ""))):
@@ -193,8 +199,8 @@ class HybridMathGrader:
                         "extracted_answer": pred,
                         "reason": "rule_match",
                     }
-            except Exception:
-                pass
+            except Exception as exc:
+                rule_exc_name = type(exc).__name__
 
         if self._llm_judge is None:
             if not pred:
@@ -205,6 +211,15 @@ class HybridMathGrader:
                     "truncated": truncated,
                     "extracted_answer": "",
                     "reason": "no_boxed_answer",
+                }
+            if rule_exc_name is not None:
+                return {
+                    "status": "unknown",
+                    "is_correct": None,
+                    "method": "rule",
+                    "truncated": truncated,
+                    "extracted_answer": pred,
+                    "reason": f"rule_exception:{rule_exc_name}",
                 }
             return {
                 "status": "ok",

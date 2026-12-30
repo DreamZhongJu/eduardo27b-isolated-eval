@@ -14,6 +14,7 @@ from .constants import (
     DEFAULT_SEED,
     EXAMPLE_ATTEMPTS_PER_PROBLEM,
     HOMEWORK_ATTEMPTS_PER_CANDIDATE,
+    MAX_STAGE_WALL_SECONDS,
     MAX_TECH_FAILURE_RATE,
     REF_SOLVE_ENABLE_THINKING,
     REF_SOLVE_MAX_ATTEMPTS,
@@ -182,6 +183,7 @@ async def run_step2_3_pipeline(
     student_max_tokens: int = STUDENT_MAX_TOKENS,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     seed: int = DEFAULT_SEED,
+    max_budget_s: Optional[float] = None,
 ) -> dict[str, Any]:
     """Execute Steps 2 & 3 end-to-end with strict two-phase isolation."""
     _ensure_fresh_run_dir(run_dir)
@@ -198,6 +200,7 @@ async def run_step2_3_pipeline(
             smoke_example_s=float(smoke_timing["example_seconds"]),
             smoke_teacher_s=float(smoke_timing["teacher_seconds"]),
             smoke_hw_eval_s=float(smoke_timing["hw_eval_seconds"]),
+            max_budget_s=(MAX_STAGE_WALL_SECONDS if max_budget_s is None else min(float(MAX_STAGE_WALL_SECONDS), float(max_budget_s))),
         )
         if budget_info["status"] != "OK":
             summary = {
@@ -755,6 +758,11 @@ async def run_step2_3_pipeline(
         rc = 0
         # Smoke outputs must never be fed directly into Step 4 training.
         sft_sel_enabled = False
+    elif ref_failed_4x_count > 0:
+        status = "STOP_REF_FAILED_4X_NEEDS_REPLACEMENT"
+        stop_reason = status
+        rc = 5
+        sft_sel_enabled = False
     elif not cross_eval["proceed_to_step4"]:
         status = f"STOP_{cross_eval['stop_reason']}"
         stop_reason = cross_eval["stop_reason"]
@@ -787,6 +795,7 @@ async def run_step2_3_pipeline(
         "dir_1to2_pp": cross_eval["dir_1to2_pp"],
         "dir_2to1_pp": cross_eval["dir_2to1_pp"],
         "truncation_rate": truncation_rate,
+        "mode": mode,
         "spec_version": SPEC_VERSION,
         "problems_total": len(selected_manifest),
         "problems_ref_reused": ref_reused_count,

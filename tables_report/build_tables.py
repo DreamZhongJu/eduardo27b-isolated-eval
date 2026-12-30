@@ -1,12 +1,4 @@
-"""Rebuild J-002 Section 6 Tables 2-10 strictly from machine-local persisted records.
-
-Privacy & reporting rules (J-002 inbox #17):
-  - Equal-weight per problem; deltas in percentage points (explanation - baseline).
-  - Every table states problem count; any cell with < 20 problems is tagged '题少，只看方向'.
-  - Plain-language Chinese prose; NO old experiment codenames in table text.
-  - NO source_ids, homework_ids, or raw problem/solution/explanation text in outputs.
-  - Exclusive O_EXCL 0600 output files.
-"""
+"""Rebuild J-002 Section 6 Tables 2-10 strictly from machine-local persisted records (item 22)."""
 from __future__ import annotations
 
 import argparse
@@ -18,7 +10,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from t093_error_explanation.constants import BASELINE_ARM
 from t093_error_explanation.isolation import assert_not_test_set_path
-from t093_error_explanation.selection import paired_bootstrap_ci_pp
+from t093_error_explanation.selection import _pick_best_slot_complete, paired_bootstrap_ci_pp
 from .qwen4_classify_hook import (
     BACKFIRE_REASONS,
     ERROR_CATEGORIES,
@@ -74,23 +66,28 @@ def _write_json_excl_0600(path: Path, obj: Any) -> None:
 
 def _rebuild_arm_score_from_attempts(arm_rec: Mapping[str, Any], expected_attempts: int = 8) -> dict[str, Any]:
     if arm_rec.get("skipped_invalid_slot") is True:
-        return {"valid": False, "complete": True, "score": 0.0, "correct": 0, "truncated": 0, "planned": 0, "missing": 0, "unknown": 0, "tech_fail": 0, "rebuilt_from_attempts": True}
+        return {
+            "valid": False, "complete": True, "score": 0.0, "correct": 0,
+            "truncated": 0, "planned": 0, "missing": 0, "unknown": 0, "tech_fail": 0,
+            "rebuilt_from_attempts": True, "contradiction": False,
+        }
     atts = list(arm_rec.get("attempts") or ())
     if not atts:
         return {
-            "valid": True,
-            "complete": bool(arm_rec.get("score_is_complete", False)),
-            "score": arm_rec.get("score"),
-            "correct": int(arm_rec.get("correct_count", 0) or 0),
-            "truncated": int(arm_rec.get("truncated_count", 0) or 0),
-            "planned": int(arm_rec.get("planned_attempts", expected_attempts) or expected_attempts),
-            "missing": int(arm_rec.get("missing_count", 0) or 0),
-            "unknown": int(arm_rec.get("unknown_count", 0) or 0),
-            "tech_fail": int(arm_rec.get("tech_fail_count", 0) or 0),
-            "rebuilt_from_attempts": False,
+            "valid": True, "complete": False, "score": None, "correct": 0,
+            "truncated": 0, "planned": int(expected_attempts),
+            "missing": int(expected_attempts), "unknown": 0, "tech_fail": 0,
+            "rebuilt_from_attempts": False, "contradiction": False,
         }
     corr = wrong = unk = tf = miss = trunc = 0
+    seen_att_idxs: set[int] = set()
+    dup_att = False
     for a in atts:
+        ai = a.get("attempt_idx")
+        if isinstance(ai, int) and not isinstance(ai, bool):
+            if ai in seen_att_idxs:
+                dup_att = True
+            seen_att_idxs.add(ai)
         if a.get("truncated"):
             trunc += 1
         st = str(a.get("status") or "").lower()
@@ -105,13 +102,24 @@ def _rebuild_arm_score_from_attempts(arm_rec: Mapping[str, Any], expected_attemp
         else:
             tf += 1
     miss += max(0, int(expected_attempts) - len(atts))
-    complete = (unk == 0 and tf == 0 and miss == 0 and corr + wrong == int(expected_attempts))
+    complete = (not dup_att and unk == 0 and tf == 0 and miss == 0 and corr + wrong == int(expected_attempts))
     score = (corr / int(expected_attempts)) if complete else None
+    contradiction = dup_att
+    if "score" in arm_rec:
+        cs = arm_rec.get("score")
+        if (cs is None) != (score is None):
+            contradiction = True
+        elif cs is not None and score is not None and abs(float(cs) - float(score)) > 1e-9:
+            contradiction = True
+    if "correct_count" in arm_rec and arm_rec.get("correct_count") is not None and int(arm_rec["correct_count"]) != corr:
+        contradiction = True
+    if "truncated_count" in arm_rec and arm_rec.get("truncated_count") is not None and int(arm_rec["truncated_count"]) != trunc:
+        contradiction = True
     return {
-        "valid": True, "complete": complete, "score": score, "correct": corr,
-        "truncated": trunc, "planned": int(expected_attempts),
+        "valid": True, "complete": complete and not contradiction, "score": None if contradiction else score,
+        "correct": corr, "truncated": trunc, "planned": int(expected_attempts),
         "missing": miss, "unknown": unk, "tech_fail": tf,
-        "rebuilt_from_attempts": True,
+        "rebuilt_from_attempts": True, "contradiction": contradiction,
     }
 
 
@@ -131,18 +139,51 @@ def _build_table2_to_6(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[tuple[str, int], dict[str, Any]]]:
     summary = _read_json(run_dir / "summary.json")
     cross_eval = _read_json(run_dir / "cross_homework_eval.json")
+    ref_rows = _read_jsonl(run_dir / "ref_solutions.jsonl") if (run_dir / "ref_solutions.jsonl").is_file() else []
     example_rows = _read_jsonl(run_dir / "example_attempts.jsonl")
     teacher_rows = _read_jsonl(run_dir / "teacher_candidates.jsonl")
     hw_rows = _read_jsonl(run_dir / "homework_eval.jsonl")
 
-    ex_by_sid = {str(r["source_id"]): r for r in example_rows}
-    t_by_key = {(str(r["source_id"]), int(r["slot_idx"])): r for r in teacher_rows}
-    hw_by_sid = {str(r["source_id"]): r for r in hw_rows}
+    recon_errors: list[str] = []
+
+    def _index_unique(rows: Sequence[Mapping[str, Any]], name: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            sid = str(r.get("source_id") or "")
+            if sid in out:
+                recon_errors.append(f"duplicate_source_id_in_{name}")
+            else:
+                out[sid] = dict(r)
+        return out
+
+    ref_by_sid = _index_unique(ref_rows, "ref_solutions") if ref_rows else {}
+    ex_by_sid = _index_unique(example_rows, "example_attempts")
+    hw_by_sid = _index_unique(hw_rows, "homework_eval")
+
+    t_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for r in teacher_rows:
+        key = (str(r.get("source_id") or ""), int(r["slot_idx"]))
+        if key in t_by_key:
+            recon_errors.append("duplicate_slot_in_teacher_candidates")
+        else:
+            t_by_key[key] = dict(r)
+
+    if ref_rows:
+        for sid in hw_by_sid:
+            rr = ref_by_sid.get(sid)
+            if rr is None or rr.get("verified") is not True or not str(rr.get("ref_solution_visible") or "").strip():
+                recon_errors.append("missing_or_unverified_ref_solution")
+    else:
+        recon_errors.append("missing_ref_solutions_file")
+
+    if int(summary.get("problems_ref_failed_4x", 0) or 0) > 0:
+        recon_errors.append("ref_failed_4x_nonzero")
+
     per_prob_eval = {str(p["source_id"]): p for p in (cross_eval.get("per_problem") or ())}
-    comp_ok = bool(cross_eval.get("comparison_complete", False))
+    slot_order = list(range(int(expected_slots)))
 
     prob_stats: list[dict[str, Any]] = []
-    base_trunc_num = base_trunc_den = expl_trunc_num = expl_trunc_den = 0
+    base_trunc_num = base_trunc_den = expl_trunc_num = expl_trunc_den = sel_trunc_num = sel_trunc_den = 0
 
     for sid, hrec in sorted(hw_by_sid.items()):
         det = hrec.get("detail") or {}
@@ -150,19 +191,36 @@ def _build_table2_to_6(
         hw1_d = det.get("hw1") or {}
         hw2_d = det.get("hw2") or {}
         if BASELINE_ARM not in hw1_d or BASELINE_ARM not in hw2_d:
+            recon_errors.append("missing_baseline_arm")
             continue
         b1 = _rebuild_arm_score_from_attempts(hw1_d[BASELINE_ARM], expected_attempts)
         b2 = _rebuild_arm_score_from_attempts(hw2_d[BASELINE_ARM], expected_attempts)
+        if b1["contradiction"] or b2["contradiction"]:
+            recon_errors.append("baseline_cache_contradiction")
+        if not b1["rebuilt_from_attempts"] or not b2["rebuilt_from_attempts"]:
+            recon_errors.append("baseline_missing_attempts")
         base_trunc_num += b1["truncated"] + b2["truncated"]
         base_trunc_den += b1["planned"] + b2["planned"]
 
         s1: dict[int, Optional[float]] = {}
         s2: dict[int, Optional[float]] = {}
+        t1_info: dict[int, dict[str, Any]] = {}
+        t2_info: dict[int, dict[str, Any]] = {}
         s_avg: dict[int, Optional[float]] = {}
         all_slots_ok = b1["complete"] and b2["complete"]
-        for si in range(int(expected_slots)):
-            r1 = _rebuild_arm_score_from_attempts(hw1_d[str(si)], expected_attempts) if str(si) in hw1_d else {"complete": False, "score": None, "truncated": 0, "planned": 0}
-            r2 = _rebuild_arm_score_from_attempts(hw2_d[str(si)], expected_attempts) if str(si) in hw2_d else {"complete": False, "score": None, "truncated": 0, "planned": 0}
+        for si in slot_order:
+            if str(si) not in hw1_d or str(si) not in hw2_d:
+                recon_errors.append("missing_slot_in_homework_eval")
+                all_slots_ok = False
+                s1[si] = s2[si] = s_avg[si] = None
+                continue
+            r1 = _rebuild_arm_score_from_attempts(hw1_d[str(si)], expected_attempts)
+            r2 = _rebuild_arm_score_from_attempts(hw2_d[str(si)], expected_attempts)
+            if r1["contradiction"] or r2["contradiction"]:
+                recon_errors.append("slot_cache_contradiction")
+            if not r1["rebuilt_from_attempts"] or not r2["rebuilt_from_attempts"]:
+                recon_errors.append("slot_missing_attempts")
+            t1_info[si], t2_info[si] = r1, r2
             expl_trunc_num += r1["truncated"] + r2["truncated"]
             expl_trunc_den += r1["planned"] + r2["planned"]
             s1[si], s2[si] = r1["score"], r2["score"]
@@ -177,18 +235,29 @@ def _build_table2_to_6(
         ex_inc = bool(ex_sel.get("incomplete_or_failed", False))
 
         base_avg = ((b1["score"] + b2["score"]) / 2.0) if (b1["complete"] and b2["complete"]) else None
-        slot_avg_vals = [s_avg[si] for si in range(int(expected_slots)) if s_avg[si] is not None]
+        slot_avg_vals = [s_avg[si] for si in slot_order if s_avg[si] is not None]
         mean8 = (sum(slot_avg_vals) / len(slot_avg_vals)) if (all_slots_ok and len(slot_avg_vals) == expected_slots) else None
 
-        pe = per_prob_eval.get(sid) or {}
-        cross_d_pp = pe.get("avg_delta_pp") if "avg_delta_pp" in pe else pe.get("cross_delta_pp")
-        pick_hw1, pick_hw2 = pe.get("pick_from_hw1"), pe.get("pick_from_hw2")
-        hw2_s_vals = [s2[si] for si in range(int(expected_slots)) if s2[si] is not None]
-        hw1_s_vals = [s1[si] for si in range(int(expected_slots)) if s1[si] is not None]
-        hw2_mean8 = (sum(hw2_s_vals) / len(hw2_s_vals)) if len(hw2_s_vals) == expected_slots else None
-        hw1_mean8 = (sum(hw1_s_vals) / len(hw1_s_vals)) if len(hw1_s_vals) == expected_slots else None
-        h12 = ((s2[int(pick_hw1)] - hw2_mean8) * 100.0) if (pick_hw1 is not None and s2.get(int(pick_hw1)) is not None and hw2_mean8 is not None) else None
-        h21 = ((s1[int(pick_hw2)] - hw1_mean8) * 100.0) if (pick_hw2 is not None and s1.get(int(pick_hw2)) is not None and hw1_mean8 is not None) else None
+        pick_hw1 = pick_hw2 = None
+        cross_d_pp = h12 = h21 = None
+        if all_slots_ok and b1["score"] is not None and b2["score"] is not None:
+            p1 = _pick_best_slot_complete(s1, slot_order)
+            p2 = _pick_best_slot_complete(s2, slot_order)
+            pick_hw1, pick_hw2 = int(p1["picked_slot"]), int(p2["picked_slot"])
+            d12_pp = (float(s2[pick_hw1]) - float(b2["score"])) * 100.0
+            d21_pp = (float(s1[pick_hw2]) - float(b1["score"])) * 100.0
+            cross_d_pp = 0.5 * (d12_pp + d21_pp)
+            r_p1, r_p2 = t2_info[pick_hw1], t1_info[pick_hw2]
+            sel_trunc_num += r_p1["truncated"] + r_p2["truncated"]
+            sel_trunc_den += r_p1["planned"] + r_p2["planned"]
+            hw2_m8 = sum(float(s2[si]) for si in slot_order) / expected_slots
+            hw1_m8 = sum(float(s1[si]) for si in slot_order) / expected_slots
+            h12 = (float(s2[pick_hw1]) - hw2_m8) * 100.0
+            h21 = (float(s1[pick_hw2]) - hw1_m8) * 100.0
+            pe = per_prob_eval.get(sid) or {}
+            if "avg_delta_pp" in pe and pe["avg_delta_pp"] is not None and abs(float(pe["avg_delta_pp"]) - cross_d_pp) > 1e-6:
+                recon_errors.append("cross_eval_cache_contradiction")
+
         spread_pp = (max(slot_avg_vals) - min(slot_avg_vals)) * 100.0 if (all_slots_ok and len(slot_avg_vals) == expected_slots) else None
         all_same = (len(set(round(v, 12) for v in slot_avg_vals)) == 1) if (all_slots_ok and len(slot_avg_vals) == expected_slots) else None
         all_same_kind = None
@@ -199,8 +268,9 @@ def _build_table2_to_6(
         prob_stats.append({
             "source_id": sid, "example_correct": ex_corr, "example_incomplete": ex_inc,
             "base_hw1": b1["score"], "base_hw2": b2["score"], "base_avg": base_avg,
-            "mean8_hw1": hw1_mean8, "mean8_hw2": hw2_mean8, "mean8_avg": mean8,
-            "slot_hw1": s1, "slot_hw2": s2, "slot_avg": s_avg,
+            "mean8_hw1": (sum(float(s1[si]) for si in slot_order) / expected_slots) if all_slots_ok else None,
+            "mean8_hw2": (sum(float(s2[si]) for si in slot_order) / expected_slots) if all_slots_ok else None,
+            "mean8_avg": mean8, "slot_hw1": s1, "slot_hw2": s2, "slot_avg": s_avg,
             "cross_expl_acc": (base_avg + cross_d_pp / 100.0) if (base_avg is not None and cross_d_pp is not None) else None,
             "cross_delta_pp": cross_d_pp,
             "delta8_pp": ((mean8 - base_avg) * 100.0) if (mean8 is not None and base_avg is not None) else None,
@@ -209,28 +279,42 @@ def _build_table2_to_6(
             "hw_meta": hm, "all_slots_ok": all_slots_ok,
         })
 
-    n_eval = len(prob_stats)
+    expected_eval_cnt = int(cross_eval.get("evaluated_problems", len(prob_stats)) or 0)
+    if len(prob_stats) != expected_eval_cnt and bool(cross_eval.get("comparison_complete", False)):
+        recon_errors.append("evaluated_problem_count_mismatch")
+
+    comp_ok = (
+        bool(cross_eval.get("comparison_complete", False))
+        and len(recon_errors) == 0
+        and len(prob_stats) > 0
+        and all(p["cross_delta_pp"] is not None for p in prob_stats)
+    )
     base_accs = [p["base_avg"] for p in prob_stats if p["base_avg"] is not None]
     avg8_accs = [p["mean8_avg"] for p in prob_stats if p["mean8_avg"] is not None]
     avg8_deltas = [p["delta8_pp"] for p in prob_stats if p["delta8_pp"] is not None]
     cross_accs = [p["cross_expl_acc"] for p in prob_stats if p["cross_expl_acc"] is not None]
     cross_deltas = [p["cross_delta_pp"] for p in prob_stats if p["cross_delta_pp"] is not None]
     base_trunc = (base_trunc_num / base_trunc_den) if base_trunc_den > 0 else None
-    expl_trunc = (expl_trunc_num / expl_trunc_den) if expl_trunc_den > 0 else None
+    expl_trunc_all8 = (expl_trunc_num / expl_trunc_den) if expl_trunc_den > 0 else None
+    expl_trunc_sel = (sel_trunc_num / sel_trunc_den) if sel_trunc_den > 0 else None
     ci_avg8 = paired_bootstrap_ci_pp(avg8_deltas, n_resamples=bootstrap_samples, seed=seed) if (comp_ok and avg8_deltas) else {"ci_low_pp": None, "ci_high_pp": None}
-    raw_ci_c = cross_eval.get("paired_bootstrap_ci_pp") or {}
-    ci_cross = {"ci_low_pp": raw_ci_c.get("ci_low_pp"), "ci_high_pp": raw_ci_c.get("ci_high_pp")} if comp_ok else {"ci_low_pp": None, "ci_high_pp": None}
+    ci_cross = paired_bootstrap_ci_pp(cross_deltas, n_resamples=bootstrap_samples, seed=seed) if (comp_ok and cross_deltas) else {"ci_low_pp": None, "ci_high_pp": None}
 
     t2 = {
         "comparison_complete": comp_ok,
-        "problems_total": int(summary.get("problems_total", n_eval) or n_eval),
-        "problems_evaluated": int(cross_eval.get("evaluated_problems", n_eval) or 0), "problems_in_hw_file": n_eval,
+        "reconciliation_errors": sorted(set(recon_errors)),
+        "problems_total": int(summary.get("problems_total", len(prob_stats)) or len(prob_stats)),
+        "problems_evaluated": len(cross_deltas) if comp_ok else int(cross_eval.get("evaluated_problems", 0) or 0),
+        "problems_in_hw_file": len(prob_stats),
         "problems_example_all_correct": int(summary.get("problems_example_all_correct", 0) or 0),
         "problems_example_no_usable_wrong": int(summary.get("problems_example_no_usable_wrong", 0) or 0),
+        "truncation_rate_all8": expl_trunc_all8,
+        "truncation_rate_selected": expl_trunc_sel,
+        "rebuilt_cross_delta_pp": (sum(cross_deltas) / len(cross_deltas)) if (comp_ok and cross_deltas) else None,
         "rows": [
             {"arm": "只看解答", "n": len(base_accs), "acc": (sum(base_accs) / len(base_accs)) if (comp_ok and base_accs) else None, "delta_pp": 0.0 if (comp_ok and base_accs) else None, "ci95_pp": None, "w_t_l": None, "truncation_rate": base_trunc, "note": _note(len(base_accs))},
-            {"arm": "加讲解 8 份平均", "n": len(avg8_deltas), "acc": (sum(avg8_accs) / len(avg8_accs)) if (comp_ok and avg8_accs) else None, "delta_pp": (sum(avg8_deltas) / len(avg8_deltas)) if (comp_ok and avg8_deltas) else None, "ci95_pp": [ci_avg8["ci_low_pp"], ci_avg8["ci_high_pp"]] if comp_ok else None, "w_t_l": list(_wld(avg8_deltas)) if comp_ok else None, "truncation_rate": expl_trunc, "note": _note(len(avg8_deltas))},
-            {"arm": "挑最好一份后换作业验收", "n": len(cross_deltas), "acc": (sum(cross_accs) / len(cross_accs)) if (comp_ok and cross_accs) else None, "delta_pp": (sum(cross_deltas) / len(cross_deltas)) if (comp_ok and cross_deltas) else None, "ci95_pp": [ci_cross["ci_low_pp"], ci_cross["ci_high_pp"]] if comp_ok else None, "w_t_l": list(_wld(cross_deltas)) if comp_ok else None, "truncation_rate": expl_trunc, "note": _note(len(cross_deltas))},
+            {"arm": "加讲解 8 份平均", "n": len(avg8_deltas), "acc": (sum(avg8_accs) / len(avg8_accs)) if (comp_ok and avg8_accs) else None, "delta_pp": (sum(avg8_deltas) / len(avg8_deltas)) if (comp_ok and avg8_deltas) else None, "ci95_pp": [ci_avg8["ci_low_pp"], ci_avg8["ci_high_pp"]] if comp_ok else None, "w_t_l": list(_wld(avg8_deltas)) if comp_ok else None, "truncation_rate": expl_trunc_all8, "note": _note(len(avg8_deltas))},
+            {"arm": "挑最好一份后换作业验收", "n": len(cross_deltas), "acc": (sum(cross_accs) / len(cross_accs)) if (comp_ok and cross_accs) else None, "delta_pp": (sum(cross_deltas) / len(cross_deltas)) if (comp_ok and cross_deltas) else None, "ci95_pp": [ci_cross["ci_low_pp"], ci_cross["ci_high_pp"]] if comp_ok else None, "w_t_l": list(_wld(cross_deltas)) if comp_ok else None, "truncation_rate": expl_trunc_sel, "note": _note(len(cross_deltas))},
         ],
     }
 
@@ -269,8 +353,7 @@ def _build_table2_to_6(
     h12 = [p["hw1_to_hw2_vs_avg8_pp"] for p in prob_stats if p["hw1_to_hw2_vs_avg8_pp"] is not None]
     h21 = [p["hw2_to_hw1_vs_avg8_pp"] for p in prob_stats if p["hw2_to_hw1_vs_avg8_pp"] is not None]
     t5 = {
-        "n": len(spreads),
-        "mean_spread_pp": (sum(spreads) / len(spreads)) if (comp_ok and spreads) else None,
+        "n": len(spreads), "mean_spread_pp": (sum(spreads) / len(spreads)) if (comp_ok and spreads) else None,
         "all_same_count": sum(1 for x in same_flags if x),
         "all_same_rate": (sum(1 for x in same_flags if x) / len(same_flags)) if (comp_ok and same_flags) else None,
         "all_same_all_correct": sum(1 for p in prob_stats if p["all_same_kind"] == "all_correct"),
@@ -296,22 +379,17 @@ def _build_table2_to_6(
                 inv_long += 1
             elif any("thinking" in r or "unavailable" in r for r in rs):
                 inv_other += 1
-            elif any(k in r for r in rs for k in ("missing_diagnosis", "missing_explanation", "missing_tag", "bad_tag", "tag_count", "unclosed", "unterminated", "malformed", "format")):
+            elif any(k in r for r in rs for k in ("missing_diagnosis", "missing_explanation", "missing_tag", "bad_tag", "tag_count", "duplicate_", "unclosed", "unterminated", "malformed", "format")):
                 inv_tags += 1
             else:
                 inv_other += 1
     vs = sorted(valid_lens)
-    if len(vs) >= 3:
-        c1, c2 = vs[len(vs) // 3], vs[(2 * len(vs)) // 3]
-    elif vs:
-        c1 = c2 = vs[len(vs) // 2]
-    else:
-        c1 = c2 = 0
+    c1, c2 = (vs[len(vs) // 3], vs[(2 * len(vs)) // 3]) if len(vs) >= 3 else ((vs[len(vs) // 2], vs[len(vs) // 2]) if vs else (0, 0))
     tertile_probs: dict[str, dict[str, list[float]]] = {"短": defaultdict(list), "中": defaultdict(list), "长": defaultdict(list)}
     for p in prob_stats:
         if p["base_avg"] is None:
             continue
-        for si in range(int(expected_slots)):
+        for si in slot_order:
             tr = t_by_key.get((p["source_id"], si))
             sv = p["slot_avg"].get(si)
             if not tr or tr.get("valid") is not True or sv is None:
@@ -353,9 +431,19 @@ def build_table7_8(
                 continue
             ap_list = [sum(1 for a, _ in vs if a) / len(vs) for vs in b.values()]
             dp_list = [vs[0][1] for vs in b.values()]
-            t7_rows.append({"category": cat, "n": len(b), "addressed_rate": sum(ap_list) / len(ap_list), "delta_pp": (sum(dp_list) / len(dp_list)) if comparison_complete else None, "note": _note(len(b))})
+            addr_dp = [vs[0][1] for vs in b.values() if (sum(1 for a, _ in vs if a) / len(vs)) >= 0.5]
+            naddr_dp = [vs[0][1] for vs in b.values() if (sum(1 for a, _ in vs if a) / len(vs)) < 0.5]
+            t7_rows.append({
+                "category": cat, "n": len(b),
+                "addressed_rate": sum(ap_list) / len(ap_list),
+                "delta_pp": (sum(dp_list) / len(dp_list)) if comparison_complete else None,
+                "addressed_n": len(addr_dp),
+                "addressed_delta_pp": (sum(addr_dp) / len(addr_dp)) if (comparison_complete and addr_dp) else None,
+                "not_addressed_n": len(naddr_dp),
+                "not_addressed_delta_pp": (sum(naddr_dp) / len(naddr_dp)) if (comparison_complete and naddr_dp) else None,
+                "note": _note(len(b)),
+            })
         t7 = {"status": "OK", "rows": t7_rows}
-
     worst20 = sorted(delta_by_sid.items(), key=lambda kv: (kv[1], kv[0]))[:20]
     worst20_ids = {sid for sid, _ in worst20}
     if qwen4_table8_rows is None:
@@ -369,7 +457,15 @@ def build_table7_8(
                 continue
             seen.add(sid)
             cnt[normalize_backfire_reason(r.get("reason"))] += 1
-        t8 = {"status": "OK", "n": len(worst20), "classified": len(seen), "counts": {k: int(cnt.get(k, 0)) for k in BACKFIRE_REASONS}, "note": _note(len(worst20))}
+        t8_complete = (len(seen) == len(worst20))
+        t8 = {
+            "status": "OK" if t8_complete else "PARTIAL_CLASSIFIED",
+            "n": len(worst20),
+            "classified": len(seen),
+            "unclassified": len(worst20) - len(seen),
+            "counts": {k: int(cnt.get(k, 0)) for k in BACKFIRE_REASONS},
+            "note": _note(len(worst20)) if t8_complete else f"未分齐（已分类 {len(seen)}/{len(worst20)}）",
+        }
     return t7, t8
 
 
@@ -391,10 +487,31 @@ def build_table9(dev_stage_summaries: Sequence[tuple[str, Optional[Mapping[str, 
     return {"rows": rows}
 
 
-def build_table10_gate(step3_summary: Mapping[str, Any], table2: Mapping[str, Any], ablation_results: Optional[Mapping[str, Mapping[str, Any]]] = None) -> dict[str, Any]:
-    comp_ok = bool(step3_summary.get("comparison_complete", False))
-    cd = step3_summary.get("cross_delta_pp")
-    if not comp_ok or cd is None or float(cd) <= 0.0:
+def build_table10_gate(
+    step3_summary: Mapping[str, Any],
+    table2: Mapping[str, Any],
+    ablation_results: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    outcome_check: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    s_mode = str(step3_summary.get("mode") or "").strip().lower()
+    s_status = str(step3_summary.get("status") or "").upper()
+    if s_mode == "smoke" or s_status.startswith("SMOKE"):
+        return {"enabled": False, "reason": "STOPPED_SMOKE_RUN", "rows": []}
+    if step3_summary.get("rc") is not None and step3_summary.get("rc") != 0:
+        return {"enabled": False, "reason": "STOPPED_NONZERO_RC", "rows": []}
+    if int(step3_summary.get("problems_ref_failed_4x", 0) or 0) > 0:
+        return {"enabled": False, "reason": "STOPPED_REF_FAILED_4X", "rows": []}
+    if outcome_check is not None:
+        if outcome_check.get("rc") != 0 or int(outcome_check.get("problems_ref_failed_4x", 0) or 0) > 0:
+            return {"enabled": False, "reason": "STOPPED_OUTCOME_CHECK_INVALID", "rows": []}
+        if outcome_check.get("effect_valid") is not True or outcome_check.get("formal_admission_ok") is not True:
+            return {"enabled": False, "reason": "STOPPED_OUTCOME_CHECK_NOT_ADMITTED", "rows": []}
+    if step3_summary.get("proceed_to_step4") is not True:
+        return {"enabled": False, "reason": "STOPPED_NOT_ADMITTED", "rows": []}
+    if table2.get("comparison_complete") is not True:
+        return {"enabled": False, "reason": "STOPPED_INCOMPLETE_OR_CONTRADICTORY", "rows": []}
+    cd = table2.get("rebuilt_cross_delta_pp")
+    if cd is None or float(cd) <= 0.0:
         return {"enabled": False, "reason": "STOPPED_CROSS_DELTA_NOT_POSITIVE", "rows": []}
     ref_avg8 = next((r.get("acc") for r in (table2.get("rows") or ()) if r.get("arm") == "加讲解 8 份平均"), None)
     specs = [
@@ -420,7 +537,7 @@ def render_markdown_tables(bundle: Mapping[str, Any]) -> str:
     t2 = bundle["table2"]
     lines.extend([
         "## 表 2　主结果", "",
-        f"总题数：{t2['problems_total']}（进入对比：{t2['problems_evaluated']}，例题全对未写讲解：{t2['problems_example_all_correct']}，无可用错题：{t2['problems_example_no_usable_wrong']}，比较完整：{'是' if t2['comparison_complete'] else '否'}）", "",
+        f"总题数：{t2['problems_total']}（完整评估：{t2['problems_evaluated']}，例题全对未写讲解：{t2['problems_example_all_correct']}，无可用错题：{t2['problems_example_no_usable_wrong']}，比较完整：{'是' if t2['comparison_complete'] else '否'}）", "",
         "| 做法 | 题数 | 正确率 | 比只看解答高多少(百分点) | 95%区间 | 涨／平／跌题数 | 截断率 | 备注 |",
         "|---|---:|---:|---:|---:|---:|---:|---|",
     ])
@@ -448,14 +565,15 @@ def render_markdown_tables(bundle: Mapping[str, Any]) -> str:
     if t7["status"] != "OK":
         lines.append("状态：待本地裁判模型机内分类后生成。")
     else:
-        lines.extend(["| 错误类型 | 题数 | 讲到错点比例 | 差(百分点) | 备注 |", "|---|---:|---:|---:|---|"])
+        lines.extend(["| 错误类型 | 题数 | 讲到错点比例 | 总体差(百分点) | 讲到题数 | 讲到差(百分点) | 未讲到题数 | 未讲到差(百分点) | 备注 |", "|---|---:|---:|---:|---:|---:|---:|---:|---|"])
         for r in t7["rows"]:
-            lines.append(f"| {r['category']} | {r['n']} | {_fmt_pct(r['addressed_rate'])} | {_fmt_pp(r['delta_pp'])} | {r['note']} |")
+            lines.append(f"| {r['category']} | {r['n']} | {_fmt_pct(r['addressed_rate'])} | {_fmt_pp(r['delta_pp'])} | {r.get('addressed_n', 0)} | {_fmt_pp(r.get('addressed_delta_pp'))} | {r.get('not_addressed_n', 0)} | {_fmt_pp(r.get('not_addressed_delta_pp'))} | {r['note']} |")
     t8 = bundle["table8"]
     lines.extend(["", "## 表 8　帮倒忙的题（差最低的 20 题，仅报计数）", ""])
-    if t8["status"] != "OK":
+    if t8["status"] == "PENDING_QWEN4_LOCAL_CLASSIFICATION":
         lines.append(f"状态：待本地裁判模型机内分类后生成（待分题数：{t8['n']}）。")
     else:
+        lines.append(f"已分类：{t8['classified']} / {t8['n']}（未分类：{t8['unclassified']}，不计为零）。")
         lines.extend(["| 原因 | 计数 |", "|---|---:|"])
         for k, v in t8["counts"].items():
             lines.append(f"| {k} | {v} |")
@@ -469,7 +587,7 @@ def render_markdown_tables(bundle: Mapping[str, Any]) -> str:
         t10 = bundle["table10"]
         lines.extend(["", "## 表 10　对照实验（仅在首个换题差 > 0 时运行）", ""])
         if not t10["enabled"]:
-            lines.append("未运行：换题差不高于 0 或比较未齐，按规则停止。")
+            lines.append(f"未运行：{t10['reason']}，按规则停止。")
         else:
             lines.extend(["| 行 | 回答什么 | 题数 | 正确率 | 比表 2 的 8 份平均差(百分点) | 备注 |", "|---|---|---:|---:|---:|---|"])
             for r in t10["rows"]:
@@ -498,7 +616,12 @@ def build_all_tables(
         bundle["table9"] = build_table9(loaded)
     else:
         bundle["table9"] = build_table9([("只看解答", None), ("没训练的老师", None), ("微调后的老师", None), ("GRPO 后的老师", None)])
-    bundle["table10"] = build_table10_gate(summary, tables["table2"], _read_json(ablation_json) if ablation_json else None)
+    oc_obj = None
+    for cand_oc in (run_dir / "outcome_check.json", run_dir.parent / "outcome_check" / "outcome_check.json"):
+        if cand_oc.is_file():
+            oc_obj = _read_json(cand_oc)
+            break
+    bundle["table10"] = build_table10_gate(summary, tables["table2"], _read_json(ablation_json) if ablation_json else None, outcome_check=oc_obj)
     return bundle, render_markdown_tables(bundle)
 
 
@@ -509,11 +632,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out-md", type=Path, required=True)
     ap.add_argument("--qwen4-table7-jsonl", type=Path, default=None)
     ap.add_argument("--qwen4-table8-jsonl", type=Path, default=None)
+    ap.add_argument("--dev-base-json", type=Path, default=None)
+    ap.add_argument("--dev-untrained-json", type=Path, default=None)
+    ap.add_argument("--dev-sft-json", type=Path, default=None)
+    ap.add_argument("--dev-grpo-json", type=Path, default=None)
     ap.add_argument("--ablation-json", type=Path, default=None)
     ap.add_argument("--bootstrap-samples", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
-    bundle, md = build_all_tables(args.run_dir, qwen4_table7_jsonl=args.qwen4_table7_jsonl, qwen4_table8_jsonl=args.qwen4_table8_jsonl, ablation_json=args.ablation_json, bootstrap_samples=args.bootstrap_samples, seed=args.seed)
+    t9_arg = [
+        ("只看解答", args.dev_base_json),
+        ("没训练的老师", args.dev_untrained_json),
+        ("微调后的老师", args.dev_sft_json),
+        ("GRPO 后的老师", args.dev_grpo_json),
+    ]
+    bundle, md = build_all_tables(args.run_dir, qwen4_table7_jsonl=args.qwen4_table7_jsonl, qwen4_table8_jsonl=args.qwen4_table8_jsonl, dev_table9_jsons=t9_arg, ablation_json=args.ablation_json, bootstrap_samples=args.bootstrap_samples, seed=args.seed)
     _write_json_excl_0600(args.out_json, bundle)
     _write_text_excl_0600(args.out_md, md)
     print(f"status: TABLES_BUILT_OK\nrc: 0\ncomparison_complete: {bundle['table2']['comparison_complete']}\ntable10_enabled: {bundle['table10']['enabled']}")

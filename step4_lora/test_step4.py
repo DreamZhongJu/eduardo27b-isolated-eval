@@ -31,7 +31,7 @@ def _valid_slot(i: int, corr: int = 6, ok: int = 8, inc: int = 0) -> dict:
 
 
 class TestStep4Items16_18_19(unittest.TestCase):
-    def _ok_step3(self, cnt: int | None = None) -> dict:
+    def _ok_step3(self, cnt: int | None = 4) -> dict:
         d = {"status": "STEP2_3_DONE_PROCEED_STEP4", "comparison_complete": True, "proceed_to_step4": True, "cross_delta_pp": 5.0, "stop_reason": None}
         if cnt is not None:
             d["sft_selected_count"] = cnt
@@ -161,6 +161,66 @@ class TestStep4Items16_18_19(unittest.TestCase):
         with self.assertRaises(IsolationViolationError):
             build_t053_lora_cmd(python_exe="py", sft_train_script="s.py", base_model="m", train_jsonl="t.jsonl", val_jsonl="v.jsonl", shm_best_adapter_dir="/dev/shm/zhujie_a_group/outside_t053/best", history_json="h.json")
 
+
+    def test_item20_run_dev_end_to_end_from_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            plan_p = td / "plan.json"
+            dv_p = td / "dev_manifest.jsonl"
+            raw_p = td / "dev_eval_raw.jsonl"
+            out_p = td / "dev_res.json"
+            plan_p.write_text(json.dumps({"train_source_ids": ["t0"]}), encoding="utf-8")
+            dv_p.write_text(json.dumps({
+                "source_id": "d_live", "split": "dev", "source_problem": "ex d", "source_answer": "42",
+                "ref_solution": "Step 1. \\boxed{42}", "ref_solution_verified": True, "ref_solution_source": "t065_reused",
+                "homeworks": [{"homework_id": "dh1", "problem": "hw d", "answer": "99", "grade_label": "C", "source_type": "self_built", "difficulty": "medium"}],
+            }) + "\n", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+            r = subprocess.run([
+                sys.executable, "-B", "-m", "step4_lora.step4_cli", "run-dev",
+                "--step4-plan-json", str(plan_p), "--dev-manifest", str(dv_p),
+                "--out-eval-jsonl", str(raw_p), "--out-json", str(out_p), "--synthetic-backend",
+            ], capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            self.assertIn("status: STEP4_DEV_EVAL_DONE", r.stdout)
+            self.assertNotIn("calls: unknown", r.stdout)
+            res = json.loads(out_p.read_text(encoding="utf-8"))
+            self.assertTrue(res["comparison_complete"])
+            self.assertIsNotNone(res["w_t_l"])
+            self.assertIsNotNone(res["mean_explanation_tokens"])
+            self.assertGreater(res["actual_calls"], 0)
+
+    def test_items21_22_23_gates_strict_bool_and_dup_slot(self) -> None:
+        rows = self._sft_rows()
+        # Missing explicit sft_selected_count MUST fail!
+        with self.assertRaises(RuntimeError):
+            assert_step3_passed(self._ok_step3(cnt=None), rows)
+        # ref_failed_4x > 0 MUST fail!
+        bad_ref = dict(self._ok_step3(), problems_ref_failed_4x=1)
+        with self.assertRaises(RuntimeError):
+            assert_step3_passed(bad_ref, rows)
+        # outcome_check rc=5 MUST fail even if summary claims pass!
+        with self.assertRaises(RuntimeError):
+            assert_step3_passed(self._ok_step3(), rows, outcome_check={"rc": 5, "problems_ref_failed_4x": 1, "effect_valid": False, "formal_admission_ok": False})
+        # String "false" for example_all_correct MUST raise ValueError!
+        with self.assertRaises(ValueError):
+            evaluate_dev_unpicked(
+                dev_records=[{"source_id": "d1", "source_problem": "e", "ref_solution_visible": "s", "ref_visible_tokens": 100, "homework_problem": "h", "example_all_correct": "false", "baseline_correct": 4, "baseline_graded_ok": 8, "baseline_incomplete": 0, "slots": []}],
+                expected_dev_ids=["d1"], train_source_ids=["p0"], count_tokens_fn=simple_whitespace_token_counter,
+            )
+        # Duplicate slot_idx [0, 0, 1, 2] MUST NOT count as 4 complete slots!
+        dup_ev = evaluate_dev_unpicked(
+            dev_records=[{
+                "source_id": "d1", "source_problem": "e", "ref_solution_visible": "s", "ref_visible_tokens": 100,
+                "homework_problem": "h", "example_all_correct": False,
+                "baseline_correct": 4, "baseline_graded_ok": 8, "baseline_incomplete": 0,
+                "slots": [dict(_valid_slot(0), slot_idx=0), dict(_valid_slot(1), slot_idx=0), dict(_valid_slot(2), slot_idx=1), dict(_valid_slot(3), slot_idx=2)],
+            }],
+            expected_dev_ids=["d1"], train_source_ids=["p0"], count_tokens_fn=simple_whitespace_token_counter,
+        )
+        self.assertFalse(dup_ev["comparison_complete"])
+        self.assertEqual(dup_ev["missing_slots"], 1)
+        self.assertIsNone(dup_ev["dev_mean_acc"])
 
 if __name__ == "__main__":
     unittest.main()

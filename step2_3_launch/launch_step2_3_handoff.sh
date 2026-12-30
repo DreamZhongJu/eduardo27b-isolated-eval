@@ -19,6 +19,11 @@ BASE_DIR="${BASE_DIR:-/data/users/zhujie/bzhang/a_group_pro5000}"
 SHM_ROOT="${SHM_ROOT:-/dev/shm/zhujie_a_group}"
 PY_BIN="${PY_BIN:-$BASE_DIR/envs/pro5000-fast/bin/python}"
 QWEN4_PY_BIN="${QWEN4_PY_BIN:-$BASE_DIR/envs/vllm-qwen4/bin/python}"
+FAST_ENV_DIR="${FAST_ENV_DIR:-$(dirname "$(dirname "$PY_BIN")")}"
+QWEN4_ENV_DIR="${QWEN4_ENV_DIR:-$(dirname "$(dirname "$QWEN4_PY_BIN")")}"
+FAST_LD_LIBRARY_PATH="${FAST_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+QWEN4_LD_LIBRARY_PATH="${QWEN4_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+LOCAL_NO_PROXY="127.0.0.1,localhost,::1"
 DEPS_SITE="${DEPS_SITE:-$BASE_DIR/runs/t074_grpo27b_v1/deps_l2s154/site}"
 MODEL_QWEN36="${MODEL_QWEN36:-$SHM_ROOT/weights/Qwen3.6-27B}"
 MODEL_QWEN4="${MODEL_QWEN4:-$SHM_ROOT/Qwen4-35B-A3B}"
@@ -231,6 +236,9 @@ fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "status: HANDOFF_DRY_RUN_OK"
+  echo "fast_ld_library_prefix: ${FAST_ENV_DIR}/lib"
+  echo "qwen4_ld_library_prefix: ${QWEN4_ENV_DIR}/lib"
+  echo "local_no_proxy: ${LOCAL_NO_PROXY}"
   echo "deadline_epoch: $DEADLINE_EPOCH"
   echo "remaining_seconds: $(remaining_seconds)"
   echo "teardown_margin_seconds: $TEARDOWN_MARGIN_SECONDS"
@@ -240,6 +248,27 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "phase_order: A_ref -> B_example16 -> C_teacher8_think_off -> D_hw_eval_2x8"
   exit 0
 fi
+
+# 1b. Live-only subprocess libstdc++/CXXABI_1.3.15 preflight check (does NOT modify shared envs or proxies)
+check_env_libstdcxx() {
+  local label="$1" env_dir="$2" py_bin="$3"
+  local libcpp="${env_dir}/lib/libstdc++.so.6"
+  if [[ ! -f "$libcpp" ]]; then
+    echo "status: MISSING_ENV_LIBSTDCXX label=$label path=$libcpp" >&2
+    exit 2
+  fi
+  LD_LIBRARY_PATH="${env_dir}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "$py_bin" -B -c "
+import ctypes, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+ctypes.CDLL(str(p))
+data = p.read_bytes()
+if b'CXXABI_1.3.15' not in data:
+    raise RuntimeError(f'CXXABI_1.3.15 missing in {p}')
+print(f'libstdcxx_ok: {sys.argv[2]} ({p})')
+" "$libcpp" "$label"
+}
+check_env_libstdcxx "pro5000-fast" "$FAST_ENV_DIR" "$PY_BIN"
+check_env_libstdcxx "vllm-qwen4" "$QWEN4_ENV_DIR" "$QWEN4_PY_BIN"
 
 # 2. Live-only idle GPU check (memory.used < 500 MiB & 0 compute apps)
 command -v timeout >/dev/null 2>&1 || { echo "status: MISSING_TIMEOUT_BIN" >&2; exit 2; }
@@ -264,14 +293,14 @@ if command -v quota >/dev/null 2>&1; then quota -s 2>/dev/null | head -n 6 || ec
 
 # 4. Launch 3 vLLM services in own process groups (setsid); Qwen4 uses T-074 verified env & flags
 command -v setsid >/dev/null 2>&1 || { echo "status: MISSING_SETSID_BIN" >&2; exit 2; }
-setsid env CUDA_VISIBLE_DEVICES="$GPU_TEACHER" "$PY_BIN" -m vllm.entrypoints.openai.api_server \
+setsid env CUDA_VISIBLE_DEVICES="$GPU_TEACHER" LD_LIBRARY_PATH="$FAST_LD_LIBRARY_PATH" NO_PROXY="$LOCAL_NO_PROXY" no_proxy="$LOCAL_NO_PROXY" "$PY_BIN" -m vllm.entrypoints.openai.api_server \
   --model "$MODEL_QWEN36" --served-model-name Qwen3.6-27B --host 127.0.0.1 --port "$PORT_TEACHER" \
   --tensor-parallel-size 4 --dtype bfloat16 --max-model-len 32768 --gpu-memory-utilization 0.75 --max-num-seqs 64 \
   > "$RUN_DIR/srv_teacher.log" 2>&1 &
 PID_TEACHER="$!"
 ACTIVE_PIDS+=("$PID_TEACHER")
 
-setsid env CUDA_VISIBLE_DEVICES="$GPU_JUDGE" VLLM_USE_FLASHINFER_SAMPLER=0 PYTHONPATH="" "$QWEN4_PY_BIN" -m vllm.entrypoints.openai.api_server \
+setsid env CUDA_VISIBLE_DEVICES="$GPU_JUDGE" LD_LIBRARY_PATH="$QWEN4_LD_LIBRARY_PATH" NO_PROXY="$LOCAL_NO_PROXY" no_proxy="$LOCAL_NO_PROXY" VLLM_USE_FLASHINFER_SAMPLER=0 PYTHONPATH="" "$QWEN4_PY_BIN" -m vllm.entrypoints.openai.api_server \
   --model "$MODEL_QWEN4" --served-model-name Qwen4-35B-A3B --host 127.0.0.1 --port "$PORT_JUDGE" \
   --tensor-parallel-size 2 --dtype bfloat16 --max-model-len 32768 --gpu-memory-utilization 0.90 --max-num-seqs 128 \
   --language-model-only --default-chat-template-kwargs '{"enable_thinking":false}' \
@@ -279,7 +308,7 @@ setsid env CUDA_VISIBLE_DEVICES="$GPU_JUDGE" VLLM_USE_FLASHINFER_SAMPLER=0 PYTHO
 PID_JUDGE="$!"
 ACTIVE_PIDS+=("$PID_JUDGE")
 
-setsid env CUDA_VISIBLE_DEVICES="$GPU_STUDENT" "$PY_BIN" -m vllm.entrypoints.openai.api_server \
+setsid env CUDA_VISIBLE_DEVICES="$GPU_STUDENT" LD_LIBRARY_PATH="$FAST_LD_LIBRARY_PATH" NO_PROXY="$LOCAL_NO_PROXY" no_proxy="$LOCAL_NO_PROXY" "$PY_BIN" -m vllm.entrypoints.openai.api_server \
   --model "$MODEL_LLAMA8B" --served-model-name Meta-Llama-3.1-8B-Instruct --host 127.0.0.1 --port "$PORT_STUDENT" \
   --tensor-parallel-size 2 --dtype bfloat16 --max-model-len 8192 --gpu-memory-utilization 0.80 --max-num-seqs 128 \
   > "$RUN_DIR/srv_student.log" 2>&1 &
@@ -320,9 +349,13 @@ CLI_ARGS=(
   --hw-attempts 8
 )
 [[ -n "$SMOKE_TIMING_JSON" ]] && CLI_ARGS+=(--smoke-timing-json "$SMOKE_TIMING_JSON")
+[[ "$MODE" == "full" ]] && CLI_ARGS+=(--max-budget-s "$REM")
 [[ "$LIMIT" -gt 0 ]] && CLI_ARGS+=(--limit "$LIMIT")
 
 export PYTHONPATH="${DEPS_SITE}:${REPO_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+export LD_LIBRARY_PATH="$FAST_LD_LIBRARY_PATH"
+export NO_PROXY="$LOCAL_NO_PROXY"
+export no_proxy="$LOCAL_NO_PROXY"
 CLI_RC=0
 timeout --signal=TERM --kill-after=30 "$REM" "$PY_BIN" -B -m t093_error_explanation.cli "${CLI_ARGS[@]}" || CLI_RC=$?
 
