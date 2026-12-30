@@ -1,0 +1,1435 @@
+"""Standalone read-only-import next-batch filler for J-001 (Inbox #61).
+
+Fixes all three resume defects cited in `组织/审核/J-001_阶段0.md:147-155` WITHOUT modifying
+or touching `t092_fill_single84.py` (`cc9633a`) or `--prior-run-dir`:
+1. Write-ahead `raw_solves_r{r}.jsonl` (`0600`): every independent solver HTTP response is
+   persisted immediately BEFORE main-thread `math-verify==0.8.0` runs, so verifier crashes or
+   budget stops NEVER discard paid solver outputs.
+2. Strict `pos_idx` (0..N-1) replay verification from `raw_solves`: NEVER blindly reuses stale
+   downstream `verified_ready_for_judge` / `rejected_duplicate` statuses, preventing double
+   counting when an earlier retried candidate supersedes a later duplicate.
+3. Per-ticket judge recovery & completion (`vote_tickets_r{r}.jsonl`, `0600`): tracks every vote
+   by `(cand_key, v_idx, attempt)` with exact seed `100 + 17*pos_idx + 1009*v_idx + 9176*attempt`.
+   NEVER re-samples already-valid votes or exhausted non-tech-fail slots; calls HTTP ONLY for
+   missing or tech-failed `(cand_key, v_idx)` slots. Detects contradictions and fails closed.
+4. Dual-clock & hard-deadline enforcement: reports `prior_batch_elapsed_s`, `new_batch_elapsed_s`,
+   and `total_elapsed_s` separately; checks both `--max-batch-wall-seconds` (<= 10800s / 3h) and
+   `--hard-deadline-epoch - --safety-reserve-seconds` (default 900s buffer before 07:00) BEFORE
+   every stage, BEFORE & AFTER every wave (wave size = concurrency to bound in-flight work), and
+   immediately BEFORE writing ANY formal handoff file (even on 100% cache hit!).
+5. Strictly read-only import from `--prior-run-dir` (requires `--confirm-prior-stopped` and a
+   fresh `--run-dir` outside `--prior-run-dir`). Also provides `--audit-prior-only` (0 HTTP, 0 writes).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from t092_homework_screen.t092_core import (
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P,
+    KEEP_LABELS,
+    LABELS,
+    MAX_PARSE_RETRIES_PER_VOTE,
+    MAX_TOKENS,
+    VOTES_PER_PAIR,
+    SecurityBoundaryError,
+    aggregate_votes,
+    append_jsonl_0600,
+    assert_no_score_keys_in_judge_payload,
+    assert_no_text_leak_in_summary,
+    assert_not_test_path,
+    build_judge_prompt,
+    check_prefilter_similar,
+    format_machine_summary,
+    normalize_t023_text,
+    parse_judge_vote,
+    read_jsonl,
+    write_json_0600,
+    write_jsonl_0600,
+)
+from t092_homework_screen.t092_fill_single84 import (
+    EXPECTED_EXISTING_TWO_COUNT,
+    EXPECTED_SINGLE_COUNT,
+    EXPECTED_SOURCE_BATCH_ID,
+    HARD_MAX_TOTAL_PAIRED,
+    MAX_FILL_ROUNDS,
+    TARGET_TOTAL_PAIRED,
+    VLLM27BChatClient,
+    _plan_round_drafts,
+    _render_round_markdown,
+)
+from t092_homework_screen.t092_screen_new235 import (
+    FatalEndpointError,
+    QWEN4_STOP_TOKENS,
+    VLLMCompletionsClient,
+    _discover_served_model,
+    _load_id_union,
+    _verify_and_load_locked_prompt,
+)
+from t092_homework_screen.t092_skill_chain_v2 import (
+    SKILL_CHAIN_V2_NAME,
+    assert_main_exam_distinct_chains,
+    parse_chain_v2_output,
+    validate_and_verify_chain_v2_item,
+)
+from t092_homework_screen.t092_skill_v2 import (
+    SKILL_NAME as SKILL_V1_NAME,
+    build_independent_solve_prompt,
+    parse_skill_v2_output,
+    validate_and_verify_skill_v2_draft,
+)
+
+HARD_MAX_BATCH_WALL_S = 10800
+DEFAULT_BATCH_WALL_S = 9000
+DEFAULT_SAFETY_RESERVE_S = 900
+MAX_GEN_CONCURRENCY = 32
+_TECH_REASON_PREFIXES = ("fatal_endpoint:", "tech_failure:")
+
+
+def _is_tech_ticket(t: Mapping[str, Any]) -> bool:
+    rsn = str(t.get("reason") or "")
+    return any(rsn.startswith(p) for p in _TECH_REASON_PREFIXES)
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _load_clean_drafts_strict(paths: Sequence[Path]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """Load clean drafts per `draft_key`; raise SecurityBoundaryError on contradicting clean texts."""
+    clean: Dict[str, Dict[str, Any]] = {}
+    stats = {"rows_seen": 0, "clean_kept": 0, "tech_skipped": 0}
+    for p in paths:
+        if not p.exists():
+            continue
+        for r in read_jsonl(p):
+            stats["rows_seen"] += 1
+            dk = str(r.get("draft_key") or "").strip()
+            if not dk:
+                continue
+            raw = str(r.get("raw_draft") or "")
+            is_bad = (
+                bool(r.get("fatal_error"))
+                or int(r.get("tech_failures") or 0) > 0
+                or str(r.get("status") or "") == "draft_tech_failed"
+                or not raw
+            )
+            if is_bad:
+                stats["tech_skipped"] += 1
+                continue
+            if dk in clean and str(clean[dk].get("raw_draft") or "") != raw:
+                raise SecurityBoundaryError(f"draft_contradiction:{dk}")
+            clean[dk] = dict(r)
+    stats["clean_kept"] = len(clean)
+    return clean, stats
+
+
+def _load_clean_raw_solves_strict(
+    *,
+    raw_solve_paths: Sequence[Path],
+    legacy_verified_paths: Sequence[Path],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """Recover clean raw independent solver texts without ever re-solving paid solutions.
+
+    - From v2 `raw_solves_r{r}.jsonl`: accept rows with `status == 'ok'`, `tech_failures == 0`, non-empty `raw_solution`.
+    - From legacy `cc9633a` `verified_r{r}.jsonl`: recover `homework_solution` ONLY when non-empty,
+      `tech_failures == 0`, and `status == 'verified_ready_for_judge'`.
+      Rows with `verify_unverified`/`verify_parse_empty`/`verify_verifier_error`/`rejected_*` dropped
+      `homework_solution` in `cc9633a`, so they are counted honestly as `legacy_missing_raw_solve`.
+    - Contradicting non-empty clean raw solutions for the same `cand_key` raise SecurityBoundaryError!
+    """
+    clean: Dict[str, Dict[str, Any]] = {}
+    stats = {
+        "v2_rows_seen": 0,
+        "v2_clean_kept": 0,
+        "legacy_rows_seen": 0,
+        "legacy_recovered": 0,
+        "legacy_missing_raw_solve": 0,
+        "legacy_non_solver_skipped": 0,
+    }
+    for p in raw_solve_paths:
+        if not p.exists():
+            continue
+        for r in read_jsonl(p):
+            stats["v2_rows_seen"] += 1
+            ck = str(r.get("cand_key") or "").strip()
+            sol = str(r.get("raw_solution") or "")
+            if not ck or not sol or str(r.get("status") or "") != "ok" or int(r.get("tech_failures") or 0) > 0 or r.get("fatal_error"):
+                continue
+            if ck in clean and str(clean[ck]["raw_solution"]) != sol:
+                raise SecurityBoundaryError(f"raw_solve_contradiction:{ck}")
+            clean[ck] = {
+                "cand_key": ck,
+                "raw_solution": sol,
+                "calls": int(r.get("calls") or 1),
+                "source": "v2_raw_solves",
+            }
+            stats["v2_clean_kept"] += 1
+
+    legacy_attempted_keys: Set[str] = set()
+    for p in legacy_verified_paths:
+        if not p.exists():
+            continue
+        for r in read_jsonl(p):
+            stats["legacy_rows_seen"] += 1
+            ck = str(r.get("cand_key") or "").strip()
+            if not ck:
+                continue
+            st = str(r.get("status") or "")
+            sol = str(r.get("homework_solution") or "")
+            if st in ("not_generated", "draft_tech_failed", "solver_failed"):
+                stats["legacy_non_solver_skipped"] += 1
+                continue
+            legacy_attempted_keys.add(ck)
+            if st == "verified_ready_for_judge" and sol and int(r.get("tech_failures") or 0) == 0:
+                if ck in clean:
+                    if str(clean[ck]["raw_solution"]) != sol:
+                        raise SecurityBoundaryError(f"raw_solve_contradiction_legacy:{ck}")
+                    continue
+                clean[ck] = {
+                    "cand_key": ck,
+                    "raw_solution": sol,
+                    "calls": int(r.get("solve_calls") or 1),
+                    "source": "legacy_cc9633a_verified",
+                }
+                stats["legacy_recovered"] += 1
+    stats["legacy_missing_raw_solve"] = sum(1 for k in legacy_attempted_keys if k not in clean)
+    return clean, stats
+
+
+def _load_clean_judge_tickets_strict(
+    *,
+    v2_ticket_paths: Sequence[Path],
+    legacy_judged_paths: Sequence[Path],
+) -> Tuple[Dict[Tuple[str, int], Dict[int, Dict[str, Any]]], Dict[str, int]]:
+    """Recover clean non-tech-failed judge tickets keyed by `(cand_key, v_idx) -> {attempt: ticket}`.
+
+    Contradicting non-tech-failed tickets for the exact same `(cand_key, v_idx, attempt)` raise
+    SecurityBoundaryError so silent corruption is impossible.
+    """
+    by_slot: Dict[Tuple[str, int], Dict[int, Dict[str, Any]]] = defaultdict(dict)
+    stats = {
+        "v2_tickets_seen": 0,
+        "legacy_rows_seen": 0,
+        "legacy_tickets_seen": 0,
+        "clean_tickets_kept": 0,
+        "tech_tickets_ignored": 0,
+        "legacy_prefilter_rows": 0,
+    }
+
+    def _ingest(ck: str, t: Mapping[str, Any]) -> None:
+        if not ck or not isinstance(t, Mapping):
+            return
+        if _is_tech_ticket(t):
+            stats["tech_tickets_ignored"] += 1
+            return
+        v_idx = t.get("v_idx")
+        attempt = t.get("attempt")
+        if type(v_idx) is not int or type(attempt) is not int:
+            return
+        raw = str(t.get("response_text") or "")
+        key = (ck, v_idx)
+        prev = by_slot[key].get(attempt)
+        if prev is not None and str(prev.get("response_text") or "") != raw:
+            raise SecurityBoundaryError(f"judge_ticket_contradiction:{ck}|v{v_idx}|a{attempt}")
+        by_slot[key][attempt] = dict(t)
+
+    for p in v2_ticket_paths:
+        if not p.exists():
+            continue
+        for r in read_jsonl(p):
+            stats["v2_tickets_seen"] += 1
+            _ingest(str(r.get("cand_key") or "").strip(), r)
+
+    for p in legacy_judged_paths:
+        if not p.exists():
+            continue
+        for r in read_jsonl(p):
+            stats["legacy_rows_seen"] += 1
+            ck = str(r.get("cand_key") or "").strip()
+            if r.get("prefilter_hit"):
+                stats["legacy_prefilter_rows"] += 1
+                continue
+            for t in r.get("vote_tickets") or []:
+                stats["legacy_tickets_seen"] += 1
+                _ingest(ck, t)
+
+    stats["clean_tickets_kept"] = sum(len(v) for v in by_slot.values())
+    return dict(by_slot), stats
+
+
+def _slot_is_complete(att_map: Mapping[int, Mapping[str, Any]], max_parse_retries: int) -> bool:
+    """Return True iff vote slot `(cand_key, v_idx)` needs ZERO more HTTP calls."""
+    if not att_map:
+        return False
+    for a in range(max_parse_retries + 1):
+        t = att_map.get(a)
+        if t is None:
+            return False
+        if bool(t.get("parse_ok")):
+            return True
+    return True
+
+
+def _slot_final_vote(att_map: Mapping[int, Mapping[str, Any]], max_parse_retries: int):
+    """Build final ParsedVote from clean tickets in ascending attempt order."""
+    last_pv = None
+    ordered: List[Dict[str, Any]] = []
+    for a in sorted(att_map):
+        if a > max_parse_retries:
+            break
+        t = att_map[a]
+        ordered.append(dict(t))
+        last_pv = parse_judge_vote(str(t.get("response_text") or ""))
+        if last_pv.parse_ok:
+            break
+    return last_pv, ordered
+
+
+def _load_prior_snapshot_readonly(prior_run_dir: Path, expected_batch_id: str, single_sids: Set[str]) -> Tuple[Dict[str, Any], float]:
+    snap_path = prior_run_dir / "band_snapshot_frozen.json"
+    if not snap_path.exists():
+        raise FileNotFoundError(f"prior_band_snapshot_missing:{snap_path}")
+    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    if str(snap.get("source_batch_id") or "") != str(expected_batch_id or ""):
+        raise SecurityBoundaryError(f"prior_snapshot_batch_mismatch:{snap.get('source_batch_id')}!={expected_batch_id}")
+    band_raw = snap.get("band_by_sid") or {}
+    for sid in sorted(single_sids):
+        if sid not in band_raw:
+            raise SecurityBoundaryError(f"prior_snapshot_missing_sid:{sid}")
+    prior_elapsed = float(snap.get("prior_batch_elapsed_s") or 0.0)
+    bs_epoch = snap.get("batch_started_epoch")
+    if isinstance(bs_epoch, (int, float)) and bs_epoch > 0:
+        # Derive prior elapsed strictly from persisted prior run timestamps (never resets prior!)
+        end_hint = snap.get("batch_finished_epoch")
+        if isinstance(end_hint, (int, float)) and end_hint >= bs_epoch:
+            prior_elapsed += float(end_hint - bs_epoch)
+        else:
+            # Use latest mtime among prior run files as conservative observed prior duration
+            mtimes = [p.stat().st_mtime for p in prior_run_dir.rglob("*") if p.is_file()]
+            latest = max(mtimes) if mtimes else float(bs_epoch)
+            prior_elapsed += max(0.0, float(latest - bs_epoch))
+    return snap, round(max(0.0, prior_elapsed), 3)
+
+
+def audit_prior_run(
+    *,
+    prior_run_dir: Path,
+    expected_batch_id: str = EXPECTED_SOURCE_BATCH_ID,
+    single_hw_path: Path,
+    round_idx: int = 1,
+    votes_per_pair: int = VOTES_PER_PAIR,
+    max_parse_retries: int = MAX_PARSE_RETRIES_PER_VOTE,
+) -> Dict[str, Any]:
+    """Read-only audit of recoverable vs unrecoverable checkpoints in `--prior-run-dir`."""
+    assert_not_test_path(prior_run_dir)
+    single_rows = read_jsonl(single_hw_path)
+    sids = {str(r["source_id"]) for r in single_rows}
+    snap, prior_elapsed_s = _load_prior_snapshot_readonly(prior_run_dir, expected_batch_id, sids)
+    rdir = prior_run_dir / f"round_{round_idx}"
+    drafts, d_stats = _load_clean_drafts_strict([rdir / f"drafts_r{round_idx}.jsonl"])
+    solves, s_stats = _load_clean_raw_solves_strict(
+        raw_solve_paths=[rdir / f"raw_solves_r{round_idx}.jsonl"],
+        legacy_verified_paths=[rdir / f"verified_r{round_idx}.jsonl"],
+    )
+    tickets, t_stats = _load_clean_judge_tickets_strict(
+        v2_ticket_paths=[rdir / f"vote_tickets_r{round_idx}.jsonl"],
+        legacy_judged_paths=[rdir / f"judged_r{round_idx}.jsonl"],
+    )
+    planned_drafts = len(single_rows) * 8
+    complete_slots = sum(1 for am in tickets.values() if _slot_is_complete(am, max_parse_retries))
+    partial_slots = sum(1 for am in tickets.values() if not _slot_is_complete(am, max_parse_retries))
+    return {
+        "status": "PRIOR_AUDIT_OK",
+        "rc": 0,
+        "round_idx": round_idx,
+        "prior_batch_elapsed_s": prior_elapsed_s,
+        "planned_drafts": planned_drafts,
+        "recoverable_drafts": len(drafts),
+        "missing_drafts": max(0, planned_drafts - len(drafts)),
+        "draft_stats": d_stats,
+        "recoverable_raw_solves": len(solves),
+        "solve_stats": s_stats,
+        "judge_complete_ticket_slots": complete_slots,
+        "judge_partial_ticket_slots": partial_slots,
+        "judge_ticket_stats": t_stats,
+        "has_v2_raw_solves_file": (rdir / f"raw_solves_r{round_idx}.jsonl").exists(),
+        "has_v2_vote_tickets_file": (rdir / f"vote_tickets_r{round_idx}.jsonl").exists(),
+        "round_2_exists": (prior_run_dir / "round_2").exists(),
+        "snapshot_band_count": len(snap.get("band_by_sid") or {}),
+    }
+
+
+def _check_budget(
+    *,
+    new_started_epoch: float,
+    max_batch_wall_seconds: int,
+    hard_deadline_epoch: Optional[float],
+    safety_reserve_seconds: int,
+) -> Tuple[bool, str, float]:
+    now = time.time()
+    new_elapsed = max(0.0, now - new_started_epoch)
+    if new_elapsed >= float(max_batch_wall_seconds):
+        return True, "max_batch_wall_seconds_reached", new_elapsed
+    if hard_deadline_epoch is not None and now >= (float(hard_deadline_epoch) - float(safety_reserve_seconds)):
+        return True, "hard_deadline_reserve_reached", new_elapsed
+    return False, "", new_elapsed
+
+
+def _run_one_fill_round_v2(
+    *,
+    round_idx: int,
+    target_rows: Sequence[Mapping[str, Any]],
+    prior_paired_rows: Sequence[Mapping[str, Any]],
+    all_forbidden_hw_texts_by_sid: Mapping[str, List[str]],
+    global_forbidden_hw_texts: Sequence[str],
+    shared_previous_by_sid: Mapping[str, List[Dict[str, Any]]],
+    band_by_sid: Mapping[str, Mapping[str, Any]],
+    our_16_stats: Mapping[str, int],
+    exclude_sids: Set[str],
+    prompt_tpl: str,
+    prompt_version: str,
+    run_dir: Path,
+    prior_run_dir: Optional[Path],
+    source_batch_id: str,
+    draft_fn: Callable[..., str],
+    solve_fn: Callable[..., str],
+    judge_fn: Callable[[str, Optional[int]], str],
+    verify_fn: Optional[Callable[[str, str], bool]],
+    require_math_verify: bool,
+    gen_concurrency: int,
+    judge_concurrency: int,
+    vote_concurrency: int,
+    max_batch_wall_seconds: int,
+    hard_deadline_epoch: Optional[float],
+    safety_reserve_seconds: int,
+    new_started_epoch: float,
+    prior_batch_elapsed_s: float,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    rdir = run_dir / f"round_{round_idx}"
+    rdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(rdir), 0o700)
+
+    draft_ckpt = rdir / f"drafts_r{round_idx}.jsonl"
+    raw_solve_ckpt = rdir / f"raw_solves_r{round_idx}.jsonl"
+    ver_ckpt = rdir / f"verified_r{round_idx}.jsonl"
+    ticket_ckpt = rdir / f"vote_tickets_r{round_idx}.jsonl"
+    judge_ckpt = rdir / f"judged_r{round_idx}.jsonl"
+    ckpt_lock = threading.Lock()
+
+    # Read-only seed from prior run dir (if provided) + current dir (never modifies prior_run_dir!)
+    prior_rdir = (prior_run_dir / f"round_{round_idx}") if prior_run_dir is not None else None
+    draft_srcs = ([prior_rdir / f"drafts_r{round_idx}.jsonl"] if prior_rdir else [])
+    raw_solve_srcs = ([prior_rdir / f"raw_solves_r{round_idx}.jsonl"] if prior_rdir else [])
+    legacy_ver_srcs = ([prior_rdir / f"verified_r{round_idx}.jsonl"] if prior_rdir else [])
+    v2_ticket_srcs = ([prior_rdir / f"vote_tickets_r{round_idx}.jsonl"] if prior_rdir else [])
+    legacy_judged_srcs = ([prior_rdir / f"judged_r{round_idx}.jsonl"] if prior_rdir else [])
+
+    done_drafts, import_d_stats = _load_clean_drafts_strict(draft_srcs)
+    clean_raw_solves, import_s_stats = _load_clean_raw_solves_strict(
+        raw_solve_paths=raw_solve_srcs,
+        legacy_verified_paths=legacy_ver_srcs,
+    )
+    ticket_store, import_t_stats = _load_clean_judge_tickets_strict(
+        v2_ticket_paths=v2_ticket_srcs,
+        legacy_judged_paths=legacy_judged_srcs,
+    )
+
+    # Persist imported clean records into fresh v2 checkpoints for complete self-contained audit trail
+    if done_drafts:
+        write_jsonl_0600(draft_ckpt, [done_drafts[k] for k in sorted(done_drafts)], allow_overwrite=False)
+    if clean_raw_solves:
+        write_jsonl_0600(
+            raw_solve_ckpt,
+            [{"cand_key": k, "raw_solution": clean_raw_solves[k]["raw_solution"], "status": "ok", "calls": clean_raw_solves[k]["calls"], "tech_failures": 0, "fatal_error": "", "imported_from": clean_raw_solves[k]["source"]} for k in sorted(clean_raw_solves)],
+            allow_overwrite=False,
+        )
+    imported_ticket_rows: List[Dict[str, Any]] = []
+    for (ck, _vi), amap in sorted(ticket_store.items()):
+        for a in sorted(amap):
+            imported_ticket_rows.append({"cand_key": ck, **amap[a], "imported": True})
+    if imported_ticket_rows:
+        write_jsonl_0600(ticket_ckpt, imported_ticket_rows, allow_overwrite=False)
+
+    # Freeze identical round-start history for both versions
+    prev_by_sid = {str(r["source_id"]): [dict(x) for x in (shared_previous_by_sid.get(str(r["source_id"])) or [])] for r in target_rows}
+    draft_jobs = _plan_round_drafts(target_rows, round_idx=round_idx, band_by_sid=band_by_sid, previous_by_sid=prev_by_sid)
+
+    fatal_stop_error = ""
+    partial = False
+    budget_stop_reason = ""
+    draft_calls_new = 0
+    draft_failures_new = 0
+    solve_calls_new = 0
+    solve_failures_new = 0
+    judge_calls_new = 0
+    judge_tech_new = 0
+
+    def _stop_if_budget() -> bool:
+        nonlocal partial, budget_stop_reason
+        hit, rsn, _ = _check_budget(
+            new_started_epoch=new_started_epoch,
+            max_batch_wall_seconds=max_batch_wall_seconds,
+            hard_deadline_epoch=hard_deadline_epoch,
+            safety_reserve_seconds=safety_reserve_seconds,
+        )
+        if hit:
+            partial = True
+            if not budget_stop_reason:
+                budget_stop_reason = rsn
+        return hit
+
+    # Stage 1: Draft missing items ONLY (wave size == gen_concurrency to limit in-flight drain)
+    pending_drafts = [j for j in draft_jobs if j["draft_key"] not in done_drafts]
+    gw = max(1, min(MAX_GEN_CONCURRENCY, int(gen_concurrency)))
+
+    def _run_draft(job: Dict[str, Any]) -> Dict[str, Any]:
+        seed = 50000 + round_idx * 10000 + int(job["global_draft_idx"]) * 31
+        try:
+            raw = str(draft_fn(job["prompt"], seed=seed))
+            rec = {
+                "draft_key": job["draft_key"], "round_idx": round_idx, "version": job["version"],
+                "version_order": job["version_order"], "order_idx": job["order_idx"], "source_id": job["source_id"],
+                "example_band": job["example_band"], "example_band_source": job["example_band_source"],
+                "target_difficulty": job["target_difficulty"], "route": job["route"], "length": job["length"],
+                "chain_id": job["chain_id"], "slot_idx": job["slot_idx"], "raw_draft": raw,
+                "calls": 1, "tech_failures": 0, "fatal_error": "", "error_detail": "",
+            }
+        except FatalEndpointError as exc:
+            rec = {
+                "draft_key": job["draft_key"], "round_idx": round_idx, "version": job["version"],
+                "version_order": job["version_order"], "order_idx": job["order_idx"], "source_id": job["source_id"],
+                "example_band": job["example_band"], "example_band_source": job["example_band_source"],
+                "target_difficulty": job["target_difficulty"], "route": job["route"], "length": job["length"],
+                "chain_id": job["chain_id"], "slot_idx": job["slot_idx"], "raw_draft": "",
+                "status": "draft_tech_failed", "calls": 1, "tech_failures": 1, "fatal_error": str(exc)[:160], "error_detail": str(exc)[:160],
+            }
+        except Exception as exc:
+            rec = {
+                "draft_key": job["draft_key"], "round_idx": round_idx, "version": job["version"],
+                "version_order": job["version_order"], "order_idx": job["order_idx"], "source_id": job["source_id"],
+                "example_band": job["example_band"], "example_band_source": job["example_band_source"],
+                "target_difficulty": job["target_difficulty"], "route": job["route"], "length": job["length"],
+                "chain_id": job["chain_id"], "slot_idx": job["slot_idx"], "raw_draft": "",
+                "status": "draft_tech_failed", "calls": 1, "tech_failures": 1, "fatal_error": "", "error_detail": f"{type(exc).__name__}:{str(exc)[:120]}",
+            }
+        with ckpt_lock:
+            append_jsonl_0600(draft_ckpt, rec)
+        return rec
+
+    _stop_if_budget()
+    for start in range(0, len(pending_drafts), gw):
+        if fatal_stop_error or _stop_if_budget():
+            break
+        batch = pending_drafts[start : start + gw]
+        if gw == 1:
+            for jb in batch:
+                rec = _run_draft(jb)
+                done_drafts[rec["draft_key"]] = rec
+                draft_calls_new += int(rec["calls"])
+                draft_failures_new += int(rec["tech_failures"])
+                if rec["fatal_error"]:
+                    fatal_stop_error = rec["fatal_error"]
+                    partial = True
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=gw) as ex:
+                for f in as_completed([ex.submit(_run_draft, jb) for jb in batch]):
+                    rec = f.result()
+                    done_drafts[rec["draft_key"]] = rec
+                    draft_calls_new += int(rec["calls"])
+                    draft_failures_new += int(rec["tech_failures"])
+                    if rec["fatal_error"] and not fatal_stop_error:
+                        fatal_stop_error = rec["fatal_error"]
+                        partial = True
+        print(f"PROGRESS_V2 round={round_idx} stage=draft done={len(done_drafts)}/{len(draft_jobs)} new_elapsed_s={int(time.time()-new_started_epoch)}", flush=True)
+        if _stop_if_budget():
+            break
+
+    # Expand draft records into exact candidate positions (pos_idx 0..N-1)
+    candidates: List[Dict[str, Any]] = []
+    pos_idx = 0
+    for jb in draft_jobs:
+        drec = done_drafts.get(jb["draft_key"])
+        if drec is None:
+            continue
+        sid = jb["source_id"]
+        if jb["version"] == SKILL_V1_NAME:
+            raw = str(drec.get("raw_draft") or "")
+            parsed = parse_skill_v2_output(raw) if raw else None
+            generated = bool(parsed and str(parsed.get("status") or "").strip().lower() == "ok" and str(parsed.get("problem") or "").strip())
+            candidates.append({
+                "cand_key": f"r{round_idx}|v1|{sid}|{jb['target_difficulty']}|{jb['slot_idx']}",
+                "pos_idx": pos_idx, "round_idx": round_idx, "version": SKILL_V1_NAME, "version_order": 0,
+                "order_idx": int(jb["order_idx"]), "depth": 0, "slot_idx": int(jb["slot_idx"]), "source_id": sid,
+                "example_band": jb["example_band"], "example_band_source": jb["example_band_source"],
+                "target_difficulty": jb["target_difficulty"], "route": "", "length": "", "chain_id": "",
+                "raw_draft": raw, "draft_tech_error": str(drec.get("error_detail") or ""),
+                "generated": generated,
+                "problem": str((parsed or {}).get("problem") or "").strip() if generated else "",
+                "answer": str((parsed or {}).get("answer") or "").strip() if generated else "",
+                "where_copying_fails": str((parsed or {}).get("where_copying_fails") or "").strip() if generated else "",
+                "example_problem": jb["example_problem"], "example_solution": jb["example_solution"],
+                "homework_id": f"fill_r{round_idx}_v1_{sid}_{jb['target_difficulty']}_{jb['slot_idx']}",
+            })
+            pos_idx += 1
+        else:
+            raw = str(drec.get("raw_draft") or "")
+            parsed = parse_chain_v2_output(raw) if raw else None
+            ok_chain = bool(parsed and str(parsed.get("status") or "").strip().lower() == "ok" and isinstance(parsed.get("chain"), list))
+            chain_map: Dict[int, Mapping[str, Any]] = {}
+            wcf_chain = str((parsed or {}).get("where_copying_fails") or "").strip()
+            if ok_chain:
+                for it in parsed["chain"]:
+                    if isinstance(it, Mapping) and it.get("depth") in (1, 2, 3):
+                        chain_map[int(it["depth"])] = it
+            for depth in (1, 2, 3):
+                it = chain_map.get(depth)
+                prob = str((it or {}).get("problem") or "").strip()
+                ans = str((it or {}).get("answer") or "").strip()
+                candidates.append({
+                    "cand_key": f"r{round_idx}|v2|{sid}|{jb['route']}|d{depth}",
+                    "pos_idx": pos_idx, "round_idx": round_idx, "version": SKILL_CHAIN_V2_NAME, "version_order": 1,
+                    "order_idx": int(jb["order_idx"]), "depth": depth, "slot_idx": int(jb["slot_idx"]), "source_id": sid,
+                    "example_band": jb["example_band"], "example_band_source": jb["example_band_source"],
+                    "target_difficulty": "", "route": jb["route"], "length": jb["length"], "chain_id": jb["chain_id"],
+                    "raw_draft": raw, "draft_tech_error": str(drec.get("error_detail") or ""),
+                    "generated": bool(ok_chain and prob),
+                    "problem": prob if ok_chain else "",
+                    "answer": ans if ok_chain else "",
+                    "where_copying_fails": wcf_chain if ok_chain else "",
+                    "example_problem": jb["example_problem"], "example_solution": jb["example_solution"],
+                    "homework_id": f"fill_r{round_idx}_v2_{sid}_{jb['route']}_d{depth}",
+                })
+                pos_idx += 1
+
+    # Stage 2A: Independent blinded solve -> WRITE-AHEAD raw_solves_r{r}.jsonl BEFORE math-verify!
+    pending_solve_cands = [
+        c for c in candidates
+        if c["generated"] and c["cand_key"] not in clean_raw_solves
+    ]
+
+    def _run_solve_and_persist(cand: Dict[str, Any]) -> Dict[str, Any]:
+        sp = build_independent_solve_prompt(cand["problem"])
+        try:
+            sol = str(solve_fn(sp, seed=80000 + int(cand["pos_idx"]) * 13))
+            rec = {"cand_key": cand["cand_key"], "pos_idx": int(cand["pos_idx"]), "raw_solution": sol, "status": "ok", "calls": 1, "tech_failures": 0, "fatal_error": "", "error_detail": ""}
+        except FatalEndpointError as exc:
+            rec = {"cand_key": cand["cand_key"], "pos_idx": int(cand["pos_idx"]), "raw_solution": "", "status": "solver_failed", "calls": 1, "tech_failures": 1, "fatal_error": str(exc)[:160], "error_detail": str(exc)[:160]}
+        except Exception as exc:
+            rec = {"cand_key": cand["cand_key"], "pos_idx": int(cand["pos_idx"]), "raw_solution": "", "status": "solver_failed", "calls": 1, "tech_failures": 1, "fatal_error": "", "error_detail": f"{type(exc).__name__}:{str(exc)[:120]}"}
+        with ckpt_lock:
+            append_jsonl_0600(raw_solve_ckpt, rec)
+        return rec
+
+    _stop_if_budget()
+    solve_failed_map: Dict[str, Dict[str, Any]] = {}
+    for start in range(0, len(pending_solve_cands), gw):
+        if fatal_stop_error or _stop_if_budget():
+            break
+        batch = pending_solve_cands[start : start + gw]
+        if gw == 1:
+            for c in batch:
+                sr = _run_solve_and_persist(c)
+                solve_calls_new += int(sr["calls"])
+                solve_failures_new += int(sr["tech_failures"])
+                if sr["status"] == "ok" and sr["raw_solution"]:
+                    clean_raw_solves[sr["cand_key"]] = {"cand_key": sr["cand_key"], "raw_solution": sr["raw_solution"], "calls": int(sr["calls"]), "source": "new_batch"}
+                else:
+                    solve_failed_map[sr["cand_key"]] = sr
+                if sr["fatal_error"]:
+                    fatal_stop_error = sr["fatal_error"]
+                    partial = True
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=gw) as ex:
+                for f in as_completed([ex.submit(_run_solve_and_persist, c) for c in batch]):
+                    sr = f.result()
+                    solve_calls_new += int(sr["calls"])
+                    solve_failures_new += int(sr["tech_failures"])
+                    if sr["status"] == "ok" and sr["raw_solution"]:
+                        clean_raw_solves[sr["cand_key"]] = {"cand_key": sr["cand_key"], "raw_solution": sr["raw_solution"], "calls": int(sr["calls"]), "source": "new_batch"}
+                    else:
+                        solve_failed_map[sr["cand_key"]] = sr
+                    if sr["fatal_error"] and not fatal_stop_error:
+                        fatal_stop_error = sr["fatal_error"]
+                        partial = True
+        print(f"PROGRESS_V2 round={round_idx} stage=solve done={len(clean_raw_solves)}/{sum(1 for c in candidates if c['generated'])} new_elapsed_s={int(time.time()-new_started_epoch)}", flush=True)
+        if _stop_if_budget():
+            break
+
+    # Stage 2B: Replay dedup + MAIN-THREAD math-verify strictly in original pos_idx order (0..N-1)!
+    # NEVER reuses stale downstream verified_ready_for_judge/rejected_duplicate status from prior batch!
+    accepted_v1_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    accepted_v2_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    ordered_ver: List[Dict[str, Any]] = []
+    verifier_tech_failures = 0
+    for c in candidates:
+        ck = c["cand_key"]
+        sid = c["source_id"]
+        if not c["generated"]:
+            st = "draft_tech_failed" if c["draft_tech_error"] else "not_generated"
+            vrec = {**c, "status": st, "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 1 if st == "draft_tech_failed" else 0}
+        elif ck not in clean_raw_solves:
+            sf = solve_failed_map.get(ck)
+            if sf is not None:
+                vrec = {**c, "status": "solver_failed", "answer_verified": False, "homework_solution": "", "solve_calls": int(sf["calls"]), "tech_failures": 1, "error_detail": str(sf.get("error_detail") or "")}
+            else:
+                vrec = {**c, "status": "solver_pending_budget", "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 0}
+        else:
+            sol_entry = clean_raw_solves[ck]
+            forb_texts = list(all_forbidden_hw_texts_by_sid.get(sid) or []) + list(global_forbidden_hw_texts)
+            if c["version"] == SKILL_V1_NAME:
+                v1_forb = forb_texts + [x["homework"] for x in accepted_v1_by_sid.get(sid, [])]
+                vr = validate_and_verify_skill_v2_draft(
+                    source_id=sid, target_difficulty=c["target_difficulty"], round_idx=round_idx,
+                    raw_draft=c["raw_draft"], example_problem=c["example_problem"], example_solution=c["example_solution"],
+                    independent_solver_solution=sol_entry["raw_solution"], exclude_sids=exclude_sids,
+                    forbidden_hw_texts=v1_forb, verify_fn=verify_fn, require_math_verify=require_math_verify,
+                )
+            else:
+                vr = validate_and_verify_chain_v2_item(
+                    source_id=sid, chain_id=c["chain_id"], route=c["route"], depth=c["depth"], round_idx=round_idx,
+                    problem=c["problem"], answer=c["answer"], where_copying_fails=c["where_copying_fails"],
+                    example_problem=c["example_problem"], example_solution=c["example_solution"],
+                    independent_solver_solution=sol_entry["raw_solution"], exclude_sids=exclude_sids,
+                    existing_items=accepted_v2_by_sid.get(sid, []), forbidden_texts=forb_texts,
+                    verify_fn=verify_fn, require_math_verify=require_math_verify,
+                )
+            is_ver = vr["status"] == "verified_ready_for_judge"
+            tf = int(vr.get("tech_failures") or 0)
+            verifier_tech_failures += tf
+            vrec = {
+                **c, "status": str(vr["status"]), "answer_verified": bool(is_ver),
+                "homework_solution": str(vr.get("homework_solution") or ""),
+                "solve_calls": int(sol_entry["calls"]), "tech_failures": tf,
+            }
+            if is_ver:
+                entry = {"chain_id": c["chain_id"], "homework": c["problem"]}
+                if c["version"] == SKILL_V1_NAME:
+                    accepted_v1_by_sid[sid].append(entry)
+                else:
+                    accepted_v2_by_sid[sid].append(entry)
+        ordered_ver.append(vrec)
+    write_jsonl_0600(ver_ckpt, ordered_ver, allow_overwrite=True)
+
+    # Stage 3: Per-ticket Qwen4 judge (ONLY calls missing or tech-failed `(cand_key, v_idx)` slots!)
+    # Verify imported clean tickets match exact expected seed formula (stop on contradiction/missing proof!)
+    for vrec in ordered_ver:
+        ck = vrec["cand_key"]
+        base_seed = 100 + int(vrec["pos_idx"]) * 17
+        for vi in range(VOTES_PER_PAIR):
+            amap = ticket_store.get((ck, vi))
+            if not amap:
+                continue
+            for att, tk in amap.items():
+                exp_seed = base_seed + vi * 1009 + int(att) * 9176
+                got_seed = tk.get("seed")
+                if got_seed is None or int(got_seed) != exp_seed:
+                    raise SecurityBoundaryError(f"judge_ticket_seed_mismatch:{ck}|v{vi}|a{att}:got={got_seed},exp={exp_seed}")
+
+    jw = max(1, int(judge_concurrency))
+    ordered_judged: List[Dict[str, Any]] = []
+    to_judge_vrec: List[Dict[str, Any]] = []
+    for vrec in ordered_ver:
+        if not vrec["answer_verified"]:
+            continue
+        if check_prefilter_similar(vrec["example_problem"], vrec["problem"])["prefilter_hit"]:
+            continue
+        ck = vrec["cand_key"]
+        need_any = any(not _slot_is_complete(ticket_store.get((ck, vi), {}), MAX_PARSE_RETRIES_PER_VOTE) for vi in range(VOTES_PER_PAIR))
+        if need_any:
+            to_judge_vrec.append(vrec)
+
+    def _fill_missing_tickets(vrec: Dict[str, Any]) -> Dict[str, Any]:
+        ck = vrec["cand_key"]
+        base_seed = 100 + int(vrec["pos_idx"]) * 17
+        prompt = build_judge_prompt(
+            example=vrec["example_problem"], example_solution=vrec["example_solution"],
+            homework=vrec["problem"], homework_solution=vrec["homework_solution"], prompt_template=prompt_tpl,
+        )
+        assert_no_score_keys_in_judge_payload({"prompt": prompt})
+        calls_loc = 0
+        tech_loc = 0
+        fatal_loc = ""
+        item_prefix = f"fill_r{round_idx}|{vrec['homework_id']}"
+
+        def _one_slot(v_idx: int) -> Tuple[int, int, str, List[Dict[str, Any]]]:
+            att_map = dict(ticket_store.get((ck, v_idx), {}))
+            if _slot_is_complete(att_map, MAX_PARSE_RETRIES_PER_VOTE):
+                return 0, 0, "", []
+            c_l = 0
+            t_l = 0
+            f_l = ""
+            new_tks: List[Dict[str, Any]] = []
+            for attempt in range(MAX_PARSE_RETRIES_PER_VOTE + 1):
+                if attempt in att_map:
+                    if bool(att_map[attempt].get("parse_ok")):
+                        break
+                    continue
+                c_l += 1
+                seed = base_seed + v_idx * 1009 + attempt * 9176
+                tid = f"{item_prefix}|v{v_idx}|a{attempt}"
+                try:
+                    raw = str(judge_fn(prompt, seed=seed))
+                except FatalEndpointError as exc:
+                    t_l += 1
+                    f_l = str(exc)[:160]
+                    tk = {"cand_key": ck, "ticket_id": tid, "v_idx": v_idx, "attempt": attempt, "seed": seed, "parse_ok": False, "valid": False, "label": None, "copy_works": None, "failing_step": "", "reason": f"fatal_endpoint:{f_l}", "response_text": ""}
+                    new_tks.append(tk)
+                    break
+                except Exception as exc:
+                    t_l += 1
+                    tk = {"cand_key": ck, "ticket_id": tid, "v_idx": v_idx, "attempt": attempt, "seed": seed, "parse_ok": False, "valid": False, "label": None, "copy_works": None, "failing_step": "", "reason": f"tech_failure:{type(exc).__name__}", "response_text": ""}
+                    new_tks.append(tk)
+                    break
+                pv = parse_judge_vote(raw)
+                tk = {"cand_key": ck, "ticket_id": tid, "v_idx": v_idx, "attempt": attempt, "seed": seed, "parse_ok": bool(pv.parse_ok), "valid": bool(pv.valid), "label": pv.label, "copy_works": pv.copy_works, "failing_step": pv.failing_step, "reason": pv.reason, "response_text": raw}
+                att_map[attempt] = tk
+                new_tks.append(tk)
+                if pv.parse_ok:
+                    break
+            return c_l, t_l, f_l, new_tks
+
+        vw = max(1, min(int(vote_concurrency), VOTES_PER_PAIR))
+        if vw > 1:
+            with ThreadPoolExecutor(max_workers=vw) as ex:
+                slot_res = list(ex.map(_one_slot, range(VOTES_PER_PAIR)))
+        else:
+            slot_res = []
+            for vi in range(VOTES_PER_PAIR):
+                sr = _one_slot(vi)
+                slot_res.append(sr)
+                if sr[2]:
+                    break
+        with ckpt_lock:
+            for vi, (cl, tl, fl, nts) in enumerate(slot_res):
+                calls_loc += cl
+                tech_loc += tl
+                if fl and not fatal_loc:
+                    fatal_loc = fl
+                for tk in nts:
+                    append_jsonl_0600(ticket_ckpt, tk)
+                    if not _is_tech_ticket(tk):
+                        ticket_store.setdefault((ck, vi), {})[int(tk["attempt"])] = dict(tk)
+        return {"cand_key": ck, "calls": calls_loc, "tech_failures": tech_loc, "fatal_error": fatal_loc}
+
+    _stop_if_budget()
+    j_tech_by_ck: Dict[str, int] = defaultdict(int)
+    j_fatal_by_ck: Dict[str, str] = {}
+    for start in range(0, len(to_judge_vrec), jw):
+        if fatal_stop_error or _stop_if_budget():
+            break
+        batch = to_judge_vrec[start : start + jw]
+        if jw == 1:
+            for vr in batch:
+                jr = _fill_missing_tickets(vr)
+                judge_calls_new += int(jr["calls"])
+                judge_tech_new += int(jr["tech_failures"])
+                j_tech_by_ck[jr["cand_key"]] += int(jr["tech_failures"])
+                if jr["fatal_error"]:
+                    j_fatal_by_ck[jr["cand_key"]] = jr["fatal_error"]
+                    fatal_stop_error = jr["fatal_error"]
+                    partial = True
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=jw) as ex:
+                for f in as_completed([ex.submit(_fill_missing_tickets, vr) for vr in batch]):
+                    jr = f.result()
+                    judge_calls_new += int(jr["calls"])
+                    judge_tech_new += int(jr["tech_failures"])
+                    j_tech_by_ck[jr["cand_key"]] += int(jr["tech_failures"])
+                    if jr["fatal_error"]:
+                        j_fatal_by_ck[jr["cand_key"]] = jr["fatal_error"]
+                        if not fatal_stop_error:
+                            fatal_stop_error = jr["fatal_error"]
+                            partial = True
+        print(f"PROGRESS_V2 round={round_idx} stage=judge_wave end={min(len(to_judge_vrec), start+jw)}/{len(to_judge_vrec)} new_elapsed_s={int(time.time()-new_started_epoch)}", flush=True)
+        if _stop_if_budget():
+            break
+
+    # Assemble judged rows deterministically from clean per-ticket store!
+    for vrec in ordered_ver:
+        ck = vrec["cand_key"]
+        base = {
+            "cand_key": ck, "pos_idx": int(vrec["pos_idx"]), "round_idx": round_idx,
+            "version": vrec["version"], "version_order": int(vrec["version_order"]),
+            "order_idx": int(vrec["order_idx"]), "depth": int(vrec["depth"]), "slot_idx": int(vrec["slot_idx"]),
+            "source_id": vrec["source_id"], "homework_id": vrec["homework_id"],
+            "example_band": vrec["example_band"], "example_band_source": vrec["example_band_source"],
+            "target_difficulty": vrec["target_difficulty"], "route": vrec["route"], "length": vrec["length"], "chain_id": vrec["chain_id"],
+            "generated": bool(vrec["generated"]), "answer_verified": bool(vrec["answer_verified"]), "verify_status": str(vrec["status"]),
+            "sent_to_judge": False, "prefilter_hit": False, "outcome": str(vrec["status"]),
+            "vote_tickets": [], "vote_counts": {}, "valid_vote_count": 0, "invalid_cd_votes": 0,
+            "parse_failed_votes": 0, "calls": 0, "retries": 0, "parse_failures": 0, "tech_failures": 0, "fatal_error": "",
+        }
+        if not vrec["answer_verified"]:
+            ordered_judged.append(base)
+            continue
+        if check_prefilter_similar(vrec["example_problem"], vrec["problem"])["prefilter_hit"]:
+            ordered_judged.append({**base, "prefilter_hit": True, "outcome": "prefilter_dropped"})
+            continue
+        all_tks: List[Dict[str, Any]] = []
+        final_pvs = []
+        incomplete_slots = 0
+        retries = 0
+        parse_failures = 0
+        for vi in range(VOTES_PER_PAIR):
+            amap = ticket_store.get((ck, vi), {})
+            if not _slot_is_complete(amap, MAX_PARSE_RETRIES_PER_VOTE):
+                incomplete_slots += 1
+            pv, tlist = _slot_final_vote(amap, MAX_PARSE_RETRIES_PER_VOTE)
+            all_tks.extend(tlist)
+            for t in tlist:
+                if int(t["attempt"]) > 0:
+                    retries += 1
+                if not bool(t.get("parse_ok")):
+                    parse_failures += 1
+            if pv is not None:
+                final_pvs.append(pv)
+        agg = aggregate_votes(final_pvs)
+        tf_item = int(j_tech_by_ck.get(ck, 0))
+        fe_item = str(j_fatal_by_ck.get(ck, ""))
+        if fe_item or tf_item > 0:
+            outcome = "failed" if agg.get("final_label") is None else str(agg["final_label"])
+        elif incomplete_slots > 0:
+            outcome = "judge_pending_budget"
+        elif agg.get("final_label") in LABELS:
+            outcome = str(agg["final_label"])
+        else:
+            outcome = "no_majority"
+        ordered_judged.append({
+            **base, "sent_to_judge": bool(all_tks), "outcome": outcome,
+            "vote_tickets": all_tks, "vote_counts": agg["vote_counts"],
+            "valid_vote_count": int(agg["valid_vote_count"]), "invalid_cd_votes": int(agg["invalid_cd_votes"]),
+            "parse_failed_votes": int(agg["parse_failed_votes"]),
+            "calls": len(all_tks), "retries": retries, "parse_failures": parse_failures,
+            "tech_failures": tf_item, "fatal_error": fe_item, "incomplete_slots": incomplete_slots,
+        })
+    write_jsonl_0600(judge_ckpt, ordered_judged, allow_overwrite=True)
+
+    # Stage 4: Deterministic slot-2 lock & global exact-text dedup (aligned with J-002 manifest.py:179-185)
+    new_cd_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    vrec_by_key = {v["cand_key"]: v for v in ordered_ver}
+    for jr in ordered_judged:
+        if jr["answer_verified"] and jr["outcome"] in KEEP_LABELS:
+            vrec = vrec_by_key[jr["cand_key"]]
+            new_cd_by_sid[jr["source_id"]].append({
+                "homework_id": jr["homework_id"], "problem": vrec["problem"], "solution": vrec["homework_solution"], "answer": vrec["answer"],
+                "grade_label": jr["outcome"], "source_type": "self_built",
+                "origin": "supplement_skill_v2" if jr["version"] == SKILL_V1_NAME else "supplement_chain_v2",
+                "is_old_reused": False, "version": jr["version"], "version_order": jr["version_order"],
+                "order_idx": jr["order_idx"], "depth": jr["depth"], "slot_idx": jr["slot_idx"],
+                "chain_id": jr["chain_id"], "route": jr["route"], "length": jr["length"], "target_difficulty": jr["target_difficulty"],
+                "difficulty": "unmeasured", "difficulty_source": "pending_8_try_full_solution",
+                "example_band": jr["example_band"], "example_band_source": jr["example_band_source"], "round_idx": round_idx,
+            })
+
+    global_handoff_norms: Set[str] = set()
+    for pr in prior_paired_rows:
+        for ph in pr.get("homeworks") or []:
+            pn = normalize_t023_text(ph.get("problem") or "")
+            if pn:
+                global_handoff_norms.add(pn)
+    for tr in target_rows:
+        if tr.get("homeworks"):
+            sn = normalize_t023_text(tr["homeworks"][0].get("problem") or "")
+            if sn:
+                global_handoff_norms.add(sn)
+
+    newly_paired_rows: List[Dict[str, Any]] = []
+    still_single_rows: List[Dict[str, Any]] = []
+    full_inv_rows: List[Dict[str, Any]] = []
+    slot2_from_v1 = 0
+    slot2_from_v2 = 0
+    locked_slot2_by_version: Counter = Counter()
+
+    for row in sorted(target_rows, key=lambda r: str(r["source_id"])):
+        sid = str(row["source_id"])
+        slot1 = dict(row["homeworks"][0])
+        slot1["slot_role"] = "main_exam_1"
+        cands_cd = sorted(new_cd_by_sid.get(sid, []), key=lambda x: (int(x["version_order"]), int(x["order_idx"]), int(x["depth"]), int(x["slot_idx"])))
+        slot1_cid = str(slot1.get("chain_id") or "").strip()
+        slot1_norm = normalize_t023_text(slot1.get("problem") or "")
+        slot2: Optional[Dict[str, Any]] = None
+        extras: List[Dict[str, Any]] = []
+        kept_for_cross_dedup = [{"chain_id": slot1_cid, "homework": str(slot1.get("problem") or "")}]
+        seen_hw_ids = {str(slot1.get("homework_id") or "")}
+        seen_norms = {slot1_norm} if slot1_norm else set()
+        for cand in cands_cd:
+            cid = str(cand.get("chain_id") or "").strip()
+            hid = str(cand.get("homework_id") or "")
+            prob = str(cand.get("problem") or "")
+            pnorm = normalize_t023_text(prob)
+            if not pnorm or hid in seen_hw_ids or pnorm in seen_norms or pnorm in global_handoff_norms:
+                continue
+            if slot2 is None:
+                if slot1_cid and cid and cid == slot1_cid:
+                    extras.append({**cand, "slot_role": "extra_qualified_inventory"})
+                else:
+                    slot2 = {**cand, "slot_role": "main_exam_2"}
+                kept_for_cross_dedup.append({"chain_id": cid, "homework": prob})
+                seen_hw_ids.add(hid); seen_norms.add(pnorm); global_handoff_norms.add(pnorm)
+            else:
+                is_dup = False
+                for pk in kept_for_cross_dedup:
+                    pcid = str(pk.get("chain_id") or "").strip()
+                    if cid and pcid and cid == pcid:
+                        continue
+                    if check_prefilter_similar(str(pk.get("homework") or ""), prob)["prefilter_hit"]:
+                        is_dup = True
+                        break
+                if not is_dup:
+                    extras.append({**cand, "slot_role": "extra_qualified_inventory"})
+                    kept_for_cross_dedup.append({"chain_id": cid, "homework": prob})
+                    seen_hw_ids.add(hid); seen_norms.add(pnorm); global_handoff_norms.add(pnorm)
+        if slot2 is not None:
+            assert_main_exam_distinct_chains([slot1, slot2])
+            if slot2["version"] == SKILL_V1_NAME:
+                slot2_from_v1 += 1
+            else:
+                slot2_from_v2 += 1
+            locked_slot2_by_version[slot2["version"]] += 1
+            all_hws = [slot1, slot2] + extras
+            newly_paired_rows.append({
+                **row, "batch_origin": f"fill_v2_r{round_idx}", "homeworks": all_hws,
+                "main_exam_1_id": slot1["homework_id"], "main_exam_2_id": slot2["homework_id"],
+                "main_exam_order": [slot1["homework_id"], slot2["homework_id"]],
+                "main_exam_origins": [slot1.get("origin"), slot2.get("origin")],
+                "slot2_version": slot2["version"], "slot2_chain_id": slot2.get("chain_id", ""),
+                "example_band": band_by_sid[sid]["band"], "example_band_source": band_by_sid[sid]["source"],
+            })
+            for h in all_hws:
+                full_inv_rows.append({"source_id": sid, "split": "train", "batch_origin": f"fill_v2_r{round_idx}", **h})
+        else:
+            still_single_rows.append(dict(row))
+            full_inv_rows.append({"source_id": sid, "split": "train", "batch_origin": "single_slot1_retained", **slot1})
+
+    # Per-version metrics & strict reconciliation
+    by_version: Dict[str, Dict[str, Any]] = {}
+    for vname in (SKILL_V1_NAME, SKILL_CHAIN_V2_NAME):
+        vc = [c for c in candidates if c["version"] == vname]
+        vj = [j for j in ordered_judged if j["version"] == vname]
+        sent = sum(1 for j in vj if j["sent_to_judge"])
+        oc = Counter(str(j["outcome"]) for j in vj if j["sent_to_judge"])
+        cd = int(oc.get("C", 0)) + int(oc.get("D", 0))
+        by_version[vname] = {
+            "planned_positions": len(target_rows) * 6, "generated": sum(1 for c in vc if c["generated"]),
+            "ans_verified": sum(1 for j in vj if j["answer_verified"]),
+            "prefilter_dropped": sum(1 for j in vj if j["prefilter_hit"]),
+            "dedup_or_rule_rejected": sum(1 for j in vj if str(j["verify_status"]).startswith("rejected_")),
+            "sent_to_judge": sent, "A": int(oc.get("A", 0)), "B": int(oc.get("B", 0)),
+            "C": int(oc.get("C", 0)), "D": int(oc.get("D", 0)), "E": int(oc.get("E", 0)),
+            "no_majority": int(oc.get("no_majority", 0)), "failed": int(oc.get("failed", 0)),
+            "cd_count": cd, "cd_rate": f"{round(100.0 * cd / sent, 1)}%" if sent else "NA",
+            "problems_with_cd": len({j["source_id"] for j in vj if j["answer_verified"] and j["outcome"] in KEEP_LABELS}),
+            "locked_as_slot2": int(locked_slot2_by_version.get(vname, 0)),
+        }
+
+    overlap = len({str(r["source_id"]) for r in list(prior_paired_rows) + newly_paired_rows + still_single_rows} & exclude_sids)
+    if overlap != 0:
+        raise SecurityBoundaryError(f"train_dev_overlap_detected:{overlap}")
+
+    v1_pairable: Set[str] = set()
+    v2_pairable: Set[str] = set()
+    for row in target_rows:
+        sid = str(row["source_id"])
+        s1 = row["homeworks"][0]
+        s1_id, s1_cid, s1_norm = str(s1.get("homework_id") or ""), str(s1.get("chain_id") or "").strip(), normalize_t023_text(s1.get("problem") or "")
+        for cand in new_cd_by_sid.get(sid, []):
+            if cand["homework_id"] == s1_id or normalize_t023_text(cand["problem"]) == s1_norm:
+                continue
+            if s1_cid and cand.get("chain_id") and cand["chain_id"] == s1_cid:
+                continue
+            (v1_pairable if cand["version"] == SKILL_V1_NAME else v2_pairable).add(sid)
+
+    unresolved_draft_tech = sum(1 for d in done_drafts.values() if int(d.get("tech_failures") or 0) > 0 or str(d.get("status") or "") == "draft_tech_failed" or bool(d.get("fatal_error")))
+    unresolved_ver_tech = sum(1 for v in ordered_ver if int(v.get("tech_failures") or 0) > 0 or str(v.get("status") or "") in ("draft_tech_failed", "solver_failed", "verify_verifier_error"))
+    unresolved_judge_tech = sum(1 for j in ordered_judged if int(j.get("tech_failures") or 0) > 0 or str(j.get("outcome") or "") == "failed" or bool(j.get("fatal_error")))
+    incomplete_judge_items = sum(1 for j in ordered_judged if int(j.get("incomplete_slots") or 0) > 0)
+    pending_solve_items = sum(1 for v in ordered_ver if str(v.get("status") or "") == "solver_pending_budget")
+
+    # CRITICAL Inbox #61 gate: re-check budget/deadline immediately BEFORE formal write (even on 100% cache hit!)
+    hit_final, rsn_final, new_elapsed_s = _check_budget(
+        new_started_epoch=new_started_epoch,
+        max_batch_wall_seconds=max_batch_wall_seconds,
+        hard_deadline_epoch=hard_deadline_epoch,
+        safety_reserve_seconds=safety_reserve_seconds,
+    )
+    if hit_final:
+        partial = True
+        if not budget_stop_reason:
+            budget_stop_reason = rsn_final
+
+    any_unresolved_tech = bool(unresolved_draft_tech > 0 or unresolved_ver_tech > 0 or unresolved_judge_tech > 0 or draft_failures_new > 0 or solve_failures_new > 0 or verifier_tech_failures > 0 or judge_tech_new > 0)
+    j_calls = sum(int(j["calls"]) for j in ordered_judged)
+    j_retries = sum(int(j["retries"]) for j in ordered_judged)
+    sent_total = sum(1 for j in ordered_judged if j["sent_to_judge"])
+    vote_slots = sent_total * VOTES_PER_PAIR
+    total_paired_after = len(prior_paired_rows) + len(newly_paired_rows)
+
+    reconcile_ok = (
+        len(done_drafts) == len(draft_jobs)
+        and len(ordered_judged) == len(candidates)
+        and pending_solve_items == 0
+        and incomplete_judge_items == 0
+        and (j_calls - j_retries == vote_slots)
+        and not any_unresolved_tech
+        and not partial
+    )
+    if fatal_stop_error:
+        status, rc = f"T092_FILL_V2_R{round_idx}_ABORTED_FATAL_ENDPOINT", 1
+    elif partial:
+        status, rc = f"T092_FILL_V2_R{round_idx}_PARTIAL_BUDGET", 2
+    elif any_unresolved_tech or not reconcile_ok:
+        status, rc = f"T092_FILL_V2_R{round_idx}_DONE_WITH_TECH_FAILURES", 1
+    else:
+        status, rc = f"T092_FILL_V2_R{round_idx}_DONE", 0
+
+    formal_ok = bool(rc == 0 and reconcile_ok and not any_unresolved_tech and not partial and not fatal_stop_error and overlap == 0 and total_paired_after <= HARD_MAX_TOTAL_PAIRED)
+    new_elapsed_s = round(max(0.0, time.time() - new_started_epoch), 3)
+
+    summary: Dict[str, Any] = {
+        "status": status, "rc": rc, "calls": draft_calls_new + solve_calls_new + j_calls,
+        "failures": draft_failures_new + solve_failures_new + verifier_tech_failures + judge_tech_new,
+        "round_idx": round_idx, "source_batch_id": source_batch_id, "prompt_version": prompt_version,
+        "target_problems": len(target_rows), "planned_positions_total": len(target_rows) * 12,
+        "newly_paired_this_round": len(newly_paired_rows),
+        "v1_alone_pairable": len(v1_pairable), "v2_alone_pairable": len(v2_pairable),
+        "both_pairable": len(v1_pairable & v2_pairable),
+        "v1_only_pairable": len(v1_pairable - v2_pairable), "v2_only_pairable": len(v2_pairable - v1_pairable),
+        "slot2_from_v1": slot2_from_v1, "slot2_from_v2": slot2_from_v2,
+        "verify_status_counts": dict(sorted(Counter(str(j["verify_status"]) for j in ordered_judged).items())),
+        "total_paired_after_round": total_paired_after, "still_single_after_round": len(still_single_rows),
+        "formal_handoff_written": formal_ok, "reconcile_ok": reconcile_ok, "train_dev_overlap": overlap,
+        "band_distribution": dict(sorted(Counter(str(band_by_sid[str(r["source_id"])]["band"]) for r in target_rows).items())),
+        "band_source_distribution": dict(sorted(Counter(str(band_by_sid[str(r["source_id"])]["source"]) for r in target_rows).items())),
+        "band_conflict_fallback_count": sum(1 for r in target_rows if band_by_sid[str(r["source_id"])].get("conflict")),
+        "our_16_skipped_incomplete": int(our_16_stats.get("skipped_incomplete", 0)),
+        "by_version": by_version,
+        "vote_accounting": {
+            "vote_slots": vote_slots, "calls": j_calls, "retries": j_retries,
+            "valid_votes": sum(int(j["valid_vote_count"]) for j in ordered_judged),
+            "invalid_cd_votes": sum(int(j["invalid_cd_votes"]) for j in ordered_judged),
+            "final_unparsed_votes": sum(int(j["parse_failed_votes"]) for j in ordered_judged),
+            "attempt_parse_failures": sum(int(j["parse_failures"]) for j in ordered_judged),
+            "tech_failures": judge_tech_new,
+        },
+        "new_batch_calls": {"draft": draft_calls_new, "solve": solve_calls_new, "judge": judge_calls_new},
+        "concurrency_config": {"gen": gw, "judge": jw, "vote": max(1, min(int(vote_concurrency), VOTES_PER_PAIR))},
+        "import_stats": {"drafts": import_d_stats, "raw_solves": import_s_stats, "tickets": import_t_stats},
+        "prior_batch_elapsed_s": prior_batch_elapsed_s,
+        "new_batch_elapsed_s": new_elapsed_s,
+        "total_elapsed_s": round(prior_batch_elapsed_s + new_elapsed_s, 3),
+        "budget_stop_reason": budget_stop_reason,
+        "pending_solve_items": pending_solve_items,
+        "incomplete_judge_items": incomplete_judge_items,
+        "unresolved_draft_tech": unresolved_draft_tech,
+        "unresolved_ver_tech": unresolved_ver_tech,
+        "unresolved_judge_tech": unresolved_judge_tech,
+    }
+    assert_no_text_leak_in_summary(summary)
+
+    if not formal_ok:
+        write_json_0600(rdir / f"fill_r{round_idx}_diag_summary.json", summary, allow_overwrite=True)
+        return summary, [], list(target_rows)
+
+    merged_paired = [dict(r, batch_origin=r.get("batch_origin") or "orig_28") for r in prior_paired_rows] + newly_paired_rows
+    write_jsonl_0600(rdir / f"j002_train_new_paired_r{round_idx}.jsonl", newly_paired_rows, allow_overwrite=False)
+    write_jsonl_0600(rdir / f"j002_train_merged_paired_r{round_idx}.jsonl", merged_paired, allow_overwrite=False)
+    write_jsonl_0600(rdir / f"j002_train_still_single_r{round_idx}.jsonl", still_single_rows, allow_overwrite=False)
+    write_jsonl_0600(rdir / f"full_qualified_inventory_r{round_idx}.jsonl", full_inv_rows, allow_overwrite=False)
+    write_json_0600(rdir / f"fill_r{round_idx}_summary.json", summary, allow_overwrite=False)
+    t_path = rdir / f"fill_r{round_idx}_table_zh.md"
+    t_path.write_text(_render_round_markdown(summary), encoding="utf-8")
+    os.chmod(str(t_path), 0o600)
+    return summary, newly_paired_rows, still_single_rows
+
+
+def run_fill_single84_v2(
+    *,
+    single_hw_path: Path,
+    existing_two_hw_path: Path,
+    calib_lock_path: Path,
+    prompt_file_path: Optional[Path],
+    exclude_sids: Set[str],
+    run_dir: Path,
+    prior_run_dir: Optional[Path],
+    confirm_prior_stopped: bool = False,
+    draft_fn: Callable[..., str],
+    solve_fn: Callable[..., str],
+    judge_fn: Callable[[str, Optional[int]], str],
+    global_forbidden_hw_paths: Sequence[Path] = (),
+    verify_fn: Optional[Callable[[str, str], bool]] = None,
+    require_math_verify: bool = True,
+    expected_batch_id: str = EXPECTED_SOURCE_BATCH_ID,
+    expected_single_count: Optional[int] = EXPECTED_SINGLE_COUNT,
+    expected_existing_two_count: Optional[int] = EXPECTED_EXISTING_TWO_COUNT,
+    target_total_paired: int = TARGET_TOTAL_PAIRED,
+    max_rounds: int = MAX_FILL_ROUNDS,
+    gen_concurrency: int = 8,
+    judge_concurrency: int = 4,
+    vote_concurrency: int = 3,
+    max_batch_wall_seconds: int = DEFAULT_BATCH_WALL_S,
+    hard_deadline_epoch: Optional[float] = None,
+    safety_reserve_seconds: int = DEFAULT_SAFETY_RESERVE_S,
+    allow_mock_calib: bool = False,
+) -> Dict[str, Any]:
+    for p in (single_hw_path, existing_two_hw_path, run_dir):
+        assert_not_test_path(p)
+    if not exclude_sids:
+        raise SecurityBoundaryError("exclude_sids_required")
+    if int(max_batch_wall_seconds) <= 0 or int(max_batch_wall_seconds) > HARD_MAX_BATCH_WALL_S:
+        raise ValueError(f"max_batch_wall_seconds_out_of_range:{max_batch_wall_seconds}")
+    if prior_run_dir is not None:
+        assert_not_test_path(prior_run_dir)
+        if not confirm_prior_stopped:
+            raise SecurityBoundaryError("confirm_prior_stopped_required_for_import")
+        if run_dir.resolve() == prior_run_dir.resolve() or _is_subpath(run_dir, prior_run_dir) or _is_subpath(prior_run_dir, run_dir):
+            raise SecurityBoundaryError("run_dir_must_be_disjoint_from_prior_run_dir")
+    if run_dir.exists() and any(run_dir.iterdir()):
+        raise FileExistsError(f"v2_run_dir_must_be_fresh:{run_dir}")
+
+    prompt_tpl, _ = _verify_and_load_locked_prompt(calib_lock_path, prompt_file_path, expected_prompt_version="v1", allow_mock_calib=allow_mock_calib)
+    single_rows = read_jsonl(single_hw_path)
+    existing_two = read_jsonl(existing_two_hw_path)
+    if expected_single_count is not None and len(single_rows) != int(expected_single_count):
+        raise SecurityBoundaryError(f"single_count_mismatch:{len(single_rows)}!={expected_single_count}")
+    if expected_existing_two_count is not None and len(existing_two) != int(expected_existing_two_count):
+        raise SecurityBoundaryError(f"existing_two_count_mismatch:{len(existing_two)}!={expected_existing_two_count}")
+
+    two_sids: Set[str] = set()
+    for r in existing_two:
+        sid = str(r.get("source_id") or "").strip()
+        if not sid or sid in two_sids or sid in exclude_sids or (expected_batch_id and str(r.get("run_batch_id") or "") != str(expected_batch_id)):
+            raise SecurityBoundaryError(f"invalid_existing_two:{sid}")
+        two_sids.add(sid)
+
+    single_sids: Set[str] = set()
+    forb_hw_by_sid: Dict[str, List[str]] = {}
+    for r in single_rows:
+        sid = str(r.get("source_id") or "").strip()
+        hws = r.get("homeworks") or []
+        if not sid or sid in single_sids or sid in two_sids or sid in exclude_sids or (expected_batch_id and str(r.get("run_batch_id") or "") != str(expected_batch_id)):
+            raise SecurityBoundaryError(f"invalid_single_row:{sid}")
+        if len(hws) != 1 or str(hws[0].get("grade_label") or "").upper() not in KEEP_LABELS:
+            raise SecurityBoundaryError(f"single_invalid_slot1:{sid}")
+        single_sids.add(sid)
+        forb_hw_by_sid[sid] = [str(hws[0].get("problem") or "")]
+
+    if prior_run_dir is None:
+        raise SecurityBoundaryError("prior_run_dir_required_for_standalone_next_batch")
+    snap_prior, prior_batch_elapsed_s = _load_prior_snapshot_readonly(prior_run_dir, str(expected_batch_id or ""), single_sids)
+    band_by_sid = {str(k): dict(v, lengths=tuple(v["lengths"])) for k, v in snap_prior["band_by_sid"].items()}
+    our_16_stats = dict(snap_prior.get("our_16_stats") or {})
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(run_dir), 0o700)
+    new_started_epoch = float(time.time())
+    write_json_0600(run_dir / "band_snapshot_frozen.json", {
+        "source_batch_id": str(expected_batch_id or ""),
+        "prior_run_dir_name": prior_run_dir.name,
+        "prior_batch_elapsed_s": prior_batch_elapsed_s,
+        "batch_started_epoch": new_started_epoch,
+        "our_16_stats": our_16_stats,
+        "band_by_sid": {k: {**v, "lengths": list(v["lengths"])} for k, v in sorted(band_by_sid.items())},
+    }, allow_overwrite=False)
+
+    global_forb_texts: List[str] = []
+    seen_gf: Set[str] = set()
+    def _add_gf(t: Any) -> None:
+        s = str(t or "").strip()
+        if s:
+            nt = normalize_t023_text(s)
+            if nt and nt not in seen_gf:
+                seen_gf.add(nt); global_forb_texts.append(s)
+    for r in existing_two:
+        for h in r.get("homeworks") or []:
+            _add_gf(h.get("problem"))
+    for gp in global_forbidden_hw_paths:
+        assert_not_test_path(gp)
+        if not gp.exists():
+            raise FileNotFoundError(f"global_forbidden_hw_missing:{gp}")
+        for r in read_jsonl(gp):
+            _add_gf(r.get("homework")); _add_gf(r.get("problem"))
+            for h in r.get("homeworks") or []:
+                if isinstance(h, Mapping):
+                    _add_gf(h.get("problem"))
+
+    shared_prev_by_sid = {str(r["source_id"]): [{"problem": str(h.get("problem") or ""), "status": "locked_slot1_cd"} for h in r.get("homeworks") or []] for r in single_rows}
+    prior_paired = list(existing_two)
+    current_targets = list(single_rows)
+    round_summaries: List[Dict[str, Any]] = []
+
+    for r_idx in range(1, min(MAX_FILL_ROUNDS, max(1, int(max_rounds))) + 1):
+        if r_idx > 1 and (len(prior_paired) >= int(target_total_paired) or not current_targets):
+            break
+        rs, newly_paired, still_single = _run_one_fill_round_v2(
+            round_idx=r_idx, target_rows=current_targets, prior_paired_rows=prior_paired,
+            all_forbidden_hw_texts_by_sid=forb_hw_by_sid, global_forbidden_hw_texts=global_forb_texts,
+            shared_previous_by_sid=shared_prev_by_sid, band_by_sid=band_by_sid, our_16_stats=our_16_stats,
+            exclude_sids=exclude_sids, prompt_tpl=prompt_tpl, prompt_version="v1",
+            run_dir=run_dir, prior_run_dir=prior_run_dir, source_batch_id=str(expected_batch_id or ""),
+            draft_fn=draft_fn, solve_fn=solve_fn, judge_fn=judge_fn, verify_fn=verify_fn,
+            require_math_verify=require_math_verify, gen_concurrency=gen_concurrency,
+            judge_concurrency=judge_concurrency, vote_concurrency=vote_concurrency,
+            max_batch_wall_seconds=max_batch_wall_seconds, hard_deadline_epoch=hard_deadline_epoch,
+            safety_reserve_seconds=safety_reserve_seconds, new_started_epoch=new_started_epoch,
+            prior_batch_elapsed_s=prior_batch_elapsed_s,
+        )
+        round_summaries.append(rs)
+        if not rs.get("formal_handoff_written"):
+            break
+        # Rebuild Round-2 shared feedback strictly from current round's clean latest state in pos_idx order
+        vm = {str(r["cand_key"]): r for r in read_jsonl(run_dir / f"round_{r_idx}" / f"verified_r{r_idx}.jsonl")}
+        jm = sorted(read_jsonl(run_dir / f"round_{r_idx}" / f"judged_r{r_idx}.jsonl"), key=lambda x: int(x.get("pos_idx", 0)))
+        for jx in jm:
+            vx = vm.get(str(jx["cand_key"])) or {}
+            pt = str(vx.get("problem") or "").strip()
+            if pt:
+                _add_gf(pt); forb_hw_by_sid[str(jx["source_id"])].append(pt)
+                vs = str(jx.get("verify_status") or "")
+                shared_prev_by_sid[str(jx["source_id"])].append({"problem": pt, "status": str(jx.get("outcome") or ""), "reject_reason": "" if vs == "verified_ready_for_judge" else vs})
+        prior_paired = prior_paired + newly_paired
+        current_targets = still_single
+
+    last = round_summaries[-1]
+    new_finished_epoch = float(time.time())
+    new_elapsed_s = round(max(0.0, new_finished_epoch - new_started_epoch), 3)
+    # Stamp finished epoch into snapshot so a future chained v2 batch computes exact prior elapsed!
+    snap_cur = json.loads((run_dir / "band_snapshot_frozen.json").read_text(encoding="utf-8"))
+    snap_cur["batch_finished_epoch"] = new_finished_epoch
+    write_json_0600(run_dir / "band_snapshot_frozen.json", snap_cur, allow_overwrite=True)
+
+    out_summary = {
+        "status": last["status"], "rc": int(last["rc"]),
+        "calls": sum(int(x["calls"]) for x in round_summaries),
+        "failures": sum(int(x["failures"]) for x in round_summaries),
+        "rounds_executed": len(round_summaries), "orig_two_hw": len(existing_two),
+        "total_paired_final": len(prior_paired), "still_single_final": len(current_targets),
+        "target_reached_100": len(prior_paired) >= int(target_total_paired),
+        "formal_handoff_written": bool(all(x.get("formal_handoff_written") for x in round_summaries)),
+        "train_dev_overlap": 0,
+        "prior_batch_elapsed_s": prior_batch_elapsed_s,
+        "new_batch_elapsed_s": new_elapsed_s,
+        "total_elapsed_s": round(prior_batch_elapsed_s + new_elapsed_s, 3),
+        "concurrency_config": {"gen": max(1, min(MAX_GEN_CONCURRENCY, int(gen_concurrency))), "judge": max(1, int(judge_concurrency)), "vote": max(1, min(int(vote_concurrency), VOTES_PER_PAIR))},
+        "budget_stop_reason": last.get("budget_stop_reason", ""),
+        "last_round_newly_paired": last["newly_paired_this_round"],
+        "last_round_v1_alone_pairable": last["v1_alone_pairable"],
+        "last_round_v2_alone_pairable": last["v2_alone_pairable"],
+        "last_round_both_pairable": last["both_pairable"],
+        "last_round_slot2_v1": last["slot2_from_v1"],
+        "last_round_slot2_v2": last["slot2_from_v2"],
+    }
+    assert_no_text_leak_in_summary(out_summary)
+    write_json_0600(run_dir / "fill_overall_summary.json", out_summary, allow_overwrite=True)
+    return out_summary
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="t092_fill_single84_v2", description="Standalone read-only-import next-batch filler (Inbox #61)")
+    ap.add_argument("--single-hw-jsonl", required=True)
+    ap.add_argument("--existing-two-hw-jsonl", required=True)
+    ap.add_argument("--prior-run-dir", required=True)
+    ap.add_argument("--audit-prior-only", action="store_true")
+    ap.add_argument("--audit-round-idx", type=int, default=1)
+    ap.add_argument("--confirm-prior-stopped", action="store_true")
+    ap.add_argument("--global-forbidden-hw", default=None)
+    ap.add_argument("--calib-lock", required=True)
+    ap.add_argument("--prompt-file", default=None)
+    ap.add_argument("--exclude-sids", required=True)
+    ap.add_argument("--run-dir", default="")
+    ap.add_argument("--drafter-url", default="http://127.0.0.1:19101")
+    ap.add_argument("--drafter-model", default="Qwen3.6-27B")
+    ap.add_argument("--judge-url", default="http://127.0.0.1:19110")
+    ap.add_argument("--judge-model", default="Qwen4-35B-A3B")
+    ap.add_argument("--expected-batch-id", default=EXPECTED_SOURCE_BATCH_ID)
+    ap.add_argument("--expected-single-count", type=int, default=EXPECTED_SINGLE_COUNT)
+    ap.add_argument("--expected-existing-two-count", type=int, default=EXPECTED_EXISTING_TWO_COUNT)
+    ap.add_argument("--target-total-paired", type=int, default=TARGET_TOTAL_PAIRED)
+    ap.add_argument("--max-rounds", type=int, default=MAX_FILL_ROUNDS)
+    ap.add_argument("--gen-concurrency", type=int, default=8)
+    ap.add_argument("--judge-concurrency", type=int, default=4)
+    ap.add_argument("--vote-concurrency", type=int, default=3)
+    ap.add_argument("--max-batch-wall-seconds", type=int, default=DEFAULT_BATCH_WALL_S)
+    ap.add_argument("--hard-deadline-epoch", type=float, default=None)
+    ap.add_argument("--safety-reserve-seconds", type=int, default=DEFAULT_SAFETY_RESERVE_S)
+    ap.add_argument("--allow-mock-calib", action="store_true")
+    ap.add_argument("--skip-require-math-verify", action="store_true")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.audit_prior_only:
+            res = audit_prior_run(
+                prior_run_dir=Path(args.prior_run_dir),
+                expected_batch_id=str(args.expected_batch_id),
+                single_hw_path=Path(args.single_hw_jsonl),
+                round_idx=int(args.audit_round_idx),
+            )
+            print(format_machine_summary(res))
+            return 0
+        if not args.run_dir:
+            raise ValueError("run_dir_required")
+        excl = _load_id_union(args.exclude_sids, required=True)
+        gf_paths = [Path(p.strip()) for p in str(args.global_forbidden_hw or "").split(",") if p.strip()]
+        d_model = _discover_served_model(args.drafter_url, requested_model=str(args.drafter_model or "").strip())
+        j_model = _discover_served_model(args.judge_url, requested_model=str(args.judge_model or "").strip())
+        d_client = VLLM27BChatClient(args.drafter_url, model=d_model, temperature=0.7, top_p=0.95, max_tokens=4096, enable_thinking=False)
+        j_client = VLLMCompletionsClient(args.judge_url, model=j_model, temperature=DEFAULT_TEMPERATURE, top_p=DEFAULT_TOP_P, max_tokens=MAX_TOKENS, enable_thinking=False, stop=QWEN4_STOP_TOKENS)
+        res = run_fill_single84_v2(
+            single_hw_path=Path(args.single_hw_jsonl),
+            existing_two_hw_path=Path(args.existing_two_hw_jsonl),
+            calib_lock_path=Path(args.calib_lock),
+            prompt_file_path=Path(args.prompt_file) if args.prompt_file else None,
+            exclude_sids=excl,
+            run_dir=Path(args.run_dir),
+            prior_run_dir=Path(args.prior_run_dir),
+            confirm_prior_stopped=bool(args.confirm_prior_stopped),
+            draft_fn=d_client.complete,
+            solve_fn=lambda p, seed=None: d_client.complete(p, seed=seed, temperature=0.0, max_tokens=4096),
+            judge_fn=j_client.complete,
+            global_forbidden_hw_paths=gf_paths,
+            require_math_verify=not bool(args.skip_require_math_verify),
+            expected_batch_id=str(args.expected_batch_id),
+            expected_single_count=int(args.expected_single_count),
+            expected_existing_two_count=int(args.expected_existing_two_count),
+            target_total_paired=int(args.target_total_paired),
+            max_rounds=int(args.max_rounds),
+            gen_concurrency=int(args.gen_concurrency),
+            judge_concurrency=int(args.judge_concurrency),
+            vote_concurrency=int(args.vote_concurrency),
+            max_batch_wall_seconds=int(args.max_batch_wall_seconds),
+            hard_deadline_epoch=args.hard_deadline_epoch,
+            safety_reserve_seconds=int(args.safety_reserve_seconds),
+            allow_mock_calib=bool(args.allow_mock_calib),
+        )
+        print(format_machine_summary(res))
+        return int(res["rc"])
+    except FatalEndpointError as exc:
+        print(format_machine_summary({"status": "T092_FILL_V2_FATAL_ENDPOINT", "rc": 1, "calls": 0, "failures": 1, "reason": str(exc)[:180]}))
+        return 1
+    except SecurityBoundaryError as exc:
+        print(format_machine_summary({"status": "T092_FILL_V2_SECURITY_BLOCKED", "rc": 4, "calls": 0, "failures": 1, "reason": str(exc)}))
+        return 4
+    except Exception as exc:
+        print(format_machine_summary({"status": "T092_FILL_V2_ERROR", "rc": 5, "calls": 0, "failures": 1, "error_type": type(exc).__name__, "reason": str(exc)[:160]}))
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())
