@@ -394,6 +394,116 @@ class TestT092FillSingle84(unittest.TestCase):
             self.assertEqual(res["last_round_v2_alone_pairable"], 1)
             self.assertEqual(res["last_round_v2_only_pairable"], 1)
 
+    def test_inbox54_tech_failures_block_formal_and_round2_and_resume_only_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = _make_calib_dir(root)
+            two = _write_jl(root / "two.jsonl", [_two_row("p0")])
+            sng = _write_jl(root / "sng.jsonl", [_single_row("s1")])
+
+            def _good_draft(prompt: str, *, seed=None) -> str:
+                if "LENGTH for this chain:" in prompt:
+                    ln = "short" if "LENGTH for this chain: short" in prompt else "long"
+                    return json.dumps({
+                        "status": "ok", "core_concept": "linear", "example_key_steps": ["eq"], "new_task": "nt",
+                        "where_copying_fails": "step 1", "length": ln,
+                        "chain": [
+                            {"depth": 1, "problem": f"D1_{ln}_{seed} distinct.", "reasoning_steps": ["a"], "solution": GOOD_HW_SOL, "answer": "7"},
+                            {"depth": 2, "problem": f"D2_{ln}_{seed} distinct.", "reasoning_steps": ["a", "b"], "solution": GOOD_HW_SOL, "answer": "7"},
+                            {"depth": 3, "problem": f"D3_{ln}_{seed} distinct.", "reasoning_steps": ["a", "b", "c"], "solution": GOOD_HW_SOL, "answer": "7"},
+                        ], "reason": "ok",
+                    })
+                return json.dumps({
+                    "status": "ok", "core_concept": "linear", "example_key_steps": ["eq"], "changed_step": "rev",
+                    "where_copying_fails": "step 2", "problem": f"V1_{seed} distinct.",
+                    "solution": GOOD_HW_SOL, "answer": "7", "reason": "ok",
+                })
+
+            _good_judge = lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"changed setup","copy_works":false}'
+
+            # 1) Non-fatal draft failure -> rc=1, NO formal files, NO Round 2!
+            hit_d = {"n": 0}
+            def _bad_draft_once(prompt: str, *, seed=None) -> str:
+                hit_d["n"] += 1
+                if hit_d["n"] == 1:
+                    raise RuntimeError("transient_draft_500")
+                return _good_draft(prompt, seed=seed)
+            rd1 = root / "neg_draft"
+            r1 = run_fill_single84(
+                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd1,
+                draft_fn=_bad_draft_once, solve_fn=lambda p, seed=None: GOOD_HW_SOL, judge_fn=_good_judge,
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=100, max_rounds=2,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(r1["rc"], 1)
+            self.assertEqual(r1["rounds_executed"], 1)
+            self.assertFalse(r1["formal_handoff_written"])
+            self.assertTrue((rd1 / "round_1/fill_r1_diag_summary.json").exists())
+            self.assertFalse((rd1 / "round_1/j002_train_new_paired_r1.jsonl").exists())
+            self.assertFalse((rd1 / "round_2").exists())
+
+            # 2) Non-fatal verifier exception -> rc=1, NO formal files, NO Round 2!
+            hit_v = {"n": 0}
+            def _bad_ver_once(s, a):
+                hit_v["n"] += 1
+                if hit_v["n"] == 1:
+                    raise RuntimeError("math_verify_boom")
+                return True
+            rd2 = root / "neg_ver"
+            r2 = run_fill_single84(
+                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd2,
+                draft_fn=_good_draft, solve_fn=lambda p, seed=None: GOOD_HW_SOL, judge_fn=_good_judge,
+                verify_fn=_bad_ver_once, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=100, max_rounds=2,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(r2["rc"], 1)
+            self.assertEqual(r2["rounds_executed"], 1)
+            self.assertFalse(r2["formal_handoff_written"])
+            self.assertFalse((rd2 / "round_1/j002_train_new_paired_r1.jsonl").exists())
+            self.assertFalse((rd2 / "round_2").exists())
+
+            # 3) Non-fatal solver failure -> rc=1, NO formal files; then --resume retries ONLY that 1 failed solve!
+            hit_s = {"n": 0}
+            def _bad_solve_once(p, seed=None) -> str:
+                hit_s["n"] += 1
+                if hit_s["n"] == 1:
+                    raise RuntimeError("transient_solver_503")
+                return GOOD_HW_SOL
+            rd3 = root / "neg_solve_resume"
+            r3a = run_fill_single84(
+                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd3,
+                draft_fn=_good_draft, solve_fn=_bad_solve_once, judge_fn=_good_judge,
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=2,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(r3a["rc"], 1)
+            self.assertFalse(r3a["formal_handoff_written"])
+            self.assertFalse((rd3 / "round_1/j002_train_new_paired_r1.jsonl").exists())
+            resumed_solves = {"n": 0}
+            def _count_resume_solve(p, seed=None) -> str:
+                resumed_solves["n"] += 1
+                return GOOD_HW_SOL
+            r3b = run_fill_single84(
+                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd3,
+                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_redraw_on_resume")),
+                solve_fn=_count_resume_solve,
+                judge_fn=_good_judge,
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=2,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1, resume=True,
+            )
+            self.assertEqual(resumed_solves["n"], 1)  # retried ONLY the 1 failed solve!
+            self.assertEqual(r3b["rc"], 0)
+            self.assertTrue(r3b["formal_handoff_written"])
+            self.assertEqual(r3b["total_paired_final"], 2)
+
     def test_dual_mock_http_cli_fatal_400_and_overlap_guard(self) -> None:
         state = {"chat_hits_19110": 0, "comp_hits_19110": 0, "force_400": False}
 

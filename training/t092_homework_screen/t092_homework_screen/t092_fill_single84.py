@@ -337,6 +337,8 @@ def _load_ckpt_map(path: Path, key_field: str, *, skip_failed: bool = False) -> 
         for k, r in out.items():
             if r.get("fatal_error"):
                 continue
+            if int(r.get("tech_failures") or 0) > 0:
+                continue
             st = str(r.get("status") or r.get("outcome") or "")
             if st in ("draft_tech_failed", "solver_failed", "failed", "verify_verifier_error"):
                 continue
@@ -719,7 +721,13 @@ def _run_one_fill_round(
     # Stage 3: Frozen v1 Qwen4 judge (`/v1/completions`, exact seed formula, NO fake votes on prefilter!)
     done_judge = _load_ckpt_map(judge_ckpt, "cand_key", skip_failed=True) if resume else {}
     ordered_ver = [done_ver[c["cand_key"]] for c in candidates if c["cand_key"] in done_ver]
-    pending_judge = [v for v in ordered_ver if v["cand_key"] not in done_judge]
+    # Also keep technical failures OUT of pending_judge so placeholders are never counted as judged/evaluated!
+    pending_judge = [
+        v for v in ordered_ver
+        if v["cand_key"] not in done_judge
+        and int(v.get("tech_failures") or 0) == 0
+        and str(v.get("status") or "") not in ("draft_tech_failed", "solver_failed", "verify_verifier_error")
+    ]
 
     def _run_judge(vrec: Dict[str, Any]) -> Dict[str, Any]:
         sid = vrec["source_id"]
@@ -988,6 +996,21 @@ def _run_one_fill_round(
     sent_total = sum(1 for j in ordered_judged if j["sent_to_judge"])
     vote_slots = sent_total * VOTES_PER_PAIR
 
+    # Check if any unresolved draft/verify technical failures exist before marking complete (Inbox #54)
+    unresolved_draft_tech = sum(
+        1 for d in done_drafts.values()
+        if int(d.get("tech_failures") or 0) > 0 or str(d.get("status") or "") == "draft_tech_failed" or bool(d.get("fatal_error"))
+    )
+    unresolved_ver_tech = sum(
+        1 for v in ordered_ver
+        if int(v.get("tech_failures") or 0) > 0 or str(v.get("status") or "") in ("draft_tech_failed", "solver_failed", "verify_verifier_error")
+    )
+    unresolved_judge_tech = sum(
+        1 for j in ordered_judged
+        if int(j.get("tech_failures") or 0) > 0 or str(j.get("outcome") or "") == "failed" or bool(j.get("fatal_error"))
+    )
+    any_unresolved_tech = bool(unresolved_draft_tech > 0 or unresolved_ver_tech > 0 or unresolved_judge_tech > 0 or draft_failures > 0 or solve_failures > 0 or j_tech > 0)
+
     # Strict train/dev overlap check
     all_sids = {str(r["source_id"]) for r in list(prior_paired_rows) + newly_paired_rows + still_single_rows}
     overlap = len(all_sids & exclude_sids)
@@ -1022,11 +1045,13 @@ def _run_one_fill_round(
     conflict_fb = sum(1 for r in target_rows if band_by_sid[str(r["source_id"])].get("conflict"))
 
     total_paired_after = len(prior_paired_rows) + len(newly_paired_rows)
+    # Placeholders from draft/solve/verify tech failures must NEVER count as legally evaluated!
     reconcile_ok = (
         len(done_drafts) == len(draft_jobs)
         and len(ordered_judged) == len(candidates)
         and j_tickets == j_calls
         and (j_calls - j_retries == vote_slots)
+        and not any_unresolved_tech
         and not partial
     )
     if fatal_stop_error:
@@ -1035,14 +1060,22 @@ def _run_one_fill_round(
     elif partial:
         status = f"T092_FILL_R{round_idx}_PARTIAL_BUDGET"
         rc = 2
-    elif j_tech > 0 and any(j["outcome"] == "failed" for j in ordered_judged):
-        status = f"T092_FILL_R{round_idx}_DONE_WITH_FAILURES"
+    elif any_unresolved_tech:
+        status = f"T092_FILL_R{round_idx}_DONE_WITH_TECH_FAILURES"
         rc = 1
     else:
         status = f"T092_FILL_R{round_idx}_DONE"
         rc = 0
 
-    formal_ok = bool(rc == 0 and reconcile_ok and not partial and not fatal_stop_error and overlap == 0 and total_paired_after <= HARD_MAX_TOTAL_PAIRED)
+    formal_ok = bool(
+        rc == 0
+        and reconcile_ok
+        and not any_unresolved_tech
+        and not partial
+        and not fatal_stop_error
+        and overlap == 0
+        and total_paired_after <= HARD_MAX_TOTAL_PAIRED
+    )
 
     summary: Dict[str, Any] = {
         "status": status,
@@ -1087,6 +1120,9 @@ def _run_one_fill_round(
         "draft_failures": draft_failures,
         "solve_calls": solve_calls,
         "solve_failures": solve_failures,
+        "unresolved_draft_tech": unresolved_draft_tech,
+        "unresolved_ver_tech": unresolved_ver_tech,
+        "unresolved_judge_tech": unresolved_judge_tech,
     }
     assert_no_text_leak_in_summary(summary)
 
