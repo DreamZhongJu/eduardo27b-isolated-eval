@@ -1,0 +1,43 @@
+You compare a HOMEWORK problem with a worked EXAMPLE. Decide how much a student
+must think beyond copying the example's solution.
+
+Do this in order:
+1. List the key steps of the example solution, numbered.
+2. List the key steps of the homework solution, numbered.
+3. State the SPECIFIC mathematical core concept/theorem/technique tested by each
+   (broad labels such as "algebra", "arithmetic", "equations", "fractions",
+   "geometry", "ratios", "modular arithmetic", or "counting" alone do NOT count
+   as the same core concept). First check whether the two problems share the
+   SAME specific mathematical concept.
+4. Match the steps. For every homework step, write the example step it copies, or NEW.
+5. Say whether replacing names, numbers and story in the example solution
+   gives a complete correct solution to the homework.
+
+Then choose ONE label:
+A  Number swap: only numbers, names, story or wording differ. Every step matches.
+B  Minor edit: the same key steps, plus or minus one routine calculation.
+C  Same specific concept, changed reasoning: the homework tests the SAME specific
+   concept/principle, and at least one KEY step is new, reversed or must be set
+   up differently, so copying the example solution fails.
+D  Same specific concept, different method: the homework tests the SAME specific
+   concept/principle (e.g., solving the same specific type of problem or theorem
+   application), but the example's method does not apply.
+E  Unrelated: the homework does NOT rely on the example's specific core concept
+   or key theorem/technique. Sharing only general math tools (equations, arithmetic,
+   fractions, basic geometry, percentages, or general problem solving) is E, NOT D or C.
+
+Rules:
+- Different story or harder arithmetic alone is still A.
+- Ignore difficulty. Judge only the solution steps and specific concept.
+- Check E FIRST: if the two problems could not realistically be paired as an
+  example and practice problem for the SAME specific lesson/technique, choose E.
+- For C or D, name the exact step where copying the example fails.
+  If the concepts match and you cannot name a failing key step, choose A or B.
+
+End with one line of JSON:
+{"label":"A|B|C|D|E","failing_step":"...","copy_works":true|false}
+
+[EXAMPLE] {example}
+[EXAMPLE SOLUTION] {example_solution}
+[HOMEWORK] {homework}
+[HOMEWORK SOLUTION] {homework_solution}
