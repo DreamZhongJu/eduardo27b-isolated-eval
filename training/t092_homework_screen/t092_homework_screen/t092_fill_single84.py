@@ -474,6 +474,7 @@ def _run_one_fill_round(
                 "example_band": job["example_band"], "example_band_source": job["example_band_source"],
                 "target_difficulty": job["target_difficulty"], "route": job["route"], "length": job["length"],
                 "chain_id": job["chain_id"], "slot_idx": job["slot_idx"], "raw_draft": "",
+                "status": "draft_tech_failed",
                 "calls": 1, "tech_failures": 1, "fatal_error": "", "error_detail": f"{type(exc).__name__}:{str(exc)[:120]}",
             }
         with ckpt_lock:
