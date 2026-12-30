@@ -66,6 +66,7 @@ def check_outcome(
     out_dir: Path,
     reserve_manifest: Path | None = None,
     deadline_epoch: int | None = None,
+    cli_rc: int | None = None,
 ) -> dict[str, Any]:
     paths = [cli_run_dir, train_manifest, dev_manifest, out_dir]
     if reserve_manifest is not None:
@@ -93,11 +94,12 @@ def check_outcome(
     failed_count = max(reported_failed, len(failed_ids))
 
     s_rc = summary.get("rc")
+    effective_rc = cli_rc if (cli_rc is not None and cli_rc != 0) else s_rc
     s_mode = str(summary.get("mode") or "").strip().lower()
     s_status = str(summary.get("status") or "")
     s_comp = summary.get("comparison_complete") is True
     s_is_smoke = (s_mode == "smoke" or s_status.upper().startswith("SMOKE"))
-    eff_ok = (s_rc == 0 and failed_count == 0 and s_comp and not s_is_smoke)
+    eff_ok = (effective_rc == 0 and s_rc == 0 and failed_count == 0 and s_comp and not s_is_smoke)
     adm_ok = (eff_ok and summary.get("proceed_to_step4") is True and summary.get("stop_reason") is None)
     result: dict[str, Any] = {
         "status": "OUTCOME_OK" if eff_ok else ("STOP_INCOMPLETE_OR_INVALID_BATCH" if not s_is_smoke else "SMOKE_NOT_FORMAL_ADMISSION"),
@@ -189,6 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--reserve-manifest", type=Path, default=None)
     ap.add_argument("--deadline-epoch", type=int, default=None)
+    ap.add_argument("--cli-rc", type=int, default=None)
     args = ap.parse_args(argv)
 
     res = check_outcome(
@@ -198,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_dir=args.out_dir,
         reserve_manifest=args.reserve_manifest,
         deadline_epoch=args.deadline_epoch,
+        cli_rc=args.cli_rc,
     )
     print(
         "\n".join(

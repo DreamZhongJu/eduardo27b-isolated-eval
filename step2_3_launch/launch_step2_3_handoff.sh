@@ -73,8 +73,9 @@ fi
 
 NOW_EPOCH="$(date +%s)"
 # Resolve shared deadline across smoke + full (never silently reset to 10,800s in mode=full!)
-if [[ -z "$DEADLINE_EPOCH" && -n "$SMOKE_TIMING_JSON" && -f "$SMOKE_TIMING_JSON" ]]; then
-  DEADLINE_EPOCH="$("$PY_BIN" -B -c "
+RECORDED_DEADLINE_EPOCH=""
+if [[ -n "$SMOKE_TIMING_JSON" && -f "$SMOKE_TIMING_JSON" ]]; then
+  RECORDED_DEADLINE_EPOCH="$("$PY_BIN" -B -c "
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 d = json.loads(p.read_text(encoding='utf-8'))
@@ -85,6 +86,15 @@ if val is None:
         val = json.loads(sib.read_text(encoding='utf-8')).get('deadline_epoch')
 print('' if val is None else int(val))
 " "$SMOKE_TIMING_JSON")"
+fi
+if [[ "$MODE" == "full" && -n "$RECORDED_DEADLINE_EPOCH" && -n "$DEADLINE_EPOCH" ]]; then
+  if [[ "$DEADLINE_EPOCH" -gt "$RECORDED_DEADLINE_EPOCH" ]]; then
+    echo "status: CANNOT_EXTEND_SHARED_DEADLINE_EPOCH explicit=$DEADLINE_EPOCH recorded=$RECORDED_DEADLINE_EPOCH" >&2
+    exit 2
+  fi
+fi
+if [[ -z "$DEADLINE_EPOCH" && -n "$RECORDED_DEADLINE_EPOCH" ]]; then
+  DEADLINE_EPOCH="$RECORDED_DEADLINE_EPOCH"
 fi
 
 if [[ "$MODE" == "full" ]]; then
@@ -183,6 +193,11 @@ cleanup() {
     if [[ "$residual_pid" -ne 0 || "$gpu_release_ok" -ne 1 ]]; then
       echo "status: GPU_RELEASE_FAILED_OR_BUSY" >&2
       if [[ "$rc" -eq 0 ]]; then rc=4; fi
+    fi
+    if [[ -d "$RUN_DIR" ]]; then
+      local rel_bool="false"; [[ "$gpu_release_ok" -eq 1 && "$residual_pid" -eq 0 ]] && rel_bool="true"
+      local fin_ts; fin_ts="$(date +%s)"
+      (umask 077; echo "{\"launcher_rc\": $rc, \"cli_rc\": ${CLI_RC:-null}, \"outcome_rc\": ${OC_RC:-null}, \"gpu_release_ok\": $rel_bool, \"residual_pid\": $residual_pid, \"deadline_epoch\": ${DEADLINE_EPOCH:-null}, \"finished_epoch\": $fin_ts}" > "$RUN_DIR/final_run_verdict.json")
     fi
   fi
   exit "$rc"
@@ -367,6 +382,7 @@ OC_ARGS=(
   --dev-manifest "$DEV_MANIFEST"
   --out-dir "$RUN_DIR/outcome_check"
   --deadline-epoch "$DEADLINE_EPOCH"
+  --cli-rc "$CLI_RC"
 )
 [[ -n "$RESERVE_MANIFEST" ]] && OC_ARGS+=(--reserve-manifest "$RESERVE_MANIFEST")
 if [[ -f "$CLI_DIR/summary.json" ]]; then

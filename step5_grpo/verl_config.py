@@ -74,7 +74,7 @@ def build_verl_single_turn_overrides(
         f"data.train_batch_size={int(train_batch_size)}",
         f"data.max_prompt_length={int(max_prompt_len)}",
         f"data.max_response_length={int(max_response_len)}",
-        f"actor_rollout_ref.model.path={base_model}",
+        f"actor_rollout_ref.model.path={init_adapter_dir}",
         f"actor_rollout_ref.model.lora_rank={hp['lora_r']}",
         f"actor_rollout_ref.model.lora_alpha={hp['lora_alpha']}",
         "actor_rollout_ref.model.enable_gradient_checkpointing=true",
@@ -94,5 +94,5 @@ def build_verl_single_turn_overrides(
         f"reward.custom_reward_function.reward_kwargs.student_url={student_url}",
         f"reward.custom_reward_function.reward_kwargs.judge_url={judge_url}",
         "reward.custom_reward_function.reward_kwargs.enable_thinking=false",
-        f"reward.custom_reward_function.reward_kwargs.init_adapter_dir={init_adapter_dir}",
+        f"reward.custom_reward_function.reward_kwargs.base_model_ref={base_model}",
     ]

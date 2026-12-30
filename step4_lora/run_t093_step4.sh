@@ -22,7 +22,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 NOW_EPOCH="$(date +%s)"
-DEADLINE_EPOCH="${DEADLINE_EPOCH:-$((NOW_EPOCH + MAX_WALL_SECONDS))}"
+PLAN_DL=""
+prev=""
+for tok in "$@"; do
+  if [[ "$prev" == "--step4-plan-json" && -f "$tok" ]]; then
+    PLAN_DL="$("$PY_BIN" -B -c "import json,pathlib,sys; d=json.loads(pathlib.Path(sys.argv[1]).read_text()); print('' if d.get('deadline_epoch') is None else int(d['deadline_epoch']))" "$tok" 2>/dev/null || true)"
+  fi
+  prev="$tok"
+done
+if [[ -n "$PLAN_DL" && -n "${DEADLINE_EPOCH:-}" && "$DEADLINE_EPOCH" -gt "$PLAN_DL" ]]; then
+  echo "status: CANNOT_EXTEND_STEP4_DEADLINE_EPOCH explicit=$DEADLINE_EPOCH plan=$PLAN_DL" >&2
+  exit 2
+fi
+DEADLINE_EPOCH="${DEADLINE_EPOCH:-${PLAN_DL:-$((NOW_EPOCH + MAX_WALL_SECONDS))}}"
 if [[ "$DEADLINE_EPOCH" -gt "$((NOW_EPOCH + MAX_WALL_SECONDS))" ]]; then
   echo "status: DEADLINE_EXCEEDS_10800S_CAP" >&2
   exit 2
@@ -83,7 +95,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if [[ "$SUBCMD" == "prepare" ]]; then
+if [[ "$SUBCMD" == "prepare" || "$SUBCMD" == "run-dev" ]]; then
   setsid timeout --signal=TERM --kill-after=30 "$REM" "$PY_BIN" -B -m step4_lora.step4_cli "$SUBCMD" --deadline-epoch "$DEADLINE_EPOCH" "$@" &
 else
   setsid timeout --signal=TERM --kill-after=30 "$REM" "$PY_BIN" -B -m step4_lora.step4_cli "$SUBCMD" "$@" &

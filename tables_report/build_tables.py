@@ -102,7 +102,9 @@ def _rebuild_arm_score_from_attempts(arm_rec: Mapping[str, Any], expected_attemp
         else:
             tf += 1
     miss += max(0, int(expected_attempts) - len(atts))
-    complete = (not dup_att and unk == 0 and tf == 0 and miss == 0 and corr + wrong == int(expected_attempts))
+    exp_idx_set = set(range(int(expected_attempts)))
+    bad_idx = (seen_att_idxs != exp_idx_set) if seen_att_idxs else False
+    complete = (not dup_att and not bad_idx and unk == 0 and tf == 0 and miss == 0 and corr + wrong == int(expected_attempts))
     score = (corr / int(expected_attempts)) if complete else None
     contradiction = dup_att
     if "score" in arm_rec:
@@ -188,6 +190,12 @@ def _build_table2_to_6(
     for sid, hrec in sorted(hw_by_sid.items()):
         det = hrec.get("detail") or {}
         hm = hrec.get("homework_meta") or {}
+        hw1_id = str((hm.get("hw1") or {}).get("homework_id") or "")
+        hw2_id = str((hm.get("hw2") or {}).get("homework_id") or "")
+        if not hw1_id or not hw2_id:
+            recon_errors.append("missing_homework_id_meta")
+        elif hw1_id == hw2_id:
+            recon_errors.append("duplicate_homework_id")
         hw1_d = det.get("hw1") or {}
         hw2_d = det.get("hw2") or {}
         if BASELINE_ARM not in hw1_d or BASELINE_ARM not in hw2_d:
@@ -216,6 +224,12 @@ def _build_table2_to_6(
                 continue
             r1 = _rebuild_arm_score_from_attempts(hw1_d[str(si)], expected_attempts)
             r2 = _rebuild_arm_score_from_attempts(hw2_d[str(si)], expected_attempts)
+            tr_chk = t_by_key.get((sid, si))
+            if tr_chk is not None:
+                if tr_chk.get("valid") is True and (not r1["valid"] or not r2["valid"]):
+                    recon_errors.append("valid_teacher_skipped_in_hw_eval")
+                if tr_chk.get("valid") is False and (r1["valid"] or r2["valid"] or not (tr_chk.get("reasons") or ())):
+                    recon_errors.append("skipped_slot_contradicts_teacher")
             if r1["contradiction"] or r2["contradiction"]:
                 recon_errors.append("slot_cache_contradiction")
             if not r1["rebuilt_from_attempts"] or not r2["rebuilt_from_attempts"]:
@@ -282,6 +296,10 @@ def _build_table2_to_6(
     expected_eval_cnt = int(cross_eval.get("evaluated_problems", len(prob_stats)) or 0)
     if len(prob_stats) != expected_eval_cnt and bool(cross_eval.get("comparison_complete", False)):
         recon_errors.append("evaluated_problem_count_mismatch")
+    if prob_stats and all(p["cross_delta_pp"] is not None for p in prob_stats) and summary.get("cross_delta_pp") is not None:
+        reb_cd = sum(p["cross_delta_pp"] for p in prob_stats) / len(prob_stats)
+        if abs(reb_cd - float(summary["cross_delta_pp"])) > 1e-6:
+            recon_errors.append("summary_cross_delta_mismatch")
 
     comp_ok = (
         bool(cross_eval.get("comparison_complete", False))
@@ -418,9 +436,13 @@ def build_table7_8(
         t7: dict[str, Any] = {"status": "PENDING_QWEN4_LOCAL_CLASSIFICATION", "rows": []}
     else:
         by_cat: dict[str, dict[str, list[tuple[bool, float]]]] = defaultdict(lambda: defaultdict(list))
+        t7_unclassified = 0
         for r in qwen4_table7_rows:
             sid = str(r.get("source_id") or "")
             if sid not in delta_by_sid:
+                continue
+            if r.get("parse_ok") is False or r.get("error_category") is None:
+                t7_unclassified += 1
                 continue
             by_cat[normalize_error_category(r.get("error_category"))][sid].append((bool(r.get("addressed_error", False)), float(delta_by_sid[sid])))
         t7_rows = []
@@ -443,7 +465,7 @@ def build_table7_8(
                 "not_addressed_delta_pp": (sum(naddr_dp) / len(naddr_dp)) if (comparison_complete and naddr_dp) else None,
                 "note": _note(len(b)),
             })
-        t7 = {"status": "OK", "rows": t7_rows}
+        t7 = {"status": "OK" if t7_unclassified == 0 else "PARTIAL_CLASSIFIED", "unclassified": t7_unclassified, "rows": t7_rows}
     worst20 = sorted(delta_by_sid.items(), key=lambda kv: (kv[1], kv[0]))[:20]
     worst20_ids = {sid for sid, _ in worst20}
     if qwen4_table8_rows is None:
@@ -454,6 +476,8 @@ def build_table7_8(
         for r in qwen4_table8_rows:
             sid = str(r.get("source_id") or "")
             if sid not in worst20_ids or sid in seen:
+                continue
+            if r.get("parse_ok") is False or r.get("reason") is None:
                 continue
             seen.add(sid)
             cnt[normalize_backfire_reason(r.get("reason"))] += 1
@@ -562,9 +586,11 @@ def render_markdown_tables(bundle: Mapping[str, Any]) -> str:
     lines.extend(["", f"格式统计：有效 {ic['有效总数']} 份；空白 {ic['空白']}、超长 {ic['超长']}、标签不齐 {ic['标签不齐']}、技术失败 {ic['技术失败']}、其他无效 {ic['其他无效']}。"])
     t7 = bundle["table7"]
     lines.extend(["", "## 表 7　讲对了错点没有", ""])
-    if t7["status"] != "OK":
+    if t7["status"] == "PENDING_QWEN4_LOCAL_CLASSIFICATION":
         lines.append("状态：待本地裁判模型机内分类后生成。")
     else:
+        if t7.get("unclassified", 0):
+            lines.append(f"未分类（无候选／请求失败／解析失败，不计入其他或未讲到）：{t7['unclassified']}。")
         lines.extend(["| 错误类型 | 题数 | 讲到错点比例 | 总体差(百分点) | 讲到题数 | 讲到差(百分点) | 未讲到题数 | 未讲到差(百分点) | 备注 |", "|---|---:|---:|---:|---:|---:|---:|---:|---|"])
         for r in t7["rows"]:
             lines.append(f"| {r['category']} | {r['n']} | {_fmt_pct(r['addressed_rate'])} | {_fmt_pp(r['delta_pp'])} | {r.get('addressed_n', 0)} | {_fmt_pp(r.get('addressed_delta_pp'))} | {r.get('not_addressed_n', 0)} | {_fmt_pp(r.get('not_addressed_delta_pp'))} | {r['note']} |")

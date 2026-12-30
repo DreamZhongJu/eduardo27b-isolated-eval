@@ -160,5 +160,19 @@ class TestTablesReportItem17(unittest.TestCase):
             self.assertIn("baseline_cache_contradiction", b_bad["table2"]["reconciliation_errors"])
             self.assertFalse(b_bad["table10"]["enabled"])
 
+    def test_item25_distinct_hw_idx_set_and_parse_ok_false_not_counted(self) -> None:
+        from tables_report.build_tables import build_table7_8
+        # 20/20 parse_ok=False MUST show classified=0, unclassified=20 (NOT 20/20!)
+        ps = [{"source_id": f"P{i}", "cross_delta_pp": -float(i + 1)} for i in range(20)]
+        t7_rows = [{"source_id": f"P{i}", "error_category": None, "addressed_error": None, "parse_ok": False} for i in range(20)]
+        t8_rows = [{"source_id": f"P{i}", "reason": None, "parse_ok": False} for i in range(20)]
+        t7, t8 = build_table7_8(ps, qwen4_table7_rows=t7_rows, qwen4_table8_rows=t8_rows, comparison_complete=True)
+        self.assertEqual(t7["status"], "PARTIAL_CLASSIFIED")
+        self.assertEqual(t7["unclassified"], 20)
+        self.assertEqual(sum(r["n"] for r in t7["rows"]), 0)
+        self.assertEqual(t8["classified"], 0)
+        self.assertEqual(t8["unclassified"], 20)
+        self.assertEqual(t8["status"], "PARTIAL_CLASSIFIED")
+
 if __name__ == "__main__":
     unittest.main()

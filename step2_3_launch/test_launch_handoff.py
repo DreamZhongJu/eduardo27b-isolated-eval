@@ -82,6 +82,10 @@ class TestLaunchHandoffItem16(unittest.TestCase):
             # Only 1 train problem -> INSUFFICIENT_PROBLEMS_BELOW_100 -> non-zero
             self.assertNotEqual(r_bud.returncode, 0)
             self.assertIn("INSUFFICIENT_PROBLEMS_BELOW_100", r_bud.stdout)
+            # Explicit --deadline-epoch attempting to EXTEND recorded smoke deadline MUST FAIL!
+            r_ext = subprocess.run(["bash", str(SH), "--dry-run", "--mode", "full", "--smoke-timing-json", str(tm_dl), "--deadline-epoch", str(dl + 600), "--manifest", str(tr), "--dev-manifest", str(dv), "--run-dir", "/dev/shm/zhujie_a_group/j002_i16_dry"], capture_output=True, text=True, env=env)
+            self.assertNotEqual(r_ext.returncode, 0)
+            self.assertIn("CANNOT_EXTEND_SHARED_DEADLINE_EPOCH", r_ext.stderr)
 
             # Dev unverified provenance MUST also be rejected
             dv_bad = td / "dev_bad.jsonl"

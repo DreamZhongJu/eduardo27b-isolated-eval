@@ -132,7 +132,7 @@ async def run_live_classification(
         if cand is None:
             cand = first_valid_by_sid.get(sid)
         if cand is None:
-            t7_out.append({"source_id": sid, "error_category": "其他", "addressed_error": False, "parse_ok": False})
+            t7_out.append({"source_id": sid, "error_category": None, "addressed_error": None, "parse_ok": False})
             continue
         ex_prob, ref_sol = _extract_example_and_ref_from_teacher_msg(cand.get("teacher_messages") or ())
         wrongs = [str(a.get("text") or "") for a in ((ex_by_sid.get(sid) or {}).get("selected_attempts") or ())]
@@ -150,7 +150,7 @@ async def run_live_classification(
             failures += 1
             obj = None
         if obj is None:
-            t7_out.append({"source_id": sid, "error_category": "其他", "addressed_error": False, "parse_ok": False})
+            t7_out.append({"source_id": sid, "error_category": None, "addressed_error": None, "parse_ok": False})
         else:
             t7_out.append({
                 "source_id": sid,
@@ -166,7 +166,7 @@ async def run_live_classification(
         if cand is None:
             cand = first_valid_by_sid.get(sid)
         if cand is None:
-            t8_out.append({"source_id": sid, "reason": "其他", "parse_ok": False})
+            t8_out.append({"source_id": sid, "reason": None, "parse_ok": False})
             continue
         ex_prob, ref_sol = _extract_example_and_ref_from_teacher_msg(cand.get("teacher_messages") or ())
         wrongs = [str(a.get("text") or "") for a in ((ex_by_sid.get(sid) or {}).get("selected_attempts") or ())]
@@ -184,7 +184,7 @@ async def run_live_classification(
             failures += 1
             obj = None
         if obj is None:
-            t8_out.append({"source_id": sid, "reason": "其他", "parse_ok": False})
+            t8_out.append({"source_id": sid, "reason": None, "parse_ok": False})
         else:
             t8_out.append({"source_id": sid, "reason": normalize_backfire_reason(obj.get("reason")), "parse_ok": True})
 

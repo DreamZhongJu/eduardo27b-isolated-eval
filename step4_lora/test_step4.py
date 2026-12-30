@@ -222,5 +222,48 @@ class TestStep4Items16_18_19(unittest.TestCase):
         self.assertEqual(dup_ev["missing_slots"], 1)
         self.assertIsNone(dup_ev["dev_mean_acc"])
 
+    def test_item26_all_4_tech_fail_and_partial_vs_real_invalid_and_fixed_ref(self) -> None:
+        # 4/4 technical_failure MUST be incomplete (NOT complete delta=0!)
+        ev_all_tf = evaluate_dev_unpicked(
+            dev_records=[{
+                "source_id": "d_tf", "source_problem": "e", "ref_solution_visible": "s", "ref_visible_tokens": 100,
+                "homework_problem": "h", "example_all_correct": False,
+                "baseline_correct": 4, "baseline_graded_ok": 8, "baseline_incomplete": 0,
+                "slots": [{"slot_idx": i, "raw_content": "", "technical_failure": True, "correct": 0, "graded_ok": 0, "incomplete": 0} for i in range(4)],
+            }],
+            expected_dev_ids=["d_tf"], train_source_ids=["p0"], count_tokens_fn=simple_whitespace_token_counter,
+        )
+        self.assertFalse(ev_all_tf["comparison_complete"])
+        self.assertEqual(ev_all_tf["fallback_invalid_slots"], 0)
+        self.assertEqual(ev_all_tf["incomplete_slots"], 4)
+        self.assertIsNone(ev_all_tf["dev_mean_acc"])
+        self.assertIsNone(ev_all_tf["delta_vs_standard_pp"])
+        # Partial: 2 technical_failure + 2 real invalid -> separated cleanly!
+        ev_part = evaluate_dev_unpicked(
+            dev_records=[{
+                "source_id": "d_pt", "source_problem": "e", "ref_solution_visible": "s", "ref_visible_tokens": 100,
+                "homework_problem": "h", "example_all_correct": False,
+                "baseline_correct": 4, "baseline_graded_ok": 8, "baseline_incomplete": 0,
+                "slots": [
+                    {"slot_idx": 0, "raw_content": "", "technical_failure": True, "correct": 0, "graded_ok": 0, "incomplete": 0},
+                    {"slot_idx": 1, "raw_content": "", "technical_failure": True, "correct": 0, "graded_ok": 0, "incomplete": 0},
+                    {"slot_idx": 2, "raw_content": "missing tags", "technical_failure": False, "correct": 0, "graded_ok": 0, "incomplete": 0},
+                    {"slot_idx": 3, "raw_content": "missing tags", "technical_failure": False, "correct": 0, "graded_ok": 0, "incomplete": 0},
+                ],
+            }],
+            expected_dev_ids=["d_pt"], train_source_ids=["p0"], count_tokens_fn=simple_whitespace_token_counter,
+        )
+        self.assertFalse(ev_part["comparison_complete"])
+        self.assertEqual(ev_part["fallback_invalid_slots"], 2)
+        self.assertEqual(ev_part["incomplete_slots"], 2)
+        # dev_runner MUST refuse missing fixed ref_solution when allow_ref_generation=False
+        import asyncio
+        from step4_lora.dev_runner import generate_dev_eval_records
+        with self.assertRaises(ValueError):
+            asyncio.run(generate_dev_eval_records(
+                dev_manifest_rows=[{"source_id": "d_noref", "source_problem": "e", "source_answer": "42", "ref_solution_verified": False, "homeworks": [{"problem": "h", "answer": "99"}]}],
+                teacher_backend=None, student_backend=None, grader=None, count_tokens_fn=simple_whitespace_token_counter,
+            ))
+
 if __name__ == "__main__":
     unittest.main()

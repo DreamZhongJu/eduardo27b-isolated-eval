@@ -112,4 +112,13 @@ def j002_adaptive_grpo_reward(
         if s1 is None or s2 is None:
             raise ValueError("INCOMPLETE_HOMEWORK_SCORE_IN_GRPO_REWARD")
         return 0.5 * (float(s1) + float(s2))
-    raise RuntimeError("LIVE_ADAPTIVE_GRPO_REWARD_REQUIRES_PRE_SCORED_EXTRA_INFO_OR_DRIVER")
+    online_fn = kwargs.get("online_driver_fn")
+    if callable(online_fn):
+        return online_fn(
+            example_problem=str(info["example_problem"]),
+            ref_solution_visible=str(info["ref_solution_visible"]),
+            ref_visible_tokens=ref_tok,
+            homeworks=info["homeworks"],
+            teacher_outputs=info["teacher_outputs"],
+        )
+    raise RuntimeError("LIVE_ADAPTIVE_GRPO_REWARD_REQUIRES_ONLINE_DRIVER_FN")

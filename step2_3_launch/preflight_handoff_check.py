@@ -81,10 +81,13 @@ def _audit_split_manifest(
     missing_ref = 0
     self_built_hw = 0
     self_gen_verified_hw = 0
+    origin_counts: dict[str, int] = {}
     for raw, norm in zip(raw_rows, norm_rows):
         sid = str(raw.get("source_id") or "")
         for j, hw in enumerate(raw.get("homeworks") or ()):
             kind = _check_homework_provenance(hw, sid=sid, hw_idx=j, split_name=split_name)
+            orig_lbl = str(hw.get("origin") or "unspecified").strip().lower()
+            origin_counts[orig_lbl] = origin_counts.get(orig_lbl, 0) + 1
             if kind == "self_built":
                 self_built_hw += 1
             else:
@@ -105,6 +108,7 @@ def _audit_split_manifest(
         "problems": len(norm_rows),
         "self_built_homeworks": self_built_hw,
         "self_generated_verified_homeworks": self_gen_verified_hw,
+        "origin_counts": dict(sorted(origin_counts.items())),
         "ref_verified_t065_reused": t065_verified_exact,
         "ref_verified_other_source": other_verified_exact,
         "ref_missing_need_gen": missing_ref,

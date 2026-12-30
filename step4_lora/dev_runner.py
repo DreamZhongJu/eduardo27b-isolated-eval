@@ -49,6 +49,7 @@ async def generate_dev_eval_records(
     dev_slots: int = TEACHER_SLOTS_DEV,
     hw_attempts: int = 8,
     seed: int = 42,
+    allow_ref_generation: bool = False,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for row in dev_manifest_rows:
@@ -67,6 +68,8 @@ async def generate_dev_eval_records(
         if ref_vis:
             v_txt, _, unterm = strip_thinking(ref_vis)
             ref_vis = "" if unterm else v_txt.strip()
+        if not ref_vis and not allow_ref_generation:
+            raise ValueError(f"DEV_MISSING_FIXED_REF_SOLUTION: {sid} (Table 9 requires the same pre-verified ref_solution across all arms; pass allow_ref_generation=True ONLY when generating the initial base ruler)")
         if not ref_vis:
             r_msgs = [{"role": "system", "content": REF_SOLVE_SYSTEM_PROMPT}, {"role": "user", "content": ex_prob}]
             for att in range(REF_SOLVE_MAX_ATTEMPTS):
@@ -95,7 +98,7 @@ async def generate_dev_eval_records(
                 "ref_visible_tokens": 0, "homework_problem": hw_prob,
                 "example_all_correct": False, "baseline_correct": 0, "baseline_graded_ok": 0,
                 "baseline_incomplete": hw_attempts, "slots": [],
-                "actual_calls": calls, "actual_failures": fails, "ref_failed": True,
+                "requested_samples": calls, "actual_calls": calls, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None, "ref_failed": True,
             })
             continue
 
@@ -170,7 +173,7 @@ async def generate_dev_eval_records(
                 "ref_visible_tokens": ref_tok, "homework_problem": hw_prob,
                 "example_all_correct": True, "baseline_correct": b_corr, "baseline_graded_ok": b_ok,
                 "baseline_incomplete": b_inc, "slots": [],
-                "actual_calls": calls, "actual_failures": fails,
+                "requested_samples": calls, "actual_calls": calls, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None,
             })
             continue
 
@@ -198,14 +201,14 @@ async def generate_dev_eval_records(
             if t_failed_all or si >= len(t_choices):
                 if not t_failed_all:
                     fails += 1
-                slots_out.append({"raw_content": "", "reasoning_content": "", "technical_failure": True, "correct": 0, "graded_ok": 0, "incomplete": 0})
+                slots_out.append({"slot_idx": si, "raw_content": "", "reasoning_content": "", "technical_failure": True, "correct": 0, "graded_ok": 0, "incomplete": 0})
                 continue
             tch = t_choices[si]
             rc_raw = str(tch.get("reasoning_content") or "")
             raw_c = str(tch.get("content") or "")
             v = validate_teacher_candidate(raw_content=raw_c, reasoning_content=rc_raw, ref_visible_tokens=ref_tok, count_tokens_fn=count_tokens_fn)
             if not v["valid"]:
-                slots_out.append({"raw_content": raw_c, "reasoning_content": rc_raw, "technical_failure": False, "correct": 0, "graded_ok": 0, "incomplete": 0})
+                slots_out.append({"slot_idx": si, "raw_content": raw_c, "reasoning_content": rc_raw, "technical_failure": False, "correct": 0, "graded_ok": 0, "incomplete": 0})
                 continue
             s_msgs = build_student_homework_messages(example_problem=ex_prob, ref_solution_visible=ref_vis, homework_problem=hw_prob, explanation=v["explanation"])
             assert_student_isolation(
@@ -242,13 +245,13 @@ async def generate_dev_eval_records(
                     sinc += 1
                     if gr["status"] == "technical_failure":
                         fails += 1
-            slots_out.append({"raw_content": raw_c, "reasoning_content": rc_raw, "technical_failure": False, "correct": sc, "graded_ok": sok, "incomplete": sinc})
+            slots_out.append({"slot_idx": si, "raw_content": raw_c, "reasoning_content": rc_raw, "technical_failure": False, "correct": sc, "graded_ok": sok, "incomplete": sinc})
 
         records.append({
             "source_id": sid, "source_problem": ex_prob, "ref_solution_visible": ref_vis,
             "ref_visible_tokens": ref_tok, "homework_problem": hw_prob,
             "example_all_correct": False, "baseline_correct": b_corr, "baseline_graded_ok": b_ok,
             "baseline_incomplete": b_inc, "slots": slots_out,
-            "actual_calls": calls, "actual_failures": fails,
+            "requested_samples": calls, "actual_calls": calls, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None,
         })
     return records

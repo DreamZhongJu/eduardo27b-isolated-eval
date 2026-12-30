@@ -82,6 +82,8 @@ class TestStep5GRPO(unittest.TestCase):
         self.assertIn("algorithm.norm_adv_by_std_in_grpo=false", ov)
         self.assertIn("actor_rollout_ref.rollout.multi_turn.enable=false", ov)
         self.assertIn("algorithm.adv_estimator=grpo", ov)
+        self.assertIn("actor_rollout_ref.model.path=/dev/shm/zhujie_a_group/t053_work/s4/best_adapter", ov)
+        self.assertFalse(any("reward_kwargs.init_adapter_dir" in x for x in ov))
 
         with tempfile.TemporaryDirectory() as td_s:
             td = Path(td_s)

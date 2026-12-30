@@ -386,12 +386,17 @@ def evaluate_dev_unpicked(
             raw_tf = sl.get("technical_failure", False)
             if not isinstance(raw_tf, bool):
                 raise ValueError(f"{sid}: slot technical_failure must be a strict JSON boolean, got {raw_tf!r}")
+            if raw_tf:
+                # Item 26: request failure / missing return MUST count as incomplete, NEVER as invalid explanation fallback!
+                prob_inc_slots += 1
+                incomplete_slots += 1
+                continue
             v = validate_teacher_candidate(
                 raw_content=sl.get("raw_content"),
                 reasoning_content=sl.get("reasoning_content"),
                 ref_visible_tokens=int(rec["ref_visible_tokens"]),
                 count_tokens_fn=count_tokens_fn,
-                technical_failure=raw_tf,
+                technical_failure=False,
             )
             if not v["valid"]:
                 prob_inv += 1

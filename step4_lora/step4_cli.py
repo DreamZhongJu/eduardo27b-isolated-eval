@@ -111,6 +111,25 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         if cand_oc.is_file():
             oc_obj = _read_json(cand_oc)
             break
+    if oc_obj is None and not args.allow_missing_outcome_test:
+        print("status: STEP4_MISSING_OUTCOME_CHECK\nrc: 2\ncalls: 0\nfailures: 0")
+        return 2
+    verdict_obj = None
+    for cand_v in (s3_dir / "final_run_verdict.json", s3_dir.parent / "final_run_verdict.json"):
+        if cand_v.is_file():
+            verdict_obj = _read_json(cand_v)
+            break
+    if verdict_obj is not None and (verdict_obj.get("launcher_rc") != 0 or verdict_obj.get("gpu_release_ok") is not True or int(verdict_obj.get("residual_pid", 0) or 0) != 0):
+        print("status: STEP4_BLOCKED_BY_FINAL_RUN_VERDICT\nrc: 2\ncalls: 0\nfailures: 0")
+        return 2
+    t2_obj = None
+    for cand_t in (s3_dir / "tables_2_to_10.json", s3_dir.parent / "tables" / "tables_2_to_10.json"):
+        if cand_t.is_file():
+            t2_obj = _read_json(cand_t).get("table2")
+            break
+    if t2_obj is not None and t2_obj.get("comparison_complete") is not True:
+        print("status: STEP4_BLOCKED_BY_TABLE2_RECONCILIATION\nrc: 2\ncalls: 0\nfailures: 0")
+        return 2
 
     # Check shared deadline_epoch <= now + 10800s
     now = int(time.time())
@@ -271,8 +290,18 @@ def _cmd_eval_dev(args: argparse.Namespace) -> int:
 
 def _cmd_run_dev(args: argparse.Namespace) -> int:
     plan = _read_json(args.step4_plan_json)
+    plan_dl = plan.get("deadline_epoch")
+    now = int(time.time())
+    if args.deadline_epoch is not None and plan_dl is not None and int(args.deadline_epoch) > int(plan_dl):
+        print("status: CANNOT_EXTEND_STEP4_DEADLINE_EPOCH\nrc: 2\ncalls: 0\nfailures: 0")
+        return 2
+    eff_dl = int(plan_dl) if plan_dl is not None else (int(args.deadline_epoch) if args.deadline_epoch is not None else None)
+    if eff_dl is not None and eff_dl <= now + 120:
+        print("status: DEADLINE_EXHAUSTED\nrc: 124\ncalls: 0\nfailures: 0")
+        return 124
     dev_rows = load_manifest(args.dev_manifest, expected_split="dev", forbidden_source_ids=plan["train_source_ids"])
     expected_dev_ids = [str(r["source_id"]) for r in dev_rows]
+    judge_stats = {"calls": 0, "failures": 0}
     if args.synthetic_backend:
         t_b: Any = _SyntheticTeacherBackend(make_first_slot_invalid=False)
         s_b: Any = _SyntheticStudentBackend()
@@ -288,8 +317,13 @@ def _cmd_run_dev(args: argparse.Namespace) -> int:
         s_b = OpenAIChatBackend(base_url=args.student_url, model=args.student_model)
         j_b = OpenAIChatBackend(base_url=args.judge_url, model=args.judge_model)
         async def _llm_j(msgs: list[dict[str, str]]) -> str:
-            r = await j_b.chat_n(messages=msgs, n=1, temperature=0.0, top_p=1.0, max_tokens=256, enable_thinking=False)
-            return str(r[0]["content"])
+            judge_stats["calls"] += 1
+            try:
+                r = await j_b.chat_n(messages=msgs, n=1, temperature=0.0, top_p=1.0, max_tokens=256, enable_thinking=False)
+                return str(r[0]["content"])
+            except Exception:
+                judge_stats["failures"] += 1
+                raise
         grader = HybridMathGrader(llm_judge_fn=_llm_j)
 
     async def _go() -> list[dict[str, Any]]:
@@ -312,6 +346,11 @@ def _cmd_run_dev(args: argparse.Namespace) -> int:
         dev_records=recs, expected_dev_ids=expected_dev_ids,
         train_source_ids=plan["train_source_ids"], count_tokens_fn=tok_cnt,
     )
+    res["deadline_epoch"] = eff_dl
+    res["judge_calls"] = judge_stats["calls"] if not args.synthetic_backend else 0
+    res["judge_failures"] = judge_stats["failures"] if not args.synthetic_backend else 0
+    res["requested_samples_total"] = sum(int(r.get("requested_samples", 0)) for r in recs) if all("requested_samples" in r for r in recs) else None
+    res["actual_http_requests"] = "unknown_backend_no_http_counter"
     _write_json_excl_0600(args.out_json, res)
     st = "STEP4_DEV_EVAL_DONE" if res["comparison_complete"] else "STEP4_DEV_INCOMPLETE"
     delta_s = f"{res['delta_vs_standard_pp']:.6f}" if res["delta_vs_standard_pp"] is not None else "NA"
@@ -336,6 +375,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p1.add_argument("--shm-free-gib", type=float, default=None)
     p1.add_argument("--quota-free-gib", type=float, default=None)
     p1.add_argument("--allow-explicit-disk-args", action="store_true")
+    p1.add_argument("--allow-missing-outcome-test", action="store_true")
     p1.add_argument("--deadline-epoch", type=int, default=None)
     p1.add_argument("--base-model", type=str, required=True)
     p1.add_argument("--sft-train-script", type=str, required=True)
@@ -367,6 +407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p3.add_argument("--tokenizer-path", type=Path, default=None)
     p3.add_argument("--synthetic-backend", action="store_true")
     p3.add_argument("--seed", type=int, default=42)
+    p3.add_argument("--deadline-epoch", type=int, default=None)
 
     args = ap.parse_args(argv)
     if args.cmd == "run-dev":
