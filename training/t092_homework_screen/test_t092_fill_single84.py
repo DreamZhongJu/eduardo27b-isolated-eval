@@ -504,6 +504,200 @@ class TestT092FillSingle84(unittest.TestCase):
             self.assertTrue(r3b["formal_handoff_written"])
             self.assertEqual(r3b["total_paired_final"], 2)
 
+    def test_inbox55_single_vote_tech_fail_resume_order_wall_clock_and_handoff_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = _make_calib_dir(root)
+            two = _write_jl(root / "two.jsonl", [_two_row("p0")])
+            sng = _write_jl(root / "sng.jsonl", [_single_row("s1"), _single_row("s2")])
+
+            def _good_draft_for(sid_tag: str = ""):
+                def _fn(prompt: str, *, seed=None) -> str:
+                    if "LENGTH for this chain:" in prompt:
+                        ln = "short" if "LENGTH for this chain: short" in prompt else "long"
+                        return json.dumps({
+                            "status": "ok", "core_concept": "linear", "example_key_steps": ["eq"], "new_task": "nt",
+                            "where_copying_fails": "step 1", "length": ln,
+                            "chain": [
+                                {"depth": 1, "problem": f"CH1_{sid_tag}_{ln}_{seed} distinct.", "reasoning_steps": ["a"], "solution": GOOD_HW_SOL, "answer": "7"},
+                                {"depth": 2, "problem": f"CH2_{sid_tag}_{ln}_{seed} distinct.", "reasoning_steps": ["a", "b"], "solution": GOOD_HW_SOL, "answer": "7"},
+                                {"depth": 3, "problem": f"CH3_{sid_tag}_{ln}_{seed} distinct.", "reasoning_steps": ["a", "b", "c"], "solution": GOOD_HW_SOL, "answer": "7"},
+                            ], "reason": "ok",
+                        })
+                    return json.dumps({
+                        "status": "ok", "core_concept": "linear", "example_key_steps": ["eq"], "changed_step": "rev",
+                        "where_copying_fails": "step 2", "problem": f"V1_{sid_tag}_{seed} distinct.",
+                        "solution": GOOD_HW_SOL, "answer": "7", "reason": "ok",
+                    })
+                return _fn
+
+            # 1) Single-vote judge transient failure WITH 2/3 majority -> rc=1, NO formal files, NO Round 2;
+            #    then --resume retries ONLY that 1 failed judge item without redrawing/resolving!
+            sng1 = _write_jl(root / "sng1.jsonl", [_single_row("s1")])
+            vote_hits = {"n": 0}
+            def _judge_one_vote_boom(prompt: str, *, seed=None) -> str:
+                vote_hits["n"] += 1
+                if vote_hits["n"] == 1:
+                    raise RuntimeError("transient_single_vote_timeout")
+                return 'Ok.\n{"label":"C","failing_step":"changed setup","copy_works":false}'
+
+            rd_v = root / "neg_single_vote"
+            rv1 = run_fill_single84(
+                single_hw_path=sng1, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd_v,
+                draft_fn=_good_draft_for("sv"), solve_fn=lambda p, seed=None: GOOD_HW_SOL, judge_fn=_judge_one_vote_boom,
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=100, max_rounds=2,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(rv1["rc"], 1)
+            self.assertEqual(rv1["rounds_executed"], 1)
+            self.assertFalse(rv1["formal_handoff_written"])
+            self.assertEqual(rv1["status"], "T092_FILL_R1_DONE_WITH_TECH_FAILURES")
+            self.assertFalse((rd_v / "round_1/j002_train_new_paired_r1.jsonl").exists())
+            self.assertFalse((rd_v / "round_2").exists())
+            j_diag = json.loads((rd_v / "round_1/fill_r1_diag_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(j_diag["unresolved_judge_tech"], 1)
+            j_rows = [json.loads(l) for l in (rd_v / "round_1/judged_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(j_rows[0]["outcome"], "C")  # had 2/3 majority yet STILL blocked!
+            self.assertEqual(j_rows[0]["tech_failures"], 1)
+
+            rejudged = {"n": 0}
+            def _judge_clean(prompt: str, *, seed=None) -> str:
+                rejudged["n"] += 1
+                return 'Ok.\n{"label":"C","failing_step":"changed setup","copy_works":false}'
+            rv2 = run_fill_single84(
+                single_hw_path=sng1, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd_v,
+                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_redraw_on_single_vote_resume")),
+                solve_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_resolve_on_single_vote_resume")),
+                judge_fn=_judge_clean,
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=2,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1, resume=True,
+            )
+            self.assertEqual(rejudged["n"], 3)  # exactly 1 candidate x 3 votes retried!
+            self.assertEqual(rv2["rc"], 0)
+            self.assertTrue(rv2["formal_handoff_written"])
+
+            # 2) --resume replays pos_idx order: earlier retried item (seed 60000) is NOT suppressed by
+            #    later resumed identical-text item (seed 60031), AND handoff contains zero duplicate texts!
+            dup_txt = "Identical novel parabola intersection problem for replay order test."
+            def _draft_replay(prompt: str, *, seed=None) -> str:
+                if "LENGTH for this chain:" in prompt:
+                    ln = "short" if "LENGTH for this chain: short" in prompt else "long"
+                    return json.dumps({
+                        "status": "ok", "core_concept": "quad", "example_key_steps": ["eq"], "new_task": "nt",
+                        "where_copying_fails": "step 1", "length": ln,
+                        "chain": [
+                            {"depth": 1, "problem": f"RPL_CH1_{ln}_{seed} distinct.", "reasoning_steps": ["a"], "solution": GOOD_HW_SOL, "answer": "7"},
+                            {"depth": 2, "problem": f"RPL_CH2_{ln}_{seed} distinct.", "reasoning_steps": ["a", "b"], "solution": GOOD_HW_SOL, "answer": "7"},
+                            {"depth": 3, "problem": f"RPL_CH3_{ln}_{seed} distinct.", "reasoning_steps": ["a", "b", "c"], "solution": GOOD_HW_SOL, "answer": "7"},
+                        ], "reason": "ok",
+                    })
+                ptxt = dup_txt if seed in (60000, 60031) else f"RPL_V1_{seed} distinct."
+                return json.dumps({
+                    "status": "ok", "core_concept": "quad", "example_key_steps": ["eq"], "changed_step": "rev",
+                    "where_copying_fails": "step 2", "problem": ptxt,
+                    "solution": GOOD_HW_SOL, "answer": "7", "reason": "ok",
+                })
+            solve_hit = {"n": 0}
+            def _solve_fail_first(prompt: str, *, seed=None) -> str:
+                solve_hit["n"] += 1
+                if solve_hit["n"] == 1:
+                    raise RuntimeError("transient_first_pos_solve_err")
+                return GOOD_HW_SOL
+            rd_o = root / "resume_pos_order"
+            ro1 = run_fill_single84(
+                single_hw_path=sng1, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd_o,
+                draft_fn=_draft_replay, solve_fn=_solve_fail_first,
+                judge_fn=lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"changed setup","copy_works":false}',
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(ro1["rc"], 1)
+            ro2 = run_fill_single84(
+                single_hw_path=sng1, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd_o,
+                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no_redraw_replay")),
+                solve_fn=lambda p, seed=None: GOOD_HW_SOL,
+                judge_fn=lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"changed setup","copy_works":false}',
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1, resume=True,
+            )
+            self.assertEqual(ro2["rc"], 0)
+            vrows = [json.loads(l) for l in (rd_o / "round_1/verified_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            latest_v = {r["cand_key"]: r for r in vrows}
+            # Earlier pos r1|v1|s1|easy|0 MUST be verified_ready_for_judge (NOT rejected_duplicate by easy|1)!
+            self.assertEqual(latest_v["r1|v1|s1|easy|0"]["status"], "verified_ready_for_judge")
+            r1_new = [json.loads(l) for l in (rd_o / "round_1/j002_train_new_paired_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            from t092_homework_screen.t092_core import normalize_t023_text
+            norms = [normalize_t023_text(h["problem"]) for h in r1_new[0]["homeworks"]]
+            self.assertEqual(len(norms), len(set(norms)))
+
+            # 3) Cumulative batch_started_epoch persisted in band_snapshot_frozen.json (NOT reset on --resume!)
+            old_epoch = 1000.0
+            rd_to = root / "cum_wall_timeout"
+            rd_to.mkdir(parents=True, exist_ok=True)
+            (rd_to / "band_snapshot_frozen.json").write_text(json.dumps({
+                "source_batch_id": "2c8d82b4ae574b24",
+                "batch_started_epoch": old_epoch,
+                "our_16_stats": {},
+                "band_by_sid": {"s1": {"band": "5-11", "source": "missing_default_medium", "lengths": ["short", "long"], "conflict": False}},
+            }), encoding="utf-8")
+            r_to = run_fill_single84(
+                single_hw_path=sng1, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd_to,
+                draft_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must_stop_on_cumulative_wall_timeout")),
+                solve_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must_stop_on_cumulative_wall_timeout")),
+                judge_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must_stop_on_cumulative_wall_timeout")),
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=1, expected_existing_two_count=1, target_total_paired=2, max_rounds=1,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1, max_wall_seconds=60, resume=True,
+            )
+            self.assertEqual(r_to["rc"], 2)
+            self.assertEqual(r_to["status"], "T092_FILL_R1_PARTIAL_BUDGET")
+            self.assertFalse(r_to["formal_handoff_written"])
+            self.assertEqual(json.loads((rd_to / "band_snapshot_frozen.json").read_text(encoding="utf-8"))["batch_started_epoch"], old_epoch)
+
+            # 4) Cross-problem & same-chain exact-text duplicate protection in merged handoff homeworks[]!
+            cross_dup = "Exact same text shared across s1 and s2 and inside same chain."
+            def _draft_cross(prompt: str, *, seed=None) -> str:
+                if "LENGTH for this chain:" in prompt:
+                    ln = "short" if "LENGTH for this chain: short" in prompt else "long"
+                    return json.dumps({
+                        "status": "ok", "core_concept": "linear", "example_key_steps": ["eq"], "new_task": "nt",
+                        "where_copying_fails": "step 1", "length": ln,
+                        "chain": [
+                            {"depth": 1, "problem": cross_dup, "reasoning_steps": ["a"], "solution": GOOD_HW_SOL, "answer": "7"},
+                            {"depth": 2, "problem": cross_dup, "reasoning_steps": ["a", "b"], "solution": GOOD_HW_SOL, "answer": "7"},
+                            {"depth": 3, "problem": f"XCH3_{ln}_{seed} distinct.", "reasoning_steps": ["a", "b", "c"], "solution": GOOD_HW_SOL, "answer": "7"},
+                        ], "reason": "ok",
+                    })
+                return json.dumps({
+                    "status": "ok", "core_concept": "linear", "example_key_steps": ["eq"], "changed_step": "rev",
+                    "where_copying_fails": "step 2", "problem": cross_dup if seed in (60000, 60248) else f"XV1_{seed} distinct.",
+                    "solution": GOOD_HW_SOL, "answer": "7", "reason": "ok",
+                })
+            rd_x = root / "cross_dedup"
+            rx = run_fill_single84(
+                single_hw_path=sng, existing_two_hw_path=two, calib_lock_path=cdir / "calib_lock.json",
+                prompt_file_path=cdir / "calib_prompt_frozen.txt", exclude_sids={"dev_z"}, run_dir=rd_x,
+                draft_fn=_draft_cross, solve_fn=lambda p, seed=None: GOOD_HW_SOL,
+                judge_fn=lambda p, seed=None: 'Ok.\n{"label":"C","failing_step":"changed setup","copy_works":false}',
+                verify_fn=lambda s, a: True, require_math_verify=False,
+                expected_single_count=2, expected_existing_two_count=1, target_total_paired=3, max_rounds=1,
+                gen_concurrency=1, judge_concurrency=1, vote_concurrency=1,
+            )
+            self.assertEqual(rx["rc"], 0)
+            merged_x = [json.loads(l) for l in (rd_x / "round_1/j002_train_merged_paired_r1.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            all_norms = [normalize_t023_text(h["problem"]) for r in merged_x for h in r["homeworks"]]
+            self.assertEqual(len(all_norms), len(set(all_norms)))  # ZERO exact duplicates across entire handoff!
+            self.assertEqual(sum(1 for n in all_norms if n == normalize_t023_text(cross_dup)), 1)
+
     def test_dual_mock_http_cli_fatal_400_and_overlap_guard(self) -> None:
         state = {"chat_hits_19110": 0, "comp_hits_19110": 0, "force_400": False}
 

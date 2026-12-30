@@ -100,7 +100,7 @@ EXPECTED_EXISTING_TWO_COUNT = 28
 TARGET_TOTAL_PAIRED = 100
 HARD_MAX_TOTAL_PAIRED = 112
 MAX_FILL_ROUNDS = 2
-DEFAULT_WALL_S = 5400
+DEFAULT_WALL_S = 7200
 
 
 class VLLM27BChatClient:
@@ -409,7 +409,7 @@ def _run_one_fill_round(
     judge_concurrency: int,
     vote_concurrency: int,
     max_wall_seconds: int,
-    t_start: float,
+    batch_started_epoch: float,
     resume: bool,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Execute one resumable round (draft -> independent solve + main-thread verify -> v1 judge -> lock slot 2)."""
@@ -485,8 +485,11 @@ def _run_one_fill_round(
 
     gw = max(1, int(gen_concurrency))
     gwave = max(1, gw * 2)
+    def _elapsed_s() -> float:
+        return max(0.0, time.time() - batch_started_epoch)
+
     for start in range(0, len(pending_drafts), gwave):
-        if fatal_stop_error or (time.monotonic() - t_start) > max_wall_seconds:
+        if fatal_stop_error or _elapsed_s() >= max_wall_seconds:
             partial = True
             break
         batch = pending_drafts[start : start + gwave]
@@ -510,7 +513,10 @@ def _run_one_fill_round(
                     if rec["fatal_error"] and not fatal_stop_error:
                         fatal_stop_error = rec["fatal_error"]
                         partial = True
-        print(f"PROGRESS_STAGE round={round_idx} stage=draft done={len(done_drafts)}/{len(draft_jobs)} elapsed_s={int(time.monotonic() - t_start)}", flush=True)
+        print(f"PROGRESS_STAGE round={round_idx} stage=draft done={len(done_drafts)}/{len(draft_jobs)} elapsed_s={int(_elapsed_s())}", flush=True)
+        if _elapsed_s() >= max_wall_seconds:
+            partial = True
+            break
 
     # Expand draft outputs into exact candidate positions (v1: 1 pos/draft; v2: 3 depths/chain)
     row_by_sid = {str(r["source_id"]): r for r in target_rows}
@@ -602,18 +608,6 @@ def _run_one_fill_round(
     solve_calls = sum(int(v.get("solve_calls") or 0) for v in done_ver.values())
     solve_failures = sum(int(v.get("tech_failures") or 0) for v in done_ver.values())
 
-    # SEPARATE per-version dedup pools so v1 & v2 are judged INDEPENDENTLY against old inventory (Inbox #53)!
-    # Cross-version dedup happens strictly in Stage 4 AFTER recording independent pairing counts.
-    accepted_v1_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    accepted_v2_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for k, vrec in done_ver.items():
-        if vrec.get("status") == "verified_ready_for_judge":
-            entry = {"chain_id": vrec.get("chain_id", ""), "homework": vrec.get("homework") or vrec.get("problem", "")}
-            if vrec.get("version") == SKILL_V1_NAME:
-                accepted_v1_by_sid[vrec["source_id"]].append(entry)
-            else:
-                accepted_v2_by_sid[vrec["source_id"]].append(entry)
-
     def _http_solve_only(cand: Dict[str, Any]) -> Dict[str, Any]:
         if not cand["generated"]:
             return {"cand": cand, "skip": "not_generated" if not cand["draft_tech_error"] else "draft_tech_failed", "sol": "", "calls": 0, "err": "", "fatal": ""}
@@ -626,17 +620,17 @@ def _run_one_fill_round(
         except Exception as exc:
             return {"cand": cand, "skip": "", "sol": "", "calls": 1, "err": f"{type(exc).__name__}:{str(exc)[:120]}", "fatal": ""}
 
+    # 1) Fetch HTTP solutions ONLY for pending items (never re-solves clean resumed items!)
+    pending_http_by_key: Dict[str, Dict[str, Any]] = {}
     for start in range(0, len(pending_ver), gwave):
-        if fatal_stop_error or (time.monotonic() - t_start) > max_wall_seconds:
+        if fatal_stop_error or _elapsed_s() >= max_wall_seconds:
             partial = True
             break
         batch = pending_ver[start : start + gwave]
-        # Run HTTP solves in threads, then verify strictly on MAIN THREAD!
-        http_results: List[Dict[str, Any]] = []
         if gw == 1:
             for c in batch:
                 hr = _http_solve_only(c)
-                http_results.append(hr)
+                pending_http_by_key[c["cand_key"]] = hr
                 if hr["fatal"]:
                     fatal_stop_error = hr["fatal"]
                     partial = True
@@ -645,78 +639,95 @@ def _run_one_fill_round(
             with ThreadPoolExecutor(max_workers=gw) as ex:
                 for f in as_completed([ex.submit(_http_solve_only, c) for c in batch]):
                     hr = f.result()
-                    http_results.append(hr)
+                    pending_http_by_key[hr["cand"]["cand_key"]] = hr
                     if hr["fatal"] and not fatal_stop_error:
                         fatal_stop_error = hr["fatal"]
                         partial = True
-        # Deterministic main-thread verification order
-        http_results.sort(key=lambda x: int(x["cand"]["pos_idx"]))
-        for hr in http_results:
-            c = hr["cand"]
-            solve_calls += int(hr["calls"])
-            if hr["skip"]:
-                vrec = {**c, "status": hr["skip"], "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 0 if hr["skip"] == "not_generated" else 1}
-            elif hr["err"]:
-                solve_failures += 1
-                vrec = {**c, "status": "solver_failed", "answer_verified": False, "homework_solution": "", "solve_calls": int(hr["calls"]), "tech_failures": 1, "error_detail": hr["err"]}
-            else:
-                sid = c["source_id"]
-                forb_texts = list(all_forbidden_hw_texts_by_sid.get(sid) or []) + list(global_forbidden_hw_texts)
-                if c["version"] == SKILL_V1_NAME:
-                    # Own-version + old inventory + dev + prior-round dedup ONLY (never suppressed by v2!)
-                    v1_forb = forb_texts + [x["homework"] for x in accepted_v1_by_sid.get(sid, [])]
-                    vr = validate_and_verify_skill_v2_draft(
-                        source_id=sid,
-                        target_difficulty=c["target_difficulty"],
-                        round_idx=round_idx,
-                        raw_draft=c["raw_draft"],
-                        example_problem=c["example_problem"],
-                        example_solution=c["example_solution"],
-                        independent_solver_solution=hr["sol"],
-                        exclude_sids=exclude_sids,
-                        forbidden_hw_texts=v1_forb,
-                        verify_fn=verify_fn,
-                        require_math_verify=require_math_verify,
-                    )
+        print(f"PROGRESS_STAGE round={round_idx} stage=verify_http done={len(done_ver) + len(pending_http_by_key)}/{len(candidates)} elapsed_s={int(_elapsed_s())}", flush=True)
+        if _elapsed_s() >= max_wall_seconds:
+            partial = True
+            break
+
+    # 2) Replay dedup pools strictly in original pos_idx order (0..N-1) so a later resumed item
+    #    can NEVER suppress an earlier retried item (Inbox #55)!
+    accepted_v1_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    accepted_v2_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for c in candidates:
+        ck = c["cand_key"]
+        sid = c["source_id"]
+        if ck in done_ver:
+            vrec_prev = done_ver[ck]
+            if vrec_prev.get("status") == "verified_ready_for_judge":
+                entry = {"chain_id": vrec_prev.get("chain_id", ""), "homework": vrec_prev.get("homework") or vrec_prev.get("problem", "")}
+                if vrec_prev.get("version") == SKILL_V1_NAME:
+                    accepted_v1_by_sid[sid].append(entry)
                 else:
-                    # Own-version (same-chain siblings exempt) + old inventory + dev + prior-round dedup ONLY (never suppressed by v1!)
-                    vr = validate_and_verify_chain_v2_item(
-                        source_id=sid,
-                        chain_id=c["chain_id"],
-                        route=c["route"],
-                        depth=c["depth"],
-                        round_idx=round_idx,
-                        problem=c["problem"],
-                        answer=c["answer"],
-                        where_copying_fails=c["where_copying_fails"],
-                        example_problem=c["example_problem"],
-                        example_solution=c["example_solution"],
-                        independent_solver_solution=hr["sol"],
-                        exclude_sids=exclude_sids,
-                        existing_items=accepted_v2_by_sid.get(sid, []),
-                        forbidden_texts=forb_texts,
-                        verify_fn=verify_fn,
-                        require_math_verify=require_math_verify,
-                    )
-                is_ver = vr["status"] == "verified_ready_for_judge"
-                solve_failures += int(vr.get("tech_failures") or 0)
-                vrec = {
-                    **c,
-                    "status": str(vr["status"]),
-                    "answer_verified": bool(is_ver),
-                    "homework_solution": str(vr.get("homework_solution") or ""),
-                    "solve_calls": int(hr["calls"]),
-                    "tech_failures": int(vr.get("tech_failures") or 0),
-                }
-                if is_ver:
-                    entry = {"chain_id": c["chain_id"], "homework": c["problem"]}
-                    if c["version"] == SKILL_V1_NAME:
-                        accepted_v1_by_sid[sid].append(entry)
-                    else:
-                        accepted_v2_by_sid[sid].append(entry)
-            append_jsonl_0600(ver_ckpt, vrec)
-            done_ver[c["cand_key"]] = vrec
-        print(f"PROGRESS_STAGE round={round_idx} stage=verify done={len(done_ver)}/{len(candidates)} elapsed_s={int(time.monotonic() - t_start)}", flush=True)
+                    accepted_v2_by_sid[sid].append(entry)
+            continue
+        hr = pending_http_by_key.get(ck)
+        if hr is None:
+            continue
+        solve_calls += int(hr["calls"])
+        if hr["skip"]:
+            vrec = {**c, "status": hr["skip"], "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 0 if hr["skip"] == "not_generated" else 1}
+        elif hr["err"]:
+            solve_failures += 1
+            vrec = {**c, "status": "solver_failed", "answer_verified": False, "homework_solution": "", "solve_calls": int(hr["calls"]), "tech_failures": 1, "error_detail": hr["err"]}
+        else:
+            forb_texts = list(all_forbidden_hw_texts_by_sid.get(sid) or []) + list(global_forbidden_hw_texts)
+            if c["version"] == SKILL_V1_NAME:
+                v1_forb = forb_texts + [x["homework"] for x in accepted_v1_by_sid.get(sid, [])]
+                vr = validate_and_verify_skill_v2_draft(
+                    source_id=sid,
+                    target_difficulty=c["target_difficulty"],
+                    round_idx=round_idx,
+                    raw_draft=c["raw_draft"],
+                    example_problem=c["example_problem"],
+                    example_solution=c["example_solution"],
+                    independent_solver_solution=hr["sol"],
+                    exclude_sids=exclude_sids,
+                    forbidden_hw_texts=v1_forb,
+                    verify_fn=verify_fn,
+                    require_math_verify=require_math_verify,
+                )
+            else:
+                vr = validate_and_verify_chain_v2_item(
+                    source_id=sid,
+                    chain_id=c["chain_id"],
+                    route=c["route"],
+                    depth=c["depth"],
+                    round_idx=round_idx,
+                    problem=c["problem"],
+                    answer=c["answer"],
+                    where_copying_fails=c["where_copying_fails"],
+                    example_problem=c["example_problem"],
+                    example_solution=c["example_solution"],
+                    independent_solver_solution=hr["sol"],
+                    exclude_sids=exclude_sids,
+                    existing_items=accepted_v2_by_sid.get(sid, []),
+                    forbidden_texts=forb_texts,
+                    verify_fn=verify_fn,
+                    require_math_verify=require_math_verify,
+                )
+            is_ver = vr["status"] == "verified_ready_for_judge"
+            solve_failures += int(vr.get("tech_failures") or 0)
+            vrec = {
+                **c,
+                "status": str(vr["status"]),
+                "answer_verified": bool(is_ver),
+                "homework_solution": str(vr.get("homework_solution") or ""),
+                "solve_calls": int(hr["calls"]),
+                "tech_failures": int(vr.get("tech_failures") or 0),
+            }
+            if is_ver:
+                entry = {"chain_id": c["chain_id"], "homework": c["problem"]}
+                if c["version"] == SKILL_V1_NAME:
+                    accepted_v1_by_sid[sid].append(entry)
+                else:
+                    accepted_v2_by_sid[sid].append(entry)
+        append_jsonl_0600(ver_ckpt, vrec)
+        done_ver[ck] = vrec
+    print(f"PROGRESS_STAGE round={round_idx} stage=verify done={len(done_ver)}/{len(candidates)} elapsed_s={int(_elapsed_s())}", flush=True)
 
     # Stage 3: Frozen v1 Qwen4 judge (`/v1/completions`, exact seed formula, NO fake votes on prefilter!)
     done_judge = _load_ckpt_map(judge_ckpt, "cand_key", skip_failed=True) if resume else {}
@@ -821,7 +832,7 @@ def _run_one_fill_round(
     jw = max(1, int(judge_concurrency))
     jwave = max(1, jw * 2)
     for start in range(0, len(pending_judge), jwave):
-        if fatal_stop_error or (time.monotonic() - t_start) > max_wall_seconds:
+        if fatal_stop_error or _elapsed_s() >= max_wall_seconds:
             partial = True
             break
         batch = pending_judge[start : start + jwave]
@@ -841,7 +852,10 @@ def _run_one_fill_round(
                     if jr["fatal_error"] and not fatal_stop_error:
                         fatal_stop_error = jr["fatal_error"]
                         partial = True
-        print(f"PROGRESS_STAGE round={round_idx} stage=judge done={len(done_judge)}/{len(candidates)} elapsed_s={int(time.monotonic() - t_start)}", flush=True)
+        print(f"PROGRESS_STAGE round={round_idx} stage=judge done={len(done_judge)}/{len(candidates)} elapsed_s={int(_elapsed_s())}", flush=True)
+        if _elapsed_s() >= max_wall_seconds:
+            partial = True
+            break
 
     # Stage 4: Deterministic slot-2 lock (first qualified C/D in fixed order, NO student scores!)
     # Same-chain siblings stay in inventory, but slot 2 CANNOT share chain_id with slot 1!
@@ -883,6 +897,19 @@ def _run_one_fill_round(
     slot2_from_v2 = 0
     locked_slot2_by_version: Counter = Counter()
 
+    # Cross-problem exact-text & near-duplicate protection for merged handoff (Inbox #55 / J-002 manifest.py:179-185!)
+    global_handoff_norms: Set[str] = set()
+    for pr in prior_paired_rows:
+        for ph in pr.get("homeworks") or []:
+            pn = normalize_t023_text(ph.get("problem") or "")
+            if pn:
+                global_handoff_norms.add(pn)
+    for tr in target_rows:
+        if tr.get("homeworks"):
+            sn = normalize_t023_text(tr["homeworks"][0].get("problem") or "")
+            if sn:
+                global_handoff_norms.add(sn)
+
     for row in sorted(target_rows, key=lambda r: str(r["source_id"])):
         sid = str(row["source_id"])
         slot1 = dict(row["homeworks"][0])
@@ -896,33 +923,46 @@ def _run_one_fill_round(
         slot2: Optional[Dict[str, Any]] = None
         extras: List[Dict[str, Any]] = []
         kept_for_cross_dedup: List[Dict[str, Any]] = [{"chain_id": slot1_cid, "homework": str(slot1.get("problem") or "")}]
+        seen_hw_ids_in_prob: Set[str] = {str(slot1.get("homework_id") or "")}
+        seen_exact_norms_in_prob: Set[str] = {slot1_norm} if slot1_norm else set()
         for cand in cands_cd:
+            cand_id = str(cand.get("homework_id") or "")
             cand_cid = str(cand.get("chain_id") or "").strip()
             cand_prob = str(cand.get("problem") or "")
             cand_norm = normalize_t023_text(cand_prob)
+            # Never allow exact-duplicate homework_id or normalized text anywhere inside handoff (incl. same chain!)
+            if not cand_norm or cand_id in seen_hw_ids_in_prob or cand_norm in seen_exact_norms_in_prob or cand_norm in global_handoff_norms:
+                continue
             if slot2 is None:
-                if cand["homework_id"] == slot1["homework_id"] or cand_norm == slot1_norm:
-                    continue
                 if slot1_cid and cand_cid and cand_cid == slot1_cid:
                     extras.append({**cand, "slot_role": "extra_qualified_inventory"})
                     kept_for_cross_dedup.append({"chain_id": cand_cid, "homework": cand_prob})
+                    seen_hw_ids_in_prob.add(cand_id)
+                    seen_exact_norms_in_prob.add(cand_norm)
+                    global_handoff_norms.add(cand_norm)
                     continue
                 slot2 = {**cand, "slot_role": "main_exam_2"}
                 kept_for_cross_dedup.append({"chain_id": cand_cid, "homework": cand_prob})
+                seen_hw_ids_in_prob.add(cand_id)
+                seen_exact_norms_in_prob.add(cand_norm)
+                global_handoff_norms.add(cand_norm)
             else:
-                # Cross-version / cross-chain dedup for merged extras (same-chain siblings exempt!)
+                # Cross-version / cross-chain dedup for merged extras (same-chain non-identical siblings kept!)
                 is_dup = False
                 for prev_k in kept_for_cross_dedup:
                     prev_cid = str(prev_k.get("chain_id") or "").strip()
                     if cand_cid and prev_cid and cand_cid == prev_cid:
                         continue
                     prev_prob = str(prev_k.get("homework") or "")
-                    if cand_norm == normalize_t023_text(prev_prob) or check_prefilter_similar(prev_prob, cand_prob)["prefilter_hit"]:
+                    if check_prefilter_similar(prev_prob, cand_prob)["prefilter_hit"]:
                         is_dup = True
                         break
                 if not is_dup:
                     extras.append({**cand, "slot_role": "extra_qualified_inventory"})
                     kept_for_cross_dedup.append({"chain_id": cand_cid, "homework": cand_prob})
+                    seen_hw_ids_in_prob.add(cand_id)
+                    seen_exact_norms_in_prob.add(cand_norm)
+                    global_handoff_norms.add(cand_norm)
 
         if slot2 is not None:
             assert_main_exam_distinct_chains([slot1, slot2])
@@ -1218,7 +1258,7 @@ def run_fill_single84(
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(str(run_dir), 0o700)
 
-    # Freeze band snapshot ONCE before Round 1 (reused identically on --resume; never changed by later near runs!)
+    # Freeze band snapshot & cumulative batch wall-clock start ONCE before Round 1 (never reset on --resume!)
     snap_path = run_dir / "band_snapshot_frozen.json"
     if snap_path.exists():
         snap = json.loads(snap_path.read_text(encoding="utf-8"))
@@ -1226,12 +1266,14 @@ def run_fill_single84(
             raise SecurityBoundaryError(f"band_snapshot_batch_mismatch:{snap.get('source_batch_id')}!={expected_batch_id}")
         band_by_sid = {str(k): dict(v, lengths=tuple(v["lengths"])) for k, v in snap["band_by_sid"].items()}
         our_16_stats = dict(snap.get("our_16_stats") or {})
+        batch_started_epoch = float(snap.get("batch_started_epoch") or time.time())
         for sid in sorted(single_sids):
             if sid not in band_by_sid:
                 raise SecurityBoundaryError(f"band_snapshot_missing_sid:{sid}")
     else:
         our_16_map, our_16_stats = _load_our_student_16_map(our_example_attempts_path)
         paper_16_map = _load_paper_public_16_map(paper_public_scores_path)
+        batch_started_epoch = float(time.time())
         band_by_sid = {
             sid: classify_example_16_band(
                 our_student_n16_values=our_16_map.get(sid, ()),
@@ -1241,6 +1283,7 @@ def run_fill_single84(
         }
         write_json_0600(snap_path, {
             "source_batch_id": str(expected_batch_id or ""),
+            "batch_started_epoch": batch_started_epoch,
             "our_16_stats": our_16_stats,
             "band_by_sid": {k: {**v, "lengths": list(v["lengths"])} for k, v in sorted(band_by_sid.items())},
         }, allow_overwrite=False)
@@ -1275,7 +1318,6 @@ def run_fill_single84(
         for r in single_rows
     }
 
-    t_start = time.monotonic()
     prior_paired = list(existing_two)
     current_targets = list(single_rows)
     round_summaries: List[Dict[str, Any]] = []
@@ -1305,18 +1347,20 @@ def run_fill_single84(
             judge_concurrency=judge_concurrency,
             vote_concurrency=vote_concurrency,
             max_wall_seconds=max_wall_seconds,
-            t_start=t_start,
+            batch_started_epoch=batch_started_epoch,
             resume=resume,
         )
         round_summaries.append(rs)
         if not rs.get("formal_handoff_written"):
             break
-        # Record Round-1 judged/verified items into shared history & dedup pool BEFORE Round 2 (never inside Round 1!)
+        # Record Round-1 LATEST state per cand_key in exact pos_idx order into shared history & dedup pool (Inbox #55!)
         r_jckpt = run_dir / f"round_{r_idx}" / f"judged_r{r_idx}.jsonl"
         r_vckpt = run_dir / f"round_{r_idx}" / f"verified_r{r_idx}.jsonl"
         if r_jckpt.exists() and r_vckpt.exists():
-            vm = {str(x["cand_key"]): x for x in read_jsonl(r_vckpt)}
-            for jx in read_jsonl(r_jckpt):
+            vm = _load_ckpt_map(r_vckpt, "cand_key", skip_failed=False)
+            jm = _load_ckpt_map(r_jckpt, "cand_key", skip_failed=False)
+            ordered_j = sorted(jm.values(), key=lambda x: int(x.get("pos_idx", 0)))
+            for jx in ordered_j:
                 vx = vm.get(str(jx["cand_key"])) or {}
                 pt = str(vx.get("problem") or "").strip()
                 if pt:
