@@ -187,6 +187,8 @@ def _build_table2_to_6(
 
     if int(summary.get("problems_ref_failed_4x", 0) or 0) > 0:
         recon_errors.append("ref_failed_4x_nonzero")
+    if any((r.get("selection") or {}).get("incomplete_or_failed") is True for r in example_rows):
+        recon_errors.append("example_incomplete_problem")
     sft_p = run_dir / "sft_selected.jsonl"
     if sft_p.is_file() and isinstance(summary.get("sft_selected_count"), int) and not isinstance(summary.get("sft_selected_count"), bool):
         if len(_read_jsonl(sft_p)) != int(summary["sft_selected_count"]):
@@ -347,7 +349,49 @@ def _build_table2_to_6(
             {"arm": "加讲解 8 份平均", "n": len(avg8_deltas), "acc": (sum(avg8_accs) / len(avg8_accs)) if (comp_ok and avg8_accs) else None, "delta_pp": (sum(avg8_deltas) / len(avg8_deltas)) if (comp_ok and avg8_deltas) else None, "ci95_pp": [ci_avg8["ci_low_pp"], ci_avg8["ci_high_pp"]] if comp_ok else None, "w_t_l": list(_wld(avg8_deltas)) if comp_ok else None, "truncation_rate": expl_trunc_all8, "note": _note(len(avg8_deltas))},
             {"arm": "挑最好一份后换作业验收", "n": len(cross_deltas), "acc": (sum(cross_accs) / len(cross_accs)) if (comp_ok and cross_accs) else None, "delta_pp": (sum(cross_deltas) / len(cross_deltas)) if (comp_ok and cross_deltas) else None, "ci95_pp": [ci_cross["ci_low_pp"], ci_cross["ci_high_pp"]] if comp_ok else None, "w_t_l": list(_wld(cross_deltas)) if comp_ok else None, "truncation_rate": expl_trunc_sel, "note": _note(len(cross_deltas))},
         ],
+        "training_admission_basis": "bidirectional_equal_weight_cross_delta_pp",
     }
+    if comp_ok and cross_deltas:
+        s_cd = summary.get("cross_delta_pp")
+        rebuilt_cd = sum(cross_deltas) / len(cross_deltas)
+        if s_cd is None or abs(float(s_cd) - float(rebuilt_cd)) > 1e-6:
+            recon_errors.append("summary_cross_delta_mismatch")
+            comp_ok = False
+            t2["comparison_complete"] = False
+            t2["reconciliation_errors"] = recon_errors
+            t2["rebuilt_cross_delta_pp"] = None
+            for _row in t2["rows"]:
+                _row["acc"] = None
+                _row["delta_pp"] = None
+                _row["ci95_pp"] = None
+                _row["w_t_l"] = None
+    _orig_buckets: dict[str, dict[str, list[tuple[float, float]]]] = {"老题": defaultdict(list), "新题": defaultdict(list)}
+    for _p in prob_stats:
+        for _hk in ("hw1", "hw2"):
+            _meta = _p["hw_meta"].get(_hk) or {}
+            _orig_s = str(_meta.get("origin") or "").strip().lower()
+            _st_s = str(_meta.get("source_type") or "").strip().lower()
+            _is_new = any(tok in _orig_s for tok in ("supplement", "generated", "skill")) or ("generated" in _st_s)
+            _grp = "新题" if _is_new else "老题"
+            _bv = _p["base_hw1"] if _hk == "hw1" else _p["base_hw2"]
+            _ev = _p["mean8_hw1"] if _hk == "hw1" else _p["mean8_hw2"]
+            if _bv is not None and _ev is not None:
+                _orig_buckets[_grp][_p["source_id"]].append((_bv, _ev))
+    _by_origin = []
+    for _gn in ("老题", "新题"):
+        _bs = _orig_buckets[_gn]
+        _pb = [sum(x[0] for x in vs) / len(vs) for vs in _bs.values()]
+        _pe = [sum(x[1] for x in vs) / len(vs) for vs in _bs.values()]
+        _pd = [(e - b) * 100.0 for b, e in zip(_pb, _pe)]
+        _by_origin.append({
+            "origin_group": _gn,
+            "n": len(_bs),
+            "base_acc": (sum(_pb) / len(_pb)) if (comp_ok and _pb) else None,
+            "expl_acc": (sum(_pe) / len(_pe)) if (comp_ok and _pe) else None,
+            "delta_pp": (sum(_pd) / len(_pd)) if (comp_ok and _pd) else None,
+            "note": _note(len(_bs)),
+        })
+    t2["by_hw_origin"] = _by_origin
 
     t3_rows = []
     for label, pred in [("0", lambda c: c == 0), ("1-4", lambda c: 1 <= c <= 4), ("5-11", lambda c: 5 <= c <= 11), ("12-15", lambda c: 12 <= c <= 15), ("16", lambda c: c == 16)]:
@@ -616,6 +660,10 @@ def render_markdown_tables(bundle: Mapping[str, Any]) -> str:
         ci = "—" if (not r["ci95_pp"] or r["ci95_pp"][0] is None or r["ci95_pp"][1] is None) else f"[{r['ci95_pp'][0]:+.2f}, {r['ci95_pp'][1]:+.2f}]"
         wtl = "—" if not r["w_t_l"] else f"{r['w_t_l'][0]}/{r['w_t_l'][1]}/{r['w_t_l'][2]}"
         lines.append(f"| {r['arm']} | {r['n']} | {_fmt_pct(r['acc'])} | {_fmt_pp(r['delta_pp'])} | {ci} | {wtl} | {_fmt_pct(r['truncation_rate'])} | {r['note']} |")
+    if bundle["table2"].get("by_hw_origin"):
+        lines.extend(["", "按验收作业来源（老题/新题，开训仍只看双向换题总差）：", "", "| 来源 | 例题数 | 只看解答 | 解答加讲解 | 差(百分点) | 备注 |", "|---|---:|---:|---:|---:|---|"])
+        for _r in bundle["table2"]["by_hw_origin"]:
+            lines.append(f"| {_r['origin_group']} | {_r['n']} | {_fmt_pct(_r['base_acc'])} | {_fmt_pct(_r['expl_acc'])} | {_fmt_pp(_r['delta_pp'])} | {_r['note']} |")
     lines.extend(["", "## 表 3　对谁有用（按例题 16 次答对几次）", "", "| 例题答对次数 | 题数 | 只看解答正确率 | 加讲解 8 份平均正确率 | 差(百分点) | 备注 |", "|---|---:|---:|---:|---:|---|"])
     for r in bundle["table3"]["rows"]:
         lines.append(f"| {r['bin']} | {r['n']} | {_fmt_pct(r['base_acc'])} | {_fmt_pct(r['expl_acc'])} | {_fmt_pp(r['delta_pp'])} | {r['note']} |")
@@ -703,6 +751,9 @@ def build_all_tables(
             fv_obj = _read_json(cand_v)
             break
     bundle["table10"] = build_table10_gate(summary, tables["table2"], _read_json(ablation_json) if ablation_json else None, outcome_check=oc_obj, final_run_verdict=fv_obj)
+    _fv_ok = True if fv_obj is None else (fv_obj.get("launcher_rc") == 0 and fv_obj.get("gpu_release_ok") is True and fv_obj.get("on_time_release") is True and int(fv_obj.get("residual_pid", 0) or 0) == 0)
+    bundle["table2"]["release_verdict_ok"] = _fv_ok
+    bundle["table2"]["headline_valid"] = bool(bundle["table2"]["comparison_complete"] and _fv_ok)
     return bundle, render_markdown_tables(bundle)
 
 

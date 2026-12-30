@@ -138,8 +138,10 @@ class TestPilotAB30AndRegressions(unittest.TestCase):
                 }), "Step 1: work. \\boxed{99}"
             return f"v1_nc_{sid}_{tgt}_{idx}", json.dumps({"status": "not_constructible", "reason": "skip"}), ""
 
+        seen_lengths = {}
         def _draft_v2_chain(sl, pr):
             sid, route = sl["source_id"], sl["route"]
+            seen_lengths[(sid, route)] = ("LENGTH for this chain: long" in pr, "LENGTH for this chain: short" in pr)
             if sid in winners_v2 and route == "new_task":
                 out = []
                 for dep, n8 in ((1, 7), (2, 4), (3, 1)):
@@ -165,6 +167,7 @@ class TestPilotAB30AndRegressions(unittest.TestCase):
             frozen_judge_fn=_judge, student_backend=_MapStudent(score_map),
             grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
             skill_v1_module=s_v1, skill_chain_v2_module=s_v2,
+            example_scores_by_sid={"t00": {"local_correct_16": 15, "local_complete": True}, "t01": {"local_correct_16": 2, "local_complete": True}},
             sample_k=30, seed=42, require_math_verify=False,
         ))
         self.assertEqual(res["status"], "PILOT_AB_30_DONE")
@@ -177,6 +180,10 @@ class TestPilotAB30AndRegressions(unittest.TestCase):
         self.assertNotIn("t00", sum_txt)
         self.assertNotIn("chain_id", sum_txt)
         self.assertEqual(len(res["sanitized_summary_for_j001"]["by_example_bucket"]["rows"]), 3)
+        self.assertEqual(seen_lengths[("t00", "new_task")], (True, False))
+        self.assertEqual(seen_lengths[("t00", "reverse_or_represent")], (True, False))
+        self.assertEqual(seen_lengths[("t01", "new_task")], (False, True))
+        self.assertEqual(seen_lengths[("t01", "reverse_or_represent")], (False, True))
 
 
     def test_item39_example_16_bucket_boundaries_and_fallback(self) -> None:
@@ -205,6 +212,65 @@ class TestPilotAB30AndRegressions(unittest.TestCase):
         self.assertEqual((r_inc["source"], r_inc["bucket"], r_inc["used_fallback"]), ("fallback_incomplete_local", "5-11", True))
         # Prompt injection of {length}
         self.assertIn("LENGTH for this chain: long", apply_chain_length_prompt("Intro\nROUTE for this chain: new_task", "long"))
+
+    def test_item40_incomplete_no_subset_delta_and_origin_split(self) -> None:
+        from t093_error_explanation.selection import cross_homework_evaluate
+        from t093_error_explanation.pipeline import run_step2_3_pipeline
+        from t093_error_explanation.clients import simple_whitespace_token_counter
+        from t093_error_explanation.cli import _SyntheticTeacherBackend, _SyntheticStudentBackend
+        from tables_report.build_tables import build_all_tables
+        import tempfile
+
+        res_inc = cross_homework_evaluate(
+            [{
+                "source_id": "p1",
+                "slot_valid": {i: True for i in range(8)},
+                "hw1_scores": {"standard_solution": 0.5, **{i: 0.75 for i in range(8)}},
+                "hw2_scores": {"standard_solution": 0.5, **{i: 0.75 for i in range(8)}},
+                "hw1_details": {}, "hw2_details": {},
+            }],
+            expected_slots=8, expected_attempts=8, bootstrap_samples=50,
+            example_incomplete_count=1,
+        )
+        self.assertFalse(res_inc["comparison_complete"])
+        self.assertIsNone(res_inc["cross_delta_pp"])
+        self.assertIsNone(res_inc["dir_1to2_pp"])
+        self.assertIsNone(res_inc["dir_2to1_pp"])
+        self.assertIsNone(res_inc["paired_bootstrap_ci_pp"]["ci_low_pp"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            rd = td / "run_mix"
+            from t093_error_explanation.manifest import load_manifest
+            mf = td / "mf.jsonl"
+            mf.write_text(json.dumps({
+                "source_id": "p1", "split": "train", "source_problem": "ex", "source_answer": "42",
+                "ref_solution": "Step 1: 42. \\boxed{42}", "ref_solution_verified": True, "ref_solution_source": "t065_reused",
+                "homeworks": [
+                    {"homework_id": "old_1", "problem": "h1", "answer": "99", "grade_label": "C", "source_type": "self_built", "origin": "self_built"},
+                    {"homework_id": "new_1", "problem": "h2", "answer": "99", "grade_label": "D", "source_type": "self_built", "origin": "supplement_self_generated"},
+                ],
+            }) + "\n", encoding="utf-8")
+            rows = load_manifest(mf, expected_split="train")
+            asyncio.run(run_step2_3_pipeline(
+                manifest_rows=rows, run_dir=rd,
+                teacher_backend=_SyntheticTeacherBackend(), student_backend=_SyntheticStudentBackend(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                count_tokens_fn=simple_whitespace_token_counter, mode="full", bootstrap_samples=50,
+            ))
+            b, md = build_all_tables(rd, bootstrap_samples=50)
+            orig_map = {r["origin_group"]: r for r in b["table2"]["by_hw_origin"]}
+            self.assertEqual(orig_map["老题"]["n"], 1)
+            self.assertEqual(orig_map["新题"]["n"], 1)
+            self.assertIn("老题", md)
+            self.assertIn("新题", md)
+            sp = rd / "summary.json"
+            s = json.loads(sp.read_text(encoding="utf-8"))
+            s["cross_delta_pp"] = 999.0
+            sp.write_text(json.dumps(s), encoding="utf-8")
+            b_bad, _ = build_all_tables(rd, bootstrap_samples=50)
+            self.assertFalse(b_bad["table2"]["comparison_complete"])
+            self.assertIn("summary_cross_delta_mismatch", b_bad["table2"]["reconciliation_errors"])
 
 if __name__ == "__main__":
     unittest.main()

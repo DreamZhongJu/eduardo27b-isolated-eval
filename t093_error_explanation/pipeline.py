@@ -319,6 +319,7 @@ async def run_step2_3_pipeline(
     example_rows_disk: list[dict[str, Any]] = []
     all_correct_count = 0
     no_usable_wrong_count = 0
+    example_incomplete_count = 0
     example_truncated_total = 0
 
     for row in teacher_view:
@@ -387,6 +388,8 @@ async def run_step2_3_pipeline(
             attempts_disk.append(rec)
         sel = select_wrong_attempts(graded_attempts, expected_total=int(example_attempts))
         example_selections[sid] = sel
+        if sel.get("incomplete_or_failed") is True:
+            example_incomplete_count += 1
         if sel["all_correct"]:
             all_correct_count += 1
         elif not sel["has_usable_wrong"]:
@@ -542,6 +545,8 @@ async def run_step2_3_pipeline(
                 "homework_id": str(hw_obj.get("homework_id") or ""),
                 "grade_label": str(hw_obj.get("grade_label") or ""),
                 "difficulty": hw_obj.get("difficulty"),
+                "source_type": str(hw_obj.get("source_type") or ""),
+                "origin": str(hw_obj.get("origin") or ""),
             }
             arms_to_run: list[tuple[Any, Optional[str], Optional[str], Optional[str]]] = [
                 (BASELINE_ARM, None, None, None)
@@ -752,6 +757,7 @@ async def run_step2_3_pipeline(
         expected_attempts=int(hw_attempts),
         bootstrap_samples=int(bootstrap_samples),
         seed=int(seed),
+        example_incomplete_count=example_incomplete_count,
     )
     sft_sel = select_sft_candidates(
         cross_eval=cross_eval,
@@ -818,6 +824,7 @@ async def run_step2_3_pipeline(
         "problems_ref_reused": ref_reused_count,
         "problems_ref_generated": ref_generated_count,
         "problems_ref_failed_4x": ref_failed_4x_count,
+        "problems_example_incomplete": example_incomplete_count,
         "problems_example_all_correct": all_correct_count,
         "problems_example_no_usable_wrong": no_usable_wrong_count,
         "problems_teacher_entered": len(teacher_candidates_by_problem),

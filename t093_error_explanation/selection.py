@@ -235,6 +235,7 @@ def cross_homework_evaluate(
     expected_attempts: int = HOMEWORK_ATTEMPTS_PER_CANDIDATE,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     seed: int = DEFAULT_SEED,
+    example_incomplete_count: int = 0,
 ) -> dict[str, Any]:
     """Bidirectional cross-homework pick & evaluation (Step 3, strict 8-attempt parity).
 
@@ -378,13 +379,14 @@ def cross_homework_evaluate(
         )
 
     n_eval = len(avg_list)
-    comparison_complete = (incomplete_eval_count == 0 and n_eval > 0)
-    if n_eval > 0:
+    comparison_complete = (incomplete_eval_count == 0 and int(example_incomplete_count) == 0 and n_eval > 0)
+    if comparison_complete:
         dir_1to2_pp = sum(dir12_list) / n_eval
         dir_2to1_pp = sum(dir21_list) / n_eval
         cross_delta_pp = sum(avg_list) / n_eval
         ci = paired_bootstrap_ci_pp(avg_list, n_resamples=bootstrap_samples, seed=seed)
     else:
+        # Item 40: NEVER expose subset delta when any example or homework eval is incomplete!
         dir_1to2_pp = None
         dir_2to1_pp = None
         cross_delta_pp = None
@@ -392,7 +394,7 @@ def cross_homework_evaluate(
 
     if not comparison_complete:
         proceed_to_step4 = False
-        stop_reason = "INCOMPLETE_EVAL" if incomplete_eval_count > 0 else "NO_EVALUATED_PROBLEMS"
+        stop_reason = "INCOMPLETE_EVAL" if (incomplete_eval_count > 0 or int(example_incomplete_count) > 0) else "NO_EVALUATED_PROBLEMS"
     elif cross_delta_pp > 0.0:
         proceed_to_step4 = True
         stop_reason = None

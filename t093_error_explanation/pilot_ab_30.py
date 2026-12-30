@@ -374,10 +374,11 @@ async def run_pilot_ab_30(
         ex_p = str(row_by_sid[sid]["source_problem"])
         ref_v = str(ref_rec["ref_solution_visible"]).strip()
         ch_len = bucket_by_sid[sid]["chain_lengths"][route_to_len_idx.get(route, 0)]
-        pr = apply_chain_length_prompt(
-            s_v2.build_chain_v2_prompt(example=ex_p, example_solution=ref_v, route=route),
-            ch_len,
-        )
+        import inspect as _insp
+        _kwargs = {"example": ex_p, "example_solution": ref_v, "route": route}
+        if "length" in _insp.signature(s_v2.build_chain_v2_prompt).parameters:
+            _kwargs["length"] = ch_len
+        pr = apply_chain_length_prompt(s_v2.build_chain_v2_prompt(**_kwargs), ch_len)
         chain_drafts = draft_v2_chain_fn({"source_id": sid, "route": route, "chain_id": chain_id, "length": ch_len}, pr)
         for ch in chain_drafts[:3]:
             d = int(ch["depth"])

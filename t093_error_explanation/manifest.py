@@ -79,6 +79,7 @@ def _validate_homework(hw: Mapping[str, Any], *, source_id: str, hw_idx: int, al
         "solution": solution,
         "grade_label": label,
         "source_type": source_type,
+        "origin": str(hw.get("origin") or "").strip().lower() or None,
         "difficulty": difficulty,
     }
 

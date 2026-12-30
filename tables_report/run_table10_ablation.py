@@ -150,6 +150,7 @@ async def run_table10_ablation(
         return {"status": f"TABLE10_REFUSED_{gate['reason']}", "rc": 2, "enabled": False, "calls": 0, "failures": 0}
 
     ref_by_sid = {str(r["source_id"]): r for r in _read_jsonl(step3_run_dir / "ref_solutions.jsonl") if r.get("verified") is True}
+    hw_meta_by_sid = {str(r["source_id"]): (r.get("homework_meta") or {}) for r in _read_jsonl(step3_run_dir / "homework_eval.jsonl")}
     ex_by_sid = {str(r["source_id"]): r for r in _read_jsonl(step3_run_dir / "example_attempts.jsonl")}
     t_rows = _read_jsonl(step3_run_dir / "teacher_candidates.jsonl")
     t_by_sid: dict[str, list[dict[str, Any]]] = {}
@@ -182,6 +183,11 @@ async def run_table10_ablation(
             raise ValueError(f"{sid}: invalid ref_solution_visible")
         ref_tok = int(ref_rec["ref_visible_tokens"])
         hw1, hw2 = row["homeworks"][0], row["homeworks"][1]
+        _hm = hw_meta_by_sid.get(sid) or {}
+        _exp_h1 = str((_hm.get("hw1") or {}).get("homework_id") or "")
+        _exp_h2 = str((_hm.get("hw2") or {}).get("homework_id") or "")
+        if not _exp_h1 or not _exp_h2 or str(hw1.get("homework_id") or "") != _exp_h1 or str(hw2.get("homework_id") or "") != _exp_h2:
+            return {"status": "TABLE10_HOMEWORK_PAIR_MISMATCH", "rc": 2, "enabled": False, "calls": total_calls, "failures": total_fails}
         hws = [(hw1["problem"], hw1["answer"], hw1.get("solution", "")), (hw2["problem"], hw2["answer"], hw2.get("solution", ""))]
 
         # 1. bare_homework (no example, no solution, no explanation)
