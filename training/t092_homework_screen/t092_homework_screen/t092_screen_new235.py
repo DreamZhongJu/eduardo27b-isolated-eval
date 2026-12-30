@@ -1,8 +1,17 @@
 """Screen the 235 verified new homework items against the already-running Qwen4 (19110) service.
 
 Inbox #45 (2026-12-30):
-- Uses the EXISTING local OpenAI-compatible Qwen4-35B-A3B service (e.g., http://127.0.0.1:19110).
+- Uses the EXISTING local OpenAI-compatible Qwen4-35B-A3B `/v1/completions` service
+  (e.g., http://127.0.0.1:19110). NEVER calls `/v1/chat/completions` (Inbox #46: the live
+  Qwen4 tokenizer rejects chat/completions with HTTP 400 requiring native chat encoding).
   NEVER starts, stops, probes GPUs, or modifies any running server.
+- Reuses J-002's verified Qwen4 non-thinking framing verbatim (`clients.py:complete_chat_via_completions`):
+  neutralizes `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, frames as
+  `<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`,
+  and passes `stop=["<|im_end|>", "<|endoftext|>"]`.
+  Equivalence boundary: protocol/template framing matches J-002's live-verified 19110 calls
+  (`t093-20261230-221608`, `221637`); the original 94+94 calibration itself ran on the earlier
+  `/v1/chat/completions` Qwen4 server and has NOT been re-run over `/v1/completions`.
 - Uses the frozen `v1` calibration prompt snapshot (`calib_prompt_frozen.txt`) verified against
   `calib_lock.json` (`passed=True`, `expected_denom=94`, `min_pass=85`, `is_mock=False`, `is_smoke=False`).
 - Original sampling parameters: `temperature=0.6`, `top_p=0.95`, `max_tokens=4096`,
@@ -29,6 +38,7 @@ import os
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from collections import Counter, defaultdict
@@ -36,7 +46,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from t092_homework_screen.t092_client import VLLMChatClient
 from t092_homework_screen.t092_core import (
     CALIB_DENOM,
     CALIB_MIN_PASS,
@@ -72,6 +81,98 @@ FAR_LABELS: Set[str] = {"C", "D"}
 TRAIN_MIN_TWO_HW = 100
 TRAIN_TARGET_CAP = 150
 NEW235_DEFAULT_WALL_S = 3600
+QWEN4_STOP_TOKENS: Tuple[str, ...] = ("<|im_end|>", "<|endoftext|>")
+QWEN4_DEFAULT_MODEL = "Qwen4-35B-A3B"
+FATAL_HTTP_CODES: Set[int] = {400, 401, 403, 404, 422}
+
+
+class FatalEndpointError(RuntimeError):
+    """Raised on deterministic HTTP/model/endpoint errors (e.g., 400/404, wrong model casing)."""
+
+
+def frame_qwen4_completions_prompt(prompt: str, *, enable_thinking: bool = False) -> str:
+    """Exact reuse of J-002 `clients.py:complete_chat_via_completions` Qwen4 framing."""
+    content = (
+        str(prompt)
+        .replace("<|im_start|>", "[im_start]")
+        .replace("<|im_end|>", "[im_end]")
+        .replace("<|endoftext|>", "[endoftext]")
+    )
+    suffix = "" if enable_thinking else "<think>\n\n</think>\n\n"
+    return f"<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n{suffix}"
+
+
+class VLLMCompletionsClient:
+    """Minimal stdlib HTTP client calling ONLY `/v1/completions` (never `/v1/chat/completions`)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        model: str,
+        temperature: float = DEFAULT_TEMPERATURE,
+        top_p: float = DEFAULT_TOP_P,
+        max_tokens: int = MAX_TOKENS,
+        enable_thinking: bool = False,
+        stop: Sequence[str] = QWEN4_STOP_TOKENS,
+        timeout_s: int = 180,
+    ) -> None:
+        self.base_url = str(base_url).rstrip("/")
+        if not self.base_url:
+            raise ValueError("base_url_required")
+        self.model = str(model).strip()
+        if not self.model:
+            raise ValueError("model_required")
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.max_tokens = int(max_tokens)
+        self.enable_thinking = bool(enable_thinking)
+        self.stop = list(stop)
+        self.timeout_s = int(timeout_s)
+
+    def build_payload(self, prompt: str, *, seed: Optional[int] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "prompt": frame_qwen4_completions_prompt(prompt, enable_thinking=self.enable_thinking),
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "max_tokens": self.max_tokens,
+            "stop": list(self.stop),
+        }
+        if seed is not None:
+            payload["seed"] = int(seed)
+        assert_no_score_keys_in_judge_payload(payload)
+        return payload
+
+    def complete(self, prompt: str, *, seed: Optional[int] = None) -> str:
+        url = f"{self.base_url}/v1/completions"
+        payload = self.build_payload(prompt, seed=seed)
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_snip = ""
+            try:
+                err_snip = exc.read().decode("utf-8", "replace")[:160]
+            except Exception:
+                pass
+            if exc.code in FATAL_HTTP_CODES:
+                raise FatalEndpointError(f"fatal_http_{exc.code}:{err_snip}") from exc
+            raise RuntimeError(f"http_{exc.code}:{err_snip}") from exc
+        choices = body.get("choices") or []
+        if not choices or not isinstance(choices[0], Mapping):
+            raise RuntimeError("empty_choices_from_vllm_completions")
+        text = choices[0].get("text")
+        if not isinstance(text, str):
+            raise RuntimeError("missing_text_in_vllm_completions_choice")
+        return text
 
 
 def _load_id_union(csv_paths: Optional[str], *, required: bool = False) -> Set[str]:
@@ -172,14 +273,20 @@ def _verify_and_load_locked_prompt(
     return tpl, dict(lock)
 
 
-def _discover_served_model(base_url: str, timeout_s: int = 10) -> str:
+def _discover_served_model(base_url: str, *, requested_model: str = "", timeout_s: int = 10) -> str:
     url = f"{base_url.rstrip('/')}/v1/models"
     with urllib.request.urlopen(url, timeout=timeout_s) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     data = body.get("data") or []
-    if not data or not isinstance(data[0], Mapping) or not data[0].get("id"):
-        raise RuntimeError(f"v1_models_empty_at:{url}")
-    return str(data[0]["id"])
+    ids = [str(it["id"]) for it in data if isinstance(it, Mapping) and it.get("id")]
+    if not ids:
+        raise FatalEndpointError(f"v1_models_empty_at:{url}")
+    req_m = str(requested_model or "").strip()
+    if req_m:
+        if req_m not in ids:
+            raise FatalEndpointError(f"model_name_mismatch_case_sensitive:{req_m}_not_in_{','.join(ids)}")
+        return req_m
+    return ids[0]
 
 
 def judge_pair_with_tickets(
@@ -199,6 +306,7 @@ def judge_pair_with_tickets(
         tech_failures = 0
         parse_failures = 0
         retries = 0
+        fatal_error = ""
         attempt = 0
         last_pv = None
         tickets: List[Dict[str, Any]] = []
@@ -210,6 +318,24 @@ def judge_pair_with_tickets(
             ticket_id = f"{item_ticket_prefix}|v{v_idx}|a{attempt}"
             try:
                 raw = str(complete_fn(prompt, seed=seed))
+            except FatalEndpointError as exc:
+                tech_failures += 1
+                fatal_error = str(exc)[:160]
+                last_pv = None
+                tickets.append({
+                    "ticket_id": ticket_id,
+                    "v_idx": v_idx,
+                    "attempt": attempt,
+                    "seed": seed,
+                    "parse_ok": False,
+                    "valid": False,
+                    "label": None,
+                    "copy_works": None,
+                    "failing_step": "",
+                    "reason": f"fatal_endpoint:{fatal_error}",
+                    "response_text": "",
+                })
+                break
             except Exception as exc:
                 tech_failures += 1
                 last_pv = None
@@ -255,6 +381,7 @@ def judge_pair_with_tickets(
             "tech_failures": tech_failures,
             "parse_failures": parse_failures,
             "retries": retries,
+            "fatal_error": fatal_error,
         }
 
     workers = max(1, min(int(vote_concurrency), int(votes_per_pair)))
@@ -263,13 +390,19 @@ def judge_pair_with_tickets(
             futs = [ex.submit(_one_vote, i) for i in range(votes_per_pair)]
             results = sorted((f.result() for f in as_completed(futs)), key=lambda r: r["v_idx"])
     else:
-        results = [_one_vote(i) for i in range(votes_per_pair)]
+        results = []
+        for i in range(votes_per_pair):
+            r = _one_vote(i)
+            results.append(r)
+            if r["fatal_error"]:
+                break
 
     all_tickets = [t for r in results for t in r["tickets"]]
     final_votes = [r["vote"] for r in results if r["vote"] is not None]
     agg = aggregate_votes(final_votes)
     tech_failures = sum(r["tech_failures"] for r in results)
-    if tech_failures > 0 and agg["final_label"] is None:
+    fatal_errors = [r["fatal_error"] for r in results if r["fatal_error"]]
+    if fatal_errors or (tech_failures > 0 and agg["final_label"] is None):
         agg["status"] = "failed"
     return {
         **agg,
@@ -277,6 +410,7 @@ def judge_pair_with_tickets(
         "tech_failures": tech_failures,
         "parse_failures": sum(r["parse_failures"] for r in results),
         "retries": sum(r["retries"] for r in results),
+        "fatal_error": fatal_errors[0] if fatal_errors else "",
         "vote_tickets": all_tickets,
         "vote_labels": [v.label if v.valid else None for v in final_votes],
         "vote_reasons": [t["reason"] for t in all_tickets],
@@ -463,7 +597,7 @@ def _render_new235_table1_markdown(
     lines = [
         "### 表 1（续）　补出 235 道新作业过锁定 `v1` 裁判与双作业锁定汇总",
         "",
-        f"- **裁判口径**：复用已过原双 85 线的锁定 `v1` 提示词快照（原论文 `86/94`、错配 `88/94`）；`temperature=0.6`、`top_p=0.95`、`max_tokens=4096`、关思考、3 票取多数（预筛命中不伪造票）。**未重判任何老作业**。",
+        f"- **裁判口径**：复用已过原双 85 线的锁定 `v1` 提示词快照（原论文 `86/94`、错配 `88/94`）；`temperature=0.6`、`top_p=0.95`、`max_tokens=4096`、关思考、3 票取多数（预筛命中不伪造票）。**未重判任何老作业**。本次经 `/v1/completions`（复刻 J-002 已实测 `19110` 的 Qwen4 关思考模板与停词）调用，等价性边界：协议/模板与 J-002 实测一致，原 `94+94` 校准本身未在 `/v1/completions` 上重跑。",
         f"- **全票一致率（新作业已定档）**：{summary['new_unanimous_rate']:.4f}（`{summary['new_unanimous_count']}/{summary['new_decided_count']}`）；调用总次数 `{summary['calls']}`，技术失败 `{summary['failures']}`，解析重试 `{summary['retries']}`（解析失败 `{summary['parse_failures']}`）。",
         "",
         "| 批次 | 分母/送判（道） | 规则预筛 | A 换数字 | B 小改 | 近合计 | C 步骤变 | D 换方法 | 远合计 | E 不相关 | 缺解/仅答 | 无多数 | 失败 | 排除 | 去重后合格远 |",
@@ -669,6 +803,7 @@ def run_screen_new235(
             "tech_failures": 0,
             "parse_failures": 0,
             "retries": 0,
+            "fatal_error": "",
         }
 
         if sid in exclude_sids:
@@ -714,7 +849,10 @@ def run_screen_new235(
             vote_concurrency=vote_concurrency,
         )
         label = res.get("final_label")
-        if label in LABELS:
+        if res.get("fatal_error"):
+            outcome = "failed"
+            tgroup = "other"
+        elif label in LABELS:
             outcome = str(label)
             tgroup = "near" if outcome in NEAR_LABELS else ("far" if outcome in FAR_LABELS else "other")
         else:
@@ -741,21 +879,38 @@ def run_screen_new235(
             "tech_failures": int(res["tech_failures"]),
             "parse_failures": int(res["parse_failures"]),
             "retries": int(res["retries"]),
+            "fatal_error": str(res.get("fatal_error") or ""),
         })
 
     partial = False
+    fatal_stop_error = ""
     workers = max(1, int(concurrency))
     wave_size = max(1, workers * 2)
     for start in range(0, len(pending), wave_size):
+        if fatal_stop_error:
+            partial = True
+            break
         if (time.monotonic() - t_start) > max_wall_seconds:
             partial = True
             break
         wave = pending[start : start + wave_size]
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_process_one, it) for it in wave]
-            for f in as_completed(futs):
-                row = f.result()
+        if workers == 1:
+            for it in wave:
+                row = _process_one(it)
                 new_decisions_by_key[row["item_key"]] = row
+                if row.get("fatal_error"):
+                    fatal_stop_error = str(row["fatal_error"])
+                    partial = True
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_process_one, it) for it in wave]
+                for f in as_completed(futs):
+                    row = f.result()
+                    new_decisions_by_key[row["item_key"]] = row
+                    if row.get("fatal_error") and not fatal_stop_error:
+                        fatal_stop_error = str(row["fatal_error"])
+                        partial = True
 
     ordered_new_decisions = [
         new_decisions_by_key[f"new|{str(r['source_id']).strip()}|{str(r['variant_id']).strip()}"]
@@ -1012,7 +1167,10 @@ def run_screen_new235(
     reconciled_sum = sum(int(v) for v in new_outcomes.values())
     reconcile_ok = (len(ordered_new_decisions) == len(new_records)) and (reconciled_sum == len(ordered_new_decisions)) and not partial
     below_100 = len(two_hw_rows) < TRAIN_MIN_TWO_HW
-    if partial:
+    if fatal_stop_error:
+        status = "T092_NEW235_ABORTED_FATAL_ENDPOINT"
+        rc = 1
+    elif partial:
         status = "T092_NEW235_PARTIAL_BUDGET"
         rc = 2
     elif total_failures > 0 and int(new_outcomes.get("failed", 0)) > 0:
@@ -1035,6 +1193,8 @@ def run_screen_new235(
         "run_batch_id": run_batch_id,
         "prompt_version": str(prompt_version),
         "partial": partial,
+        "fatal_stop": bool(fatal_stop_error),
+        "api_endpoint": "/v1/completions",
         "reconcile_ok": reconcile_ok,
         "new_total_records": len(new_records),
         "new_processed_records": len(ordered_new_decisions),
@@ -1134,14 +1294,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return '1. Swap.\n{"label":"A","failing_step":"","copy_works":true}'
             complete_fn: Callable[[str, Optional[int]], str] = _mock_complete
         else:
-            model_name = str(args.model or "").strip() or _discover_served_model(args.vllm_url)
-            client = VLLMChatClient(
-                [args.vllm_url],
+            model_name = _discover_served_model(args.vllm_url, requested_model=str(args.model or "").strip())
+            client = VLLMCompletionsClient(
+                args.vllm_url,
                 model=model_name,
                 temperature=DEFAULT_TEMPERATURE,
                 top_p=DEFAULT_TOP_P,
                 max_tokens=MAX_TOKENS,
                 enable_thinking=False,
+                stop=QWEN4_STOP_TOKENS,
             )
             complete_fn = client.complete
 
@@ -1166,6 +1327,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(format_machine_summary(res))
         return int(res["rc"])
+    except FatalEndpointError as exc:
+        print(format_machine_summary({"status": "T092_NEW235_FATAL_ENDPOINT", "rc": 1, "calls": 0, "failures": 1, "reason": str(exc)[:180]}))
+        return 1
     except SecurityBoundaryError as exc:
         print(format_machine_summary({"status": "T092_NEW235_SECURITY_BLOCKED", "rc": 4, "calls": 0, "failures": 1, "reason": str(exc)}))
         return 4

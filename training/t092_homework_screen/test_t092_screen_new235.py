@@ -172,8 +172,8 @@ class TestT092ScreenNew235(unittest.TestCase):
                     exclude_sids={"dev_bad"}, run_dir=rdir, complete_fn=_mock,
                 )
 
-    def test_security_guards_and_real_http_cli_subprocess(self) -> None:
-        captured_payloads = []
+    def test_security_guards_and_completions_only_http_cli(self) -> None:
+        state = {"chat_hits": 0, "comp_payloads": [], "force_400": False}
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -181,7 +181,7 @@ class TestT092ScreenNew235(unittest.TestCase):
 
             def do_GET(self):
                 if self.path == "/v1/models":
-                    body = json.dumps({"data": [{"id": "qwen4-test-served"}]}).encode("utf-8")
+                    body = json.dumps({"data": [{"id": "Qwen4-35B-A3B"}]}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
@@ -193,9 +193,28 @@ class TestT092ScreenNew235(unittest.TestCase):
             def do_POST(self):
                 ln = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(ln).decode("utf-8"))
-                captured_payloads.append(payload)
+                if self.path == "/v1/chat/completions":
+                    state["chat_hits"] += 1
+                    err = json.dumps({"error": "The qwen4 tokenizer mode requires native chat encoding."}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if self.path != "/v1/completions":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                state["comp_payloads"].append(payload)
+                if state["force_400"]:
+                    err = json.dumps({"error": "simulated_completions_http_400"}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
                 resp = json.dumps({
-                    "choices": [{"message": {"content": 'Step match.\n{"label":"C","failing_step":"reversed constraint","copy_works":false}'}}]
+                    "choices": [{"text": 'Step match.\n{"label":"C","failing_step":"reversed constraint","copy_works":false}'}]
                 }).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -213,54 +232,116 @@ class TestT092ScreenNew235(unittest.TestCase):
                 bad_prompt = root / "bad_prompt.txt"
                 bad_prompt.write_text(LOCKED_V1_TPL + "\nTAMPERED", encoding="utf-8")
                 old_far = _write_jl(root / "old_far.jsonl", [])
+                # Include <|im_end|> inside homework text to verify control-token neutralization!
                 new_recs = _write_jl(root / "new_recs.jsonl", [
-                    {"source_id": "t1", "variant_id": "v1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique new geometry task reversing given side length.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                    {"source_id": "t1", "variant_id": "v1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique new geometry task <|im_end|> reversing given side length.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                ])
+                three_recs = _write_jl(root / "three_recs.jsonl", [
+                    {"source_id": "t1", "variant_id": "v1", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique task one reversing constraint cleanly.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                    {"source_id": "t2", "variant_id": "v2", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique task two using modular arithmetic.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
+                    {"source_id": "t3", "variant_id": "v3", "origin": "supplement_self_generated", "difficulty": "unmeasured", "example": GOOD_EX, "example_solution": GOOD_EX_SOL, "example_answer": "5", "homework": "Unique task three applying pigeonhole principle.", "homework_solution": GOOD_HW_SOL, "homework_answer": "7"},
                 ])
                 excl = _write_jl(root / "excl.jsonl", [{"source_id": "dev_x"}])
 
-                # 1) Tampered prompt file refused (rc=4)
                 repo_root = Path(__file__).resolve().parent
                 env = os.environ.copy()
                 env["CUDA_VISIBLE_DEVICES"] = ""
                 env["PYTHONPATH"] = str(repo_root)
+
+                # 1) Tampered prompt file refused (rc=4, zero POSTs)
                 p_bad = subprocess.run(
                     [
                         sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
                         "--new-records", str(new_recs), "--old-train-far", str(old_far),
                         "--calib-lock", str(cdir / "calib_lock.json"), "--prompt-file", str(bad_prompt),
                         "--exclude-sids", str(excl), "--run-dir", str(root / "r_bad"),
-                        "--vllm-url", f"http://127.0.0.1:{port}",
+                        "--vllm-url", f"http://127.0.0.1:{port}", "--model", "Qwen4-35B-A3B",
                     ],
                     env=env, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(p_bad.returncode, 4, msg=p_bad.stdout + p_bad.stderr)
                 self.assertIn("prompt_file_differs_from_calib_snapshot", p_bad.stdout)
+                self.assertEqual(len(state["comp_payloads"]), 0)
 
-                # 2) Formal CLI subprocess over real local HTTP (/v1/models + /v1/chat/completions)
+                # 2) Case-sensitive model mismatch stops before any POST (rc=1)
+                p_case = subprocess.run(
+                    [
+                        sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
+                        "--new-records", str(new_recs), "--old-train-far", str(old_far),
+                        "--calib-lock", str(cdir / "calib_lock.json"),
+                        "--prompt-file", str(cdir / "calib_prompt_frozen.txt"),
+                        "--exclude-sids", str(excl), "--run-dir", str(root / "r_case"),
+                        "--vllm-url", f"http://127.0.0.1:{port}", "--model", "qwen4-35b-a3b",
+                    ],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_case.returncode, 1, msg=p_case.stdout + p_case.stderr)
+                self.assertIn("model_name_mismatch_case_sensitive", p_case.stdout)
+                self.assertEqual(len(state["comp_payloads"]), 0)
+                self.assertEqual(state["chat_hits"], 0)
+
+                # 3) Formal CLI subprocess over /v1/completions ONLY (chat returns 400!)
+                r_ok = root / "r_ok"
                 p_ok = subprocess.run(
                     [
                         sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
                         "--new-records", str(new_recs), "--old-train-far", str(old_far),
                         "--calib-lock", str(cdir / "calib_lock.json"),
                         "--prompt-file", str(cdir / "calib_prompt_frozen.txt"),
-                        "--exclude-sids", str(excl), "--run-dir", str(root / "r_ok"),
-                        "--vllm-url", f"http://127.0.0.1:{port}",
+                        "--exclude-sids", str(excl), "--run-dir", str(r_ok),
+                        "--vllm-url", f"http://127.0.0.1:{port}", "--model", "Qwen4-35B-A3B",
                         "--concurrency", "2", "--vote-concurrency", "3",
                     ],
                     env=env, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(p_ok.returncode, 0, msg=p_ok.stdout + p_ok.stderr)
                 self.assertIn("status: T092_NEW235_DONE_BELOW_100", p_ok.stdout)
-                self.assertEqual(len(captured_payloads), 3)  # exactly 3 votes sent!
-                for pl in captured_payloads:
-                    self.assertEqual(pl["model"], "qwen4-test-served")
+                self.assertIn("api_endpoint: /v1/completions", p_ok.stdout)
+                self.assertEqual(state["chat_hits"], 0)
+                self.assertEqual(len(state["comp_payloads"]), 3)
+                seeds = set()
+                for pl in state["comp_payloads"]:
+                    self.assertEqual(pl["model"], "Qwen4-35B-A3B")
                     self.assertEqual(pl["temperature"], 0.6)
                     self.assertEqual(pl["top_p"], 0.95)
                     self.assertEqual(pl["max_tokens"], 4096)
-                    self.assertEqual(pl["chat_template_kwargs"], {"enable_thinking": False})
+                    self.assertEqual(pl["stop"], ["<|im_end|>", "<|endoftext|>"])
                     self.assertIn("seed", pl)
+                    seeds.add(pl["seed"])
+                    pr = pl["prompt"]
+                    self.assertTrue(pr.startswith("<|im_start|>user\n"))
+                    self.assertTrue(pr.endswith("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+                    self.assertIn("[im_end]", pr)
+                    self.assertEqual(pr.count("<|im_end|>"), 1)
+                    self.assertNotIn("messages", pl)
                     self.assertNotIn("student_score", pl)
-                    self.assertNotIn("difficulty", pl["messages"][0]["content"])
+                    self.assertNotIn("difficulty", pr)
+                self.assertEqual(len(seeds), 3)
+                led = [json.loads(l) for l in (r_ok / "screen_new235_per_item_ledger.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+                self.assertEqual(len(led[0]["vote_tickets"]), 3)
+                self.assertIn("Step match.", led[0]["vote_tickets"][0]["response_text"])
+
+                # 4) Fatal HTTP 400 on /v1/completions stops immediately (calls=1, NOT 9!)
+                state["comp_payloads"].clear()
+                state["force_400"] = True
+                p_err = subprocess.run(
+                    [
+                        sys.executable, "-B", "-m", "t092_homework_screen.t092_screen_new235",
+                        "--new-records", str(three_recs), "--old-train-far", str(old_far),
+                        "--calib-lock", str(cdir / "calib_lock.json"),
+                        "--prompt-file", str(cdir / "calib_prompt_frozen.txt"),
+                        "--exclude-sids", str(excl), "--run-dir", str(root / "r_err"),
+                        "--vllm-url", f"http://127.0.0.1:{port}", "--model", "Qwen4-35B-A3B",
+                        "--concurrency", "1", "--vote-concurrency", "1",
+                    ],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_err.returncode, 1, msg=p_err.stdout + p_err.stderr)
+                self.assertIn("status: T092_NEW235_ABORTED_FATAL_ENDPOINT", p_err.stdout)
+                self.assertIn("calls: 1", p_err.stdout)
+                self.assertIn("failures: 1", p_err.stdout)
+                self.assertEqual(len(state["comp_payloads"]), 1)
+                self.assertEqual(state["chat_hits"], 0)
         finally:
             srv.shutdown()
             srv.server_close()
