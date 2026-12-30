@@ -124,11 +124,40 @@ def strip_thinking(
     return visible, "\n".join(p for p in thinking_parts if p), False
 
 
+LENGTH_HINT_SENTENCE_TEMPLATE = (
+    "Keep the explanation under {W} words. Be brief: one or two sentences for each of the four points."
+)
+
+
 def explanation_token_cap(ref_visible_tokens: int) -> int:
-    """v2 length rule: max(250, floor(ref_visible_tokens / 2))."""
-    if int(ref_visible_tokens) < 0:
-        raise ValueError("ref_visible_tokens must be non-negative")
+    """v2 length cap: max(250, floor(ref_visible_tokens / 2))."""
+    if ref_visible_tokens < 0:
+        raise ValueError("ref_visible_tokens must be >= 0")
     return max(MIN_EXPLANATION_TOKEN_CAP, int(ref_visible_tokens) // 2)
+
+
+def explanation_token_cap_for_mode(ref_visible_tokens: int, *, cap_mode: str = "default") -> int:
+    """Item 71 cap modes:
+      - default: max(250, floor(ref_visible_tokens / 2))
+      - fallback_1x: max(400, ref_visible_tokens)
+    """
+    n = int(ref_visible_tokens)
+    if n < 0:
+        raise ValueError("ref_visible_tokens must be >= 0")
+    mode = str(cap_mode or "default").strip().lower()
+    if mode == "default":
+        return max(MIN_EXPLANATION_TOKEN_CAP, n // 2)
+    if mode == "fallback_1x":
+        return max(400, n)
+    raise ValueError(f"unsupported cap_mode={cap_mode!r}; expected 'default' or 'fallback_1x'")
+
+
+def explanation_word_hint(token_cap: int) -> int:
+    """Item 71: W = floor(0.6 * N) = (3 * N) // 5."""
+    c = int(token_cap)
+    if c < 0:
+        raise ValueError("token_cap must be >= 0")
+    return (3 * c) // 5
 
 
 def format_wrong_attempts_block(attempts: Sequence[Mapping[str, Any]]) -> str:
@@ -149,8 +178,9 @@ def render_teacher_prompt_v2(
     example_problem: str,
     ref_solution_visible: str,
     wrong_attempts: Sequence[Mapping[str, Any]],
+    length_hint_words: Optional[int] = None,
 ) -> str:
-    """Render exact v2 teacher prompt with strict input sanity checks."""
+    """Render exact v2 teacher prompt with optional item 71 single-sentence length hint."""
     ex = str(example_problem or "").strip()
     sol = str(ref_solution_visible or "").strip()
     if not ex or not sol:
@@ -163,8 +193,21 @@ def render_teacher_prompt_v2(
             raise ValueError(f"example_problem contains unexpected placeholder {marker}")
     if "{attempts}" in sol:
         raise ValueError("ref_solution_visible contains unexpected placeholder {attempts}")
+    tmpl = TEACHER_PROMPT_TEMPLATE_V2
+    if length_hint_words is not None:
+        w = int(length_hint_words)
+        if w <= 0:
+            raise ValueError(f"length_hint_words must be > 0, got {w}")
+        anchor = "Do not repeat the rest of the solution. Do not write another problem.\n</explanation>"
+        assert anchor in tmpl, "missing <explanation> anchor in TEACHER_PROMPT_TEMPLATE_V2"
+        hint = LENGTH_HINT_SENTENCE_TEMPLATE.format(W=w)
+        tmpl = tmpl.replace(
+            anchor,
+            f"Do not repeat the rest of the solution. Do not write another problem.\n{hint}\n</explanation>",
+            1,
+        )
     return (
-        TEACHER_PROMPT_TEMPLATE_V2
+        tmpl
         .replace("{example}", ex)
         .replace("{solution}", sol)
         .replace("{attempts}", attempts_block)
@@ -176,12 +219,14 @@ def build_teacher_messages(
     example_problem: str,
     ref_solution_visible: str,
     wrong_attempts: Sequence[Mapping[str, Any]],
+    length_hint_words: Optional[int] = None,
 ) -> list[dict[str, str]]:
     """Build final teacher messages (single user turn, v2 exact prompt)."""
     content = render_teacher_prompt_v2(
         example_problem=example_problem,
         ref_solution_visible=ref_solution_visible,
         wrong_attempts=wrong_attempts,
+        length_hint_words=length_hint_words,
     )
     return [{"role": "user", "content": content}]
 
@@ -210,6 +255,7 @@ def assert_teacher_isolation(
     expected_wrong_attempts: Sequence[Mapping[str, Any]],
     forbidden_homework_texts: Iterable[str] = (),
     forbidden_homework_answers: Iterable[str] = (),
+    length_hint_words: Optional[int] = None,
 ) -> None:
     """Verify the FINAL teacher messages payload leaks zero homework info."""
     if len(messages) != 1 or messages[0].get("role") != "user":
@@ -219,6 +265,7 @@ def assert_teacher_isolation(
         example_problem=expected_example,
         ref_solution_visible=expected_ref_solution,
         wrong_attempts=expected_wrong_attempts,
+        length_hint_words=length_hint_words,
     )
     if joined != expected_content:
         raise IsolationViolationError("teacher final message does not match exact v2 template")
@@ -350,6 +397,7 @@ def validate_teacher_candidate(
     count_tokens_fn: Any,
     reasoning_content: Optional[str] = None,
     technical_failure: bool = False,
+    token_cap_override: Optional[int] = None,
 ) -> dict[str, Any]:
     """Validate a v2 teacher candidate.
 
@@ -375,7 +423,12 @@ def validate_teacher_candidate(
     reasons = list(parsed["reasons"])
     exp_tokens: Optional[int] = None
     cap: Optional[int] = None
-    if ref_visible_tokens is None or int(ref_visible_tokens) < 0:
+    if token_cap_override is not None:
+        if int(token_cap_override) < 0:
+            reasons.append("ref_token_count_unavailable")
+        else:
+            cap = int(token_cap_override)
+    elif ref_visible_tokens is None or int(ref_visible_tokens) < 0:
         reasons.append("ref_token_count_unavailable")
     else:
         cap = explanation_token_cap(int(ref_visible_tokens))

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import statistics
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -44,7 +45,8 @@ from .grading import HybridMathGrader
 from .isolation import (
     assert_not_test_set_path, assert_student_isolation, assert_teacher_isolation,
     build_student_example_messages, build_student_homework_messages,
-    build_teacher_messages, strip_thinking, validate_teacher_candidate,
+    build_teacher_messages, explanation_token_cap_for_mode, explanation_word_hint,
+    strip_thinking, validate_teacher_candidate,
 )
 from .selection import paired_bootstrap_ci_pp, select_wrong_attempts
 
@@ -105,14 +107,29 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _load_reuse_cache(cache_dir: Path, expected_split: str) -> dict[str, Any]:
+def _load_reuse_cache(
+    cache_dir: Path,
+    expected_split: str,
+    *,
+    expected_cap_mode: str = "default",
+    expected_length_hint: bool = False,
+) -> dict[str, Any]:
     assert_not_test_set_path(cache_dir)
     sum_p = cache_dir / "summary.json"
     if not sum_p.is_file():
         raise FileNotFoundError(f"REUSE_CACHE_MISSING_SUMMARY: {sum_p}")
-    c_sp = str(json.loads(sum_p.read_text(encoding="utf-8")).get("split") or "").strip().lower()
+    c_meta = json.loads(sum_p.read_text(encoding="utf-8"))
+    c_sp = str(c_meta.get("split") or "").strip().lower()
     if c_sp != expected_split:
         raise ValueError(f"REUSE_CACHE_SPLIT_MISMATCH: cache={c_sp!r} != expected={expected_split!r}")
+    if "cap_mode" not in c_meta or not str(c_meta.get("cap_mode") or "").strip():
+        raise ValueError("REUSE_CACHE_MISSING_CAP_MODE")
+    if str(c_meta.get("cap_mode")).strip().lower() != expected_cap_mode:
+        raise ValueError(f"REUSE_CACHE_CAP_MODE_MISMATCH: cache={c_meta.get('cap_mode')!r} != expected={expected_cap_mode!r}")
+    if "length_hint_enabled" not in c_meta or not isinstance(c_meta.get("length_hint_enabled"), bool):
+        raise ValueError("REUSE_CACHE_MISSING_LENGTH_HINT_FLAG")
+    if bool(c_meta.get("length_hint_enabled")) != bool(expected_length_hint):
+        raise ValueError(f"REUSE_CACHE_LENGTH_HINT_MISMATCH: cache={c_meta.get('length_hint_enabled')!r} != expected={expected_length_hint!r}")
     ref_map = {str(r["source_id"]): r for r in _read_jsonl(cache_dir / "ref_solutions.jsonl")} if (cache_dir / "ref_solutions.jsonl").is_file() else {}
     ex_map = {str(r["source_id"]): r for r in _read_jsonl(cache_dir / "example_attempts.jsonl")} if (cache_dir / "example_attempts.jsonl").is_file() else {}
     t_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -140,6 +157,12 @@ def aggregate_old_hw_cells(
     cell_td: dict[str, int] = defaultdict(int)
     cell_fb: dict[str, int] = defaultdict(int)
     cell_ts: dict[str, int] = defaultdict(int)
+    cell_over_len: dict[str, int] = defaultdict(int)
+    cell_judgeable_ts: dict[str, int] = defaultdict(int)
+    cell_valid_only_probs: dict[str, dict[str, list[tuple[float, float]]]] = defaultdict(lambda: defaultdict(list))
+    cell_valid_only_slots: dict[str, int] = defaultdict(int)
+    cell_valid_only_hws: dict[str, int] = defaultdict(int)
+    cell_fb_reasons: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     excluded = {"irrelevant_E": 0, "unjudged": 0}
     trunc_num = trunc_den = 0
     for rec in hw_records:
@@ -152,10 +175,24 @@ def aggregate_old_hw_cells(
         trunc_num += tn; trunc_den += td; cell_tn[cell] += tn; cell_td[cell] += td
         cell_fb[cell] += int(rec.get("invalid_fallback_slots", 0) or 0)
         cell_ts[cell] += int(rec.get("total_teacher_slots", 0) or 0)
+        cell_over_len[cell] += int(rec.get("over_length_slots", 0) or 0)
+        cell_judgeable_ts[cell] += int(rec.get("returned_judgeable_slots", 0) or 0)
+        for rk, rv in (rec.get("invalid_fallback_reason_counts") or {}).items():
+            cell_fb_reasons[cell][str(rk)] += int(rv)
         if not rec.get("complete", False) or rec.get("base_acc") is None or rec.get("mean8_acc") is None:
             cell_inc_hw[cell] += 1
             continue
-        cell_probs[cell][str(rec["source_id"])].append((float(rec["base_acc"]), float(rec["mean8_acc"])))
+        sid_r = str(rec["source_id"])
+        cell_probs[cell][sid_r].append((float(rec["base_acc"]), float(rec["mean8_acc"])))
+        # Item 71 supplementary valid-only row (non-all16 homeworks with >=1 valid evaluated slot)
+        if not rec.get("all_correct_16_fallback", False):
+            s_scores = list(rec.get("slot_scores") or ())
+            s_modes = list(rec.get("slot_modes") or ())
+            valid_vals = [float(sc) for sc, md in zip(s_scores, s_modes) if md == "valid_evaluated" and sc is not None]
+            if valid_vals:
+                cell_valid_only_probs[cell][sid_r].append((float(rec["base_acc"]), sum(valid_vals) / len(valid_vals)))
+                cell_valid_only_slots[cell] += len(valid_vals)
+                cell_valid_only_hws[cell] += 1
 
     rows: list[dict[str, Any]] = []
     any_cell_incomplete = False
@@ -197,6 +234,34 @@ def aggregate_old_hw_cells(
             "incomplete_homeworks": n_inc, "missing_problem_gap": gap, "missing_homework_gap": hw_gap,
             "truncation_rate": c_trunc,
             "invalid_fallback_slots": fb_n, "total_teacher_slots": ts_n, "invalid_fallback_rate": fb_rate,
+            "over_length_slots": int(cell_over_len.get(cell_key, 0)),
+            "returned_judgeable_slots": int(cell_judgeable_ts.get(cell_key, 0)),
+            "over_length_rate": (
+                cell_over_len[cell_key] / cell_judgeable_ts[cell_key]
+                if cell_judgeable_ts[cell_key] > 0 else None
+            ),
+            "invalid_fallback_reason_counts": dict(sorted(cell_fb_reasons[cell_key].items())),
+            "valid_only_supplementary": (
+                {
+                    "n_problems": len(cell_valid_only_probs[cell_key]),
+                    "n_homeworks": int(cell_valid_only_hws[cell_key]),
+                    "n_valid_slots": int(cell_valid_only_slots[cell_key]),
+                    "base_acc": (
+                        _vo_b := sum(sum(x[0] for x in vs) / len(vs) for vs in cell_valid_only_probs[cell_key].values()) / len(cell_valid_only_probs[cell_key])
+                    ),
+                    "valid_only_acc": (
+                        _vo_e := sum(sum(x[1] for x in vs) / len(vs) for vs in cell_valid_only_probs[cell_key].values()) / len(cell_valid_only_probs[cell_key])
+                    ),
+                    "delta_pp": (_vo_e - _vo_b) * 100.0,
+                    "note": "仅参考：只算合格讲解（剔除退回槽，存在样本选择局限），不替代主表",
+                }
+                if cell_ok and cell_valid_only_probs[cell_key]
+                else {
+                    "n_problems": 0, "n_homeworks": 0, "n_valid_slots": 0,
+                    "base_acc": None, "valid_only_acc": None, "delta_pp": None,
+                    "note": "无合格讲解或存在缺测",
+                }
+            ),
         }
         if not by_sid or not cell_ok:
             rows.append({
@@ -239,6 +304,8 @@ async def run_old_hw_unpicked_eval(
     reuse_example_teacher_dir: Optional[Path] = None,
     concurrency: int = 1,
     deadline_epoch: Optional[int] = None,
+    cap_mode: str = "default",
+    enable_length_hint: bool = False,
     example_attempts: int = EXAMPLE_ATTEMPTS_PER_PROBLEM,
     teacher_slots: int = TEACHER_SLOTS_TRAIN,
     hw_attempts: int = HOMEWORK_ATTEMPTS_PER_CANDIDATE,
@@ -253,7 +320,10 @@ async def run_old_hw_unpicked_eval(
         raise FileExistsError(f"run_dir must be a fresh exclusive directory: {run_dir}")
     run_dir.mkdir(parents=True, exist_ok=False)
 
-    cache = _load_reuse_cache(reuse_example_teacher_dir, sp) if reuse_example_teacher_dir is not None else None
+    cap_mode_norm = str(cap_mode or "default").strip().lower()
+    if cap_mode_norm not in ("default", "fallback_1x"):
+        raise ValueError(f"unsupported cap_mode={cap_mode!r}")
+    cache = _load_reuse_cache(reuse_example_teacher_dir, sp, expected_cap_mode=cap_mode_norm, expected_length_hint=bool(enable_length_hint)) if reuse_example_teacher_dir is not None else None
     t0 = time.monotonic()
 
     # Synchronous pre-registration BEFORE any async gather (prevents O(N^2) and shrinking denominators on deadline_hit)
@@ -346,18 +416,16 @@ async def run_old_hw_unpicked_eval(
             if cached_ex:
                 _sel_c = dict(cached_ex.get("selection") or {})
                 _sel_c["selected_attempts"] = list(cached_ex.get("selected_attempts") or ())
+                _att_c = list(cached_ex.get("attempts") or ())
+                _ex_rec_c = {"source_id": sid, "selection": {k: v for k, v in _sel_c.items() if k != "selected_attempts"}, "selected_attempts": _sel_c["selected_attempts"], "attempts": _att_c, "reused_from_cache": True}
                 if _sel_c.get("incomplete_or_failed") is True:
-                    reused_problems += 1
-                    ex_disk.append({"source_id": sid, "selection": {k: v for k, v in _sel_c.items() if k != "selected_attempts"}, "selected_attempts": _sel_c["selected_attempts"], "reused_from_cache": True})
+                    reused_problems += 1; ex_disk.append(_ex_rec_c)
                     example_incomplete += 1; problem_status_by_sid[sid] = "example_incomplete"; return
                 if _sel_c.get("all_correct") is True:
-                    # Item 60: keep in exam! Do NOT skip, do NOT generate teacher explanations.
-                    reused_problems += 1
-                    ex_disk.append({"source_id": sid, "selection": {k: v for k, v in _sel_c.items() if k != "selected_attempts"}, "selected_attempts": _sel_c["selected_attempts"], "reused_from_cache": True})
+                    reused_problems += 1; ex_disk.append(_ex_rec_c)
                     all_correct_16 += 1; is_all16_exam = True
                 elif not _sel_c.get("has_usable_wrong", False):
-                    reused_problems += 1
-                    ex_disk.append({"source_id": sid, "selection": {k: v for k, v in _sel_c.items() if k != "selected_attempts"}, "selected_attempts": _sel_c["selected_attempts"], "reused_from_cache": True})
+                    reused_problems += 1; ex_disk.append(_ex_rec_c)
                     no_usable_wrong += 1; problem_status_by_sid[sid] = "no_usable_wrong"; return
                 else:
                     if not cached_ts:
@@ -365,8 +433,7 @@ async def run_old_hw_unpicked_eval(
                     slot_idxs = [int(x.get("slot_idx", -1)) for x in cached_ts]
                     if sorted(slot_idxs) != list(range(int(teacher_slots))):
                         raise ValueError(f"REUSE_CACHE_INVALID_TEACHER_SLOTS:{sid}:{slot_idxs}")
-                    reused_problems += 1
-                    ex_disk.append({"source_id": sid, "selection": {k: v for k, v in _sel_c.items() if k != "selected_attempts"}, "selected_attempts": _sel_c["selected_attempts"], "reused_from_cache": True})
+                    reused_problems += 1; ex_disk.append(_ex_rec_c)
                     cands = sorted(list(cached_ts), key=lambda x: int(x["slot_idx"]))
                     t_disk.extend(cands)
             else:
@@ -388,7 +455,21 @@ async def run_old_hw_unpicked_eval(
                         total_failures += 1
                     graded_ex.append({"attempt_idx": ai, **gr, "text": str(c.get("content") or "")})
                 sel = select_wrong_attempts(graded_ex, expected_total=int(example_attempts))
-                ex_disk.append({"source_id": sid, "selection": {k: v for k, v in sel.items() if k != "selected_attempts"}, "selected_attempts": sel["selected_attempts"]})
+                _sel_idx_set = set(sel.get("selected_indices") or ())
+                _attempts_16_meta = [
+                    {
+                        "attempt_idx": int(ga["attempt_idx"]),
+                        "status": ga.get("status"),
+                        "is_correct": ga.get("is_correct"),
+                        "reason": ga.get("reason"),
+                        "method": ga.get("method"),
+                        "truncated": bool(ga.get("truncated")),
+                        "extracted_answer": ga.get("extracted_answer"),
+                        "selected": int(ga["attempt_idx"]) in _sel_idx_set,
+                    }
+                    for ga in graded_ex
+                ]
+                ex_disk.append({"source_id": sid, "selection": {k: v for k, v in sel.items() if k != "selected_attempts"}, "selected_attempts": sel["selected_attempts"], "attempts": _attempts_16_meta})
                 if sel.get("incomplete_or_failed") is True:
                     example_incomplete += 1; problem_status_by_sid[sid] = "example_incomplete"; return
                 if sel["all_correct"]:
@@ -397,12 +478,18 @@ async def run_old_hw_unpicked_eval(
                 elif not sel["has_usable_wrong"]:
                     no_usable_wrong += 1; problem_status_by_sid[sid] = "no_usable_wrong"; return
                 else:
-                    t_msgs = build_teacher_messages(example_problem=ex_prob, ref_solution_visible=ref_vis, wrong_attempts=sel["selected_attempts"])
+                    t_cap = explanation_token_cap_for_mode(ref_tok, cap_mode=cap_mode_norm)
+                    t_hint_w = explanation_word_hint(t_cap) if enable_length_hint else None
+                    t_msgs = build_teacher_messages(
+                        example_problem=ex_prob, ref_solution_visible=ref_vis,
+                        wrong_attempts=sel["selected_attempts"], length_hint_words=t_hint_w,
+                    )
                     assert_teacher_isolation(
                         t_msgs, expected_example=ex_prob, expected_ref_solution=ref_vis,
                         expected_wrong_attempts=sel["selected_attempts"],
                         forbidden_homework_texts=[str(h.get("problem") or "") for h in hws_all] + [str(h.get("solution") or "") for h in hws_all],
                         forbidden_homework_answers=[str(h.get("answer") or "") for h in hws_all],
+                        length_hint_words=t_hint_w,
                     )
                     total_calls += int(teacher_slots)
                     try:
@@ -415,14 +502,15 @@ async def run_old_hw_unpicked_eval(
                         total_failures += int(teacher_slots); t_ch = []
                     for si in range(int(teacher_slots)):
                         if si >= len(t_ch):
-                            rec = {"source_id": sid, "slot_idx": si, "valid": False, "technical_failure": True, "explanation": "", "diagnosis": ""}
+                            rec = {"source_id": sid, "slot_idx": si, "valid": False, "technical_failure": True, "explanation": "", "diagnosis": "", "cap_mode": cap_mode_norm, "token_cap": t_cap, "word_hint": t_hint_w}
                         else:
                             v = validate_teacher_candidate(
                                 raw_content=str(t_ch[si].get("content") or ""),
                                 reasoning_content=str(t_ch[si].get("reasoning_content") or ""),
-                                ref_visible_tokens=ref_tok, count_tokens_fn=count_tokens_fn, technical_failure=False,
+                                ref_visible_tokens=ref_tok, count_tokens_fn=count_tokens_fn,
+                                technical_failure=False, token_cap_override=t_cap,
                             )
-                            rec = {"source_id": sid, "slot_idx": si, **v}
+                            rec = {"source_id": sid, "slot_idx": si, "cap_mode": cap_mode_norm, "word_hint": t_hint_w, **v}
                         cands.append(rec); t_disk.append(rec)
 
             # 3) Homework evaluation (unpicked, all 8 slots; item 60 exam fallback rules)
@@ -478,14 +566,23 @@ async def run_old_hw_unpicked_eval(
                 slot_scores: list[Optional[float]] = []
                 slot_modes: list[str] = []
                 inv_fb_cnt = 0
+                over_len_cnt = 0
+                judgeable_cnt = 0
+                fb_reason_cnt: dict[str, int] = defaultdict(int)
                 tr_sum, pl_sum, slots_ok = b_tr, b_pl, b_ok
                 for c in cands:
                     if c.get("technical_failure") is True:
                         # Real tech failure (incl. tokenizer exception) -> NEVER fall back!
                         slot_scores.append(None); slot_modes.append("technical_failure"); slots_ok = False; continue
+                    judgeable_cnt += 1
+                    c_reasons = list(c.get("reasons") or ())
+                    if "explanation_too_long" in c_reasons:
+                        over_len_cnt += 1
                     if c.get("valid") is not True:
                         # Item 60: real invalid (blank/too long/bad tags) in EXAM -> fall back to same-batch fixed baseline 8x!
                         inv_fb_cnt += 1
+                        primary_r = str(c_reasons[0]) if c_reasons else "unknown_invalid"
+                        fb_reason_cnt[primary_r] += 1
                         slot_modes.append("invalid_baseline_fallback")
                         if not b_ok or base_acc is None:
                             slot_scores.append(None); slots_ok = False
@@ -504,7 +601,7 @@ async def run_old_hw_unpicked_eval(
                     "complete": bool(slots_ok and base_acc is not None and mean8 is not None),
                     "base_acc": base_acc, "mean8_acc": mean8,
                     "slot_scores": slot_scores, "slot_modes": slot_modes,
-                    "invalid_fallback_slots": inv_fb_cnt, "total_teacher_slots": int(teacher_slots),
+                    "invalid_fallback_slots": inv_fb_cnt, "total_teacher_slots": int(teacher_slots), "over_length_slots": over_len_cnt, "returned_judgeable_slots": judgeable_cnt, "invalid_fallback_reason_counts": dict(fb_reason_cnt),
                     "truncated_attempts": tr_sum, "planned_attempts": pl_sum,
                 }
                 hw_summary_recs.append(rec_out); hw_eval_disk.append(rec_out)
@@ -517,6 +614,21 @@ async def run_old_hw_unpicked_eval(
         bootstrap_samples=bootstrap_samples, seed=seed,
     )
     agg["excluded_homeworks"] = expected_excluded
+    # Compute teacher-slot-level length stats strictly over t_disk (never double-counted across homeworks)
+    _t_judgeable = [r for r in t_disk if r.get("technical_failure") is not True]
+    _t_tech_fail = sum(1 for r in t_disk if r.get("technical_failure") is True)
+    _t_over_len = sum(1 for r in _t_judgeable if "explanation_too_long" in (r.get("reasons") or ()))
+    _t_toks = [int(r["explanation_tokens"]) for r in _t_judgeable if r.get("explanation_tokens") is not None]
+    _t_reasons: dict[str, int] = defaultdict(int)
+    for r in _t_judgeable:
+        if r.get("valid") is not True:
+            rs_list = list(r.get("reasons") or ())
+            _t_reasons[str(rs_list[0]) if rs_list else "unknown_invalid"] += 1
+    _t_median = float(statistics.median(_t_toks)) if _t_toks else None
+    _t_over_rate = (_t_over_len / len(_t_judgeable)) if _t_judgeable else None
+    _trigger_fb = bool(_t_judgeable and (_t_over_len * 4 > len(_t_judgeable)))
+    _n_formula = "max(250, floor(ref_visible_tokens/2))" if cap_mode_norm == "default" else "max(400, ref_visible_tokens)"
+
     is_complete = (not deadline_hit and ref_failed_4x == 0 and example_incomplete == 0 and not agg["any_cell_incomplete"])
     summary = {
         "status": "OLD_HW_UNPICKED_DONE" if is_complete else "OLD_HW_UNPICKED_INCOMPLETE",
@@ -527,6 +639,19 @@ async def run_old_hw_unpicked_eval(
         "problems_ref_failed_4x": ref_failed_4x, "problems_example_incomplete": example_incomplete,
         "problems_all_correct_16": all_correct_16, "problems_no_usable_wrong": no_usable_wrong,
         "deadline_hit": deadline_hit,
+        "cap_mode": cap_mode_norm,
+        "length_hint_enabled": bool(enable_length_hint),
+        "hint_sentence_location": "before_explanation_close" if enable_length_hint else "none",
+        "n_formula": _n_formula,
+        "w_formula": "floor(0.6*N)=3*N//5" if enable_length_hint else "none",
+        "teacher_slots_returned_judgeable": len(_t_judgeable),
+        "teacher_slots_tech_fail": _t_tech_fail,
+        "teacher_slots_over_length": _t_over_len,
+        "teacher_over_length_rate": _t_over_rate,
+        "trigger_fallback_1x": _trigger_fb,
+        "explanation_token_median": _t_median,
+        "countable_explanation_slots": len(_t_toks),
+        "teacher_invalid_reason_counts": dict(sorted(_t_reasons.items())),
         **agg,
     }
     _write_jsonl_excl_0600(run_dir / "ref_solutions.jsonl", ref_disk)

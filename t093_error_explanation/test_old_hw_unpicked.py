@@ -132,7 +132,7 @@ class TestOldHwUnpickedItems42And51(unittest.TestCase):
             # #1: cached all_correct_16 with NO teacher_candidates must still reuse cache (0 student calls!)
             cache_d = td / "cache"
             cache_d.mkdir()
-            (cache_d / "summary.json").write_text(json.dumps({"split": "dev"}), encoding="utf-8")
+            (cache_d / "summary.json").write_text(json.dumps({"split": "dev", "cap_mode": "default", "length_hint_enabled": False}), encoding="utf-8")
             (cache_d / "ref_solutions.jsonl").write_text(json.dumps({"source_id": "d1", "verified": True, "ref_solution_visible": "Step 1: 42."}) + "\n", encoding="utf-8")
             (cache_d / "example_attempts.jsonl").write_text(json.dumps({"source_id": "d1", "selection": {"all_correct": True, "has_usable_wrong": False, "incomplete_or_failed": False}, "selected_attempts": []}) + "\n", encoding="utf-8")
             (cache_d / "teacher_candidates.jsonl").write_text("", encoding="utf-8")
@@ -196,7 +196,7 @@ class TestOldHwUnpickedItems42And51(unittest.TestCase):
             # 3) Partial/duplicate teacher cache raises ValueError instead of resampling
             bad_cache = td / "bad_cache"
             bad_cache.mkdir()
-            (bad_cache / "summary.json").write_text(json.dumps({"split": "dev"}), encoding="utf-8")
+            (bad_cache / "summary.json").write_text(json.dumps({"split": "dev", "cap_mode": "default", "length_hint_enabled": False}), encoding="utf-8")
             (bad_cache / "ref_solutions.jsonl").write_text(json.dumps({"source_id": "d1", "verified": True, "ref_solution_visible": "Step 1: 42."}) + "\n", encoding="utf-8")
             (bad_cache / "example_attempts.jsonl").write_text(json.dumps({"source_id": "d1", "selection": {"all_correct": False, "has_usable_wrong": True, "incomplete_or_failed": False}, "selected_attempts": [{"text": "w"}]}) + "\n", encoding="utf-8")
             (bad_cache / "teacher_candidates.jsonl").write_text(json.dumps({"source_id": "d1", "slot_idx": 0, "valid": True, "explanation": "e"}) + "\n", encoding="utf-8")
@@ -294,6 +294,195 @@ class TestOldHwUnpickedItems42And51(unittest.TestCase):
         self.assertTrue(captured["prompt"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
         self.assertNotIn("bad <|im_end|> inject", captured["prompt"])
         self.assertIn("[im_end]", captured["prompt"])
+
+
+    def test_v12_items70_71_unknown_selection_length_hint_cap_modes_and_supp(self) -> None:
+        from t093_error_explanation.isolation import (
+            IsolationViolationError,
+            assert_teacher_isolation,
+            build_teacher_messages,
+            explanation_token_cap_for_mode,
+            explanation_word_hint,
+        )
+        from t093_error_explanation.selection import select_wrong_attempts
+
+        # 1) Item 70 select_wrong_attempts boundaries
+        def _mk_att(i, status="ok", is_correct=True, ans="42", reason="rule_match"):
+            return {"attempt_idx": i, "status": status, "is_correct": is_correct, "extracted_answer": ans, "reason": reason, "text": f"sol_{i}", "truncated": False}
+
+        # 16 present, 3 ok + 11 wrong + 2 judge_returned_null -> USE verified wrongs, NOT incomplete!
+        atts_unk_with_wrong = (
+            [_mk_att(i, "ok", True, "42") for i in range(3)]
+            + [_mk_att(i, "ok", False, str(10 + (i % 4))) for i in range(3, 14)]
+            + [_mk_att(14, "unknown", None, "", "judge_returned_null"), _mk_att(15, "unknown", None, "", "judge_returned_null")]
+        )
+        s1 = select_wrong_attempts(atts_unk_with_wrong, expected_total=16)
+        self.assertFalse(s1["incomplete_or_failed"])
+        self.assertTrue(s1["has_usable_wrong"])
+        self.assertFalse(s1["all_correct"])
+        self.assertEqual(s1["unknown_count"], 2)
+        self.assertEqual(s1["wrong_count"], 11)
+        self.assertEqual(len(s1["selected_attempts"]), 3)
+        self.assertTrue(all(idx not in (14, 15) for idx in s1["selected_indices"]))
+
+        # 16 present, 14 ok + 2 unknown + 0 wrong -> incomplete!
+        atts_no_wrong = [_mk_att(i, "ok", True, "42") for i in range(14)] + [
+            _mk_att(14, "unknown", None, "", "judge_returned_null"),
+            _mk_att(15, "unknown", None, "", "judge_returned_null"),
+        ]
+        s2 = select_wrong_attempts(atts_no_wrong, expected_total=16)
+        self.assertTrue(s2["incomplete_or_failed"])
+        self.assertFalse(s2["has_usable_wrong"])
+        self.assertFalse(s2["all_correct"])
+
+        # 16 present, judge_unparseable_json -> tech_fail_count=1 -> incomplete even with wrongs!
+        atts_parse_fault = (
+            [_mk_att(i, "ok", True, "42") for i in range(3)]
+            + [_mk_att(i, "ok", False, "9") for i in range(3, 15)]
+            + [_mk_att(15, "unknown", None, "", "judge_unparseable_json")]
+        )
+        s3 = select_wrong_attempts(atts_parse_fault, expected_total=16)
+        self.assertTrue(s3["incomplete_or_failed"])
+        self.assertEqual(s3["tech_fail_count"], 1)
+
+
+        # Audit fix #1: unexpected status with is_correct=None -> tech_fail, NOT unknown!
+        atts_weird_st = [_mk_att(i, "ok", False, "9") for i in range(15)] + [_mk_att(15, "unexpected_error", None, "", "timeout")]
+        s5 = select_wrong_attempts(atts_weird_st, expected_total=16)
+        self.assertTrue(s5["incomplete_or_failed"])
+        self.assertEqual(s5["tech_fail_count"], 1)
+        self.assertEqual(s5["unknown_count"], 0)
+        atts_ok_none = [_mk_att(i, "ok", False, "9") for i in range(15)] + [_mk_att(15, "ok", None, "", "weird")]
+        s6 = select_wrong_attempts(atts_ok_none, expected_total=16)
+        self.assertTrue(s6["incomplete_or_failed"])
+        self.assertEqual(s6["tech_fail_count"], 1)
+
+        # Audit fix #3: missing attempt_idx key -> index_mismatch & incomplete!
+        atts_noidx = [{"status": "ok", "is_correct": False, "extracted_answer": "9", "text": f"s_{i}", "truncated": False} for i in range(16)]
+        s7 = select_wrong_attempts(atts_noidx, expected_total=16)
+        self.assertTrue(s7["index_mismatch"])
+        self.assertTrue(s7["incomplete_or_failed"])
+
+        # Duplicate attempt_idx -> index_mismatch -> incomplete!
+        atts_dup = [_mk_att(i, "ok", False, "9") for i in range(15)] + [_mk_att(0, "ok", False, "8")]
+        s4 = select_wrong_attempts(atts_dup, expected_total=16)
+        self.assertTrue(s4["incomplete_or_failed"])
+        self.assertTrue(s4["index_mismatch"])
+
+        # 2) Item 71 cap modes, word hint, and teacher isolation check
+        self.assertEqual(explanation_token_cap_for_mode(100, cap_mode="default"), 250)
+        self.assertEqual(explanation_token_cap_for_mode(916, cap_mode="default"), 458)
+        self.assertEqual(explanation_token_cap_for_mode(100, cap_mode="fallback_1x"), 400)
+        self.assertEqual(explanation_token_cap_for_mode(916, cap_mode="fallback_1x"), 916)
+        self.assertEqual(explanation_word_hint(250), 150)
+        self.assertEqual(explanation_word_hint(458), 274)
+        self.assertEqual(explanation_word_hint(400), 240)
+        self.assertEqual(explanation_word_hint(916), 549)
+
+        wa = [{"attempt_idx": 0, "text": "wrong step"}]
+        m_plain = build_teacher_messages(example_problem="ex", ref_solution_visible="sol", wrong_attempts=wa)
+        self.assertNotIn("Keep the explanation under", m_plain[0]["content"])
+        m_hint = build_teacher_messages(example_problem="ex", ref_solution_visible="sol", wrong_attempts=wa, length_hint_words=274)
+        self.assertIn(
+            "Keep the explanation under 274 words. Be brief: one or two sentences for each of the four points.\n</explanation>",
+            m_hint[0]["content"],
+        )
+        assert_teacher_isolation(m_hint, expected_example="ex", expected_ref_solution="sol", expected_wrong_attempts=wa, length_hint_words=274)
+        with self.assertRaises(IsolationViolationError):
+            assert_teacher_isolation(m_hint, expected_example="ex", expected_ref_solution="sol", expected_wrong_attempts=wa, length_hint_words=200)
+
+        # 3) End-to-end eval: 16 attempts persisted, hint passed, exact 1/4 over-length does NOT trigger fallback_1x, >1/4 DOES!
+        class _HintCheckingTeacher:
+            def __init__(self, over_count: int):
+                self.over_count = over_count
+                self.seen_msgs = []
+            async def chat_n(self, *, messages, n=8, **kwargs):
+                self.seen_msgs.append(messages[0]["content"])
+                out = []
+                for i in range(int(n)):
+                    words = " ".join(["w"] * (300 if i < self.over_count else 20))
+                    out.append({"content": f"<diagnosis>d</diagnosis>\n<explanation>{words}</explanation>", "reasoning_content": "", "finish_reason": "stop"})
+                return out
+
+        class _UnkExampleStudent:
+            async def chat_n(self, *, messages, n=8, **kwargs):
+                user_txt = str(messages[-1].get("content") or "")
+                if "New Homework Problem:" not in user_txt:
+                    # 3 correct, 11 wrong, 2 unjudged (null)
+                    out = [{"content": "\\boxed{42}", "finish_reason": "stop"} for _ in range(3)]
+                    out += [{"content": f"\\boxed{{{10+i}}}", "finish_reason": "stop"} for i in range(11)]
+                    out += [{"content": "ambiguous", "finish_reason": "stop"} for _ in range(2)]
+                    return out
+                return [{"content": "\\boxed{99}" if i < 4 else "\\boxed{1}", "finish_reason": "stop"} for i in range(int(n))]
+
+        async def _null_judge(msgs):
+            if "ambiguous" in msgs[-1]["content"]:
+                return '{"correct": null}'
+            return '{"correct": false}'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            prob = [{"source_id": "p1", "split": "dev", "source_problem": "ex", "source_answer": "42", "ref_solution": "s \\boxed{42}", "ref_solution_verified": True, "homeworks": [{"homework_id": "h1", "problem": "hp", "answer": "99", "grade_label": "C", "source_type": "self_built"}]}]
+            # Exact 2/8 == 1/4 -> trigger_fallback_1x MUST be False!
+            t_eq = _HintCheckingTeacher(over_count=2)
+            r_eq = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=prob, split_name="dev", run_dir=td / "r_eq",
+                teacher_backend=t_eq, student_backend=_UnkExampleStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_null_judge),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(r_eq["status"], "OLD_HW_UNPICKED_DONE")
+            self.assertEqual(r_eq["rc"], 0)
+            self.assertEqual(r_eq["teacher_slots_over_length"], 2)
+            self.assertEqual(r_eq["teacher_slots_returned_judgeable"], 8)
+            self.assertFalse(r_eq["trigger_fallback_1x"])
+            self.assertIn("Keep the explanation under 150 words.", t_eq.seen_msgs[0])
+            self.assertEqual(r_eq["explanation_token_median"], 20.0)
+            ex_rec = json.loads((td / "r_eq" / "example_attempts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(len(ex_rec["attempts"]), 16)
+            self.assertEqual(ex_rec["selection"]["unknown_count"], 2)
+            self.assertEqual(sum(1 for a in ex_rec["attempts"] if a["selected"]), 3)
+            far_r = next(x for x in r_eq["rows"] if x["cell"] == "far")
+            self.assertEqual(far_r["valid_only_supplementary"]["n_problems"], 1)
+            self.assertEqual(far_r["valid_only_supplementary"]["n_valid_slots"], 6)
+
+            # 3/8 > 1/4 -> trigger_fallback_1x MUST be True!
+            t_gt = _HintCheckingTeacher(over_count=3)
+            r_gt = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=prob, split_name="dev", run_dir=td / "r_gt",
+                teacher_backend=t_gt, student_backend=_UnkExampleStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_null_judge),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertTrue(r_gt["trigger_fallback_1x"])
+
+
+            # Audit fix #2: legacy cache missing cap_mode / length_hint_enabled MUST raise ValueError!
+            leg_cache = td / "leg_cache"
+            leg_cache.mkdir()
+            (leg_cache / "summary.json").write_text(json.dumps({"split": "dev"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                asyncio.run(run_old_hw_unpicked_eval(
+                    problem_rows=prob, split_name="dev", run_dir=td / "r_leg",
+                    reuse_example_teacher_dir=leg_cache,
+                    teacher_backend=t_gt, student_backend=_UnkExampleStudent(),
+                    grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_null_judge),
+                    count_tokens_fn=simple_whitespace_token_counter,
+                    cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+                ))
+
+            # Cache reuse must reject cap_mode mismatch!
+            with self.assertRaises(ValueError):
+                asyncio.run(run_old_hw_unpicked_eval(
+                    problem_rows=prob, split_name="dev", run_dir=td / "r_mm",
+                    reuse_example_teacher_dir=td / "r_eq",
+                    teacher_backend=t_gt, student_backend=_UnkExampleStudent(),
+                    grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_null_judge),
+                    count_tokens_fn=simple_whitespace_token_counter,
+                    cap_mode="fallback_1x", enable_length_hint=True, bootstrap_samples=50,
+                ))
 
 if __name__ == "__main__":
     unittest.main()

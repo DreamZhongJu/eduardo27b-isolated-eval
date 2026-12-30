@@ -151,6 +151,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--deadline-epoch", type=int, default=None)
     ap.add_argument("--judge-use-completions", action="store_true")
+    ap.add_argument("--cap-mode", choices=("default", "fallback_1x"), default="default")
+    ap.add_argument("--teacher-length-hint", action="store_true")
     ap.add_argument("--force-near-author-paper", action="store_true")
     ap.add_argument("--limit-problems", type=int, default=None)
     ap.add_argument("--teacher-url", type=str, default=None)
@@ -211,6 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 teacher_backend=t_backend, student_backend=s_backend, grader=grader,
                 count_tokens_fn=tok_counter, reuse_example_teacher_dir=args.reuse_example_teacher_dir,
                 concurrency=args.concurrency, deadline_epoch=args.deadline_epoch,
+                cap_mode=args.cap_mode, enable_length_hint=args.teacher_length_hint,
                 bootstrap_samples=args.bootstrap_samples, seed=args.seed,
             )
         finally:
@@ -227,6 +230,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"problems_total: {summary['problems_total']}")
     print(f"problems_reused_from_cache: {summary['problems_reused_from_cache']}")
     print(f"elapsed_s: {summary['elapsed_s']}")
+    print(f"cap_mode: {summary.get('cap_mode')} length_hint: {summary.get('length_hint_enabled')} loc: {summary.get('hint_sentence_location')} N={summary.get('n_formula')} W={summary.get('w_formula')}")
+    _olr = "NA" if summary.get("teacher_over_length_rate") is None else f"{summary['teacher_over_length_rate']*100:.2f}%"
+    print(f"teacher_over_len: {summary.get('teacher_slots_over_length')}/{summary.get('teacher_slots_returned_judgeable')}({_olr}) tech_fail={summary.get('teacher_slots_tech_fail')} trigger_fallback_1x={summary.get('trigger_fallback_1x')} median_tok={summary.get('explanation_token_median')} countable={summary.get('countable_explanation_slots')} reasons={summary.get('teacher_invalid_reason_counts')}")
     for r in summary["rows"]:
         b = "NA" if r["base_acc"] is None else f"{r['base_acc']*100:.2f}%"
         e = "NA" if r["expl_mean8_acc"] is None else f"{r['expl_mean8_acc']*100:.2f}%"
@@ -235,6 +241,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         cs = "NA" if ci["ci_low_pp"] is None else f"[{ci['ci_low_pp']:+.2f},{ci['ci_high_pp']:+.2f}]"
         fb_r = "NA" if r.get("invalid_fallback_rate") is None else f"{r['invalid_fallback_rate']*100:.2f}%"
         print(f"row_{r['cell']}: exp_p={r['expected_problems']} n_prob={r['n_problems']} n_hw={r['n_homeworks']} all16={r['all_correct_16_problems']} inv_fb={r.get('invalid_fallback_slots',0)}/{r.get('total_teacher_slots',0)}({fb_r}) inc_hw={r['incomplete_homeworks']} base={b} expl8={e} delta={d} ci95={cs} note={r['note']}")
+        vo = r.get("valid_only_supplementary") or {}
+        if vo.get("n_problems", 0) > 0:
+            print(f"supp_valid_only_{r['cell']}: n_prob={vo['n_problems']} n_hw={vo['n_homeworks']} n_valid_slots={vo['n_valid_slots']} base={vo['base_acc']*100:.2f}% valid_only={vo['valid_only_acc']*100:.2f}% delta={vo['delta_pp']:+.2f}pp note={vo['note']}")
     print(f"excluded_E: {summary['excluded_homeworks'].get('irrelevant_E', 0)}")
     print(f"excluded_unjudged: {summary['excluded_homeworks'].get('unjudged', 0)}")
     return int(summary["rc"])

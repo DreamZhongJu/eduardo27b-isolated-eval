@@ -34,20 +34,38 @@ def select_wrong_attempts(
     """
     total_present = len(attempts)
     missing_count = max(0, int(expected_total) - total_present)
+    seen_attempt_idxs: list[int] = []
+    missing_idx_key = False
     correct_count = 0
     wrong_items: list[dict[str, Any]] = []
     unknown_count = 0
     tech_fail_count = 0
     truncated_count = 0
+    parse_fault_reasons = ("judge_unparseable_json",)
 
     for idx, att in enumerate(attempts):
+        raw_ai = att.get("attempt_idx")
+        if raw_ai is None or isinstance(raw_ai, bool):
+            missing_idx_key = True
+            a_idx = -1
+        else:
+            try:
+                a_idx = int(raw_ai)
+            except (TypeError, ValueError):
+                missing_idx_key = True
+                a_idx = -1
+        seen_attempt_idxs.append(a_idx)
         if bool(att.get("truncated")):
             truncated_count += 1
         status = str(att.get("status") or "").strip().lower()
+        reason = str(att.get("reason") or "").strip().lower()
         is_corr = att.get("is_correct")
         if status == "technical_failure":
             tech_fail_count += 1
-        elif status == "unknown" or is_corr is None:
+        elif reason in parse_fault_reasons or reason.startswith("rule_exception:"):
+            # Item 70: judge parse faults and rule exceptions are technical faults, never ordinary unknown.
+            tech_fail_count += 1
+        elif status == "unknown" and is_corr is None:
             unknown_count += 1
         elif status == "ok" and is_corr is True:
             correct_count += 1
@@ -56,7 +74,7 @@ def select_wrong_attempts(
             ans_key = normalize_answer_key(raw_ans)
             wrong_items.append(
                 {
-                    "attempt_idx": int(att.get("attempt_idx", idx)),
+                    "attempt_idx": a_idx,
                     "text": str(att.get("text") or "").strip(),
                     "extracted_answer": raw_ans,
                     "answer_key": ans_key,
@@ -64,7 +82,13 @@ def select_wrong_attempts(
                 }
             )
         else:
-            unknown_count += 1
+            tech_fail_count += 1
+
+    index_mismatch = (
+        missing_idx_key
+        or total_present != int(expected_total)
+        or sorted(seen_attempt_idxs) != list(range(int(expected_total)))
+    )
 
     all_correct = (
         missing_count == 0
@@ -73,6 +97,7 @@ def select_wrong_attempts(
         and len(wrong_items) == 0
         and unknown_count == 0
         and tech_fail_count == 0
+        and not index_mismatch
     )
 
     selected: list[dict[str, Any]] = []
@@ -107,7 +132,13 @@ def select_wrong_attempts(
         "truncated_count": truncated_count,
         "all_correct": all_correct,
         "has_usable_wrong": len(selected) > 0,
-        "incomplete_or_failed": (missing_count + unknown_count + tech_fail_count) > 0,
+        "index_mismatch": index_mismatch,
+        "incomplete_or_failed": (
+            missing_count > 0
+            or index_mismatch
+            or tech_fail_count > 0
+            or (unknown_count > 0 and len(selected) == 0)
+        ),
         "selected_attempts": selected,
         "selected_indices": [s["attempt_idx"] for s in selected],
     }
