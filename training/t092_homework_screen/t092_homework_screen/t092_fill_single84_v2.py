@@ -120,12 +120,12 @@ _DETERMINISTIC_FIXED_REJECT_TERMINALS = frozenset((
     "rejected_empty_problem",
     "rejected_exact_copy_example",
     "rejected_prefilter_copy_example",
-    "rejected_duplicate_existing_or_dev_or_main_exam",
-    "rejected_near_copy_existing_or_dev_or_main_exam",
     "rejected_duplicate_main_exam_or_dev_or_existing",
     "rejected_near_copy_main_exam_or_dev_or_existing",
 ))
 _CROSS_ITEM_REJECT_TERMINALS = frozenset((
+    "rejected_duplicate_existing_or_dev_or_main_exam",
+    "rejected_near_copy_existing_or_dev_or_main_exam",
     "rejected_duplicate_cross_chain_or_existing",
     "rejected_near_copy_cross_chain_or_existing",
 ))
@@ -224,6 +224,11 @@ def _parse_prior_round_proof(
     log_text = prior_log_path.read_text(encoding="utf-8", errors="replace")
     if f"status: {st}" not in log_text:
         raise SecurityBoundaryError(f"indeterminate_prior_round:log_missing_clean_exit_marker:{st}")
+    if not re.search(r"(?m)^rc_shell:\s*2\s*$", log_text):
+        raise SecurityBoundaryError(f"indeterminate_prior_round:log_missing_rc_shell_2:{st}")
+    if is_legacy_budget:
+        if "draft_calls" not in summ or "solve_calls" not in summ:
+            raise SecurityBoundaryError("indeterminate_prior_round:diag_missing_call_counters")
 
     stage_last_done: Dict[str, Tuple[int, int]] = {}
     last_stage, last_done, last_total = "", 0, 0
@@ -241,6 +246,15 @@ def _parse_prior_round_proof(
         if int(summ.get("draft_calls", -1)) != 0:
             raise SecurityBoundaryError("indeterminate_prior_round:legacy_calls_nonzero_without_wave_log")
 
+    ov_p = prior_run_dir / "fill_overall_summary.json"
+    if ov_p.exists():
+        ov = json.loads(ov_p.read_text(encoding="utf-8"))
+        if is_legacy_budget and round_idx == 1 and int(ov.get("rounds_executed") or 0) == 1:
+            if int(ov.get("rc", -1)) != 2 or str(ov.get("status") or "") != st:
+                raise SecurityBoundaryError("indeterminate_prior_round:overall_summary_mismatch")
+            if "calls" in ov and "calls" in summ and int(ov["calls"]) != int(summ["calls"]):
+                raise SecurityBoundaryError(f"indeterminate_prior_round:overall_calls_mismatch:{ov['calls']}!={summ['calls']}")
+
     return {
         "proof_kind": "v2_clean_budget" if is_v2_budget else "legacy_clean_budget",
         "last_stage": last_stage,
@@ -249,6 +263,39 @@ def _parse_prior_round_proof(
         "stage_last_done": stage_last_done,
         "summary": summ,
     }
+
+
+def _assert_clean_done_round_artifacts(
+    *,
+    prior_rdir: Path,
+    round_idx: int,
+    proof: Mapping[str, Any],
+) -> None:
+    """Hard-require ALL formal Round manifests + verified + judged before any Round 2 call (Inbox #70)."""
+    if str(proof.get("proof_kind") or "") != "clean_done":
+        return
+    req_files = (
+        f"j002_train_new_paired_r{round_idx}.jsonl",
+        f"j002_train_merged_paired_r{round_idx}.jsonl",
+        f"j002_train_still_single_r{round_idx}.jsonl",
+        f"fill_r{round_idx}_summary.json",
+        f"verified_r{round_idx}.jsonl",
+        f"judged_r{round_idx}.jsonl",
+    )
+    for fn in req_files:
+        fp = prior_rdir / fn
+        if not fp.is_file():
+            raise SecurityBoundaryError(f"indeterminate_prior_round:missing_clean_done_artifact:{fn}")
+    new_paired = read_jsonl(prior_rdir / f"j002_train_new_paired_r{round_idx}.jsonl")
+    still_single = read_jsonl(prior_rdir / f"j002_train_still_single_r{round_idx}.jsonl")
+    read_jsonl(prior_rdir / f"j002_train_merged_paired_r{round_idx}.jsonl")
+    np_sids = {str(r.get("source_id") or "") for r in new_paired}
+    ss_sids = {str(r.get("source_id") or "") for r in still_single}
+    if "" in np_sids or "" in ss_sids or (np_sids & ss_sids):
+        raise SecurityBoundaryError(f"indeterminate_prior_round:clean_done_sid_overlap_or_empty:r{round_idx}")
+    summ = proof.get("summary") or {}
+    if "target_problems" in summ and (len(new_paired) + len(still_single)) != int(summ["target_problems"]):
+        raise SecurityBoundaryError(f"indeterminate_prior_round:clean_done_target_count_mismatch:r{round_idx}")
 
 
 def _load_clean_drafts_strict(paths: Sequence[Path]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
@@ -286,19 +333,15 @@ def _load_prior_verify_state_strict(
     *,
     raw_solve_paths: Sequence[Path],
     legacy_verified_paths: Sequence[Path],
+    legacy_terminals_paths: Sequence[Path] = (),
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, int]]:
-    """Load write-ahead raw solves AND strict legacy verified ledger (NEVER treats tech fails as retryable!).
-
-    Returns:
-      - `clean_raw_solves`: {cand_key: {"cand_key", "raw_solution", "calls", "source"}}
-      - `prior_ver_ledger`: {cand_key: full verified row dict} (strictly no contradictions, no tech fails!)
-      - `stats`: counts per category
-    """
+    """Load write-ahead raw solves, persisted legacy terminals, AND legacy verified ledger."""
     clean_raw: Dict[str, Dict[str, Any]] = {}
     ver_ledger: Dict[str, Dict[str, Any]] = {}
     stats = {
         "v2_raw_seen": 0,
         "v2_raw_kept": 0,
+        "v2_legacy_terminals_rows": 0,
         "legacy_ver_rows": 0,
         "legacy_verified_recovered": 0,
         "legacy_locked_no_body_terminals": 0,
@@ -324,27 +367,25 @@ def _load_prior_verify_state_strict(
             clean_raw[ck] = {"cand_key": ck, "raw_solution": sol, "calls": int(r.get("calls") or 1), "source": "v2_raw_solves"}
             stats["v2_raw_kept"] += 1
 
-    for p in legacy_verified_paths:
-        if not p.exists():
-            continue
-        for r in read_jsonl(p):
-            stats["legacy_ver_rows"] += 1
-            ck = str(r.get("cand_key") or "").strip()
-            if not ck:
-                raise SecurityBoundaryError("verified_row_missing_cand_key")
-            st = str(r.get("status") or "")
-            if st not in _KNOWN_VERIFY_STATUSES:
-                raise SecurityBoundaryError(f"unknown_prior_verify_status:{ck}:{st}")
-            if st in _TECH_FAIL_STATUSES or int(r.get("tech_failures") or 0) > 0 or bool(r.get("fatal_error")):
-                raise SecurityBoundaryError(f"prior_verify_tech_failure_blocks_auto_retry:{ck}:{st}")
-            if st == "solver_pending_budget":
-                # Not a completed solve — leave absent from clean_raw/ver_ledger so proof gates it!
-                continue
-            prev = ver_ledger.get(ck)
-            if prev is not None:
-                if str(prev.get("status")) != st or str(prev.get("homework_solution") or "") != str(r.get("homework_solution") or ""):
-                    raise SecurityBoundaryError(f"verified_row_contradiction:{ck}")
-            ver_ledger[ck] = dict(r)
+    def _ingest_ver_row(r: Mapping[str, Any], raw_src: str) -> None:
+        ck = str(r.get("cand_key") or "").strip()
+        if not ck:
+            raise SecurityBoundaryError("verified_row_missing_cand_key")
+        st = str(r.get("status") or "")
+        if st not in _KNOWN_VERIFY_STATUSES:
+            raise SecurityBoundaryError(f"unknown_prior_verify_status:{ck}:{st}")
+        if st in _TECH_FAIL_STATUSES or int(r.get("tech_failures") or 0) > 0 or bool(r.get("fatal_error")):
+            raise SecurityBoundaryError(f"prior_verify_tech_failure_blocks_auto_retry:{ck}:{st}")
+        if st == "solver_pending_budget":
+            return
+        prev = ver_ledger.get(ck)
+        if prev is not None:
+            if str(prev.get("status")) != st or str(prev.get("homework_solution") or "") != str(r.get("homework_solution") or ""):
+                raise SecurityBoundaryError(f"verified_row_contradiction:{ck}")
+        else:
+            row_cp = dict(r)
+            row_cp["_raw_source"] = str(r.get("raw_source") or r.get("imported_from") or raw_src)
+            ver_ledger[ck] = row_cp
             if st == "verified_ready_for_judge":
                 sol = str(r.get("homework_solution") or "")
                 if not sol.strip():
@@ -352,12 +393,26 @@ def _load_prior_verify_state_strict(
                 if ck in clean_raw and str(clean_raw[ck]["raw_solution"]).strip() != sol.strip():
                     raise SecurityBoundaryError(f"raw_solve_contradiction_legacy:{ck}")
                 if ck not in clean_raw:
-                    clean_raw[ck] = {"cand_key": ck, "raw_solution": sol, "calls": int(r.get("solve_calls") or 1), "source": "legacy_verified"}
+                    clean_raw[ck] = {"cand_key": ck, "raw_solution": sol, "calls": int(r.get("solve_calls") or 1), "source": raw_src}
                     stats["legacy_verified_recovered"] += 1
             elif st in _LEGIT_SOLVER_TERMINALS_NO_BODY or st in _DETERMINISTIC_DRAFT_TERMINALS or st in _DETERMINISTIC_FIXED_REJECT_TERMINALS:
                 stats["legacy_locked_no_body_terminals"] += 1
             elif st in _CROSS_ITEM_REJECT_TERMINALS:
                 stats["legacy_cross_rejects_locked"] += 1
+
+    for p in legacy_terminals_paths:
+        if not p.exists():
+            continue
+        for r in read_jsonl(p):
+            stats["v2_legacy_terminals_rows"] += 1
+            _ingest_ver_row(r, "v2_legacy_terminals")
+
+    for p in legacy_verified_paths:
+        if not p.exists():
+            continue
+        for r in read_jsonl(p):
+            stats["legacy_ver_rows"] += 1
+            _ingest_ver_row(r, "legacy_verified")
 
     return clean_raw, ver_ledger, stats
 
@@ -367,17 +422,11 @@ def _load_clean_judge_tickets_strict(
     v2_ticket_paths: Sequence[Path],
     legacy_judged_paths: Sequence[Path],
     prior_ver_ledger: Mapping[str, Mapping[str, Any]],
-) -> Tuple[Dict[Tuple[str, int], Dict[int, Dict[str, Any]]], Dict[str, int]]:
-    """Load clean tickets with strict binding to prior `verified_ready_for_judge` + metadata!
-
-    FAILS CLOSED on:
-    - any tech-failed ticket (`tech_failure:` / `fatal_endpoint:`)
-    - any ticket attached to a non-verified / missing-body / `solver_failed` candidate
-    - contradicting response texts for same `(cand_key, v_idx, attempt)`
-    - `parse_ok=True` ticket missing `response_text`
-    """
+) -> Tuple[Dict[Tuple[str, int], Dict[int, Dict[str, Any]]], Dict[str, int], Dict[str, Dict[str, Any]]]:
+    """Load clean tickets with strict binding to prior `verified_ready_for_judge` + metadata!"""
     by_slot: Dict[Tuple[str, int], Dict[int, Dict[str, Any]]] = defaultdict(dict)
-    stats = {"v2_tickets_seen": 0, "legacy_tickets_seen": 0, "clean_tickets_kept": 0, "legacy_prefilter_rows": 0}
+    legacy_judged_rows: Dict[str, Dict[str, Any]] = {}
+    stats = {"v2_tickets_seen": 0, "legacy_tickets_seen": 0, "clean_tickets_kept": 0, "legacy_prefilter_rows": 0, "legacy_judged_rows": 0}
 
     def _ingest(ck: str, t: Mapping[str, Any], meta: Optional[Mapping[str, Any]] = None) -> None:
         if not ck or not isinstance(t, Mapping):
@@ -445,6 +494,14 @@ def _load_clean_judge_tickets_strict(
             continue
         for r in read_jsonl(p):
             ck = str(r.get("cand_key") or "").strip()
+            if not ck:
+                raise SecurityBoundaryError("legacy_judged_missing_cand_key")
+            if int(r.get("tech_failures") or 0) > 0 or bool(r.get("fatal_error")) or str(r.get("outcome") or "") == "failed":
+                raise SecurityBoundaryError(f"prior_judge_tech_failure_blocks_auto_retry:{ck}")
+            if ck in legacy_judged_rows:
+                raise SecurityBoundaryError(f"legacy_judged_duplicate_cand_key:{ck}")
+            legacy_judged_rows[ck] = dict(r)
+            stats["legacy_judged_rows"] += 1
             if r.get("prefilter_hit"):
                 stats["legacy_prefilter_rows"] += 1
                 continue
@@ -459,7 +516,7 @@ def _load_clean_judge_tickets_strict(
         if 0 in amap and 1 in amap and bool(amap[0].get("parse_ok")):
             raise SecurityBoundaryError(f"ticket_illegal_retry_after_parse_ok:{ck}|v{vi}")
     stats["clean_tickets_kept"] = sum(len(v) for v in by_slot.values())
-    return dict(by_slot), stats
+    return dict(by_slot), stats, legacy_judged_rows
 
 
 def _slot_is_complete(att_map: Mapping[int, Mapping[str, Any]], max_parse_retries: int) -> bool:
@@ -601,17 +658,26 @@ def audit_prior_run(
         round_idx=round_idx, expected_batch_id=expected_batch_id,
     )
     rdir = prior_run_dir / f"round_{round_idx}"
+    _assert_clean_done_round_artifacts(prior_rdir=rdir, round_idx=round_idx, proof=proof)
     drafts, d_stats = _load_clean_drafts_strict([rdir / f"drafts_r{round_idx}.jsonl"])
     clean_raw, ver_ledger, s_stats = _load_prior_verify_state_strict(
         raw_solve_paths=[rdir / f"raw_solves_r{round_idx}.jsonl"],
         legacy_verified_paths=[rdir / f"verified_r{round_idx}.jsonl"],
+        legacy_terminals_paths=[rdir / f"legacy_terminals_r{round_idx}.jsonl"],
     )
-    tickets, t_stats = _load_clean_judge_tickets_strict(
+    tickets, t_stats, legacy_judged_rows = _load_clean_judge_tickets_strict(
         v2_ticket_paths=[rdir / f"vote_tickets_r{round_idx}.jsonl"],
         legacy_judged_paths=[rdir / f"judged_r{round_idx}.jsonl"],
         prior_ver_ledger=ver_ledger,
     )
-    planned_drafts = len(single_rows) * 8
+    # Also enforce Inbox #68 + #70 prefix closure & legacy judge-group check inside read-only audit!
+    dummy_band = snap.get("band_by_sid") or {}
+    d_jobs_aud = _plan_round_drafts(
+        single_rows, round_idx=round_idx, band_by_sid=dummy_band,
+        previous_by_sid={str(r["source_id"]): [{"problem": str(h.get("problem") or ""), "status": "locked_slot1_cd"} for h in r.get("homeworks") or []] for r in single_rows},
+    )
+    _check_prefix_closure(proof, d_jobs_aud, drafts, ver_ledger, clean_raw, tickets, round_idx, legacy_judged_rows=legacy_judged_rows)
+    planned_drafts = len(d_jobs_aud)
     complete_slots = sum(1 for am in tickets.values() if _slot_is_complete(am, max_parse_retries))
     return {
         "status": "PRIOR_AUDIT_OK",
@@ -654,12 +720,30 @@ def _check_budget(
     return False, "", new_elapsed
 
 
-def _check_prefix_closure(proof: Mapping[str, Any], draft_jobs: Sequence[Mapping[str, Any]], done_drafts: Mapping[str, Any], ver_ledger: Mapping[str, Any], clean_raw: Mapping[str, Any], round_idx: int) -> None:
-    """Enforce contiguous 0..K-1 prefix closure against logged complete waves!"""
+def _check_prefix_closure(
+    proof: Mapping[str, Any],
+    draft_jobs: Sequence[Mapping[str, Any]],
+    done_drafts: Mapping[str, Any],
+    ver_ledger: Mapping[str, Any],
+    clean_raw: Mapping[str, Any],
+    ticket_store: Mapping[Any, Any],
+    round_idx: int,
+    legacy_judged_rows: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> None:
+    """Enforce contiguous 0..K-1 prefix closure, no out-of-range items, exact call counts, and legacy judge groups (Inbox #68/#70)."""
     pk = str(proof.get("proof_kind") or "")
     if pk in ("not_started", "clean_done"):
         return
+    leg_j = dict(legacy_judged_rows or {})
     sld = proof.get("stage_last_done") or {}
+    summ = proof.get("summary") or {}
+    cands_cached: Optional[List[Dict[str, Any]]] = None
+    def _get_cands() -> List[Dict[str, Any]]:
+        nonlocal cands_cached
+        if cands_cached is None:
+            cands_cached = _expand_candidates_fixed_pos(draft_jobs, done_drafts, round_idx)
+        return cands_cached
+
     if "draft" in sld:
         k_d, tot_d = sld["draft"]
         if tot_d != len(draft_jobs):
@@ -670,21 +754,113 @@ def _check_prefix_closure(proof: Mapping[str, Any], draft_jobs: Sequence[Mapping
             dk = str(draft_jobs[i]["draft_key"])
             if dk not in done_drafts:
                 raise SecurityBoundaryError(f"indeterminate_prior_round:draft_prefix_gap:{dk}")
-    # If legacy budget stopped DURING verify_http, we cannot prove in-flight/unflushed keys were never issued!
+        if pk == "legacy_clean_budget" and "verify_http" not in sld and "verify" not in sld and "judge" not in sld:
+            if len(done_drafts) != k_d:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:draft_out_of_range_items:{len(done_drafts)}!={k_d}")
+            if "draft_calls" in summ:
+                d_calls = sum(int(d.get("calls") or 0) for d in done_drafts.values())
+                if d_calls != int(summ["draft_calls"]):
+                    raise SecurityBoundaryError(f"indeterminate_prior_round:draft_calls_mismatch:{d_calls}!={summ['draft_calls']}")
+            if int(summ.get("solve_calls", 0)) != 0 or ver_ledger or clean_raw or ticket_store or leg_j:
+                raise SecurityBoundaryError("indeterminate_prior_round:unexpected_stage2_or_3_data_after_draft_stop")
+
     if pk == "legacy_clean_budget" and ("verify_http" in sld or "verify" in sld):
-        if "verify_http" in sld and "verify" not in sld:
-            dn, tot = sld["verify_http"]
-            cands = _expand_candidates_fixed_pos(draft_jobs, done_drafts, round_idx)
-            if tot != len(cands):
-                raise SecurityBoundaryError(f"indeterminate_prior_round:verify_http_total_mismatch:{tot}!={len(cands)}")
-            # Prefix 0..dn-1 (including not_generated placeholders!) must be accounted in ver_ledger OR clean_raw
-            # If cc9633a buffered them in memory and exited before Stage 2B write, stop fail-closed!
-            if dn > 0 and not ver_ledger and not clean_raw:
-                raise SecurityBoundaryError(f"indeterminate_prior_round:verify_http_buffered_in_memory_unflushed:done={dn}")
-            for i in range(dn):
-                c = cands[i]
-                if c["cand_key"] not in ver_ledger and c["cand_key"] not in clean_raw:
-                    raise SecurityBoundaryError(f"indeterminate_prior_round:verify_http_prefix_gap:{c['cand_key']}")
+        if "verify_http" in sld and "verify" in sld:
+            if sld["verify_http"] != sld["verify"]:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:verify_http_vs_verify_mismatch:{sld['verify_http']}!={sld['verify']}")
+        dn, tot = sld["verify_http"] if "verify_http" in sld else sld["verify"]
+        cands = _get_cands()
+        if tot != len(cands):
+            raise SecurityBoundaryError(f"indeterminate_prior_round:verify_total_mismatch:{tot}!={len(cands)}")
+        if dn < 0 or dn > len(cands):
+            raise SecurityBoundaryError(f"indeterminate_prior_round:verify_done_out_of_range:{dn}/{len(cands)}")
+        if dn > 0 and not ver_ledger and not clean_raw:
+            raise SecurityBoundaryError(f"indeterminate_prior_round:verify_http_buffered_in_memory_unflushed:done={dn}")
+        prefix_keys: Set[str] = set()
+        for i in range(dn):
+            ck = cands[i]["cand_key"]
+            prefix_keys.add(ck)
+            if ck not in ver_ledger and ck not in clean_raw:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:verify_prefix_gap:{ck}")
+        actual_keys = set(ver_ledger.keys()) | set(clean_raw.keys())
+        extra_keys = actual_keys - prefix_keys
+        if extra_keys:
+            raise SecurityBoundaryError(f"indeterminate_prior_round:verify_out_of_range_items:{sorted(extra_keys)[:3]}")
+        if "solve_calls" in summ:
+            act_sc = sum(int(ver_ledger[k].get("solve_calls") or 0) if k in ver_ledger else int(clean_raw[k].get("calls") or 0) for k in prefix_keys)
+            if act_sc != int(summ["solve_calls"]):
+                raise SecurityBoundaryError(f"indeterminate_prior_round:solve_calls_mismatch:{act_sc}!={summ['solve_calls']}")
+        for (tck, _vi) in ticket_store:
+            if tck not in prefix_keys:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:ticket_outside_verify_prefix:{tck}")
+
+    if pk == "legacy_clean_budget":
+        va = summ.get("vote_accounting") if isinstance(summ.get("vote_accounting"), Mapping) else {}
+        if "judge" not in sld:
+            if leg_j or ticket_store or int(va.get("calls") or 0) != 0:
+                raise SecurityBoundaryError("indeterminate_prior_round:unexpected_judge_data_without_judge_stage_log")
+        else:
+            if "verify_http" not in sld and "verify" not in sld:
+                raise SecurityBoundaryError("indeterminate_prior_round:judge_stage_without_verify_log")
+            cands = _get_cands()
+            if len(done_drafts) != len(draft_jobs):
+                raise SecurityBoundaryError(f"indeterminate_prior_round:judge_stage_with_incomplete_drafts:{len(done_drafts)}!={len(draft_jobs)}")
+            dn_v, tot_v = sld["verify_http"] if "verify_http" in sld else sld["verify"]
+            if dn_v != len(cands) or tot_v != len(cands):
+                raise SecurityBoundaryError(f"indeterminate_prior_round:judge_stage_with_incomplete_verify:{dn_v}/{tot_v}!={len(cands)}")
+            kj, tot_j = sld["judge"]
+            if tot_j != len(cands):
+                raise SecurityBoundaryError(f"indeterminate_prior_round:judge_total_mismatch:{tot_j}!={len(cands)}")
+            if kj < 0 or kj > len(cands):
+                raise SecurityBoundaryError(f"indeterminate_prior_round:judge_done_out_of_range:{kj}/{len(cands)}")
+            j_prefix_keys: Set[str] = set()
+            j_calls_sum, j_retries_sum = 0, 0
+            for i in range(kj):
+                cand = cands[i]
+                ck = cand["cand_key"]
+                j_prefix_keys.add(ck)
+                jr = leg_j.get(ck)
+                if jr is None:
+                    raise SecurityBoundaryError(f"indeterminate_prior_round:judge_prefix_gap:{ck}")
+                pv = ver_ledger.get(ck)
+                if pv is not None and str(pv.get("status") or "") == "verified_ready_for_judge" and not bool(jr.get("prefilter_hit")):
+                    row_tk_cnt = 0
+                    for vi in range(VOTES_PER_PAIR):
+                        amap = ticket_store.get((ck, vi), {})
+                        if not _slot_is_complete(amap, MAX_PARSE_RETRIES_PER_VOTE):
+                            raise SecurityBoundaryError(f"indeterminate_prior_round:legacy_judge_incomplete_vote_slot:{ck}|v{vi}")
+                        base_seed = 100 + int(cand["pos_idx"]) * 17
+                        for att, tk in amap.items():
+                            exp_seed = base_seed + vi * 1009 + int(att) * 9176
+                            if tk.get("seed") is None or int(tk["seed"]) != exp_seed:
+                                raise SecurityBoundaryError(f"judge_ticket_seed_mismatch:{ck}|v{vi}|a{att}:got={tk.get('seed')},exp={exp_seed}")
+                            row_tk_cnt += 1
+                            if int(att) > 0:
+                                j_retries_sum += 1
+                    if "calls" in jr and int(jr["calls"]) != row_tk_cnt:
+                        raise SecurityBoundaryError(f"indeterminate_prior_round:legacy_judge_row_calls_mismatch:{ck}:{jr['calls']}!={row_tk_cnt}")
+                    j_calls_sum += row_tk_cnt
+                elif int(jr.get("calls") or 0) != 0:
+                    raise SecurityBoundaryError(f"indeterminate_prior_round:legacy_judge_unexpected_calls_nonverified:{ck}")
+            extra_j = set(leg_j.keys()) - j_prefix_keys
+            if extra_j:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:judge_out_of_range_items:{sorted(extra_j)[:3]}")
+            if "calls" in va and int(va["calls"]) != j_calls_sum:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:legacy_judge_calls_mismatch:{j_calls_sum}!={va['calls']}")
+            if "retries" in va and int(va["retries"]) != j_retries_sum:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:legacy_judge_retries_mismatch:{j_retries_sum}!={va['retries']}")
+
+    # Verify exact seed formula for ALL loaded tickets (including v2) during read-only audit as well!
+    if ticket_store:
+        pos_by_ck = {c["cand_key"]: int(c["pos_idx"]) for c in _get_cands()}
+        for (tck, vi), amap in ticket_store.items():
+            if tck not in pos_by_ck:
+                raise SecurityBoundaryError(f"ticket_orphan_cand_key:{tck}")
+            base_seed = 100 + pos_by_ck[tck] * 17
+            for att, tk in amap.items():
+                exp_seed = base_seed + vi * 1009 + int(att) * 9176
+                if tk.get("seed") is None or int(tk["seed"]) != exp_seed:
+                    raise SecurityBoundaryError(f"judge_ticket_seed_mismatch:{tck}|v{vi}|a{att}:got={tk.get('seed')},exp={exp_seed}")
 
 
 def _run_one_fill_round_v2(
@@ -724,24 +900,27 @@ def _run_one_fill_round_v2(
 
     draft_ckpt = rdir / f"drafts_r{round_idx}.jsonl"
     raw_solve_ckpt = rdir / f"raw_solves_r{round_idx}.jsonl"
+    legacy_term_ckpt = rdir / f"legacy_terminals_r{round_idx}.jsonl"
     ver_ckpt = rdir / f"verified_r{round_idx}.jsonl"
     ticket_ckpt = rdir / f"vote_tickets_r{round_idx}.jsonl"
     judge_ckpt = rdir / f"judged_r{round_idx}.jsonl"
     ckpt_lock = threading.Lock()
 
-    # 1) Positive 4-way proof of prior round state BEFORE trusting ANY empty file or missing key!
+    # 1) Positive 4-way proof + clean_done formal artifact check BEFORE trusting files or issuing ANY call!
     proof = _parse_prior_round_proof(
         prior_run_dir=prior_run_dir, prior_log_path=prior_log_path,
         round_idx=round_idx, expected_batch_id=source_batch_id,
     )
     prior_rdir = prior_run_dir / f"round_{round_idx}"
+    _assert_clean_done_round_artifacts(prior_rdir=prior_rdir, round_idx=round_idx, proof=proof)
 
     done_drafts, import_d_stats = _load_clean_drafts_strict([prior_rdir / f"drafts_r{round_idx}.jsonl"])
     clean_raw_solves, prior_ver_ledger, import_s_stats = _load_prior_verify_state_strict(
         raw_solve_paths=[prior_rdir / f"raw_solves_r{round_idx}.jsonl"],
         legacy_verified_paths=[prior_rdir / f"verified_r{round_idx}.jsonl"],
+        legacy_terminals_paths=[prior_rdir / f"legacy_terminals_r{round_idx}.jsonl"],
     )
-    ticket_store, import_t_stats = _load_clean_judge_tickets_strict(
+    ticket_store, import_t_stats, legacy_judged_rows = _load_clean_judge_tickets_strict(
         v2_ticket_paths=[prior_rdir / f"vote_tickets_r{round_idx}.jsonl"],
         legacy_judged_paths=[prior_rdir / f"judged_r{round_idx}.jsonl"],
         prior_ver_ledger=prior_ver_ledger,
@@ -750,9 +929,9 @@ def _run_one_fill_round_v2(
     prev_by_sid = {str(r["source_id"]): [dict(x) for x in (shared_previous_by_sid.get(str(r["source_id"])) or [])] for r in target_rows}
     draft_jobs = _plan_round_drafts(target_rows, round_idx=round_idx, band_by_sid=band_by_sid, previous_by_sid=prev_by_sid)
 
-    _check_prefix_closure(proof, draft_jobs, done_drafts, prior_ver_ledger, clean_raw_solves, round_idx)
+    _check_prefix_closure(proof, draft_jobs, done_drafts, prior_ver_ledger, clean_raw_solves, ticket_store, round_idx, legacy_judged_rows=legacy_judged_rows)
 
-    # Persist imported clean records into fresh self-contained v2 checkpoints
+    # Persist imported clean records + ALL prior terminal records (with raw_source) into fresh self-contained v2 checkpoints!
     if done_drafts:
         write_jsonl_0600(draft_ckpt, [done_drafts[k] for k in sorted(done_drafts)], allow_overwrite=False)
     if clean_raw_solves:
@@ -761,6 +940,15 @@ def _run_one_fill_round_v2(
             [{"cand_key": k, "raw_solution": clean_raw_solves[k]["raw_solution"], "status": "ok", "calls": clean_raw_solves[k]["calls"], "tech_failures": 0, "fatal_error": "", "imported_from": clean_raw_solves[k]["source"]} for k in sorted(clean_raw_solves)],
             allow_overwrite=False,
         )
+    if prior_ver_ledger:
+        lt_rows = []
+        for k in sorted(prior_ver_ledger):
+            r0 = dict(prior_ver_ledger[k])
+            raw_src = str(r0.pop("_raw_source", "legacy_verified"))
+            r0["imported_from"] = str(r0.get("imported_from") or raw_src)
+            r0["raw_source"] = str(r0.get("raw_source") or raw_src)
+            lt_rows.append(r0)
+        write_jsonl_0600(legacy_term_ckpt, lt_rows, allow_overwrite=False)
     imported_ticket_rows = [{"cand_key": ck, **amap[a], "imported": True} for (ck, _vi), amap in sorted(ticket_store.items()) for a in sorted(amap)]
     if imported_ticket_rows:
         write_jsonl_0600(ticket_ckpt, imported_ticket_rows, allow_overwrite=False)
@@ -934,13 +1122,24 @@ def _run_one_fill_round_v2(
     accepted_v2_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     ordered_ver: List[Dict[str, Any]] = []
     verifier_tech_failures = 0
+    deferred_replay_items = 0
     for c in candidates:
-        if _stop_if_budget():
-            ordered_ver.append({**c, "status": "solver_pending_budget", "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 0})
-            continue
         ck = c["cand_key"]
         sid = c["source_id"]
         pv_rec = prior_ver_ledger.get(ck)
+        if _stop_if_budget():
+            deferred_replay_items += 1
+            if pv_rec is not None:
+                # Inbox #70: NEVER overwrite a known prior terminal/verified record with solver_pending_budget!
+                pst_keep = str(pv_rec.get("status") or "")
+                keep_row = {**c, **{kk: vv for kk, vv in pv_rec.items() if kk != "_raw_source" and vv is not None}}
+                keep_row["status"] = pst_keep
+                keep_row["answer_verified"] = (pst_keep == "verified_ready_for_judge")
+                keep_row["replay_deferred_budget"] = True
+                ordered_ver.append(keep_row)
+            else:
+                ordered_ver.append({**c, "status": "solver_pending_budget", "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 0, "replay_deferred_budget": True})
+            continue
         if not c["generated"]:
             st = "draft_tech_failed" if c["draft_tech_error"] else "not_generated"
             vrec = {**c, "status": st, "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 1 if st == "draft_tech_failed" else 0}
@@ -979,6 +1178,8 @@ def _run_one_fill_round_v2(
             pst = str(pv_rec.get("status") or "")
             if pst in _CROSS_ITEM_REJECT_TERMINALS:
                 # Re-check deterministic rejection under current pos_idx replay!
+                if not str(c.get("problem") or "").strip():
+                    raise SecurityBoundaryError(f"legacy_body_lost_after_prior_change:{ck}:missing_problem")
                 forb_texts = list(all_forbidden_hw_texts_by_sid.get(sid) or []) + list(global_forbidden_hw_texts)
                 if c["version"] == SKILL_V1_NAME:
                     from t092_homework_screen.t092_skill_v2 import check_skill_v2_candidate_duplicate
@@ -1357,6 +1558,7 @@ def _run_one_fill_round_v2(
         len(done_drafts) == len(draft_jobs)
         and len(ordered_judged) == len(candidates)
         and pending_solve_items == 0
+        and deferred_replay_items == 0
         and incomplete_judge_items == 0
         and (j_calls - j_retries == vote_slots)
         and not any_unresolved_tech
@@ -1409,6 +1611,7 @@ def _run_one_fill_round_v2(
         "total_elapsed_s": round(prior_batch_elapsed_s + new_elapsed_s, 3),
         "budget_stop_reason": budget_stop_reason,
         "pending_solve_items": pending_solve_items,
+        "deferred_replay_items": deferred_replay_items,
         "incomplete_judge_items": incomplete_judge_items,
         "unresolved_draft_tech": unresolved_draft_tech,
         "unresolved_ver_tech": unresolved_ver_tech,
@@ -1420,9 +1623,11 @@ def _run_one_fill_round_v2(
         write_json_0600(rdir / f"fill_r{round_idx}_diag_summary.json", summary, allow_overwrite=True)
         return summary, [], list(target_rows)
 
-    # Inbox #67: if prior round already had a formal frozen manifest, verify slot-2 locks NEVER changed!
-    prior_formal_p = prior_rdir / f"j002_train_new_paired_r{round_idx}.jsonl"
-    if proof["proof_kind"] == "clean_done" and prior_formal_p.exists():
+    # Inbox #67/#70: if prior round was clean_done, formal frozen manifest MUST exist and locks NEVER change!
+    if proof["proof_kind"] == "clean_done":
+        prior_formal_p = prior_rdir / f"j002_train_new_paired_r{round_idx}.jsonl"
+        if not prior_formal_p.is_file():
+            raise SecurityBoundaryError(f"indeterminate_prior_round:missing_clean_done_manifest:r{round_idx}")
         old_locks = {str(r["source_id"]): (str(r.get("main_exam_1_id") or ""), str(r.get("main_exam_2_id") or ""), list(r.get("main_exam_order") or [])) for r in read_jsonl(prior_formal_p)}
         new_locks = {str(r["source_id"]): (str(r.get("main_exam_1_id") or ""), str(r.get("main_exam_2_id") or ""), list(r.get("main_exam_order") or [])) for r in newly_paired_rows}
         if old_locks != new_locks:
@@ -1514,11 +1719,12 @@ def run_fill_single84_v2(
     band_by_sid = {str(k): dict(v, lengths=tuple(v["lengths"])) for k, v in snap_prior["band_by_sid"].items()}
     our_16_stats = dict(snap_prior.get("our_16_stats") or {})
 
-    # Validate Round 1 proof BEFORE creating fresh run_dir so indeterminate runs leave zero debris!
-    _parse_prior_round_proof(
+    # Validate Round 1 proof + clean_done formal artifacts BEFORE creating fresh run_dir so indeterminate runs leave zero debris!
+    r1_proof_pre = _parse_prior_round_proof(
         prior_run_dir=prior_run_dir, prior_log_path=prior_log_path,
         round_idx=1, expected_batch_id=str(expected_batch_id or ""),
     )
+    _assert_clean_done_round_artifacts(prior_rdir=prior_run_dir / "round_1", round_idx=1, proof=r1_proof_pre)
 
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(str(run_dir), 0o700)
@@ -1579,8 +1785,12 @@ def run_fill_single84_v2(
         round_summaries.append(rs)
         if not rs.get("formal_handoff_written"):
             break
-        vm = {str(r["cand_key"]): r for r in read_jsonl(run_dir / f"round_{r_idx}" / f"verified_r{r_idx}.jsonl")}
-        jm = sorted(read_jsonl(run_dir / f"round_{r_idx}" / f"judged_r{r_idx}.jsonl"), key=lambda x: int(x.get("pos_idx", 0)))
+        r_ver_p = run_dir / f"round_{r_idx}" / f"verified_r{r_idx}.jsonl"
+        r_jdg_p = run_dir / f"round_{r_idx}" / f"judged_r{r_idx}.jsonl"
+        if not r_ver_p.is_file() or not r_jdg_p.is_file():
+            raise SecurityBoundaryError(f"round_feedback_artifacts_missing:r{r_idx}")
+        vm = {str(r["cand_key"]): r for r in read_jsonl(r_ver_p)}
+        jm = sorted(read_jsonl(r_jdg_p), key=lambda x: int(x.get("pos_idx", 0)))
         for jx in jm:
             vx = vm.get(str(jx["cand_key"])) or {}
             pt = str(vx.get("problem") or "").strip()
