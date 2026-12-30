@@ -147,6 +147,7 @@ def run_calibration(
     smoke: bool = False,
     is_mock: bool = False,
     allow_mock_calib: bool = False,
+    history_file: Optional[Path] = None,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
     """Run calibration on author (A/B) and deranged mismatch (E) pairs.
@@ -165,8 +166,9 @@ def run_calibration(
     if prompt_revision < 0 or prompt_revision > MAX_PROMPT_REVISIONS:
         raise SecurityBoundaryError(f"prompt_revision_limit_exceeded:{prompt_revision}>{MAX_PROMPT_REVISIONS}")
 
-    # Track prompt revision history so revision 0 cannot be re-run endlessly and revision 1 is max.
-    hist_path = run_dir / "calib_history.json"
+    # Track prompt revision history (supports external history_file across fresh rev0/rev1 RUN_DIRs!)
+    hist_path = Path(history_file) if history_file is not None else (run_dir / "calib_history.json")
+    assert_not_test_path(hist_path)
     hist: List[Dict[str, Any]] = []
     if hist_path.exists():
         try:
@@ -178,6 +180,8 @@ def run_calibration(
         raise SecurityBoundaryError(f"calibration_revision_already_used:{prompt_revision}")
     if prompt_revision == 1 and 0 not in used_revs and not allow_overwrite:
         raise SecurityBoundaryError("calibration_rev1_requires_prior_rev0_failure")
+    if prompt_revision == 1 and any(h.get("prompt_revision") == 0 and h.get("passed") is True for h in hist):
+        raise SecurityBoundaryError("calibration_rev0_already_passed")
 
     # Formal non-smoke calibration MUST have 94 unique IDs and 1-to-1 deranged mismatch bijection.
     if not smoke and expected_denom == CALIB_DENOM:
@@ -427,6 +431,7 @@ def run_screening(
     smoke: bool = False,
     is_mock: bool = False,
     allow_mock_calib: bool = False,
+    history_file: Optional[Path] = None,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
     """Screen train or dev self-built homework items against their worked example."""
@@ -477,11 +482,12 @@ def run_screening(
     if ckpt_path.exists():
         if not resume:
             raise FileExistsError(f"checkpoint_exists_without_resume:{ckpt_path}")
-        if meta_path.exists():
-            old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            for mk in ("split", "prompt_version", "calib_denom", "calib_is_mock", "is_mock"):
-                if old_meta.get(mk) != run_meta.get(mk):
-                    raise SecurityBoundaryError(f"resume_meta_mismatch:{mk}")
+        if not meta_path.exists():
+            raise SecurityBoundaryError("resume_meta_missing")
+        old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for mk in ("split", "prompt_version", "calib_denom", "calib_is_mock", "is_mock"):
+            if old_meta.get(mk) != run_meta.get(mk):
+                raise SecurityBoundaryError(f"resume_meta_mismatch:{mk}")
         for row in read_jsonl(ckpt_path):
             key = str(row.get("item_key") or "")
             if key:
@@ -755,9 +761,37 @@ def run_screening(
     )
     reconciled_sum = sum(int(outcome_counts.get(k, 0)) for k in reconcile_keys)
     processed_count = len(all_decisions)
-    assert reconciled_sum == processed_count, f"reconcile_mismatch:{reconciled_sum}!={processed_count}"
+    if reconciled_sum != processed_count:
+        raise RuntimeError(f"reconcile_mismatch:{reconciled_sum}!={processed_count}")
 
-    # Per-problem remaining C/D histogram (eligible non-excluded problems only)
+    # Per-problem remaining C/D histogram (eligible non-excluded problems only, deduplicated by normalized hw text!)
+    hw_text_by_key: Dict[Tuple[str, str], str] = {}
+    for rec in records:
+        rsid = str(rec.get("source_id") or "")
+        rvid = str(rec.get("variant_id") or "")
+        if rsid and rvid:
+            hw_text_by_key[(rsid, rvid)] = normalize_t023_text(str(rec.get("homework") or ""))
+
+    dedup_kept_by_sid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    dedup_diff_by_sid: Dict[str, Set[str]] = defaultdict(set)
+    dedup_dup_count = 0
+    for sid, items in kept_by_sid.items():
+        seen_norms: Set[str] = set()
+        seen_vids: Set[str] = set()
+        for it in items:
+            vid = str(it["variant_id"])
+            norm_hw = hw_text_by_key.get((sid, vid), "")
+            if vid in seen_vids or (norm_hw and norm_hw in seen_norms):
+                dedup_dup_count += 1
+                continue
+            seen_vids.add(vid)
+            if norm_hw:
+                seen_norms.add(norm_hw)
+            dedup_kept_by_sid[sid].append(it)
+            dedup_diff_by_sid[sid].add(str(it["difficulty"]))
+    kept_by_sid = dedup_kept_by_sid
+    kept_diff_by_sid = dedup_diff_by_sid
+
     rem_hist: Counter = Counter()
     for sid in eligible_sids:
         rem_hist[len(kept_by_sid.get(sid, []))] += 1
@@ -819,6 +853,7 @@ def run_screening(
         "processed_records": processed_count,
         "reconciled_sum": reconciled_sum,
         "reconcile_ok": (reconciled_sum == processed_count),
+        "duplicate_kept_deduped": dedup_dup_count,
         "outcomes": {k: int(outcome_counts.get(k, 0)) for k in reconcile_keys},
         "kept_c": int(outcome_counts.get("C", 0)),
         "kept_d": int(outcome_counts.get("D", 0)),
@@ -862,19 +897,24 @@ def export_j002_manifest(
     *,
     split: str,
     screen_manifest_path: Path,
+    screen_summary_path: Optional[Path] = None,
     records: Sequence[Mapping[str, Any]],
     out_jsonl_path: Path,
     t065_ref_map: Optional[Mapping[str, str]] = None,
+    origin_map: Optional[Mapping[Tuple[str, str], str]] = None,
+    exclude_sids: Optional[Set[str]] = None,
     enforce_min_threshold: bool = True,
     allow_overwrite: bool = False,
 ) -> Dict[str, Any]:
     """Export server-local 0600 JSONL matching J-002 (t093_error_explanation) exact contract.
 
-    Contract (per t093_error_explanation/README.md):
-    - source_id, split ('train'|'dev'), source_problem, source_answer
-    - optional ref_solution, ref_solution_verified, ref_solution_source ('t065_reused')
-    - homeworks: train >= 2, dev >= 1 distinct C/D self_built items with
-      {homework_id, problem, answer, grade_label, source_type, optional solution, optional difficulty}
+    Strictly validates:
+    - Full reconciled screen summary (`partial is False`, `reconcile_ok is True`,
+      `processed_records == total_records`, `failures == 0`).
+    - Explicit verified `self_generated` origin & zero overlap with `exclude_sids`.
+    - Non-empty homework `answer` (matching J-002 `manifest.py:45-56`).
+    - Distinct homework IDs AND distinct normalized homework texts before counting >=2 / >=1.
+    - Train >= 100 / Dev >= 50 minimum problem gate when `enforce_min_threshold=True`.
     """
     split_norm = str(split or "").strip().lower()
     if split_norm not in ("train", "dev"):
@@ -882,6 +922,24 @@ def export_j002_manifest(
     assert_not_test_path(screen_manifest_path)
     assert_not_test_path(out_jsonl_path)
 
+    if screen_summary_path is None:
+        raise SecurityBoundaryError("j002_export_requires_screen_summary")
+    assert_not_test_path(screen_summary_path)
+    if not screen_summary_path.exists():
+        raise FileNotFoundError(f"screen_summary_missing:{screen_summary_path}")
+    scr_sum = json.loads(screen_summary_path.read_text(encoding="utf-8"))
+    if str(scr_sum.get("split") or "").lower() != split_norm:
+        raise SecurityBoundaryError("j002_summary_split_mismatch")
+    if scr_sum.get("partial") is not False:
+        raise SecurityBoundaryError("j002_export_refuses_partial_screening")
+    if scr_sum.get("reconcile_ok") is not True:
+        raise SecurityBoundaryError("j002_export_refuses_unreconciled_screening")
+    if int(scr_sum.get("processed_records", -1)) != int(scr_sum.get("total_records", -2)):
+        raise SecurityBoundaryError("j002_export_refuses_incomplete_screening")
+    if int(scr_sum.get("failures", 1)) != 0:
+        raise SecurityBoundaryError("j002_export_refuses_failed_screening")
+
+    excl = set(exclude_sids or ())
     min_hw = 2 if split_norm == "train" else 1
     by_key: Dict[Tuple[str, str], Mapping[str, Any]] = {}
     for rec in records:
@@ -894,10 +952,16 @@ def export_j002_manifest(
     exported: List[Dict[str, Any]] = []
     skipped_insufficient_hw = 0
     skipped_missing_source = 0
+    skipped_empty_hw_answer = 0
+    skipped_unverified_origin = 0
+    skipped_excluded_sid = 0
 
     for entry in read_jsonl(screen_manifest_path):
         sid = str(entry.get("source_id") or "").strip()
         if not sid:
+            continue
+        if sid in excl:
+            skipped_excluded_sid += 1
             continue
         entry_split = str(entry.get("split") or "").strip().lower()
         if entry_split and entry_split != split_norm:
@@ -917,9 +981,16 @@ def export_j002_manifest(
             rec = by_key.get((sid, vid))
             if rec is None:
                 continue
+            if classify_origin(rec, sid=sid, origin_map=origin_map) != "self_generated":
+                skipped_unverified_origin += 1
+                continue
             hw_text = str(rec.get("homework") or "").strip()
             hw_norm = normalize_t023_text(hw_text)
             if not hw_norm or hw_norm in seen_hw_texts:
+                continue
+            hw_ans = "" if rec.get("homework_answer") is None else str(rec.get("homework_answer")).strip()
+            if not hw_ans:
+                skipped_empty_hw_answer += 1
                 continue
             if not source_problem:
                 source_problem = str(rec.get("example") or "").strip()
@@ -928,7 +999,7 @@ def export_j002_manifest(
             hw_item: Dict[str, Any] = {
                 "homework_id": vid,
                 "problem": hw_text,
-                "answer": "" if rec.get("homework_answer") is None else str(rec.get("homework_answer")).strip(),
+                "answer": hw_ans,
                 "grade_label": label,
                 "source_type": "self_built",
             }
@@ -965,6 +1036,13 @@ def export_j002_manifest(
 
     min_problems = TRAIN_MIN_PROBLEMS if split_norm == "train" else DEV_MIN_PROBLEMS
     below_min = len(exported) < min_problems
+    extra_counts = {
+        "skipped_insufficient_hw": skipped_insufficient_hw,
+        "skipped_missing_source": skipped_missing_source,
+        "skipped_empty_hw_answer": skipped_empty_hw_answer,
+        "skipped_unverified_origin": skipped_unverified_origin,
+        "skipped_excluded_sid": skipped_excluded_sid,
+    }
     if below_min and enforce_min_threshold:
         summary = {
             "status": "T092_EXPORT_J002_BELOW_MIN_NEED_SUPPLEMENT",
@@ -975,8 +1053,7 @@ def export_j002_manifest(
             "exported_problems": len(exported),
             "min_required_problems": min_problems,
             "exported_with_t065_ref": sum(1 for r in exported if r.get("ref_solution_source") == "t065_reused"),
-            "skipped_insufficient_hw": skipped_insufficient_hw,
-            "skipped_missing_source": skipped_missing_source,
+            **extra_counts,
             "manifest_written": False,
         }
         assert_no_text_leak_in_summary(summary)
@@ -992,8 +1069,7 @@ def export_j002_manifest(
         "exported_problems": written,
         "min_required_problems": min_problems,
         "exported_with_t065_ref": sum(1 for r in exported if r.get("ref_solution_source") == "t065_reused"),
-        "skipped_insufficient_hw": skipped_insufficient_hw,
-        "skipped_missing_source": skipped_missing_source,
+        **extra_counts,
         "manifest_written": True,
     }
     assert_no_text_leak_in_summary(summary)

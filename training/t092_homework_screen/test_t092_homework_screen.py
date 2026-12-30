@@ -25,6 +25,7 @@ from t092_homework_screen.t092_core import (
     build_judge_prompt,
     check_author_overlap_3way,
     check_prefilter_similar,
+    classify_origin,
     is_answer_only_solution,
     jaccard_5gram_ge_08,
     normalize_digits_for_prefilter,
@@ -660,6 +661,55 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             else:
                 sys.modules["pyarrow.parquet"] = old_pq
 
+    def test_classify_origin_never_guesses_from_variant_id(self) -> None:
+        self.assertEqual(classify_origin({"variant_id": "self_generated_v1"}, sid="s1"), "unknown")
+        self.assertEqual(classify_origin({"variant_id": "self_123"}, sid="s1"), "unknown")
+        self.assertEqual(classify_origin({"variant_id": "v1", "origin": "self_generated"}, sid="s1"), "self_generated")
+        self.assertEqual(classify_origin({"variant_id": "v1"}, sid="s1", origin_map={("s1", "v1"): "paper_transfer"}), "paper_transfer")
+
+    def test_prepare_calib_and_external_history_file(self) -> None:
+        from t092_homework_screen.t092_prepare import prepare_calibration_inputs
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            val_p = root / "val.jsonl"
+            val_p.write_text(
+                json.dumps({"source_id": "d1", "problem": GOOD_EX, "answer": "5"}) + "\n",
+                encoding="utf-8",
+            )
+            ref_p = root / "ref.jsonl"
+            ref_p.write_text(
+                json.dumps({"source_id": "d1", "verified": True, "ref_solution": GOOD_EX_SOL, "source_answer": "5"}) + "\n",
+                encoding="utf-8",
+            )
+            auth_p = root / "auth.json"
+            auth_p.write_text(
+                json.dumps({"d1": {"transfer_problem": "Transfer problem about tea and cake.", "transfer_answer": "6"}}),
+                encoding="utf-8",
+            )
+            prep = prepare_calibration_inputs(
+                val_path=val_p,
+                dev_ref_path=ref_p,
+                author_lookup_path=auth_p,
+                out_dir=root / "prep",
+                solver_fn=lambda _p: "Step 1: Set equations. Step 2: Solve cleanly. Final answer: \\boxed{6}.",
+                verify_fn=lambda s, g: "\\boxed{6}" in s and g == "6",
+            )
+            self.assertEqual(prep["status"], "T092_PREPARE_CALIB_OK")
+            self.assertEqual(prep["total_pairs"], 1)
+            self.assertEqual(prep["ready_both_solutions"], 1)
+            self.assertEqual(prep["counts"]["supplemented_hw_sol"], 1)
+
+            # External history_file enforces rev0 -> rev1 across separate fresh RUN_DIRs!
+            hist_f = root / "shared_hist.json"
+            author = _make_author_pairs(4)
+            mismatch = build_mismatch_pairs(author, seed=42)
+            fail_j = JudgeRunner(MockJudgeClient(lambda p, seed=None, i=0: '{"label":"A","failing_step":"","copy_works":true}'))
+            run_calibration(author_pairs=author, mismatch_pairs=mismatch, judge=fail_j, run_dir=root / "cal_rev0", expected_denom=4, min_pass=4, prompt_revision=0, history_file=hist_f)
+            r1 = run_calibration(author_pairs=author, mismatch_pairs=mismatch, judge=fail_j, run_dir=root / "cal_rev1", expected_denom=4, min_pass=4, prompt_revision=1, history_file=hist_f)
+            self.assertEqual(r1["status"], "T092_CALIB_STOP_FAILED")
+            with self.assertRaises(SecurityBoundaryError):
+                run_calibration(author_pairs=author, mismatch_pairs=mismatch, judge=fail_j, run_dir=root / "cal_rev1_dup", expected_denom=4, min_pass=4, prompt_revision=1, history_file=hist_f)
+
     def test_export_j002_manifest_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -670,19 +720,31 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
                     "source_id": "t1",
                     "qualified": [
                         {"variant_id": "v_c", "label": "C", "difficulty": "easy"},
+                        {"variant_id": "v_c_dup", "label": "C", "difficulty": "easy"},
                         {"variant_id": "v_d", "label": "D", "difficulty": "hard"},
                     ],
                 }) + "\n",
                 encoding="utf-8",
             )
             recs = [
-                {"source_id": "t1", "variant_id": "v_c", "example": GOOD_EX, "example_answer": "5", "homework": "hw C", "homework_answer": "4"},
-                {"source_id": "t1", "variant_id": "v_d", "example": GOOD_EX, "example_answer": "5", "homework": "hw D", "homework_answer": "3"},
+                {"source_id": "t1", "variant_id": "v_c", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw C", "homework_answer": "4"},
+                {"source_id": "t1", "variant_id": "v_c_dup", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "  hw  c ", "homework_answer": "4"},
+                {"source_id": "t1", "variant_id": "v_d", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw D", "homework_answer": "3"},
             ]
+            sum_ok = root / "summary_ok.json"
+            sum_ok.write_text(json.dumps({"split": "train", "partial": False, "reconcile_ok": True, "processed_records": 3, "total_records": 3, "failures": 0}), encoding="utf-8")
+            sum_part = root / "summary_part.json"
+            sum_part.write_text(json.dumps({"split": "train", "partial": True, "reconcile_ok": True, "processed_records": 2, "total_records": 3, "failures": 0}), encoding="utf-8")
+
+            # Partial summary refused!
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(split="train", screen_manifest_path=man_in, screen_summary_path=sum_part, records=recs, out_jsonl_path=root / "bad.jsonl", enforce_min_threshold=False)
+
             out_j = root / "j002_train.jsonl"
             res_below = export_j002_manifest(
                 split="train",
                 screen_manifest_path=man_in,
+                screen_summary_path=sum_ok,
                 records=recs,
                 out_jsonl_path=root / "j002_blocked.jsonl",
                 t065_ref_map={"t1": GOOD_EX_SOL},
@@ -696,6 +758,7 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             res = export_j002_manifest(
                 split="train",
                 screen_manifest_path=man_in,
+                screen_summary_path=sum_ok,
                 records=recs,
                 out_jsonl_path=out_j,
                 t065_ref_map={"t1": GOOD_EX_SOL},
@@ -707,9 +770,18 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             row = json.loads(out_j.read_text(encoding="utf-8").strip())
             self.assertEqual(row["split"], "train")
             self.assertEqual(row["ref_solution_source"], "t065_reused")
-            self.assertEqual(len(row["homeworks"]), 2)
+            self.assertEqual(len(row["homeworks"]), 2)  # duplicate hw C dropped!
             self.assertEqual(row["homeworks"][0]["source_type"], "self_built")
             self.assertEqual(row["homeworks"][0]["grade_label"], "C")
+
+            # Empty homework answer dropped -> insufficient hw -> 0 exported
+            recs_no_ans = [dict(r, homework_answer="") if r["variant_id"] == "v_d" else r for r in recs]
+            res_ea = export_j002_manifest(
+                split="train", screen_manifest_path=man_in, screen_summary_path=sum_ok,
+                records=recs_no_ans, out_jsonl_path=root / "j002_ea.jsonl", enforce_min_threshold=False,
+            )
+            self.assertEqual(res_ea["exported_problems"], 0)
+            self.assertEqual(res_ea["skipped_empty_hw_answer"], 1)
 
     def test_cli_end_to_end_subprocess(self) -> None:
         repo_root = Path(__file__).resolve().parent

@@ -78,26 +78,45 @@ def _load_records(path: Path) -> List[Dict[str, Any]]:
     raise ValueError(f"unsupported_records_format:{path.suffix}")
 
 
-def _load_id_set(path: Optional[Path]) -> Set[str]:
-    if path is None or not path.exists():
+def _load_id_set(path: Optional[Path], *, required: bool = False) -> Set[str]:
+    """Load one or more comma-separated ID files strictly (missing/empty fails when required!)."""
+    if path is None:
+        if required:
+            raise SecurityBoundaryError("required_exclude_sids_missing")
         return set()
-    assert_not_test_path(path)
+    raw_parts = [p.strip() for p in str(path).split(",") if p.strip()]
+    if not raw_parts:
+        if required:
+            raise SecurityBoundaryError("required_exclude_sids_empty")
+        return set()
     out: Set[str] = set()
-    if path.suffix.lower() == ".jsonl":
-        for r in read_jsonl(path):
-            sid = str(r.get("source_id") or r.get("problem_id") or "").strip()
-            if sid:
-                out.add(sid)
-    elif path.suffix.lower() == ".json":
-        obj = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(obj, list):
-            for item in obj:
-                if isinstance(item, str):
-                    out.add(item.strip())
-                elif isinstance(item, dict):
-                    sid = str(item.get("source_id") or item.get("problem_id") or "").strip()
-                    if sid:
-                        out.add(sid)
+    for part in raw_parts:
+        p = Path(part)
+        assert_not_test_path(p)
+        if not p.exists():
+            raise FileNotFoundError(f"id_set_file_missing:{p}")
+        if p.suffix.lower() == ".jsonl":
+            for r in read_jsonl(p):
+                sid = str(r.get("source_id") or r.get("problem_id") or "").strip()
+                if sid:
+                    out.add(sid)
+        elif p.suffix.lower() == ".json":
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, str):
+                        if item.strip():
+                            out.add(item.strip())
+                    elif isinstance(item, dict):
+                        sid = str(item.get("source_id") or item.get("problem_id") or "").strip()
+                        if sid:
+                            out.add(sid)
+            else:
+                raise ValueError(f"id_set_json_must_be_list:{p}")
+        else:
+            raise ValueError(f"unsupported_id_set_format:{p.suffix}")
+    if required and not out:
+        raise SecurityBoundaryError("required_exclude_sids_loaded_empty")
     return out
 
 
@@ -245,6 +264,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         max_wall_seconds=args.max_wall_seconds,
         smoke=args.smoke,
         is_mock=bool(args.mock_mode),
+        history_file=Path(args.history_file) if args.history_file else None,
         allow_overwrite=args.allow_overwrite,
     )
     print(format_machine_summary(res))
@@ -266,7 +286,9 @@ def _cmd_screen(args: argparse.Namespace) -> int:
     verify_fn = None if (args.mock_mode or args.allow_fallback_equiv) else (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
     if str(args.split).strip().lower() == "train" and not args.exclude_sids and not args.allow_empty_exclude:
         raise SecurityBoundaryError("train_screen_requires_exclude_sids")
-    t065_sids = _load_id_set(Path(args.t065_ref_sids)) if args.t065_ref_sids else (set(ref_map) if ref_map else None)
+    excl_required = (str(args.split).strip().lower() == "train" and not args.allow_empty_exclude)
+    excl_sids = _load_id_set(Path(args.exclude_sids) if args.exclude_sids else None, required=excl_required)
+    t065_sids = _load_id_set(Path(args.t065_ref_sids), required=False) if args.t065_ref_sids else (set(ref_map) if ref_map else None)
     res = run_screening(
         split=args.split,
         records=records,
@@ -277,7 +299,7 @@ def _cmd_screen(args: argparse.Namespace) -> int:
         prompt_version=args.prompt_version,
         author_transfer_by_sid=_load_author_lookup(Path(args.author_lookup)) if args.author_lookup else None,
         origin_map=_load_origin_map(Path(args.t023_measured)) if args.t023_measured else None,
-        exclude_sids=_load_id_set(Path(args.exclude_sids)) if args.exclude_sids else None,
+        exclude_sids=excl_sids,
         t065_ref_sids=t065_sids,
         solver_fn=solver_fn,
         verify_fn=verify_fn,
@@ -339,6 +361,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_cal.add_argument("--num-gpus", type=int, default=0)
     p_cal.add_argument("--max-wall-seconds", type=int, default=3600)
     p_cal.add_argument("--smoke", action="store_true")
+    p_cal.add_argument("--history-file", default=None)
     p_cal.add_argument("--allow-fallback-equiv", action="store_true")
     p_cal.add_argument("--allow-overwrite", action="store_true")
 
@@ -381,11 +404,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_exp = sub.add_parser("export-j002", help="Export validated J-002 (t093_error_explanation) handoff JSONL")
     p_exp.add_argument("--split", required=True)
     p_exp.add_argument("--screen-manifest", required=True)
+    p_exp.add_argument("--screen-summary", required=True)
     p_exp.add_argument("--records", required=True)
     p_exp.add_argument("--out-jsonl", required=True)
     p_exp.add_argument("--t065-ref-solutions", default=None)
+    p_exp.add_argument("--t023-measured", default=None)
+    p_exp.add_argument("--exclude-sids", default=None)
     p_exp.add_argument("--allow-below-min", action="store_true")
     p_exp.add_argument("--allow-overwrite", action="store_true")
+
+    p_prep = sub.add_parser("prepare-calib", help="Assemble non-test dev author calibration pairs (no student scores)")
+    p_prep.add_argument("--val-path", required=True)
+    p_prep.add_argument("--dev-ref-path", required=True)
+    p_prep.add_argument("--author-lookup", required=True)
+    p_prep.add_argument("--out-dir", required=True)
+    p_prep.add_argument("--smoke-count", type=int, default=4)
+    p_prep.add_argument("--solver-vllm-urls", default="")
+    p_prep.add_argument("--solver-model", default="qwen3.6-27b")
+    p_prep.add_argument("--solver-max-tokens", type=int, default=2048)
+    p_prep.add_argument("--solver-enable-thinking", action="store_true")
+    p_prep.add_argument("--mock-solver", default=None)
+    p_prep.add_argument("--allow-fallback-equiv", action="store_true")
+    p_prep.add_argument("--allow-overwrite", action="store_true")
 
     args = ap.parse_args(argv)
     try:
@@ -397,15 +437,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_screen(args)
         if args.cmd == "test-tag":
             return _cmd_test_tag(args)
+        if args.cmd == "prepare-calib":
+            from t092_homework_screen.t092_prepare import prepare_calibration_inputs
+            solver_fn = _make_solver(args)
+            verify_fn = None if (args.mock_solver or args.allow_fallback_equiv) else (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
+            res = prepare_calibration_inputs(
+                val_path=Path(args.val_path),
+                dev_ref_path=Path(args.dev_ref_path),
+                author_lookup_path=Path(args.author_lookup),
+                out_dir=Path(args.out_dir),
+                smoke_count=args.smoke_count,
+                solver_fn=solver_fn,
+                verify_fn=verify_fn,
+                allow_overwrite=bool(args.allow_overwrite),
+            )
+            print(format_machine_summary(res))
+            return int(res["rc"])
         if args.cmd == "export-j002":
             from t092_homework_screen.t092_pipeline import export_j002_manifest
             ref_map = _load_ref_solutions(Path(args.t065_ref_solutions)) if args.t065_ref_solutions else {}
+            excl_sids = _load_id_set(Path(args.exclude_sids), required=False) if args.exclude_sids else None
+            origin_map = _load_origin_map(Path(args.t023_measured)) if args.t023_measured else None
             res = export_j002_manifest(
                 split=args.split,
                 screen_manifest_path=Path(args.screen_manifest),
+                screen_summary_path=Path(args.screen_summary),
                 records=_load_records(Path(args.records)),
                 out_jsonl_path=Path(args.out_jsonl),
                 t065_ref_map=ref_map,
+                origin_map=origin_map,
+                exclude_sids=excl_sids,
                 enforce_min_threshold=not bool(args.allow_below_min),
                 allow_overwrite=bool(args.allow_overwrite),
             )

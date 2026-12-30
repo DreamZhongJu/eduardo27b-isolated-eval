@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-OUT_ZIP = ROOT / "t092-homework-screen-kit-v3.zip"
+OUT_ZIP = ROOT / "t092-homework-screen-kit-v4.zip"
 ALLOW_FILES = (
     "README.md",
     "run_t092_stage1.sh",
@@ -15,6 +15,7 @@ ALLOW_FILES = (
     "t092_homework_screen/t092_core.py",
     "t092_homework_screen/t092_inventory.py",
     "t092_homework_screen/t092_client.py",
+    "t092_homework_screen/t092_prepare.py",
     "t092_homework_screen/t092_pipeline.py",
     "t092_homework_screen/t092_cli.py",
 )

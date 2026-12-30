@@ -524,7 +524,11 @@ def difficulty_bucket(variant: Mapping[str, Any]) -> str:
 
 
 def classify_origin(variant: Mapping[str, Any], *, sid: str, origin_map: Optional[Mapping[Tuple[str, str], str]] = None) -> str:
-    """Classify homework origin cleanly without leaking arbitrary strings."""
+    """Classify homework origin strictly from explicit origin_map or structured origin field.
+
+    NEVER guesses self_generated from variant_id prefixes; unknown sources return 'unknown'
+    and are rejected from the main self-built exam/training pool.
+    """
     vid = str(variant.get("variant_id") or "").strip()
     if origin_map is not None:
         mapped = origin_map.get((str(sid), vid))
@@ -532,24 +536,19 @@ def classify_origin(variant: Mapping[str, Any], *, sid: str, origin_map: Optiona
             low = str(mapped).strip().lower()
             if "paper" in low and "transfer" in low:
                 return "paper_transfer"
-            if "self" in low:
+            if low in ("self_generated", "self_gen", "self_built", "supplement_self_generated"):
                 return "self_generated"
             return "other"
-    for key in ("origin", "source", "generation_tier"):
+    for key in ("origin", "source"):
         val = variant.get(key)
         if val is not None:
             low = str(val).strip().lower()
             if "paper" in low and "transfer" in low:
                 return "paper_transfer"
-            if "self_gen" in low or low == "self" or "supplement" in low:
+            if low in ("self_generated", "self_gen", "self_built", "supplement_self_generated"):
                 return "self_generated"
             if low:
                 return "other"
-    low_vid = vid.lower()
-    if "paper_transfer" in low_vid or "author_transfer" in low_vid:
-        return "paper_transfer"
-    if "self_generated" in low_vid or low_vid.startswith("self"):
-        return "self_generated"
     return "unknown"
 
 

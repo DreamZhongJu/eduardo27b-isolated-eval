@@ -20,6 +20,7 @@ CODE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_DIR="${T092_RUN_DIR:-}"
 BASE_PORT="${T092_BASE_PORT:-18410}"
 MAX_WALL_S="${T092_MAX_WALL_S:-10800}"
+PRIOR_ELAPSED_S="${T092_PRIOR_ELAPSED_S:-0}"
 MAX_REPLICAS="${T092_MAX_REPLICAS:-4}"
 CLEANUP_RESERVE_S=60
 
@@ -55,8 +56,6 @@ export PYTHONUNBUFFERED=1
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
-unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
-export NO_PROXY="127.0.0.1,localhost"
 export VLLM_CACHE_ROOT="${BASE}/cache/vllm"
 export TMPDIR="${BASE}/tmp"
 mkdir -p "${VLLM_CACHE_ROOT}" "${TMPDIR}"
@@ -70,10 +69,18 @@ if [[ "${MODE}" == "smoke" ]]; then
   fi
 fi
 
-if [[ "${MAX_WALL_S}" -gt 10800 || "${MAX_WALL_S}" -lt 90 ]]; then
+if [[ "${MAX_WALL_S}" -gt 10800 || "${MAX_WALL_S}" -lt 90 || "${PRIOR_ELAPSED_S}" -lt 0 ]]; then
   echo "status: T092_WALL_LIMIT_EXCEEDED"
   echo "rc: 4"
   exit 4
+fi
+if (( MAX_WALL_S + PRIOR_ELAPSED_S > 10800 )); then
+  MAX_WALL_S=$(( 10800 - PRIOR_ELAPSED_S ))
+  if (( MAX_WALL_S < 90 )); then
+    echo "status: T092_TOTAL_3H_BUDGET_EXHAUSTED"
+    echo "rc: 2"
+    exit 2
+  fi
 fi
 if [[ "${MAX_REPLICAS}" -gt 4 || "${MAX_REPLICAS}" -lt 1 ]]; then
   echo "status: T092_GPU_LIMIT_EXCEEDED"
@@ -85,9 +92,9 @@ SCRIPT_START_EPOCH="$(date +%s)"
 mkdir -p "${RUN_DIR}/logs"
 chmod 700 "${RUN_DIR}"
 
-# Mode: 0-GPU read-only deep inventory (always writes to fresh RUN_DIR)
+# Mode: 0-GPU read-only deep inventory (always writes to fresh RUN_DIR, GPU masked explicitly)
 if [[ "${MODE}" == "inventory" ]]; then
-  exec "${FAST_PY}" -B -m t092_homework_screen.t092_cli inventory \
+  exec env CUDA_VISIBLE_DEVICES="" "${FAST_PY}" -B -m t092_homework_screen.t092_cli inventory \
     --base-dir "${BASE}" \
     --check-imports \
     --out-json "${RUN_DIR}/inventory_summary.json" \
@@ -145,8 +152,12 @@ if [[ "${MAX_REPLICAS}" -gt 4 ]]; then
 fi
 USED_GPUS=$((MAX_REPLICAS * 2))
 USED_GPU_LIST=()
+USED_GPU_UUID_LIST=()
 for i in $(seq 0 $((USED_GPUS - 1))); do
-  USED_GPU_LIST+=("${IDLE_GPUS[$i]}")
+  gidx_sel="${IDLE_GPUS[$i]}"
+  USED_GPU_LIST+=("${gidx_sel}")
+  guuid_sel="$(printf '%s\n' "${GPU_RAW}" | awk -F',' -v idx="${gidx_sel}" '{gsub(/ /,""); if ($1==idx) print $2}')"
+  USED_GPU_UUID_LIST+=("${guuid_sel}")
 done
 DEFAULT_CONC="${T092_CONCURRENCY:-$((MAX_REPLICAS * 16))}"
 
@@ -189,21 +200,40 @@ cleanup() {
     fi
   done
   echo "survived_pgids: ${survived_pgids}"
-  if AFTER_RAW="$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits 2>/dev/null)"; then
+  local release_bad=0
+  if [[ "${survived_pgids}" -gt 0 ]]; then
+    release_bad=1
+  fi
+  if AFTER_RAW="$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits 2>/dev/null)" && \
+     AFTER_APPS="$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader 2>/dev/null)"; then
     local used_after=""
     local leaked=0
-    for ug in "${USED_GPU_LIST[@]}"; do
+    local app_leaked=0
+    for i in "${!USED_GPU_LIST[@]}"; do
+      local ug="${USED_GPU_LIST[$i]}"
+      local uu="${USED_GPU_UUID_LIST[$i]:-}"
       local m
       m="$(printf '%s\n' "${AFTER_RAW}" | awk -F',' -v idx="${ug}" '{gsub(/ /,""); if ($1==idx) print $2}')"
       used_after="${used_after}${ug}:${m:-err}MiB "
       if [[ -z "${m}" || "${m}" -ge 500 ]]; then
         leaked=$((leaked + 1))
       fi
+      if [[ -n "${uu}" ]] && printf '%s\n' "${AFTER_APPS}" | sed 's/ //g' | grep -qxF "${uu}"; then
+        app_leaked=$((app_leaked + 1))
+      fi
     done
     echo "used_gpus_after_release: ${used_after}"
     echo "used_gpus_leaked: ${leaked}"
+    echo "used_gpu_apps_leaked: ${app_leaked}"
+    if [[ "${leaked}" -gt 0 || "${app_leaked}" -gt 0 ]]; then
+      release_bad=1
+    fi
   else
     echo "used_gpus_after_release: query_failed"
+    release_bad=1
+  fi
+  if [[ "${release_bad}" -ne 0 && "${exit_rc}" -eq 0 ]]; then
+    exit 6
   fi
   exit "${exit_rc}"
 }

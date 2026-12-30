@@ -135,6 +135,7 @@ def parse_quota_net_free_gib(quota_text: str) -> Dict[str, Any]:
                 hard_free = round(hard - used, 2) if hard > 0 else None
                 return {
                     "parsed": True,
+                    "device": parts[0],
                     "used_gib": round(used, 2),
                     "soft_limit_gib": round(soft, 2),
                     "hard_limit_gib": round(hard, 2),
@@ -162,7 +163,19 @@ def _check_disk(paths: Sequence[str] = ("/data", "/dev/shm")) -> Dict[str, Any]:
             quota_raw = subprocess.check_output(["quota", "-s"], stderr=subprocess.DEVNULL, text=True, timeout=10)
         except Exception:
             quota_raw = ""
-    out["quota_parsed"] = parse_quota_net_free_gib(quota_raw) if quota_raw else {"parsed": False}
+    df_dev = None
+    if shutil.which("df") is not None:
+        try:
+            df_out = subprocess.check_output(["df", "-P", "/data"], stderr=subprocess.DEVNULL, text=True, timeout=10)
+            lines = [ln.strip() for ln in df_out.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                df_dev = lines[-1].split()[0]
+        except Exception:
+            df_dev = None
+    qp = parse_quota_net_free_gib(quota_raw) if quota_raw else {"parsed": False}
+    qp["data_df_device"] = df_dev
+    qp["device_match_data"] = bool(qp.get("parsed") and df_dev and qp.get("device") == df_dev)
+    out["quota_parsed"] = qp
     out["estimated_j001_write_mb"] = ESTIMATED_J001_WRITE_MB
     return out
 
@@ -542,6 +555,15 @@ def run_inventory(
             dev500_stats["load_error"] = type(exc).__name__
             load_errors.append(f"dev500_ids:{type(exc).__name__}")
 
+    disk_info = _check_disk()
+    if check_imports:
+        qp = disk_info.get("quota_parsed") or {}
+        if not qp.get("parsed"):
+            load_errors.append("quota:unparsed")
+        elif qp.get("device_match_data") is not True:
+            load_errors.append(f"quota:device_mismatch:{qp.get('device')}!={qp.get('data_df_device')}")
+        elif qp.get("soft_net_free_gib") is not None and float(qp["soft_net_free_gib"]) < 0.5:
+            load_errors.append(f"quota:soft_net_low:{qp['soft_net_free_gib']}")
     ok = (len(load_errors) == 0)
     result = {
         "status": "T092_INVENTORY_OK" if ok else "T092_INVENTORY_FAILED",
@@ -550,7 +572,7 @@ def run_inventory(
         "failures": len(load_errors),
         "load_errors": load_errors,
         "gpu": _check_gpu_idle(),
-        "disk": _check_disk(),
+        "disk": disk_info,
         "package_versions": pkg_versions,
         "qwen4_env_packages": qwen4_env_probe,
         "import_checks": import_checks,
