@@ -1,8 +1,10 @@
-"""CLI entrypoint for item 42 old-homework Near/Far unpicked evaluation.
+"""CLI entrypoint for item 42/51 old-homework Near/Far unpicked evaluation.
 
-Directly reads J-001's verified JSONL schemas (`dev_author_smoke_ready.jsonl`, `dev_author_94.jsonl`,
-`dev_records.jsonl`, `train_records_288.jsonl`) and optional J-001 judge-label JSONL.
-Zero raw text printed to stdout; writes 0600 exclusive JSONL details inside `/dev/shm/zhujie_a_group/...`.
+Live mode requires --teacher-url, --student-url, --judge-url, and --tokenizer-path:
+  - Uses real async `llm_judge_fn` wired to `OpenAIChatBackend` (exact cli.py pattern).
+  - Uses real HF `AutoTokenizer.from_pretrained(..., trust_remote_code=False)` + `make_hf_token_counter`.
+  - Cleanly closes all async HTTP backends in `finally`.
+CPU tests may explicitly pass `--synthetic-backend`.
 """
 from __future__ import annotations
 
@@ -11,9 +13,10 @@ import asyncio
 import json
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Optional, Sequence
 
-from .clients import OpenAIChatBackend, simple_whitespace_token_counter
+from .cli import _SyntheticStudentBackend, _SyntheticTeacherBackend, _synthetic_rule_verify
+from .clients import OpenAIChatBackend, make_hf_token_counter, simple_whitespace_token_counter
 from .constants import DTYPE, JUDGE_MODEL_NAME, STUDENT_MODEL_NAME, TEACHER_MODEL_NAME
 from .grading import HybridMathGrader
 from .isolation import assert_not_test_set_path
@@ -39,24 +42,29 @@ def load_j001_old_hw_rows(
     force_near_author_paper: bool = False,
     limit_problems: Optional[int] = None,
 ) -> list[dict[str, Any]]:
-    """Group J-001 per-(example, homework) JSONL rows into per-source_id problem records."""
     lbl_map: dict[tuple[str, str], str] = {}
-    if judge_labels_path is not None and judge_labels_path.is_file():
+    if judge_labels_path is not None:
+        if not judge_labels_path.is_file():
+            raise FileNotFoundError(f"missing judge_labels_path: {judge_labels_path}")
         for jr in _read_jsonl(judge_labels_path):
             sid = str(jr.get("source_id") or "").strip()
             vid = str(jr.get("variant_id") or jr.get("homework_id") or "").strip()
             lbl = str(jr.get("final_label") or jr.get("grade_label") or jr.get("label") or "").strip().upper()
-            if sid and vid and lbl:
-                lbl_map[(sid, vid)] = lbl
+            if not sid or not vid or not lbl:
+                raise ValueError(f"incomplete judge label row: source_id={sid!r} vid={vid!r} label={lbl!r}")
+            lbl_map[(sid, vid)] = lbl
 
     raw_rows = _read_jsonl(records_path)
     by_sid: dict[str, dict[str, Any]] = {}
     seen_hw: dict[str, set[str]] = defaultdict(set)
-    for r in raw_rows:
+    for idx, r in enumerate(raw_rows):
         sid = str(r.get("source_id") or "").strip()
         if not sid:
-            continue
+            raise ValueError(f"row {idx}: missing required source_id")
         assert_not_test_set_path(sid)
+        row_sp_raw = r.get("split")
+        if row_sp_raw is not None and str(row_sp_raw).strip().lower() != split_name:
+            raise ValueError(f"row {idx} ({sid}): split={row_sp_raw!r} != expected {split_name!r}")
         ex_p = str(r.get("example") or "").strip()
         ex_a = str(r.get("example_answer") or "").strip()
         ex_s = str(r.get("example_solution") or "").strip()
@@ -64,37 +72,41 @@ def load_j001_old_hw_rows(
         hw_a = str(r.get("homework_answer") or "").strip()
         hw_s = str(r.get("homework_solution") or "").strip()
         if not ex_p or not ex_a or not hw_p or not hw_a:
-            continue
+            raise ValueError(f"row {idx} ({sid}): missing required example/homework problem or answer")
         vid = str(r.get("variant_id") or r.get("homework_sid") or r.get("pair_id") or "").strip()
-        if not vid or vid in seen_hw[sid]:
-            continue
+        if not vid:
+            raise ValueError(f"row {idx} ({sid}): missing variant_id/homework_sid/pair_id")
+        if vid in seen_hw[sid]:
+            raise ValueError(f"row {idx} ({sid}): duplicate homework id {vid!r}")
         seen_hw[sid].add(vid)
 
         orig = str(r.get("origin") or ("author_paper" if force_near_author_paper else "")).strip().lower()
         st = "author_paper" if (force_near_author_paper or "paper" in orig or "author" in orig) else "self_built"
-        lbl = lbl_map.get((sid, vid)) or str(r.get("grade_label") or r.get("final_label") or ("A" if force_near_author_paper else "")).strip().upper()
+        prefilter_hit = bool(r.get("prefilter_hit") is True or str(r.get("label_source") or "").strip().lower() == "prefilter")
+        lbl = lbl_map.get((sid, vid)) or str(r.get("grade_label") or r.get("final_label") or r.get("label") or ("A" if force_near_author_paper else "")).strip().upper()
 
         entry = by_sid.get(sid)
         if entry is None:
             entry = {
-                "source_id": sid,
-                "split": split_name,
-                "source_problem": ex_p,
-                "source_answer": ex_a,
+                "source_id": sid, "split": split_name,
+                "source_problem": ex_p, "source_answer": ex_a,
                 "ref_solution": ex_s if ex_s else None,
-                "ref_solution_verified": bool(ex_s),
-                "ref_solution_source": "j001_attached_verified" if ex_s else "missing",
+                "ref_solution_verified": bool(
+                    ex_s and (
+                        r.get("example_solution_verified") is True
+                        or r.get("ref_solution_verified") is True
+                        or bool(str(r.get("example_solution_key") or "").strip())
+                        or force_near_author_paper
+                    )
+                ),
+                "ref_solution_source": "j001_attached_verified" if (ex_s and (r.get("example_solution_verified") is True or r.get("ref_solution_verified") is True or bool(str(r.get("example_solution_key") or "").strip()) or force_near_author_paper)) else "missing",
                 "homeworks": [],
             }
             by_sid[sid] = entry
         entry["homeworks"].append({
-            "homework_id": vid,
-            "problem": hw_p,
-            "answer": hw_a,
-            "solution": hw_s,
-            "grade_label": lbl,
-            "source_type": st,
-            "origin": orig,
+            "homework_id": vid, "problem": hw_p, "answer": hw_a, "solution": hw_s,
+            "grade_label": lbl, "prefilter_hit": prefilter_hit,
+            "source_type": st, "origin": orig,
             "force_near_author_paper": bool(force_near_author_paper),
         })
 
@@ -105,50 +117,73 @@ def load_j001_old_hw_rows(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="J-002 item 42 old-homework near/far unpicked eval CLI")
+    ap = argparse.ArgumentParser(description="J-002 item 42/51 old-homework near/far unpicked eval CLI")
     ap.add_argument("--records", type=Path, required=True)
     ap.add_argument("--split", choices=("train", "dev"), required=True)
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--judge-labels", type=Path, default=None)
+    ap.add_argument("--reuse-example-teacher-dir", type=Path, default=None)
     ap.add_argument("--force-near-author-paper", action="store_true")
     ap.add_argument("--limit-problems", type=int, default=None)
-    ap.add_argument("--teacher-base-url", type=str, required=True)
-    ap.add_argument("--student-base-url", type=str, required=True)
-    ap.add_argument("--judge-base-url", type=str, required=True)
+    ap.add_argument("--teacher-url", type=str, default=None)
+    ap.add_argument("--student-url", type=str, default=None)
+    ap.add_argument("--judge-url", type=str, default=None)
+    ap.add_argument("--tokenizer-path", type=Path, default=None)
     ap.add_argument("--teacher-model", type=str, default=TEACHER_MODEL_NAME)
     ap.add_argument("--student-model", type=str, default=STUDENT_MODEL_NAME)
     ap.add_argument("--judge-model", type=str, default=JUDGE_MODEL_NAME)
     ap.add_argument("--bootstrap-samples", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--synthetic-backend", action="store_true")
     args = ap.parse_args(argv)
 
     rows = load_j001_old_hw_rows(
-        args.records,
-        split_name=args.split,
-        judge_labels_path=args.judge_labels,
-        force_near_author_paper=args.force_near_author_paper,
-        limit_problems=args.limit_problems,
+        args.records, split_name=args.split, judge_labels_path=args.judge_labels,
+        force_near_author_paper=args.force_near_author_paper, limit_problems=args.limit_problems,
     )
     if not rows:
         raise RuntimeError(f"NO_ELIGIBLE_ROWS loaded from {args.records}")
 
-    teacher_backend = OpenAIChatBackend(base_url=args.teacher_base_url, model=args.teacher_model)
-    student_backend = OpenAIChatBackend(base_url=args.student_base_url, model=args.student_model)
-    judge_backend = OpenAIChatBackend(base_url=args.judge_base_url, model=args.judge_model)
-    grader = HybridMathGrader(judge_backend=judge_backend)
-    summary = asyncio.run(
-        run_old_hw_unpicked_eval(
-            problem_rows=rows,
-            split_name=args.split,
-            run_dir=args.run_dir,
-            teacher_backend=teacher_backend,
-            student_backend=student_backend,
-            grader=grader,
-            count_tokens_fn=simple_whitespace_token_counter,
-            bootstrap_samples=args.bootstrap_samples,
-            seed=args.seed,
-        )
-    )
+    j_backend: Optional[OpenAIChatBackend] = None
+    if args.synthetic_backend:
+        t_backend: Any = _SyntheticTeacherBackend(make_first_slot_invalid=True)
+        s_backend: Any = _SyntheticStudentBackend()
+        grader = HybridMathGrader(rule_verify_fn=_synthetic_rule_verify)
+        tok_counter = simple_whitespace_token_counter
+    else:
+        if not (args.teacher_url and args.student_url and args.judge_url and args.tokenizer_path):
+            raise ValueError("Live mode requires --teacher-url, --student-url, --judge-url, and --tokenizer-path")
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(args.tokenizer_path), trust_remote_code=False)
+        tok_counter = make_hf_token_counter(tok)
+        t_backend = OpenAIChatBackend(base_url=args.teacher_url, model=args.teacher_model)
+        s_backend = OpenAIChatBackend(base_url=args.student_url, model=args.student_model)
+        j_backend = OpenAIChatBackend(base_url=args.judge_url, model=args.judge_model)
+
+        async def _llm_judge(msgs: list[dict[str, str]]) -> str:
+            res = await j_backend.chat_n(
+                messages=msgs, n=1, temperature=0.0, top_p=1.0, max_tokens=256, enable_thinking=False,
+            )
+            return str(res[0]["content"])
+
+        grader = HybridMathGrader(llm_judge_fn=_llm_judge)
+
+    closables = [b for b in (t_backend, s_backend, j_backend) if hasattr(b, "close")]
+
+    async def _run_and_close() -> dict[str, Any]:
+        try:
+            return await run_old_hw_unpicked_eval(
+                problem_rows=rows, split_name=args.split, run_dir=args.run_dir,
+                teacher_backend=t_backend, student_backend=s_backend, grader=grader,
+                count_tokens_fn=tok_counter, reuse_example_teacher_dir=args.reuse_example_teacher_dir,
+                bootstrap_samples=args.bootstrap_samples, seed=args.seed,
+            )
+        finally:
+            for c in closables:
+                await c.close()
+
+    summary = asyncio.run(_run_and_close())
     print(f"status: {summary['status']}")
     print(f"rc: {summary['rc']}")
     print(f"split: {summary['split']}")
@@ -156,6 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"calls: {summary['total_calls']}")
     print(f"failures: {summary['total_failures']}")
     print(f"problems_total: {summary['problems_total']}")
+    print(f"problems_reused_from_cache: {summary['problems_reused_from_cache']}")
     print(f"elapsed_s: {summary['elapsed_s']}")
     for r in summary["rows"]:
         b = "NA" if r["base_acc"] is None else f"{r['base_acc']*100:.2f}%"
@@ -163,7 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         d = "NA" if r["delta_pp"] is None else f"{r['delta_pp']:+.2f}pp"
         ci = r["ci95_pp"]
         cs = "NA" if ci["ci_low_pp"] is None else f"[{ci['ci_low_pp']:+.2f},{ci['ci_high_pp']:+.2f}]"
-        print(f"row_{r['cell']}: n_prob={r['n_problems']} n_hw={r['n_homeworks']} base={b} expl8={e} delta={d} ci95={cs} note={r['note']}")
+        print(f"row_{r['cell']}: exp_p={r['expected_problems']} n_prob={r['n_problems']} n_hw={r['n_homeworks']} all16={r['all_correct_16_problems']} inc_hw={r['incomplete_homeworks']} base={b} expl8={e} delta={d} ci95={cs} note={r['note']}")
     print(f"excluded_E: {summary['excluded_homeworks'].get('irrelevant_E', 0)}")
     print(f"excluded_unjudged: {summary['excluded_homeworks'].get('unjudged', 0)}")
     return int(summary["rc"])
