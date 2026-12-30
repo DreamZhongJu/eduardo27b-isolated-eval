@@ -1,16 +1,12 @@
-# j013_near_analysis（J-013 只读五项拆解工具）
+# j013_near_analysis v3（J-013 只读五项拆解 + 事项 217 同讲解两差之差表）
 
-独立、纯 CPU、零模型请求、零外部依赖（Python 3.8+ 标准库）的只读诊断脚本包。
-仅代码白名单，不含任何数据、日志、权重或密钥；输出仅含汇总数字与计数，禁止包含题目/答案/讲解/作答原文。
+独立、纯 CPU、零模型请求、零外部依赖（Python 3.8+ 标准库）、不实算哈希。
+仅代码白名单，不含任何数据、日志、权重或密钥；汇总 JSON 零原文，候选定位 JSONL 仅机内 `0o600` 留存。
 
-## 覆盖范围（收件箱第 1 条）
-1. **分组拆分**：分别统计 `dev_near51`（A/B 48 + 预筛 3）、`dev_author89`、`train_near140`（A/B 130 + 预筛 10）；连接 J-001 清单与原始裁判记录区分 A（换数字）、B（小改）、预筛、缺类及其他档。`calib_summary.json` 仅含聚合 `author_dist`，无逐题记录时绝不将论文 89 冒充 A/B。配对 95% 区间复用 `paired_bootstrap_ci_pp`（`seed=42`，`n_resamples=10000`）。
-2. **例题 16 次答对分档**：按 `example_attempts.jsonl` 真实 16 次答对数分 `0–4`、`5–11`、`12–16`，未判/缺测单列；A/B 合计与预筛分列。
-3. **同题近远对照**：`dev_near51`/`dev_author89` 对 `dev_far24`，`train_near140` 对 `train_far55`；另列训练换题同题可比覆盖（不混入 `far55` 主行），多作业先题内等权；逐题核验例题、原解、16 次、8 槽同源。
-4. **讲解极差与前后 4 次排名**：严格沿用第 92/96 条 `far_group_item92.py`，按真实 `choice_index` `0..3` / `4..7` 切分，分别报 `valid_only` 与 `full8`，显式列分母、全并列、不可比、全对与半格全未判计数。
-5. **泄答筛查与剔除后重算**：仅规则核查（零新增模型），区分 `confirmed_leak`、`suspect_uncertain`、`in_example_already`、`number_coincidence`、`clean_no_hit`、`uncheckable`；剔除后空题两边齐去，报 `exclude_confirmed` 与 `exclude_confirmed_and_suspect` 敏感性。
-
-## 用法
-```bash
-PYTHONPATH=<解压目录> python3 -B -m j013_near_analysis.cli suite --help
-```
+## v3 主要修订（暂停 v2，合修原审全部意见与事项 217）
+1. 支持 `--dev-author-spotcheck` / `--spotcheck-jsonl`（联接 `v8 calib_spotcheck_server_only.jsonl` `group=="author"` 抽查标签，未联接到单列缺类，绝不借聚合 `author_dist` 伪填 A/B）。
+2. 严格四项同源校验（缺字段/空值标 `unconfirmable` 绝不当一致；核 `example_problem`、`ref_solution_visible`、16 次 `status/is_correct/truncated/extracted_answer/response_text(or text)/choice_index/selected(or selected_indices)`、8 槽 `valid/technical_failure/diagnosis/explanation/choice_index`，`all_correct_16` 免槽单计）。同时报 `raw_overlap_n` 与 `strict_same_source_n`。
+3. 新增事项 217 **同题、同讲解换作业两差之差表**（`item3b_same_expl_diff_in_diffs`）：`dev_near51 vs dev_author89`（另列 `AB 48`、`prefilter 3`）与 `dev_far24 vs dev_author89`，配对重采样 `10000` 次、`seed=42`，两近组不合并。
+4. 训练换题 `cross_hw` 严格按 `cross_hw_item77.py:29-94` 逐臂确判分母重算（整臂未判算缺测，缺槽绝不默认退回）。
+5. 泄答筛查改多规则掩码（不再因例题先命中或共用模板长串遮蔽/误报）；支持 `--out-leak-candidates-jsonl`（机内 `0o600` 候选定位）与 `--leak-reviews-jsonl`（人工复核回填），仅按有效份重算（空题两边齐去）。
+6. 新增 `--strict`（遇缺失组或未完成作业返回 `rc=2`）。

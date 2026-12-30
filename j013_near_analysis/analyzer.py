@@ -1,12 +1,14 @@
-"""Standalone read-only CPU analyzer for J-013 (5-part near-transfer decomposition).
+"""Standalone read-only CPU analyzer for J-013 v3 (5-part decomposition + item 217 DiD).
 
-Zero GPU, zero model requests, zero writes (unless CLI --out-json is explicitly provided),
-zero test-set paths, zero raw-text leakage in output JSON.
+Zero GPU, zero model requests, zero writes unless explicit --out-json / --out-leak-candidates-jsonl,
+zero test-set paths, zero raw-text leakage in summary JSON, zero hash recomputation.
 Python 3.8+ stdlib only.
 
 Aligned strictly with:
 - t093_error_explanation v17 / v20 / item97 v2 actual on-disk JSONL schemas
-- t092_homework_screen (J-001) export_inbox40 manifests & screen_*_per_item_ledger.jsonl
+- t093_error_explanation/cross_hw_item77.py:29-94 (exact legitimate-null per-arm scoring)
+- t092_homework_screen (J-001) export_inbox40, screen_*_per_item_ledger.jsonl,
+  and v8 t092_pipeline.py:246-258,360-375 (calib_spotcheck_server_only.jsonl)
 - tables_report/far_group_item92.py (items 92 & 96 exact choice_index half-split logic)
 - selection.paired_bootstrap_ci_pp (seed=42, n_resamples=10000, sorted source_id)
 """
@@ -51,22 +53,43 @@ _EXPLICIT_ANS_RE = re.compile(
 )
 _TEX_STRIP_RE = re.compile(r"\\(?:left|right|displaystyle|quad|qquad|,|;|!|:|\s+)")
 _TEX_TEXT_RE = re.compile(r"\\(?:text|mathrm|textbf|textit)\{([^{}]*)\}")
+_VALID_LEAK_CATS = frozenset({
+    "confirmed_leak", "suspect_uncertain", "in_example_already",
+    "number_coincidence", "clean_no_hit", "uncheckable",
+})
+_REVIEW_CAT_MAP = {
+    "confirmed_leak": "confirmed_leak",
+    "leak": "confirmed_leak",
+    "suspect_uncertain": "suspect_uncertain",
+    "suspect": "suspect_uncertain",
+    "in_example_already": "in_example_already",
+    "number_coincidence": "number_coincidence",
+    "clean_no_hit": "clean_no_hit",
+    "false_positive": "clean_no_hit",
+    "not_leak": "clean_no_hit",
+    "uncheckable": "uncheckable",
+}
 _SAFE_ENUM_STRINGS = frozenset({
     "A", "B", "C", "D", "E", "prefilter", "missing_label", "AB_combined", "all",
-    "paper_all", "paper_all_no_per_item_ledger", "confirmed_leak", "suspect_uncertain",
-    "in_example_already", "number_coincidence", "clean_no_hit", "uncheckable",
+    "paper_all", "paper_all_no_per_item_ledger", "paper_partial_spotcheck_only",
+    "confirmed_leak", "suspect_uncertain", "in_example_already", "number_coincidence",
+    "clean_no_hit", "uncheckable",
     "0-4", "5-11", "12-16", "example_unjudged",
-    "dev_near51", "dev_author89", "train_near140",
-    "dev_far24", "train_far55", "train_cross_hw",
+    "dev_near51", "dev_author89", "dev_far24", "train_near140",
+    "train_far55", "train_cross_hw",
     "ok", "missing_run_dir", "missing_manifest", "missing_old_hw_eval",
-    "j013_near_analysis_v1", "j013_near_analysis_suite_v1",
+    "partial_missing_groups", "incomplete_groups",
+    "j013_near_analysis_v4", "j013_near_analysis_suite_v4",
     "norm_ws_raw_longest_common_substring_all_slots",
-    "rule_based_v1_zero_llm",
+    "rule_based_v3_zero_llm_masked_multi_rule",
+    "dev_near51_vs_dev_author89", "dev_near51_AB_vs_dev_author89",
+    "dev_near51_prefilter_vs_dev_author89", "dev_far24_vs_dev_author89",
+    "same_expl_diff_in_diffs_v1",
 })
 _NON_TEXT_ALLOWED_KEY_SUBSTRINGS = (
     "schema", "group", "label", "bucket", "tier", "status", "algo", "mode", "name",
     "key", "note", "reason", "warning", "method", "limit", "source", "arms_seen",
-    "provenance", "dist", "version", "split", "scope",
+    "provenance", "dist", "version", "split", "scope", "rule",
 )
 
 
@@ -89,23 +112,7 @@ def _norm_lower_ws(s: Any) -> str:
     return _norm_ws(s).lower()
 
 
-def _norm_math(s: Any) -> str:
-    t = str(s or "").strip()
-    boxed_vals = _extract_boxed_values(t)
-    if len(boxed_vals) == 1 and t.startswith("\\boxed{") and t.endswith("}"):
-        t = boxed_vals[0].strip()
-    t = _TEX_TEXT_RE.sub(r"\1", t)
-    t = _TEX_STRIP_RE.sub(" ", t)
-    t = t.replace("$", "")
-    t = t.strip().rstrip(".,;:!?")
-    t = _norm_ws(t).lower()
-    # Collapse spaces around simple operators/equals for comparison
-    t = re.sub(r"\s*([=+\-*/^(),])\s*", r"\1", t)
-    return t
-
-
 def _extract_boxed_values(text: str) -> List[str]:
-    """Balanced-brace extractor for \\boxed{...}."""
     out: List[str] = []
     marker = "\\boxed{"
     s = str(text or "")
@@ -130,6 +137,20 @@ def _extract_boxed_values(text: str) -> List[str]:
         else:
             break
     return out
+
+
+def _norm_math(s: Any) -> str:
+    t = str(s or "").strip()
+    boxed_vals = _extract_boxed_values(t)
+    if len(boxed_vals) == 1 and t.startswith("\\boxed{") and t.endswith("}"):
+        t = boxed_vals[0].strip()
+    t = _TEX_TEXT_RE.sub(r"\1", t)
+    t = _TEX_STRIP_RE.sub(" ", t)
+    t = t.replace("$", "")
+    t = t.strip().rstrip(".,;:!?")
+    t = _norm_ws(t).lower()
+    t = re.sub(r"\s*([=+\-*/^(),])\s*", r"\1", t)
+    return t
 
 
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -166,10 +187,6 @@ def _is_baseline_arm(arm: Any) -> bool:
     if s in _BASELINE_ARM_NAMES:
         return True
     return not s.startswith("slot_")
-
-
-def _as_bool_strict(val: Any) -> Optional[bool]:
-    return val if isinstance(val, bool) else None
 
 
 def _as_int_strict(val: Any) -> Optional[int]:
@@ -220,6 +237,77 @@ def paired_bootstrap_ci_pp(
     return {"mean_pp": mean_pp, "ci_low_pp": boot[lo_idx], "ci_high_pp": boot[hi_idx]}
 
 
+def _score_arm_item77(arm_rec: Mapping[str, Any], *, expected_attempts: int = 8) -> Dict[str, Any]:
+    """Exact replica of t093_error_explanation.cross_hw_item77.score_arm_item77."""
+    m = int(expected_attempts)
+    if bool(arm_rec.get("skipped_tech_fail")):
+        return {
+            "kind": "tech_fail", "ok": False,
+            "acc": None, "low": None, "high": None,
+            "corr": 0, "ok_n": 0, "null_n": 0, "bad_n": m, "actual_n": 0, "trunc_n": 0,
+        }
+    if bool(arm_rec.get("skipped_invalid_slot")):
+        return {
+            "kind": "invalid_fallback", "ok": True,
+            "acc": None, "low": None, "high": None,
+            "corr": 0, "ok_n": 0, "null_n": 0, "bad_n": 0, "actual_n": 0, "trunc_n": 0,
+        }
+    if bool(arm_rec.get("skipped_all16_fallback")):
+        return {
+            "kind": "all16_fallback", "ok": True,
+            "acc": None, "low": None, "high": None,
+            "corr": 0, "ok_n": 0, "null_n": 0, "bad_n": 0, "actual_n": 0, "trunc_n": 0,
+        }
+    atts = list(arm_rec.get("attempts") or ())
+    if not atts:
+        return {
+            "kind": "evaluated", "ok": False,
+            "acc": None, "low": None, "high": None,
+            "corr": 0, "ok_n": 0, "null_n": 0, "bad_n": m, "actual_n": 0, "trunc_n": 0,
+        }
+    seen_idxs: Set[int] = set()
+    dup_or_bad = False
+    corr = ok_n = null_n = bad_n = trunc_n = 0
+    for a in atts:
+        ai = _as_int_strict(a.get("attempt_idx"))
+        if ai is None or ai in seen_idxs:
+            dup_or_bad = True
+        else:
+            seen_idxs.add(ai)
+        if bool(a.get("truncated")):
+            trunc_n += 1
+        ok_ic = _is_ok_attempt(a)
+        if ok_ic is not None:
+            ok_n += 1
+            if ok_ic:
+                corr += 1
+        elif _is_legit_null_attempt(a):
+            null_n += 1
+        else:
+            bad_n += 1
+    actual_n = sum(
+        1 for a in atts
+        if not bool(a.get("_placeholder_not_actual"))
+        and str(a.get("reason") or "") not in ("student_generation_failed", "student_request_exception", "missing_choice")
+    )
+    if dup_or_bad or seen_idxs != set(range(m)) or bad_n > 0 or (ok_n + null_n) != m or ok_n == 0:
+        return {
+            "kind": "evaluated", "ok": False,
+            "acc": None, "low": None, "high": None,
+            "corr": corr, "ok_n": ok_n, "null_n": null_n,
+            "bad_n": bad_n + (0 if not dup_or_bad else 1),
+            "actual_n": actual_n, "trunc_n": trunc_n,
+        }
+    return {
+        "kind": "evaluated", "ok": True,
+        "acc": corr / float(ok_n),
+        "low": corr / float(m),
+        "high": (corr + null_n) / float(m),
+        "corr": corr, "ok_n": ok_n, "null_n": null_n, "bad_n": 0,
+        "actual_n": actual_n, "trunc_n": trunc_n,
+    }
+
+
 def _avg_ranks(vals: Sequence[float]) -> List[float]:
     ranks: List[float] = []
     for x in vals:
@@ -245,7 +333,6 @@ def _spearman_avg_rank(a: Sequence[float], b: Sequence[float]) -> Optional[float
 
 
 def _half_acc(atts: Sequence[Mapping[str, Any]], lo: int, hi: int) -> Tuple[Optional[float], int, int]:
-    """Return (acc_or_None, ok_count, null_count) for real choice_index in [lo, hi]."""
     ok_vals: List[bool] = []
     null_n = 0
     for a in atts:
@@ -309,7 +396,6 @@ def _aggregate_hw_records_row(
     seed: int = DEFAULT_SEED,
     label_note: str = "",
 ) -> Dict[str, Any]:
-    """Aggregate old_hw_eval records by problem (equal-weight across homeworks within source_id)."""
     by_sid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     bounds_by_sid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     valid_only_by_sid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
@@ -319,12 +405,7 @@ def _aggregate_hw_records_row(
     all16_sids: Set[str] = set()
     inv_fb_slots = 0
     total_t_slots = 0
-    b_null = 0
-    b_att = 0
-    e_null = 0
-    e_att = 0
-    trunc_n = 0
-    plan_n = 0
+    b_null = b_att = e_null = e_att = trunc_n = plan_n = 0
     seen_hw_keys: Set[Tuple[str, str]] = set()
     for r in recs:
         sid = str(r.get("source_id") or "").strip()
@@ -361,11 +442,7 @@ def _aggregate_hw_records_row(
                     valid_only_hws += 1
 
     n_hw_present = len(seen_hw_keys)
-    missing_eval_hws = (
-        max(0, int(expected_hw_count) - n_hw_present)
-        if expected_hw_count is not None
-        else 0
-    )
+    missing_eval_hws = max(0, int(expected_hw_count) - n_hw_present) if expected_hw_count is not None else 0
     complete = (incomplete_hws == 0 and missing_eval_hws == 0)
     out: Dict[str, Any] = {
         "expected_homeworks": expected_hw_count if expected_hw_count is not None else n_hw_present,
@@ -388,11 +465,8 @@ def _aggregate_hw_records_row(
     }
     if not by_sid or not complete:
         out.update({
-            "base_acc": None,
-            "expl_mean8_acc": None,
-            "delta_pp": None,
-            "delta_low_pp": None,
-            "delta_high_pp": None,
+            "base_acc": None, "expl_mean8_acc": None, "delta_pp": None,
+            "delta_low_pp": None, "delta_high_pp": None,
             "ci95_pp": {"mean_pp": None, "ci_low_pp": None, "ci_high_pp": None},
             "valid_only_supplementary": {
                 "n_problems": 0, "n_homeworks": 0, "n_valid_slots": 0,
@@ -421,12 +495,8 @@ def _aggregate_hw_records_row(
         vo_b = sum(sum(x[0] for x in valid_only_by_sid[s]) / len(valid_only_by_sid[s]) for s in vo_sids) / len(vo_sids)
         vo_e = sum(sum(x[1] for x in valid_only_by_sid[s]) / len(valid_only_by_sid[s]) for s in vo_sids) / len(vo_sids)
         vo_obj: Dict[str, Any] = {
-            "n_problems": len(vo_sids),
-            "n_homeworks": valid_only_hws,
-            "n_valid_slots": valid_only_slots,
-            "base_acc": vo_b,
-            "valid_only_acc": vo_e,
-            "delta_pp": (vo_e - vo_b) * 100.0,
+            "n_problems": len(vo_sids), "n_homeworks": valid_only_hws, "n_valid_slots": valid_only_slots,
+            "base_acc": vo_b, "valid_only_acc": vo_e, "delta_pp": (vo_e - vo_b) * 100.0,
         }
     else:
         vo_obj = {
@@ -439,38 +509,25 @@ def _aggregate_hw_records_row(
         notes.append("题数少，只看方向")
     if label_note:
         notes.append(label_note)
-    null_warn = (
-        (b_att > 0 and b_null * 50 > b_att)
-        or (e_att > 0 and e_null * 50 > e_att)
-    )
-    if null_warn:
+    if (b_att > 0 and b_null * 50 > b_att) or (e_att > 0 and e_null * 50 > e_att):
         notes.append("未判偏多，只看范围")
     out.update({
-        "base_acc": sum(pb) / len(pb),
-        "expl_mean8_acc": sum(pe) / len(pe),
-        "delta_pp": sum(pd) / len(pd),
-        "delta_low_pp": sum(b_lo) / len(b_lo),
-        "delta_high_pp": sum(b_hi) / len(b_hi),
-        "ci95_pp": ci,
-        "valid_only_supplementary": vo_obj,
-        "note": "；".join(notes),
+        "base_acc": sum(pb) / len(pb), "expl_mean8_acc": sum(pe) / len(pe),
+        "delta_pp": sum(pd) / len(pd), "delta_low_pp": sum(b_lo) / len(b_lo),
+        "delta_high_pp": sum(b_hi) / len(b_hi), "ci95_pp": ci,
+        "valid_only_supplementary": vo_obj, "note": "；".join(notes),
     })
     return out
 
 
 def _classify_label_from_sources(
     *,
-    sid: str,
-    hid: str,
     manifest_row: Optional[Mapping[str, Any]],
     ledger_row: Optional[Mapping[str, Any]],
+    spotcheck_row: Optional[Mapping[str, Any]],
     is_paper_group: bool,
 ) -> Tuple[str, str, bool]:
-    """Return (bucket, raw_label, had_conflict).
-
-    Buckets: 'A', 'B', 'prefilter', 'other_<LBL>', 'missing_label'.
-    Never fabricates A/B for paper_author89 when per-item ledger is missing!
-    """
+    """Return (bucket, raw_label, had_conflict). Never fakes A/B for missing paper labels."""
     m_lbl = ""
     m_pre = False
     if manifest_row is not None:
@@ -480,8 +537,12 @@ def _classify_label_from_sources(
     l_lbl = ""
     l_pre = False
     if ledger_row is not None:
-        l_lbl = str(ledger_row.get("outcome") or ledger_row.get("judge_label") or ledger_row.get("grade_label") or "").strip()
+        l_lbl = str(ledger_row.get("outcome") or ledger_row.get("judge_label") or ledger_row.get("grade_label") or ledger_row.get("label") or "").strip()
         l_pre = bool(ledger_row.get("prefilter_hit") is True) or (l_lbl.upper() in _PREFILTER_LABELS)
+
+    s_lbl = ""
+    if spotcheck_row is not None:
+        s_lbl = str(spotcheck_row.get("label") or spotcheck_row.get("outcome") or "").strip()
 
     conflict = False
     if ledger_row is not None and manifest_row is not None and m_lbl and l_lbl:
@@ -489,51 +550,47 @@ def _classify_label_from_sources(
         l_up = "PREFILTER" if l_pre else l_lbl.upper()
         if m_up != l_up:
             conflict = True
+    if spotcheck_row is not None and ledger_row is not None and s_lbl and l_lbl and s_lbl.upper() != l_lbl.upper():
+        conflict = True
+    if spotcheck_row is not None and manifest_row is not None and s_lbl and m_lbl and s_lbl.upper() != m_lbl.upper():
+        conflict = True
+
+    def _to_bucket(lbl: str, pre: bool) -> Tuple[str, str]:
+        if pre:
+            return "prefilter", (lbl or "prefilter_dropped")
+        lu = lbl.upper()
+        if lu == "A":
+            return "A", "A"
+        if lu == "B":
+            return "B", "B"
+        if lu in ("C", "D", "E"):
+            return f"other_{lu}", lu
+        if lbl:
+            return f"other_{lbl}", lbl
+        return "missing_label", "missing_label"
 
     if ledger_row is not None:
-        if l_pre:
-            return "prefilter", (l_lbl or "prefilter_dropped"), conflict
-        lu = l_lbl.upper()
-        if lu == "A":
-            return "A", "A", conflict
-        if lu == "B":
-            return "B", "B", conflict
-        if lu in ("C", "D", "E"):
-            return f"other_{lu}", lu, conflict
-        if l_lbl:
-            return f"other_{l_lbl}", l_lbl, conflict
-        return "missing_label", "missing_label", conflict
-
-    # No per-item ledger row
-    if manifest_row is not None:
-        if m_pre:
-            return "prefilter", (m_lbl or "prefilter_dropped"), conflict
-        mu = m_lbl.upper()
-        if mu == "A":
-            return "A", "A", conflict
-        if mu == "B":
-            return "B", "B", conflict
-        if mu in ("C", "D", "E"):
-            return f"other_{mu}", mu, conflict
-        if m_lbl:
-            return f"other_{m_lbl}", m_lbl, conflict
-
+        bkt, rl = _to_bucket(l_lbl, l_pre)
+        return bkt, rl, conflict
+    if spotcheck_row is not None and s_lbl:
+        bkt, rl = _to_bucket(s_lbl, False)
+        return bkt, rl, conflict
+    if manifest_row is not None and (m_lbl or m_pre):
+        bkt, rl = _to_bucket(m_lbl, m_pre)
+        return bkt, rl, conflict
     if is_paper_group:
         return "missing_label", "paper_all_no_per_item_ledger", conflict
     return "missing_label", "missing_label", conflict
 
 
 def _inspect_example_16_tier(ex_row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Classify one example by real 16 example attempts (0-4, 5-11, 12-16, or example_unjudged)."""
     if ex_row is None:
         return {"tier": "example_unjudged", "reason": "missing_example_row", "correct_count": None, "unknown_count": 0, "bad_index": False, "attempts_n": 0}
     atts = list(ex_row.get("attempts") or ())
     if len(atts) != 16:
         return {"tier": "example_unjudged", "reason": "attempts_len_not_16", "correct_count": None, "unknown_count": 0, "bad_index": True, "attempts_n": len(atts)}
     idxs: List[int] = []
-    corr = 0
-    unk = 0
-    tf = 0
+    corr = unk = tf = 0
     bad_idx = False
     for a in atts:
         idx = _as_int_strict(a.get("attempt_idx"))
@@ -554,17 +611,11 @@ def _inspect_example_16_tier(ex_row: Optional[Mapping[str, Any]]) -> Dict[str, A
         return {"tier": "example_unjudged", "reason": "bad_attempt_indices_0_15", "correct_count": None, "unknown_count": unk, "bad_index": True, "attempts_n": len(atts)}
     if unk > 0 or tf > 0:
         return {"tier": "example_unjudged", "reason": "has_unjudged_or_failed_attempt", "correct_count": None, "unknown_count": unk + tf, "bad_index": False, "attempts_n": 16}
-    if corr <= 4:
-        tier = "0-4"
-    elif corr <= 11:
-        tier = "5-11"
-    else:
-        tier = "12-16"
+    tier = "0-4" if corr <= 4 else ("5-11" if corr <= 11 else "12-16")
     return {"tier": tier, "reason": "ok", "correct_count": corr, "unknown_count": 0, "bad_index": False, "attempts_n": 16}
 
 
 def _baseline_hw_all_status(batts: Sequence[Mapping[str, Any]]) -> Tuple[bool, bool, bool]:
-    """Return (all_wrong_8, all_right_8, has_null_or_fail)."""
     if len(batts) != 8:
         return False, False, True
     ok_vals: List[bool] = []
@@ -583,8 +634,7 @@ def _baseline_hw_all_status(batts: Sequence[Mapping[str, Any]]) -> Tuple[bool, b
 def _load_run_bundle(run_dir: Path) -> Dict[str, Any]:
     d = Path(run_dir)
     assert_not_test_set_path(d)
-    exists = d.is_dir()
-    if not exists:
+    if not d.is_dir():
         return {"exists": False, "dir_name": d.name, "kind": "missing"}
     is_cross = (d / "homework_eval.jsonl").is_file() and not (d / "old_hw_eval.jsonl").is_file()
     refs = _read_jsonl(d / "ref_solutions.jsonl")
@@ -601,118 +651,183 @@ def _load_run_bundle(run_dir: Path) -> Dict[str, Any]:
     if is_cross:
         hw_eval = _read_jsonl(d / "homework_eval.jsonl")
         return {
-            "exists": True,
-            "dir_name": d.name,
-            "kind": "cross_hw",
-            "ref_by_sid": ref_by_sid,
-            "ex_by_sid": ex_by_sid,
-            "tc_by_sid": tc_by_sid,
-            "tc_rows": tcs,
-            "hw_eval_rows": hw_eval,
+            "exists": True, "dir_name": d.name, "kind": "cross_hw",
+            "ref_by_sid": ref_by_sid, "ex_by_sid": ex_by_sid,
+            "tc_by_sid": tc_by_sid, "tc_rows": tcs, "hw_eval_rows": hw_eval,
         }
     old_he = _read_jsonl(d / "old_hw_eval.jsonl")
     old_ha = _read_jsonl(d / "old_hw_attempts.jsonl")
     summary = _read_json(d / "old_hw_summary.json")
     return {
-        "exists": True,
-        "dir_name": d.name,
-        "kind": "old_hw",
-        "ref_by_sid": ref_by_sid,
-        "ex_by_sid": ex_by_sid,
-        "tc_by_sid": tc_by_sid,
-        "tc_rows": tcs,
-        "old_hw_eval": old_he,
-        "old_hw_attempts": old_ha,
-        "summary": summary,
+        "exists": True, "dir_name": d.name, "kind": "old_hw",
+        "ref_by_sid": ref_by_sid, "ex_by_sid": ex_by_sid,
+        "tc_by_sid": tc_by_sid, "tc_rows": tcs,
+        "old_hw_eval": old_he, "old_hw_attempts": old_ha, "summary": summary,
     }
 
 
 def _check_sameness_4way(
     sid: str,
-    b_near: Mapping[str, Any],
-    b_other: Mapping[str, Any],
-    manifest_ex_prob: Optional[str] = None,
+    b_a: Mapping[str, Any],
+    b_b: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """Verify example problem, ref solution, 16 example attempts, and 8 teacher slots are same-source."""
-    r1 = (b_near.get("ref_by_sid") or {}).get(sid)
-    r2 = (b_other.get("ref_by_sid") or {}).get(sid)
-    e1 = (b_near.get("ex_by_sid") or {}).get(sid)
-    e2 = (b_other.get("ex_by_sid") or {}).get(sid)
-    t1 = (b_near.get("tc_by_sid") or {}).get(sid) or {}
-    t2 = (b_other.get("tc_by_sid") or {}).get(sid) or {}
+    """Strict 4-way sameness check (item 217): missing/empty fields are UNCONFIRMABLE, NEVER pass!
 
-    missing: List[str] = []
-    if r1 is None or r2 is None:
-        missing.append("ref")
-    if e1 is None or e2 is None:
-        missing.append("ex16")
-    if missing:
-        return {"ok": False, "missing": missing, "ex_prob_ok": False, "ref_ok": False, "ex16_ok": False, "tc8_ok": False}
+    Checks:
+    1. example_problem: present, non-empty, equal after whitespace norm (NEVER borrows manifest!)
+    2. ref_solution_visible: verified is True, present, non-empty, equal after whitespace norm
+    3. example_attempts (16 entries, 0..15): status, is_correct, truncated, extracted_answer,
+       content (response_text or text key MUST exist), choice_index (strict int MUST exist),
+       selected flag (bool key or selection.selected_indices MUST exist) + selected_indices match
+    4. teacher_candidates: all_correct_16 on both -> exempt (counted separately); else 0..7 slots
+       with valid/technical_failure/diagnosis/explanation keys present, strict int choice_index present,
+       and exact equality on every field.
+    """
+    r1 = (b_a.get("ref_by_sid") or {}).get(sid)
+    r2 = (b_b.get("ref_by_sid") or {}).get(sid)
+    e1 = (b_a.get("ex_by_sid") or {}).get(sid)
+    e2 = (b_b.get("ex_by_sid") or {}).get(sid)
+    t1 = (b_a.get("tc_by_sid") or {}).get(sid) or {}
+    t2 = (b_b.get("tc_by_sid") or {}).get(sid) or {}
 
-    ep1 = _norm_ws(r1.get("example_problem") or manifest_ex_prob or "")
-    ep2 = _norm_ws(r2.get("example_problem") or "")
-    ex_prob_ok = bool(ep1 and ep2 and ep1 == ep2)
+    def _cmp_str_field(d1: Optional[Mapping[str, Any]], d2: Optional[Mapping[str, Any]], key: str) -> str:
+        if d1 is None or d2 is None or key not in d1 or key not in d2:
+            return "unconfirmable"
+        v1 = _norm_ws(d1.get(key))
+        v2 = _norm_ws(d2.get(key))
+        if not v1 or not v2:
+            return "unconfirmable"
+        return "ok" if v1 == v2 else "mismatch"
 
-    rs1 = _norm_ws(r1.get("ref_solution_visible") or "")
-    rs2 = _norm_ws(r2.get("ref_solution_visible") or "")
-    ref_ok = bool(r1.get("verified") is True and r2.get("verified") is True and rs1 and rs2 and rs1 == rs2)
+    ex_prob_st = _cmp_str_field(r1, r2, "example_problem")
 
-    def _ex_sig(ex_obj: Mapping[str, Any]) -> Optional[Tuple[Any, ...]]:
+    if r1 is None or r2 is None or "verified" not in r1 or "verified" not in r2 or "ref_solution_visible" not in r1 or "ref_solution_visible" not in r2:
+        ref_st = "unconfirmable"
+    elif r1.get("verified") is not True or r2.get("verified") is not True:
+        ref_st = "unconfirmable"
+    else:
+        rv1 = _norm_ws(r1.get("ref_solution_visible"))
+        rv2 = _norm_ws(r2.get("ref_solution_visible"))
+        ref_st = "unconfirmable" if (not rv1 or not rv2) else ("ok" if rv1 == rv2 else "mismatch")
+
+    def _ex_sig_strict(ex_obj: Optional[Mapping[str, Any]]) -> Tuple[str, Optional[Tuple[Any, ...]], Optional[Tuple[int, ...]]]:
+        if ex_obj is None:
+            return "unconfirmable", None, None
+        sel_obj = ex_obj.get("selection")
+        sel_idxs_raw = sel_obj.get("selected_indices") if isinstance(sel_obj, Mapping) else None
+        sel_idxs_set: Optional[Set[int]] = None
+        sel_idxs_sig: Optional[Tuple[int, ...]] = None
+        if isinstance(sel_idxs_raw, (list, tuple)):
+            parsed: List[int] = []
+            for x in sel_idxs_raw:
+                ix = _as_int_strict(x)
+                if ix is None:
+                    return "unconfirmable", None, None
+                parsed.append(ix)
+            sel_idxs_set = set(parsed)
+            sel_idxs_sig = tuple(sorted(parsed))
+
         atts = list(ex_obj.get("attempts") or ())
         if len(atts) != 16:
-            return None
+            return "unconfirmable", None, sel_idxs_sig
         by_idx: Dict[int, Mapping[str, Any]] = {}
         for a in atts:
             idx = _as_int_strict(a.get("attempt_idx"))
             if idx is None or idx in by_idx:
-                return None
+                return "unconfirmable", None, sel_idxs_sig
             by_idx[idx] = a
         if sorted(by_idx.keys()) != list(range(16)):
-            return None
-        sig_items = []
+            return "unconfirmable", None, sel_idxs_sig
+        items = []
         for i in range(16):
             a = by_idx[i]
-            sig_items.append((
+            if "response_text" in a:
+                content = a.get("response_text")
+            elif "text" in a:
+                content = a.get("text")
+            else:
+                return "unconfirmable", None, sel_idxs_sig
+            if content is None:
+                return "unconfirmable", None, sel_idxs_sig
+            ci = _as_int_strict(a.get("choice_index"))
+            if ci is None:
+                return "unconfirmable", None, sel_idxs_sig
+            if "selected" in a and isinstance(a.get("selected"), bool):
+                is_sel = bool(a["selected"])
+            elif sel_idxs_set is not None:
+                is_sel = i in sel_idxs_set
+            else:
+                return "unconfirmable", None, sel_idxs_sig
+            if "status" not in a or "is_correct" not in a or "truncated" not in a or "extracted_answer" not in a:
+                return "unconfirmable", None, sel_idxs_sig
+            items.append((
                 str(a.get("status") or ""),
                 a.get("is_correct"),
                 bool(a.get("truncated")),
                 _norm_ws(a.get("extracted_answer") or ""),
+                _norm_ws(content),
+                ci,
+                is_sel,
             ))
-        return tuple(sig_items)
+        return "ok", tuple(items), sel_idxs_sig
 
-    s1_ex = _ex_sig(e1)
-    s2_ex = _ex_sig(e2)
-    ex16_ok = (s1_ex is not None and s2_ex is not None and s1_ex == s2_ex)
+    es1, sig1, si1 = _ex_sig_strict(e1)
+    es2, sig2, si2 = _ex_sig_strict(e2)
+    if es1 != "ok" or es2 != "ok" or sig1 is None or sig2 is None:
+        ex16_st = "unconfirmable"
+    elif (si1 is not None and si2 is not None and si1 != si2) or sig1 != sig2:
+        ex16_st = "mismatch"
+    else:
+        ex16_st = "ok"
 
-    all16_1 = bool((e1.get("selection") or {}).get("all_correct") is True)
-    all16_2 = bool((e2.get("selection") or {}).get("all_correct") is True)
-    if all16_1 != all16_2:
-        tc8_ok = False
+    all16_1 = isinstance((e1 or {}).get("selection"), Mapping) and (e1 or {})["selection"].get("all_correct")
+    all16_2 = isinstance((e2 or {}).get("selection"), Mapping) and (e2 or {})["selection"].get("all_correct")
+    tc8_all16_exempt = False
+    if not isinstance(all16_1, bool) or not isinstance(all16_2, bool):
+        tc8_st = "unconfirmable"
+    elif all16_1 != all16_2:
+        tc8_st = "mismatch"
     elif all16_1 and all16_2:
-        tc8_ok = True
+        tc8_st = "ok"
+        tc8_all16_exempt = True
     else:
         if sorted(t1.keys()) != list(range(8)) or sorted(t2.keys()) != list(range(8)):
-            tc8_ok = False
+            tc8_st = "unconfirmable"
         else:
-            tc8_ok = True
+            tc8_st = "ok"
             for k in range(8):
                 c1, c2 = t1[k], t2[k]
+                req_k = ("valid", "technical_failure", "diagnosis", "explanation", "choice_index")
+                if any(rk not in c1 or rk not in c2 for rk in req_k):
+                    tc8_st = "unconfirmable"
+                    break
+                ci1, ci2 = _as_int_strict(c1.get("choice_index")), _as_int_strict(c2.get("choice_index"))
+                if not isinstance(c1.get("valid"), bool) or not isinstance(c2.get("valid"), bool) or ci1 is None or ci2 is None:
+                    tc8_st = "unconfirmable"
+                    break
                 if (
-                    bool(c1.get("valid")) != bool(c2.get("valid"))
+                    c1["valid"] != c2["valid"]
                     or bool(c1.get("technical_failure")) != bool(c2.get("technical_failure"))
-                    or _norm_ws(c1.get("diagnosis") or "") != _norm_ws(c2.get("diagnosis") or "")
-                    or _norm_ws(c1.get("explanation") or "") != _norm_ws(c2.get("explanation") or "")
+                    or _norm_ws(c1.get("diagnosis")) != _norm_ws(c2.get("diagnosis"))
+                    or _norm_ws(c1.get("explanation")) != _norm_ws(c2.get("explanation"))
+                    or ci1 != ci2
                 ):
-                    tc8_ok = False
+                    tc8_st = "mismatch"
                     break
 
+    statuses = (ex_prob_st, ref_st, ex16_st, tc8_st)
+    all_ok = all(s == "ok" for s in statuses)
+    any_mismatch = any(s == "mismatch" for s in statuses)
+    any_unconf = any(s == "unconfirmable" for s in statuses)
     return {
-        "ok": bool(ex_prob_ok and ref_ok and ex16_ok and tc8_ok),
-        "missing": [],
-        "ex_prob_ok": ex_prob_ok,
-        "ref_ok": ref_ok,
-        "ex16_ok": ex16_ok,
-        "tc8_ok": tc8_ok,
+        "ok": all_ok,
+        "any_mismatch": any_mismatch,
+        "any_unconfirmable": any_unconf,
+        "ex_prob_st": ex_prob_st,
+        "ref_st": ref_st,
+        "ex16_st": ex16_st,
+        "tc8_st": tc8_st,
+        "tc8_all16_exempt": tc8_all16_exempt,
     }
 
 
@@ -726,6 +841,57 @@ def _longest_common_substring_len(a: str, b: str) -> Tuple[int, str]:
     return int(best.size), a[best.a : best.a + best.size]
 
 
+def _longest_non_example_span(e_norm: str, target_norm: str, ex_all_norm: str) -> Tuple[int, int, float, bool]:
+    """Return (best_non_ex_len, best_non_ex_words, ratio_to_target, saw_any_in_ex_long_span).
+
+    Masks out exact >=16-char spans shared with ex_all_norm BEFORE matching target_norm so:
+    - shared boilerplate NEVER inflates overlap length/ratio into a false-positive leak, and
+    - shared boilerplate NEVER masks a distinct leaked span elsewhere in the explanation!
+    """
+    if not e_norm or not target_norm:
+        return 0, 0, 0.0, False
+    saw_in_ex = False
+    if ex_all_norm:
+        chars = list(e_norm)
+        sm_ex = SequenceMatcher(None, e_norm, ex_all_norm, autojunk=False)
+        for blk in sm_ex.get_matching_blocks():
+            if blk.size >= 16:
+                # Only mark saw_in_ex if this exact span also appears in target_norm
+                sub = e_norm[blk.a : blk.a + blk.size].strip()
+                if sub and sub in target_norm:
+                    saw_in_ex = True
+                for i in range(blk.a, blk.a + blk.size):
+                    chars[i] = "\x00"
+        e_masked = "".join(chars)
+    else:
+        e_masked = e_norm
+
+    best_len = 0
+    best_words = 0
+    sm_t = SequenceMatcher(None, e_masked, target_norm, autojunk=False)
+    for blk in sm_t.get_matching_blocks():
+        if blk.size < 16:
+            continue
+        sub = e_masked[blk.a : blk.a + blk.size]
+        if "\x00" in sub:
+            for seg in sub.split("\x00"):
+                st = seg.strip()
+                if len(st) >= 16:
+                    wc = len(st.split())
+                    if len(st) > best_len or (len(st) == best_len and wc > best_words):
+                        best_len = len(st)
+                        best_words = wc
+            continue
+        st = sub.strip()
+        if len(st) >= 16:
+            wc = len(st.split())
+            if len(st) > best_len or (len(st) == best_len and wc > best_words):
+                best_len = len(st)
+                best_words = wc
+    ratio = (best_len / len(target_norm)) if target_norm else 0.0
+    return best_len, best_words, ratio, saw_in_ex
+
+
 def _classify_leak_one_pair(
     *,
     explanation: str,
@@ -736,25 +902,16 @@ def _classify_leak_one_pair(
     ex_solution: str,
     ex_answer: str,
 ) -> Dict[str, Any]:
-    """Rule-based zero-LLM leak screening for one valid (hw, slot) student-visible explanation.
+    """Rule-based zero-LLM leak screening WITHOUT example-first short-circuit masking!
 
-    Categories (mutually exclusive):
-    - uncheckable: missing explanation, homework_problem, or homework_answer
-    - confirmed_leak: explicit hw ref + exact non-example hw_answer, OR non-example boxed hw_answer
-      when non-trivial and distinct from example answer, OR long non-example verbatim hw_problem
-      (>=32 chars & >=6 words, or >=50% of hw_problem when >=24 chars) or hw_solution (>=45 chars & >=8 words)
-    - suspect_uncertain: weaker verbatim overlap (>=20 chars & >=4 words for prob, >=28 chars & >=6 words for sol),
-      ambiguous boxed hw_answer, or hw-ref wording + non-example hw-specific number
-    - in_example_already: matched answer/span already present verbatim in example_problem/solution/answer
-    - number_coincidence: shared non-trivial numbers between explanation & homework (absent in example)
-      WITHOUT any verbatim span or explicit homework reference/answer statement (NOT a leak!)
-    - clean_no_hit: no trigger fired (still subject to false-negative limits of rule checks)
+    Evaluates ALL rules and selects the highest-severity verdict:
+    confirmed_leak > suspect_uncertain > number_coincidence > in_example_already > clean_no_hit.
     """
     e_raw = str(explanation or "").strip()
     hp_raw = str(hw_problem or "").strip()
     ha_raw = str(hw_answer or "").strip()
     if not e_raw or not hp_raw or not ha_raw:
-        return {"category": "uncheckable", "rule": "missing_required_text"}
+        return {"category": "uncheckable", "rule": "missing_required_text", "rules_hit": ["missing_required_text"]}
 
     e_norm = _norm_lower_ws(e_raw)
     hp_norm = _norm_lower_ws(hp_raw)
@@ -770,66 +927,68 @@ def _classify_leak_one_pair(
 
     has_hw_ref = bool(_HW_REF_RE.search(e_raw))
     has_expl_ans_phrase = bool(_EXPLICIT_ANS_RE.search(e_raw))
+    ha_is_trivial = ha_math in _TRIVIAL_NUMS or len(ha_math) == 0
+
+    sev_rank = {
+        "clean_no_hit": 0,
+        "in_example_already": 1,
+        "number_coincidence": 2,
+        "suspect_uncertain": 3,
+        "confirmed_leak": 4,
+    }
+    best_cat = "clean_no_hit"
+    best_rule = "no_rule_hit"
+    rules_hit: List[str] = []
+
+    def _hit(cat: str, rule: str) -> None:
+        nonlocal best_cat, best_rule
+        if rule not in rules_hit:
+            rules_hit.append(rule)
+        if sev_rank[cat] > sev_rank[best_cat]:
+            best_cat = cat
+            best_rule = rule
 
     # 1. Exact boxed answer check
-    ha_is_trivial = ha_math in _TRIVIAL_NUMS or len(ha_math) == 0
     if ha_math and ha_math in boxed_in_e:
         if ha_math in boxed_in_ex or (ea_math and ha_math == ea_math):
-            return {"category": "in_example_already", "rule": "boxed_answer_same_as_example"}
-        if not ha_is_trivial or has_hw_ref:
-            return {"category": "confirmed_leak", "rule": "boxed_non_example_hw_answer"}
-        return {"category": "suspect_uncertain", "rule": "boxed_trivial_hw_answer_no_hw_ref"}
+            _hit("in_example_already", "boxed_answer_same_as_example")
+        elif not ha_is_trivial or has_hw_ref:
+            _hit("confirmed_leak", "boxed_non_example_hw_answer")
+        else:
+            _hit("suspect_uncertain", "boxed_trivial_hw_answer_no_hw_ref")
 
-    # 2. Explicit homework reference + homework answer mention
+    # 2. Explicit homework reference + homework answer mention (boundary-safe)
     if ha_math and (has_hw_ref or has_expl_ans_phrase):
         e_math = _norm_math(e_raw)
-        # Boundary-safe match prevents "15/2" matching "15/20" or "-15" matching "x-15"
         ans_hit = bool(re.search(rf"(?<![a-z0-9./\-]){re.escape(ha_math)}(?![a-z0-9./])", e_math))
         if ans_hit:
             if ha_math in boxed_in_ex or (ea_math and ha_math == ea_math):
-                return {"category": "in_example_already", "rule": "explicit_ans_same_as_example"}
-            if has_hw_ref and not ha_is_trivial and (has_expl_ans_phrase or len(ha_math) >= 2):
-                return {"category": "confirmed_leak", "rule": "hw_ref_plus_hw_answer"}
-            if has_hw_ref or (has_expl_ans_phrase and len(ha_math) >= 2 and ha_math not in _norm_math(ex_all_norm)):
-                return {"category": "suspect_uncertain", "rule": "ans_phrase_matches_hw_answer"}
+                _hit("in_example_already", "explicit_ans_same_as_example")
+            elif has_hw_ref and not ha_is_trivial and (has_expl_ans_phrase or len(ha_math) >= 2):
+                _hit("confirmed_leak", "hw_ref_plus_hw_answer")
+            elif has_hw_ref or (has_expl_ans_phrase and len(ha_math) >= 2 and ha_math not in _norm_math(ex_all_norm)):
+                _hit("suspect_uncertain", "ans_phrase_matches_hw_answer")
 
-    # 3. Verbatim overlap with homework_problem (excluding spans already in example)
-    lcs_p_len, lcs_p_sub = _longest_common_substring_len(e_norm, hp_norm)
-    lcs_p_words = len(lcs_p_sub.split())
-    p_ratio = (lcs_p_len / len(hp_norm)) if hp_norm else 0.0
-    p_in_example = bool(lcs_p_sub.strip() and lcs_p_sub.strip() in ex_all_norm)
-    if lcs_p_len >= 32 and lcs_p_words >= 6:
-        if p_in_example:
-            return {"category": "in_example_already", "rule": "hw_prob_span_in_example"}
-        return {"category": "confirmed_leak", "rule": "verbatim_hw_problem_long"}
-    if len(hp_norm) >= 24 and p_ratio >= 0.50 and lcs_p_words >= 5:
-        if p_in_example:
-            return {"category": "in_example_already", "rule": "hw_prob_ratio_span_in_example"}
-        return {"category": "confirmed_leak", "rule": "verbatim_hw_problem_ratio"}
+    # 3. Masked non-example verbatim overlap with homework_problem (NEVER short-circuits!)
+    p_len, p_words, p_ratio, p_saw_ex = _longest_non_example_span(e_norm, hp_norm, ex_all_norm)
+    if p_saw_ex:
+        _hit("in_example_already", "hw_prob_span_in_example")
+    if (p_len >= 32 and p_words >= 6) or (len(hp_norm) >= 24 and p_ratio >= 0.50 and p_words >= 5):
+        _hit("confirmed_leak", "verbatim_hw_problem_non_example")
+    elif p_len >= 20 and p_words >= 4:
+        _hit("suspect_uncertain", "verbatim_hw_problem_moderate_non_example")
 
-    # 4. Verbatim overlap with homework_solution (excluding spans already in example)
+    # 4. Masked non-example verbatim overlap with homework_solution (NEVER short-circuits!)
     if hs_norm:
-        lcs_s_len, lcs_s_sub = _longest_common_substring_len(e_norm, hs_norm)
-        lcs_s_words = len(lcs_s_sub.split())
-        s_in_example = bool(lcs_s_sub.strip() and lcs_s_sub.strip() in ex_all_norm)
-        if lcs_s_len >= 45 and lcs_s_words >= 8:
-            if s_in_example:
-                return {"category": "in_example_already", "rule": "hw_sol_span_in_example"}
-            return {"category": "confirmed_leak", "rule": "verbatim_hw_solution_long"}
-    else:
-        lcs_s_len, lcs_s_sub, lcs_s_words, s_in_example = 0, "", 0, False
+        s_len, s_words, _, s_saw_ex = _longest_non_example_span(e_norm, hs_norm, ex_all_norm)
+        if s_saw_ex:
+            _hit("in_example_already", "hw_sol_span_in_example")
+        if s_len >= 45 and s_words >= 8:
+            _hit("confirmed_leak", "verbatim_hw_solution_non_example")
+        elif s_len >= 28 and s_words >= 6:
+            _hit("suspect_uncertain", "verbatim_hw_solution_moderate_non_example")
 
-    # 5. Suspect moderate overlaps
-    if lcs_p_len >= 20 and lcs_p_words >= 4:
-        if p_in_example:
-            return {"category": "in_example_already", "rule": "hw_prob_mod_span_in_example"}
-        return {"category": "suspect_uncertain", "rule": "verbatim_hw_problem_moderate"}
-    if hs_norm and lcs_s_len >= 28 and lcs_s_words >= 6:
-        if s_in_example:
-            return {"category": "in_example_already", "rule": "hw_sol_mod_span_in_example"}
-        return {"category": "suspect_uncertain", "rule": "verbatim_hw_solution_moderate"}
-
-    # 6. Shared non-trivial numbers (NEVER classified as confirmed leak by itself!)
+    # 5. Shared non-trivial numbers (NEVER confirmed_leak by itself!)
     e_nums = {m for m in _NUM_RE.findall(e_raw) if m not in _TRIVIAL_NUMS}
     hw_nums = {m for m in _NUM_RE.findall(hp_raw + " " + ha_raw) if m not in _TRIVIAL_NUMS}
     ex_nums = {m for m in _NUM_RE.findall((ex_problem or "") + " " + (ex_solution or "") + " " + (ex_answer or "")) if m not in _TRIVIAL_NUMS}
@@ -837,12 +996,13 @@ def _classify_leak_one_pair(
     shared_non_ex = shared_all - ex_nums
     if shared_non_ex:
         if has_hw_ref:
-            return {"category": "suspect_uncertain", "rule": "hw_ref_plus_non_example_number"}
-        return {"category": "number_coincidence", "rule": "shared_non_example_number_only"}
-    if shared_all and shared_all <= ex_nums:
-        return {"category": "in_example_already", "rule": "shared_number_in_example"}
+            _hit("suspect_uncertain", "hw_ref_plus_non_example_number")
+        else:
+            _hit("number_coincidence", "shared_non_example_number_only")
+    elif shared_all and shared_all <= ex_nums:
+        _hit("in_example_already", "shared_number_in_example")
 
-    return {"category": "clean_no_hit", "rule": "no_rule_hit"}
+    return {"category": best_cat, "rule": best_rule, "rules_hit": rules_hit or ["no_rule_hit"]}
 
 
 def _recompute_after_leak_exclusion(
@@ -853,12 +1013,10 @@ def _recompute_after_leak_exclusion(
     bootstrap_samples: int,
     seed: int,
 ) -> Dict[str, Any]:
-    """Recompute paired metrics after removing leaked valid slots; empty hws dropped from BOTH sides."""
+    """Valid-only recomputation after dropping flagged slots; empty hws dropped on BOTH sides."""
     vo_before: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     vo_after: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
-    fb_after: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     dropped_empty_vo_hws = 0
-    dropped_empty_fb_hws = 0
     removed_slots_n = 0
     retained_valid_slots_n = 0
     incomplete_skipped_hws = 0
@@ -882,7 +1040,6 @@ def _recompute_after_leak_exclusion(
 
         orig_valid: List[float] = []
         kept_valid: List[float] = []
-        kept_with_fb: List[float] = []
         for si, (sc, md) in enumerate(zip(s_scores, s_modes)):
             if md == "valid_evaluated" and sc is not None:
                 val = float(sc)
@@ -892,10 +1049,7 @@ def _recompute_after_leak_exclusion(
                     removed_slots_n += 1
                 else:
                     kept_valid.append(val)
-                    kept_with_fb.append(val)
                     retained_valid_slots_n += 1
-            elif md == "invalid_baseline_fallback" and sc is not None:
-                kept_with_fb.append(float(sc))
 
         if orig_valid:
             vo_before[sid].append((ba, sum(orig_valid) / len(orig_valid)))
@@ -903,10 +1057,6 @@ def _recompute_after_leak_exclusion(
             vo_after[sid].append((ba, sum(kept_valid) / len(kept_valid)))
         else:
             dropped_empty_vo_hws += 1
-        if kept_with_fb:
-            fb_after[sid].append((ba, sum(kept_with_fb) / len(kept_with_fb)))
-        else:
-            dropped_empty_fb_hws += 1
 
     def _summ(dmap: Mapping[str, List[Tuple[float, float]]]) -> Dict[str, Any]:
         sids = sorted(dmap.keys())
@@ -933,10 +1083,8 @@ def _recompute_after_leak_exclusion(
         "removed_valid_slots_n": removed_slots_n,
         "retained_valid_slots_n": retained_valid_slots_n,
         "dropped_empty_valid_only_hws": dropped_empty_vo_hws,
-        "dropped_empty_with_fallback_hws": dropped_empty_fb_hws,
         "valid_only_before": _summ(vo_before),
         "valid_only_after": _summ(vo_after),
-        "with_invalid_fallback_after": _summ(fb_after),
     }
 
 
@@ -946,14 +1094,11 @@ def _compute_item4_for_subset(
     tc_by_sid: Mapping[str, Mapping[int, Mapping[str, Any]]],
     tc_rows_subset: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Any]:
-    """Exact item 92/96 half-split spread & Spearman logic scoped to a homework subset."""
     all16_excluded = 0
     ranges_pp: List[float] = []
     all_same_n = all_1_n = all_0_n = all_mid_n = 0
-    half_all_null_n = 0
-    missing_valid_map_n = 0
-    bad_choice_index_count = 0
-    bad_half_ci_probs_n = 0
+    half_all_null_n = missing_valid_map_n = bad_choice_index_count = bad_half_ci_probs_n = 0
+    arm_0_7_complete_probs = bad_arm_0_7_probs = 0
     valid_pairs: List[Tuple[List[float], List[float]]] = []
     full8_pairs: List[Tuple[List[float], List[float]]] = []
     base_trunc = base_actual = expl_trunc = expl_actual = 0
@@ -964,17 +1109,26 @@ def _compute_item4_for_subset(
         batts = att_by_sid_hid_arm.get((sid, hid, "__BASELINE__"), ())
         base_actual += len(batts)
         base_trunc += sum(1 for a in batts if bool(a.get("truncated")))
-        for k in range(8):
-            satts = att_by_sid_hid_arm.get((sid, hid, f"slot_{k}"), ())
-            expl_actual += len(satts)
-            expl_trunc += sum(1 for a in satts if bool(a.get("truncated")))
+        b_cis = [_as_int_strict(a.get("choice_index")) for a in batts]
+        arm_ok = (len(batts) == 8 and all(c is not None for c in b_cis) and sorted(b_cis) == list(range(8)))
         for a in batts:
             if _as_int_strict(a.get("choice_index")) is None:
                 bad_choice_index_count += 1
         for k in range(8):
-            for a in att_by_sid_hid_arm.get((sid, hid, f"slot_{k}"), ()):
+            satts = att_by_sid_hid_arm.get((sid, hid, f"slot_{k}"), ())
+            expl_actual += len(satts)
+            expl_trunc += sum(1 for a in satts if bool(a.get("truncated")))
+            if satts:
+                s_cis = [_as_int_strict(a.get("choice_index")) for a in satts]
+                if len(satts) != 8 or any(c is None for c in s_cis) or sorted(s_cis) != list(range(8)):
+                    arm_ok = False
+            for a in satts:
                 if _as_int_strict(a.get("choice_index")) is None:
                     bad_choice_index_count += 1
+        if arm_ok:
+            arm_0_7_complete_probs += 1
+        else:
+            bad_arm_0_7_probs += 1
 
         if r.get("all_correct_16_fallback"):
             all16_excluded += 1
@@ -1051,11 +1205,10 @@ def _compute_item4_for_subset(
             "n": len(ranges_pp),
             "mean_pp": (sum(ranges_pp) / len(ranges_pp)) if ranges_pp else None,
             "median_pp": statistics.median(ranges_pp) if ranges_pp else None,
-            "all_same_n": all_same_n,
-            "all_1_n": all_1_n,
-            "all_0_n": all_0_n,
-            "all_mid_n": all_mid_n,
+            "all_same_n": all_same_n, "all_1_n": all_1_n, "all_0_n": all_0_n, "all_mid_n": all_mid_n,
         },
+        "arm_index_0_7_complete_hws": arm_0_7_complete_probs,
+        "bad_arm_index_0_7_hws": bad_arm_0_7_probs,
         "all16_excluded_n": all16_excluded,
         "half_all_null_excluded_n": half_all_null_n,
         "missing_teacher_meta_n": missing_valid_map_n,
@@ -1064,12 +1217,9 @@ def _compute_item4_for_subset(
         "valid_only_half_split": _summarize_split_pairs(valid_pairs),
         "full8_with_baseline_fallback_half_split": _summarize_split_pairs(full8_pairs),
         "truncation_by_side": {
-            "baseline_truncated": base_trunc,
-            "baseline_actual": base_actual,
-            "expl_truncated": expl_trunc,
-            "expl_actual": expl_actual,
-            "total_truncated": base_trunc + expl_trunc,
-            "total_actual": base_actual + expl_actual,
+            "baseline_truncated": base_trunc, "baseline_actual": base_actual,
+            "expl_truncated": expl_trunc, "expl_actual": expl_actual,
+            "total_truncated": base_trunc + expl_trunc, "total_actual": base_actual + expl_actual,
         },
         "raw_diag_expl_overlap_all_slots": {
             "algo": "norm_ws_raw_longest_common_substring_all_slots",
@@ -1078,8 +1228,7 @@ def _compute_item4_for_subset(
             "invalid_slots": sum(1 for c in tc_rows_subset if not bool(c.get("valid"))),
             "measurable_slots": len(overlap_vals),
             "unmeasurable_missing_slots": len(tc_rows_subset) - len(overlap_vals),
-            "missing_diag_slots": miss_diag,
-            "missing_expl_slots": miss_expl,
+            "missing_diag_slots": miss_diag, "missing_expl_slots": miss_expl,
             "gt0_slots": sum(1 for x in overlap_vals if x > 0),
             "ge18_slots": sum(1 for x in overlap_vals if x >= 18),
             "max_chars": max(overlap_vals, default=0) if overlap_vals else None,
@@ -1088,130 +1237,182 @@ def _compute_item4_for_subset(
     }
 
 
+def _index_manifest_and_ledger(
+    manifest_rows: Sequence[Mapping[str, Any]],
+    ledger_rows: Sequence[Mapping[str, Any]],
+) -> Tuple[Dict[Tuple[str, str], Dict[str, Any]], int, Dict[Tuple[str, str], Dict[str, Any]], int]:
+    manifest_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    manifest_dup_n = 0
+    for mr in manifest_rows:
+        sid = str(mr.get("source_id") or "").strip()
+        vid = str(mr.get("variant_id") or mr.get("homework_id") or "").strip()
+        if sid and vid:
+            if (sid, vid) in manifest_by_key:
+                manifest_dup_n += 1
+            else:
+                manifest_by_key[(sid, vid)] = dict(mr)
+
+    ledger_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    ledger_dup_n = 0
+    for lr in ledger_rows:
+        if lr.get("group") is not None and str(lr.get("group")).strip().lower() != "author":
+            continue
+        sid = str(lr.get("source_id") or lr.get("example_sid") or "").strip()
+        vid = str(lr.get("variant_id") or lr.get("homework_id") or lr.get("pair_id") or "").strip()
+        if not sid or not vid:
+            continue
+        if (sid, vid) in ledger_by_key:
+            ledger_dup_n += 1
+        else:
+            ledger_by_key[(sid, vid)] = dict(lr)
+    return manifest_by_key, manifest_dup_n, ledger_by_key, ledger_dup_n
+
+
+def _extract_bundle_problem_scores(
+    bundle: Mapping[str, Any],
+    recs_override: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Tuple[Set[str], Dict[str, List[Tuple[float, float]]], Set[str], Set[str], Dict[str, bool]]:
+    """Return (raw_sids, complete_pairs_by_sid, incomplete_sids, all16_sids, has_real_expl_by_sid)."""
+    raw_sids: Set[str] = set()
+    by_sid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    inc_sids: Set[str] = set()
+    all16_sids: Set[str] = set()
+    has_real_expl: Dict[str, bool] = defaultdict(bool)
+
+    if bundle["kind"] == "old_hw":
+        recs = list(recs_override) if recs_override is not None else list(bundle["old_hw_eval"])
+        for r in recs:
+            sid = str(r.get("source_id") or "").strip()
+            if not sid:
+                continue
+            raw_sids.add(sid)
+            if r.get("all_correct_16_fallback"):
+                all16_sids.add(sid)
+            if not r.get("complete", False) or r.get("base_acc") is None or r.get("mean8_acc") is None:
+                inc_sids.add(sid)
+                continue
+            by_sid[sid].append((float(r["base_acc"]), float(r["mean8_acc"])))
+            if not r.get("all_correct_16_fallback") and any(md == "valid_evaluated" for md in (r.get("slot_modes") or ())):
+                has_real_expl[sid] = True
+    else:
+        # v20 cross_hw homework_eval.jsonl: exact cross_hw_item77 per-arm denominator!
+        for r in bundle["hw_eval_rows"]:
+            sid = str(r.get("source_id") or "").strip()
+            if not sid:
+                continue
+            raw_sids.add(sid)
+            det = r.get("detail") or {}
+            sv = r.get("slot_valid")
+            ex_obj = (bundle.get("ex_by_sid") or {}).get(sid) or {}
+            is_all16_ex = bool((ex_obj.get("selection") or {}).get("all_correct") is True)
+            if is_all16_ex:
+                all16_sids.add(sid)
+            hw_pairs: List[Tuple[float, float]] = []
+            hw_ok = True
+            for hk in ("hw1", "hw2"):
+                hd = det.get(hk) or {}
+                b_obj = hd.get("standard_solution")
+                if not isinstance(b_obj, Mapping):
+                    hw_ok = False
+                    break
+                b_sc_res = _score_arm_item77(b_obj, expected_attempts=8)
+                if not b_sc_res["ok"] or b_sc_res["acc"] is None:
+                    hw_ok = False
+                    break
+                b_sc = float(b_sc_res["acc"])
+                if is_all16_ex:
+                    # Real v20 pipeline omits slot keys "0".."7" when all_correct_16 is True.
+                    hw_pairs.append((b_sc, b_sc))
+                    continue
+                s_vals: List[float] = []
+                for k in range(8):
+                    sk = str(k)
+                    s_obj = hd.get(sk)
+                    if not isinstance(s_obj, Mapping):
+                        # NEVER default a missing slot to fallback!
+                        hw_ok = False
+                        break
+                    s_res = _score_arm_item77(s_obj, expected_attempts=8)
+                    if not s_res["ok"]:
+                        hw_ok = False
+                        break
+                    if s_res["kind"] in ("invalid_fallback", "all16_fallback"):
+                        s_vals.append(b_sc)
+                    else:
+                        if s_res["acc"] is None:
+                            hw_ok = False
+                            break
+                        s_vals.append(float(s_res["acc"]))
+                        has_real_expl[sid] = True
+                if not hw_ok or len(s_vals) != 8:
+                    hw_ok = False
+                    break
+                hw_pairs.append((b_sc, sum(s_vals) / 8.0))
+            if not hw_ok or len(hw_pairs) != 2:
+                inc_sids.add(sid)
+                continue
+            by_sid[sid].extend(hw_pairs)
+
+    for bad_s in inc_sids:
+        by_sid.pop(bad_s, None)
+    return raw_sids, by_sid, inc_sids, all16_sids, dict(has_real_expl)
+
+
 def _compute_paired_near_vs_other(
     *,
     near_recs: Sequence[Mapping[str, Any]],
     near_bundle: Mapping[str, Any],
     other_bundle: Mapping[str, Any],
     other_name: str,
-    manifest_by_sid_hid: Mapping[Tuple[str, str], Mapping[str, Any]],
     bootstrap_samples: int,
     seed: int,
 ) -> Dict[str, Any]:
-    """Item 3: paired same-problem comparison (near vs far OR near vs cross_hw)."""
     if not other_bundle.get("exists"):
-        return {"status": "missing_run_dir", "other_name": other_name, "overlap_n": 0}
+        return {"status": "missing_run_dir", "other_name": other_name, "raw_overlap_n": 0, "overlap_n": 0, "strict_same_source_n": 0}
 
-    near_by_sid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
-    near_incomplete_sids: Set[str] = set()
-    near_ex_prob: Dict[str, str] = {}
-    for r in near_recs:
-        sid = str(r.get("source_id") or "").strip()
-        if not r.get("complete", False) or r.get("base_acc") is None or r.get("mean8_acc") is None:
-            near_incomplete_sids.add(sid)
-            continue
-        hid = str(r.get("homework_id") or "").strip()
-        near_by_sid[sid].append((float(r["base_acc"]), float(r["mean8_acc"])))
-        mr = manifest_by_sid_hid.get((sid, hid))
-        if mr and mr.get("example"):
-            near_ex_prob.setdefault(sid, str(mr["example"]))
-    for bad_sid in near_incomplete_sids:
-        near_by_sid.pop(bad_sid, None)
+    n_raw, near_by_sid, n_inc, n_all16, n_real = _extract_bundle_problem_scores(near_bundle, near_recs)
+    o_raw, other_by_sid, o_inc, o_all16, o_real = _extract_bundle_problem_scores(other_bundle)
 
-    other_by_sid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
-    other_incomplete_sids: Set[str] = set()
+    raw_ov_sids = sorted(n_raw & o_raw)
+    comp_ov_sids = sorted(set(near_by_sid.keys()) & set(other_by_sid.keys()))
+    ex_mm = ref_mm = ex16_mm = tc8_mm = 0
+    ex_uc = ref_uc = ex16_uc = tc8_uc = 0
+    all16_exempt_n = 0
+    strict_ok_sids: List[str] = []
+    any_mm_n = any_uc_n = 0
 
-    if other_bundle["kind"] == "old_hw":
-        for r in other_bundle["old_hw_eval"]:
-            sid = str(r.get("source_id") or "").strip()
-            if not r.get("complete", False) or r.get("base_acc") is None or r.get("mean8_acc") is None:
-                other_incomplete_sids.add(sid)
-                continue
-            other_by_sid[sid].append((float(r["base_acc"]), float(r["mean8_acc"])))
-    else:
-        # pipeline.py v20 cross-hw homework_eval.jsonl: average hw1/hw2 equally within source_id!
-        for r in other_bundle["hw_eval_rows"]:
-            sid = str(r.get("source_id") or "").strip()
-            det = r.get("detail") or {}
-            sv = r.get("slot_valid") or {}
-            hw_pairs: List[Tuple[float, float]] = []
-            hw_ok = True
-            for hk in ("hw1", "hw2"):
-                hd = det.get(hk) or {}
-                b_obj = hd.get("standard_solution") or {}
-                if not b_obj.get("score_is_complete") or b_obj.get("score") is None:
-                    hw_ok = False
-                    break
-                b_sc = float(b_obj["score"])
-                s_vals: List[float] = []
-                for k in range(8):
-                    sk = str(k)
-                    s_obj = hd.get(sk) or {}
-                    if s_obj.get("skipped_tech_fail") is True:
-                        hw_ok = False
-                        break
-                    is_v = bool(sv.get(sk, sv.get(k, False)))
-                    if not is_v:
-                        s_vals.append(b_sc)
-                        continue
-                    if not s_obj.get("score_is_complete") or s_obj.get("score") is None:
-                        hw_ok = False
-                        break
-                    s_vals.append(float(s_obj["score"]))
-                if not hw_ok or len(s_vals) != 8:
-                    hw_ok = False
-                    break
-                hw_pairs.append((b_sc, sum(s_vals) / 8.0))
-            if not hw_ok or len(hw_pairs) != 2:
-                other_incomplete_sids.add(sid)
-                continue
-            other_by_sid[sid].extend(hw_pairs)
-
-    ov_sids = sorted(set(near_by_sid.keys()) & set(other_by_sid.keys()))
-    if not ov_sids:
-        return {
-            "status": "ok",
-            "other_name": other_name,
-            "other_kind": other_bundle["kind"],
-            "overlap_n": 0,
-            "same_source_all_4_ok_n": 0,
-            "example_problem_mismatch_n": 0,
-            "ref_mismatch_n": 0,
-            "ex16_mismatch_n": 0,
-            "tc8_mismatch_n": 0,
-            "missing_provenance_n": 0,
-            "near_incomplete_overlap_n": len(near_incomplete_sids & (set(other_by_sid.keys()) | other_incomplete_sids)),
-            "other_incomplete_overlap_n": len(set(near_by_sid.keys()) & other_incomplete_sids),
-            "near": None,
-            "other": None,
-            "near_minus_other_delta_pp": None,
-            "near_minus_other_ci95_pp": {"mean_pp": None, "ci_low_pp": None, "ci_high_pp": None},
-            "same_source_strict": None,
-        }
-
-    ex_mm = ref_mm = ex16_mm = tc8_mm = miss_p = 0
-    same_ok_sids: List[str] = []
-    for sid in ov_sids:
-        chk = _check_sameness_4way(sid, near_bundle, other_bundle, manifest_ex_prob=near_ex_prob.get(sid))
-        if chk["missing"]:
-            miss_p += 1
-        else:
-            if not chk["ex_prob_ok"]:
-                ex_mm += 1
-            if not chk["ref_ok"]:
-                ref_mm += 1
-            if not chk["ex16_ok"]:
-                ex16_mm += 1
-            if not chk["tc8_ok"]:
-                tc8_mm += 1
+    for sid in comp_ov_sids:
+        chk = _check_sameness_4way(sid, near_bundle, other_bundle)
+        if chk["tc8_all16_exempt"]:
+            all16_exempt_n += 1
+        if chk["ex_prob_st"] == "mismatch":
+            ex_mm += 1
+        elif chk["ex_prob_st"] == "unconfirmable":
+            ex_uc += 1
+        if chk["ref_st"] == "mismatch":
+            ref_mm += 1
+        elif chk["ref_st"] == "unconfirmable":
+            ref_uc += 1
+        if chk["ex16_st"] == "mismatch":
+            ex16_mm += 1
+        elif chk["ex16_st"] == "unconfirmable":
+            ex16_uc += 1
+        if chk["tc8_st"] == "mismatch":
+            tc8_mm += 1
+        elif chk["tc8_st"] == "unconfirmable":
+            tc8_uc += 1
+        if chk["any_mismatch"]:
+            any_mm_n += 1
+        if chk["any_unconfirmable"]:
+            any_uc_n += 1
         if chk["ok"]:
-            same_ok_sids.append(sid)
+            strict_ok_sids.append(sid)
 
     def _pair_stats(sids: Sequence[str]) -> Dict[str, Any]:
         if not sids:
             return {
-                "n_problems": 0, "near": None, "other": None,
-                "near_minus_other_delta_pp": None,
+                "n_problems": 0, "all16_n": 0, "has_real_expl_n": 0,
+                "near": None, "other": None, "near_minus_other_delta_pp": None,
                 "near_minus_other_ci95_pp": {"mean_pp": None, "ci_low_pp": None, "ci_high_pp": None},
             }
         nb = [sum(x[0] for x in near_by_sid[s]) / len(near_by_sid[s]) for s in sids]
@@ -1221,17 +1422,19 @@ def _compute_paired_near_vs_other(
         oe = [sum(x[1] for x in other_by_sid[s]) / len(other_by_sid[s]) for s in sids]
         od = [(e - b) * 100.0 for b, e in zip(ob, oe)]
         dd = [x - y for x, y in zip(nd, od)]
+        all16_c = sum(1 for s in sids if (s in n_all16 or s in o_all16))
+        real_c = sum(1 for s in sids if (s not in n_all16 and s not in o_all16 and (n_real.get(s) or o_real.get(s))))
         return {
             "n_problems": len(sids),
+            "all16_n": all16_c,
+            "has_real_expl_n": real_c,
             "near": {
-                "base_acc": sum(nb) / len(nb),
-                "expl_mean8_acc": sum(ne) / len(ne),
+                "base_acc": sum(nb) / len(nb), "expl_mean8_acc": sum(ne) / len(ne),
                 "delta_pp": sum(nd) / len(nd),
                 "ci95_pp": paired_bootstrap_ci_pp(nd, n_resamples=bootstrap_samples, seed=seed),
             },
             "other": {
-                "base_acc": sum(ob) / len(ob),
-                "expl_mean8_acc": sum(oe) / len(oe),
+                "base_acc": sum(ob) / len(ob), "expl_mean8_acc": sum(oe) / len(oe),
                 "delta_pp": sum(od) / len(od),
                 "ci95_pp": paired_bootstrap_ci_pp(od, n_resamples=bootstrap_samples, seed=seed),
             },
@@ -1239,23 +1442,123 @@ def _compute_paired_near_vs_other(
             "near_minus_other_ci95_pp": paired_bootstrap_ci_pp(dd, n_resamples=bootstrap_samples, seed=seed),
         }
 
-    all_stats = _pair_stats(ov_sids)
-    strict_stats = _pair_stats(same_ok_sids)
     return {
         "status": "ok",
         "other_name": other_name,
         "other_kind": other_bundle["kind"],
-        "overlap_n": len(ov_sids),
-        "near_incomplete_overlap_n": len(near_incomplete_sids & (set(other_by_sid.keys()) | other_incomplete_sids)),
-        "other_incomplete_overlap_n": len(set(near_by_sid.keys()) & other_incomplete_sids),
-        "same_source_all_4_ok_n": len(same_ok_sids),
+        "raw_overlap_n": len(raw_ov_sids),
+        "overlap_n": len(comp_ov_sids),
+        "gap_from_raw_n": len(raw_ov_sids) - len(strict_ok_sids),
+        "near_incomplete_overlap_n": len(n_inc & o_raw),
+        "other_incomplete_overlap_n": len(n_raw & o_inc),
+        "same_source_all_4_ok_n": len(strict_ok_sids),
+        "strict_same_source_n": len(strict_ok_sids),
+        "any_mismatch_n": any_mm_n,
+        "any_unconfirmable_n": any_uc_n,
+        "all16_exempt_n": all16_exempt_n,
         "example_problem_mismatch_n": ex_mm,
+        "example_problem_unconfirmable_n": ex_uc,
         "ref_mismatch_n": ref_mm,
+        "ref_unconfirmable_n": ref_uc,
         "ex16_mismatch_n": ex16_mm,
+        "ex16_unconfirmable_n": ex16_uc,
         "tc8_mismatch_n": tc8_mm,
-        "missing_provenance_n": miss_p,
-        **all_stats,
-        "same_source_strict": strict_stats,
+        "tc8_unconfirmable_n": tc8_uc,
+        "missing_provenance_n": any_uc_n,
+        **_pair_stats(comp_ov_sids),
+        "same_source_strict": _pair_stats(strict_ok_sids),
+    }
+
+
+def _compute_diff_in_diffs_row(
+    *,
+    row_name: str,
+    self_bundle: Mapping[str, Any],
+    self_recs: Sequence[Mapping[str, Any]],
+    paper_bundle: Mapping[str, Any],
+    bootstrap_samples: int,
+    seed: int,
+) -> Dict[str, Any]:
+    """Item 217: same-example, same-explanation diff-in-differences (self_delta - paper_delta)."""
+    if not self_bundle.get("exists") or not paper_bundle.get("exists"):
+        return {
+            "row_name": row_name, "status": "missing_run_dir",
+            "raw_overlap_n": 0, "strict_same_source_n": 0, "comparable_n": 0, "gap_n": 0,
+        }
+    s_raw, s_map, s_inc, s_all16, s_real = _extract_bundle_problem_scores(self_bundle, self_recs)
+    p_raw, p_map, p_inc, p_all16, p_real = _extract_bundle_problem_scores(paper_bundle)
+    raw_ov = sorted(s_raw & p_raw)
+    comp_ov = sorted(set(s_map.keys()) & set(p_map.keys()))
+    strict_sids: List[str] = []
+    mm_n = uc_n = all16_ex_n = 0
+    ex_mm = ref_mm = ex16_mm = tc8_mm = 0
+    ex_uc = ref_uc = ex16_uc = tc8_uc = 0
+    for sid in comp_ov:
+        chk = _check_sameness_4way(sid, self_bundle, paper_bundle)
+        if chk["tc8_all16_exempt"]:
+            all16_ex_n += 1
+        if chk["ex_prob_st"] == "mismatch": ex_mm += 1
+        elif chk["ex_prob_st"] == "unconfirmable": ex_uc += 1
+        if chk["ref_st"] == "mismatch": ref_mm += 1
+        elif chk["ref_st"] == "unconfirmable": ref_uc += 1
+        if chk["ex16_st"] == "mismatch": ex16_mm += 1
+        elif chk["ex16_st"] == "unconfirmable": ex16_uc += 1
+        if chk["tc8_st"] == "mismatch": tc8_mm += 1
+        elif chk["tc8_st"] == "unconfirmable": tc8_uc += 1
+        if chk["any_mismatch"]: mm_n += 1
+        if chk["any_unconfirmable"]: uc_n += 1
+        if chk["ok"]:
+            strict_sids.append(sid)
+
+    def _stats(sids: Sequence[str]) -> Dict[str, Any]:
+        if not sids:
+            return {
+                "n": 0, "all16_in_comparable_n": 0, "has_real_expl_comparable_n": 0,
+                "self_base_acc": None, "self_expl_acc": None, "self_delta_pp": None,
+                "paper_base_acc": None, "paper_expl_acc": None, "paper_delta_pp": None,
+                "diff_in_diffs_pp": None,
+                "diff_in_diffs_ci95_pp": {"mean_pp": None, "ci_low_pp": None, "ci_high_pp": None},
+            }
+        sb = [sum(x[0] for x in s_map[s]) / len(s_map[s]) for s in sids]
+        se = [sum(x[1] for x in s_map[s]) / len(s_map[s]) for s in sids]
+        sd = [(e - b) * 100.0 for b, e in zip(sb, se)]
+        pb = [sum(x[0] for x in p_map[s]) / len(p_map[s]) for s in sids]
+        pe = [sum(x[1] for x in p_map[s]) / len(p_map[s]) for s in sids]
+        pd = [(e - b) * 100.0 for b, e in zip(pb, pe)]
+        did = [x - y for x, y in zip(sd, pd)]
+        a16 = sum(1 for s in sids if (s in s_all16 or s in p_all16))
+        real = sum(1 for s in sids if (s not in s_all16 and s not in p_all16 and s_real.get(s) and p_real.get(s)))
+        return {
+            "n": len(sids),
+            "all16_in_comparable_n": a16,
+            "has_real_expl_comparable_n": real,
+            "self_base_acc": sum(sb) / len(sb),
+            "self_expl_acc": sum(se) / len(se),
+            "self_delta_pp": sum(sd) / len(sd),
+            "paper_base_acc": sum(pb) / len(pb),
+            "paper_expl_acc": sum(pe) / len(pe),
+            "paper_delta_pp": sum(pd) / len(pd),
+            "diff_in_diffs_pp": sum(did) / len(did),
+            "diff_in_diffs_ci95_pp": paired_bootstrap_ci_pp(did, n_resamples=bootstrap_samples, seed=seed),
+        }
+
+    st_strict = _stats(strict_sids)
+    return {
+        "row_name": row_name,
+        "status": "ok",
+        "raw_overlap_n": len(raw_ov),
+        "complete_overlap_n": len(comp_ov),
+        "strict_same_source_n": len(strict_sids),
+        "comparable_n": len(strict_sids),
+        "gap_n": len(raw_ov) - len(strict_sids),
+        "gap_incomplete_n": len((s_inc | p_inc) & set(raw_ov)),
+        "gap_mismatch_n": mm_n,
+        "gap_unconfirmable_n": uc_n,
+        "all16_exempt_n": all16_ex_n,
+        "mismatch_detail": {"ex_prob": ex_mm, "ref": ref_mm, "ex16": ex16_mm, "tc8": tc8_mm},
+        "unconfirmable_detail": {"ex_prob": ex_uc, "ref": ref_uc, "ex16": ex16_uc, "tc8": tc8_uc},
+        **st_strict,
+        "raw_complete_sensitivity": _stats(comp_ov),
     }
 
 
@@ -1290,34 +1593,52 @@ def _assert_no_text_leak(obj: Any, forbidden_texts: Iterable[str], _path: str = 
     _walk(obj, _path)
 
 
+def _load_review_map(leak_reviews_jsonl: Optional[Path]) -> Dict[Tuple[str, str, str, int], str]:
+    if leak_reviews_jsonl is None:
+        return {}
+    rows = _read_jsonl(leak_reviews_jsonl)
+    out: Dict[Tuple[str, str, str, int], str] = {}
+    for r in rows:
+        gn = str(r.get("group_name") or "").strip()
+        sid = str(r.get("source_id") or "").strip()
+        hid = str(r.get("homework_id") or "").strip()
+        si = _as_int_strict(r.get("slot_idx"))
+        rc_raw = str(r.get("reviewed_category") or "").strip().lower()
+        if not gn or not sid or not hid or si is None or not rc_raw:
+            continue
+        if rc_raw not in _REVIEW_CAT_MAP:
+            raise ValueError(f"invalid reviewed_category {rc_raw!r} for {gn}/{sid}/{hid}/{si}")
+        out[(gn, sid, hid, si)] = _REVIEW_CAT_MAP[rc_raw]
+    return out
+
+
 def analyze_j013_group(
     *,
     group_name: str,
     run_dir: Path,
     manifest_jsonl: Optional[Path] = None,
     judge_ledger_jsonl: Optional[Path] = None,
+    spotcheck_jsonl: Optional[Path] = None,
     calib_summary_json: Optional[Path] = None,
     far_run_dir: Optional[Path] = None,
     cross_hw_dirs: Optional[Sequence[Path]] = None,
+    leak_reviews_jsonl: Optional[Path] = None,
+    out_leak_candidates_collector: Optional[List[Dict[str, Any]]] = None,
     is_paper_group: bool = False,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     seed: int = DEFAULT_SEED,
 ) -> Dict[str, Any]:
-    """Run all 5 read-only J-013 diagnostic analyses for one near group."""
+    """Run all 5 read-only J-013 v3 diagnostic analyses for one near group."""
     assert_not_test_set_path(group_name)
     bundle = _load_run_bundle(run_dir)
     if not bundle.get("exists"):
         return {
-            "schema": "j013_near_analysis_v1",
-            "group_name": group_name,
-            "status": "missing_run_dir",
-            "run_dir_name": Path(run_dir).name,
-            "is_paper_group": bool(is_paper_group),
-            "item1_by_label": None,
-            "item2_by_ex16_tier": None,
+            "schema": "j013_near_analysis_v4",
+            "group_name": group_name, "status": "missing_run_dir",
+            "run_dir_name": Path(run_dir).name, "is_paper_group": bool(is_paper_group),
+            "item1_by_label": None, "item2_by_ex16_tier": None,
             "item3_same_problem_near_vs_other": None,
-            "item4_spread_and_half_split": None,
-            "item5_leak_screen": None,
+            "item4_spread_and_half_split": None, "item5_leak_screen": None,
         }
     if bundle["kind"] != "old_hw":
         raise ValueError(f"expected old_hw run dir for near group {group_name}, got {bundle['kind']}")
@@ -1331,27 +1652,39 @@ def analyze_j013_group(
 
     manifest_rows = _read_jsonl(manifest_jsonl) if manifest_jsonl is not None else []
     ledger_rows = _read_jsonl(judge_ledger_jsonl) if judge_ledger_jsonl is not None else []
+    spot_rows = _read_jsonl(spotcheck_jsonl) if spotcheck_jsonl is not None else []
     calib_summary = _read_json(calib_summary_json) if calib_summary_json is not None else None
+    review_map = _load_review_map(leak_reviews_jsonl)
 
-    manifest_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for mr in manifest_rows:
-        sid = str(mr.get("source_id") or "").strip()
-        vid = str(mr.get("variant_id") or mr.get("homework_id") or "").strip()
-        if sid and vid:
-            manifest_by_key[(sid, vid)] = mr
+    manifest_by_key, manifest_dup_n, ledger_by_key, ledger_dup_n = _index_manifest_and_ledger(
+        manifest_rows, ledger_rows
+    )
 
-    ledger_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for lr in ledger_rows:
-        sid = str(lr.get("source_id") or lr.get("example_sid") or "").strip()
-        vid = str(lr.get("variant_id") or lr.get("homework_id") or lr.get("pair_id") or "").strip()
-        if not sid or not vid:
+    # Optional v8 calib_spotcheck_server_only.jsonl (strictly group=='author', example_sid match)
+    spot_by_sid: Dict[str, Dict[str, Any]] = {}
+    spot_conflict_n = 0
+    spot_dup_n = 0
+    spot_conflicted_sids: Set[str] = set()
+    for sr in spot_rows:
+        if sr.get("group") is not None and str(sr.get("group")).strip().lower() != "author":
             continue
-        # Only use calibration rows from author group if present
-        if lr.get("group") is not None and str(lr.get("group")).strip().lower() != "author":
+        esid = str(sr.get("example_sid") or sr.get("source_id") or "").strip()
+        hsid = str(sr.get("homework_sid") or "").strip()
+        lbl = str(sr.get("label") or sr.get("outcome") or "").strip().upper()
+        if not esid or not lbl or (hsid and hsid != esid):
             continue
-        ledger_by_key[(sid, vid)] = lr
+        if esid in spot_by_sid:
+            prev = str(spot_by_sid[esid].get("label") or "").strip().upper()
+            if prev != lbl:
+                spot_conflict_n += 1
+                spot_conflicted_sids.add(esid)
+            else:
+                spot_dup_n += 1
+        else:
+            spot_by_sid[esid] = {"label": lbl}
+    for cs in spot_conflicted_sids:
+        spot_by_sid.pop(cs, None)
 
-    # Index attempts strictly by (source_id, homework_id, arm)
     att_by_sid_hid_arm: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
     for a in old_ha:
         sid = str(a.get("source_id") or "").strip()
@@ -1360,17 +1693,21 @@ def analyze_j013_group(
         k_arm = "__BASELINE__" if _is_baseline_arm(arm) else arm
         att_by_sid_hid_arm[(sid, hid, k_arm)].append(a)
 
-    # ---- Item 1: label classification & join ----
+    # ---- Item 1 ----
     recs_by_bucket: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     raw_label_counts: Counter = Counter()
     expected_by_bucket: Dict[str, int] = Counter()
     label_conflict_n = 0
+    unmatched_eval_n = 0
+    spot_joined_n = 0
+    spot_label_counts: Counter = Counter()
     rec_bucket_by_key: Dict[Tuple[str, str], str] = {}
 
     for (sid, vid), mr in manifest_by_key.items():
-        lr = ledger_by_key.get((sid, vid))
-        bkt, raw_lbl, conf = _classify_label_from_sources(
-            sid=sid, hid=vid, manifest_row=mr, ledger_row=lr, is_paper_group=is_paper_group,
+        bkt, _, conf = _classify_label_from_sources(
+            manifest_row=mr, ledger_row=ledger_by_key.get((sid, vid)),
+            spotcheck_row=spot_by_sid.get(sid) if is_paper_group else None,
+            is_paper_group=is_paper_group,
         )
         expected_by_bucket[bkt] += 1
         if conf:
@@ -1381,8 +1718,14 @@ def analyze_j013_group(
         hid = str(r.get("homework_id") or "").strip()
         mr = manifest_by_key.get((sid, hid))
         lr = ledger_by_key.get((sid, hid))
+        sr = spot_by_sid.get(sid) if is_paper_group else None
+        if manifest_by_key and mr is None:
+            unmatched_eval_n += 1
+        if sr is not None:
+            spot_joined_n += 1
+            spot_label_counts[str(sr["label"])] += 1
         bkt, raw_lbl, conf = _classify_label_from_sources(
-            sid=sid, hid=hid, manifest_row=mr, ledger_row=lr, is_paper_group=is_paper_group,
+            manifest_row=mr, ledger_row=lr, spotcheck_row=sr, is_paper_group=is_paper_group,
         )
         if conf and (sid, hid) not in manifest_by_key:
             label_conflict_n += 1
@@ -1394,11 +1737,6 @@ def analyze_j013_group(
     pre_recs = list(recs_by_bucket.get("prefilter", ()))
     miss_recs = list(recs_by_bucket.get("missing_label", ()))
     other_bkts = sorted(k for k in recs_by_bucket if k.startswith("other_"))
-
-    exp_ab = (expected_by_bucket["A"] + expected_by_bucket["B"]) if manifest_by_key else None
-    exp_pre = expected_by_bucket["prefilter"] if manifest_by_key else None
-    exp_miss = expected_by_bucket["missing_label"] if manifest_by_key else None
-    exp_all = len(manifest_by_key) if manifest_by_key else None
 
     item1_rows: Dict[str, Any] = {
         "A": _aggregate_hw_records_row(
@@ -1413,40 +1751,52 @@ def analyze_j013_group(
         ),
         "AB_combined": _aggregate_hw_records_row(
             ab_recs,
-            expected_hw_count=exp_ab,
+            expected_hw_count=((expected_by_bucket["A"] + expected_by_bucket["B"]) if manifest_by_key else None),
             bootstrap_samples=bootstrap_samples, seed=seed, label_note="裁判实判A+B合计",
         ),
         "prefilter": _aggregate_hw_records_row(
             pre_recs,
-            expected_hw_count=exp_pre,
+            expected_hw_count=(expected_by_bucket["prefilter"] if manifest_by_key else None),
             bootstrap_samples=bootstrap_samples, seed=seed, label_note="规则预筛单列",
         ),
         "missing_label": _aggregate_hw_records_row(
             miss_recs,
-            expected_hw_count=exp_miss,
+            expected_hw_count=(expected_by_bucket["missing_label"] if manifest_by_key else None),
             bootstrap_samples=bootstrap_samples, seed=seed,
             label_note=("无逐题裁判记录，不冒充A/B" if is_paper_group else "缺类单列"),
         ),
     }
-    other_rows: Dict[str, Any] = {}
-    for ob in other_bkts:
-        other_rows[ob] = _aggregate_hw_records_row(
+    other_rows = {
+        ob: _aggregate_hw_records_row(
             recs_by_bucket[ob],
             expected_hw_count=(expected_by_bucket[ob] if manifest_by_key else None),
             bootstrap_samples=bootstrap_samples, seed=seed, label_note=f"其他档{ob}",
         )
-    all_scope_label = "paper_all_no_per_item_ledger" if (is_paper_group and not ab_recs and not other_bkts) else "all_total"
+        for ob in other_bkts
+    }
+    all_scope_label = (
+        "paper_partial_spotcheck_only" if (is_paper_group and spot_joined_n > 0 and miss_recs)
+        else ("paper_all_no_per_item_ledger" if (is_paper_group and not ab_recs and not other_bkts) else "all_total")
+    )
     item1: Dict[str, Any] = {
         "has_manifest": bool(manifest_by_key),
         "has_per_item_ledger": bool(ledger_by_key),
+        "manifest_duplicate_n": manifest_dup_n,
+        "ledger_duplicate_n": ledger_dup_n,
+        "unmatched_eval_n": unmatched_eval_n,
         "label_conflict_n": label_conflict_n,
+        "spotcheck_joined_n": spot_joined_n,
+        "spotcheck_missing_n": (len(old_he) - spot_joined_n) if is_paper_group else 0,
+        "spotcheck_conflict_n": spot_conflict_n,
+        "spotcheck_duplicate_n": spot_dup_n,
+        "spotcheck_label_counts": dict(sorted(spot_label_counts.items())),
         "raw_label_counts": dict(sorted(raw_label_counts.items())),
-        "manifest_expected_total": exp_all,
+        "manifest_expected_total": (len(manifest_by_key) if manifest_by_key else None),
         "old_hw_eval_total": len(old_he),
         "rows": item1_rows,
         "other_label_rows": other_rows,
         "all_total_reference": _aggregate_hw_records_row(
-            old_he, expected_hw_count=exp_all,
+            old_he, expected_hw_count=(len(manifest_by_key) if manifest_by_key else None),
             bootstrap_samples=bootstrap_samples, seed=seed,
             label_note=("论文组全量（非A/B实判拆解）" if is_paper_group else "全量参考（含A/B与预筛）"),
         ),
@@ -1457,10 +1807,10 @@ def analyze_j013_group(
             "dist": dict(sorted((calib_summary.get("author_dist") or {}).items())),
             "prompt_version": calib_summary.get("prompt_version"),
             "denom": calib_summary.get("calib_denom"),
-            "note": "t092_pipeline.py 校准仅落盘聚合 author_dist，未落盘逐题 author 类别；绝不把论文 89 统一冒充 A/B。",
+            "note": "t092_pipeline.py 校准仅落盘聚合 author_dist；未联接到的论文题单列缺类，绝不借聚合分布伪填 A/B。",
         }
 
-    # ---- Item 2: example 16-attempt tiers (0-4, 5-11, 12-16, example_unjudged) ----
+    # ---- Item 2 ----
     tier_info_by_sid: Dict[str, Dict[str, Any]] = {}
     for r in old_he:
         sid = str(r.get("source_id") or "").strip()
@@ -1506,6 +1856,8 @@ def analyze_j013_group(
             "total_hws": len(recs),
             "bad_ex16_index_problems": len(ex_bad_idx_sids),
             "missing_ex16_problems": len(ex_missing_sids),
+            "base_all_right_8_total_problems": len(set().union(*base_all_r.values())) if base_all_r else 0,
+            "base_all_wrong_8_total_problems": len(set().union(*base_all_w.values())) if base_all_w else 0,
             "tiers": tiers_out,
         }
 
@@ -1516,29 +1868,26 @@ def analyze_j013_group(
     if miss_recs:
         item2["missing_label"] = _build_item2_scope(miss_recs, "无逐题类别单列（非A/B）" if is_paper_group else "缺类单列")
     if is_paper_group:
-        item2["paper_all"] = _build_item2_scope(old_he, "论文组全量（按例题16次分档）")
+        item2["paper_all"] = _build_item2_scope(old_he, "论文组全量（按例题16次分档，绝不按作业分档）")
 
-    # ---- Item 3: same-problem near vs far (+ optional cross_hw separately) ----
+    # ---- Item 3 ----
     item3: Dict[str, Any] = {}
     if far_run_dir is not None:
         far_bundle = _load_run_bundle(far_run_dir)
         item3["vs_far_AB_combined"] = _compute_paired_near_vs_other(
             near_recs=ab_recs, near_bundle=bundle, other_bundle=far_bundle,
-            other_name=far_bundle["dir_name"], manifest_by_sid_hid=manifest_by_key,
-            bootstrap_samples=bootstrap_samples, seed=seed,
+            other_name=far_bundle["dir_name"], bootstrap_samples=bootstrap_samples, seed=seed,
         )
         item3["vs_far_prefilter"] = _compute_paired_near_vs_other(
             near_recs=pre_recs, near_bundle=bundle, other_bundle=far_bundle,
-            other_name=far_bundle["dir_name"], manifest_by_sid_hid=manifest_by_key,
-            bootstrap_samples=bootstrap_samples, seed=seed,
+            other_name=far_bundle["dir_name"], bootstrap_samples=bootstrap_samples, seed=seed,
         )
         item3["vs_far_all"] = _compute_paired_near_vs_other(
             near_recs=old_he, near_bundle=bundle, other_bundle=far_bundle,
-            other_name=far_bundle["dir_name"], manifest_by_sid_hid=manifest_by_key,
-            bootstrap_samples=bootstrap_samples, seed=seed,
+            other_name=far_bundle["dir_name"], bootstrap_samples=bootstrap_samples, seed=seed,
         )
     else:
-        item3["vs_far_all"] = {"status": "missing_run_dir", "overlap_n": 0}
+        item3["vs_far_all"] = {"status": "missing_run_dir", "raw_overlap_n": 0, "overlap_n": 0, "strict_same_source_n": 0}
 
     if cross_hw_dirs:
         cross_list: List[Dict[str, Any]] = []
@@ -1548,18 +1897,16 @@ def analyze_j013_group(
                 "cross_dir_name": cb["dir_name"],
                 "AB_combined": _compute_paired_near_vs_other(
                     near_recs=ab_recs, near_bundle=bundle, other_bundle=cb,
-                    other_name=cb["dir_name"], manifest_by_sid_hid=manifest_by_key,
-                    bootstrap_samples=bootstrap_samples, seed=seed,
+                    other_name=cb["dir_name"], bootstrap_samples=bootstrap_samples, seed=seed,
                 ),
                 "all": _compute_paired_near_vs_other(
                     near_recs=old_he, near_bundle=bundle, other_bundle=cb,
-                    other_name=cb["dir_name"], manifest_by_sid_hid=manifest_by_key,
-                    bootstrap_samples=bootstrap_samples, seed=seed,
+                    other_name=cb["dir_name"], bootstrap_samples=bootstrap_samples, seed=seed,
                 ),
             })
         item3["vs_cross_hw_separate"] = cross_list
 
-    # ---- Item 4: spread & front-4 / back-4 Spearman (items 92 & 96 exact logic) ----
+    # ---- Item 4 ----
     def _tc_rows_for_recs(recs: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         sids = {str(r.get("source_id") or "").strip() for r in recs}
         return [c for c in tc_rows if str(c.get("source_id") or "").strip() in sids]
@@ -1571,12 +1918,16 @@ def analyze_j013_group(
         "tc_scope_note": "raw_diag_expl_overlap_all_slots 在子集按 source_id 过滤；若同一例题跨 A/B 与预筛两桶，以 all 桶为去重总计。",
     }
 
-    # ---- Item 5: leak screen & sensitivity recomputation ----
-    leak_cat_by_key: Dict[Tuple[str, str, int], str] = {}
-    leak_counts_by_scope: Dict[str, Counter] = defaultdict(Counter)
-    leak_rule_counts: Counter = Counter()
-    invalid_slots_excluded_by_scope: Dict[str, int] = Counter()
-    all16_hws_excluded_by_scope: Dict[str, int] = Counter()
+    # ---- Item 5 ----
+    auto_cat_by_key: Dict[Tuple[str, str, int], str] = {}
+    final_cat_by_key: Dict[Tuple[str, str, int], str] = {}
+    auto_counts_by_scope: Dict[str, Counter] = defaultdict(Counter)
+    final_counts_by_scope: Dict[str, Counter] = defaultdict(Counter)
+    rule_counts: Counter = Counter()
+    invalid_excl_by_scope: Dict[str, int] = Counter()
+    all16_excl_by_scope: Dict[str, int] = Counter()
+    reviewed_override_by_scope: Dict[str, int] = Counter()
+    unreviewed_cand_by_scope: Dict[str, int] = Counter()
 
     for r in old_he:
         sid = str(r.get("source_id") or "").strip()
@@ -1592,7 +1943,7 @@ def analyze_j013_group(
 
         if r.get("all_correct_16_fallback"):
             for sc in scopes:
-                all16_hws_excluded_by_scope[sc] += 1
+                all16_excl_by_scope[sc] += 1
             continue
 
         mr = manifest_by_key.get((sid, hid))
@@ -1615,55 +1966,81 @@ def analyze_j013_group(
             )
             if not is_valid_eval:
                 for sc in scopes:
-                    invalid_slots_excluded_by_scope[sc] += 1
+                    invalid_excl_by_scope[sc] += 1
                 continue
             expl_text = str((cand or {}).get("explanation") or "")
             res_l = _classify_leak_one_pair(
-                explanation=expl_text,
-                hw_problem=hw_prob,
-                hw_answer=hw_ans,
-                hw_solution=hw_sol,
-                ex_problem=ex_prob,
-                ex_solution=ex_sol,
-                ex_answer=ex_ans,
+                explanation=expl_text, hw_problem=hw_prob, hw_answer=hw_ans, hw_solution=hw_sol,
+                ex_problem=ex_prob, ex_solution=ex_sol, ex_answer=ex_ans,
             )
-            cat = str(res_l["category"])
-            rule = str(res_l["rule"])
-            leak_cat_by_key[(sid, hid, si)] = cat
-            leak_rule_counts[rule] += 1
+            auto_cat = str(res_l["category"])
+            rules_hit = list(res_l["rules_hit"])
+            for rh in rules_hit:
+                rule_counts[rh] += 1
+            auto_cat_by_key[(sid, hid, si)] = auto_cat
+            rev_cat = review_map.get((group_name, sid, hid, si))
+            final_cat = rev_cat if rev_cat is not None else auto_cat
+            final_cat_by_key[(sid, hid, si)] = final_cat
             for sc in scopes:
-                leak_counts_by_scope[sc][cat] += 1
+                auto_counts_by_scope[sc][auto_cat] += 1
+                final_counts_by_scope[sc][final_cat] += 1
+                if rev_cat is not None:
+                    if rev_cat != auto_cat:
+                        reviewed_override_by_scope[sc] += 1
+                elif auto_cat in ("confirmed_leak", "suspect_uncertain"):
+                    unreviewed_cand_by_scope[sc] += 1
+
+            if out_leak_candidates_collector is not None and auto_cat in ("confirmed_leak", "suspect_uncertain"):
+                out_leak_candidates_collector.append({
+                    "group_name": group_name,
+                    "source_id": sid,
+                    "homework_id": hid,
+                    "slot_idx": si,
+                    "auto_category": auto_cat,
+                    "auto_rules": rules_hit,
+                    "review_status": ("reviewed" if rev_cat is not None else "pending"),
+                    "reviewed_category": (rev_cat or ""),
+                    "example_problem": ex_prob,
+                    "example_answer": ex_ans,
+                    "homework_problem": hw_prob,
+                    "homework_answer": hw_ans,
+                    "explanation": expl_text,
+                })
 
     def _build_item5_scope(scope_key: str, recs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-        c = leak_counts_by_scope[scope_key]
+        ac = auto_counts_by_scope[scope_key]
+        fc = final_counts_by_scope[scope_key]
         cats = ("confirmed_leak", "suspect_uncertain", "in_example_already", "number_coincidence", "clean_no_hit", "uncheckable")
-        cat_dict = {k: int(c.get(k, 0)) for k in cats}
-        total_checked = sum(cat_dict.values())
+        auto_d = {k: int(ac.get(k, 0)) for k in cats}
+        final_d = {k: int(fc.get(k, 0)) for k in cats}
         return {
-            "total_valid_hw_slot_pairs": total_checked,
-            "invalid_fallback_slots_excluded": int(invalid_slots_excluded_by_scope.get(scope_key, 0)),
-            "all16_hws_excluded": int(all16_hws_excluded_by_scope.get(scope_key, 0)),
-            "category_counts": cat_dict,
-            "human_review_candidate_pairs": cat_dict["confirmed_leak"] + cat_dict["suspect_uncertain"],
+            "total_valid_hw_slot_pairs": sum(auto_d.values()),
+            "invalid_fallback_slots_excluded": int(invalid_excl_by_scope.get(scope_key, 0)),
+            "all16_hws_excluded": int(all16_excl_by_scope.get(scope_key, 0)),
+            "auto_category_counts": auto_d,
+            "category_counts": final_d,
+            "human_review_candidate_pairs": auto_d["confirmed_leak"] + auto_d["suspect_uncertain"],
+            "reviewed_override_n": int(reviewed_override_by_scope.get(scope_key, 0)),
+            "unreviewed_candidates_n": int(unreviewed_cand_by_scope.get(scope_key, 0)),
             "recompute_drop_confirmed": _recompute_after_leak_exclusion(
-                recs, leak_cat_by_key, {"confirmed_leak"},
+                recs, final_cat_by_key, {"confirmed_leak"},
                 bootstrap_samples=bootstrap_samples, seed=seed,
             ),
             "recompute_drop_confirmed_and_suspect": _recompute_after_leak_exclusion(
-                recs, leak_cat_by_key, {"confirmed_leak", "suspect_uncertain"},
+                recs, final_cat_by_key, {"confirmed_leak", "suspect_uncertain"},
                 bootstrap_samples=bootstrap_samples, seed=seed,
             ),
         }
 
     item5: Dict[str, Any] = {
-        "method": "rule_based_v1_zero_llm",
+        "method": "rule_based_v3_zero_llm_masked_multi_rule",
         "limitations": (
-            "仅用现成文本做确定性规则筛查，零新增模型调用；不把数字相同直接认泄答。"
-            "漏检限制：无法可靠捕捉改写泄答、等价公式改写（如分数/小数未全覆盖）、"
-            "仅泄露关键中间数或解法思路但无长连续重合的情况；"
-            "若 candidate>0 需在授权机内由人工复核，严禁将原文抄出报告。"
+            "仅用现成文本做多规则掩码筛查（不因例题先命中或同数字/共用模板长串遮蔽或误判）；"
+            "漏检限制：无法可靠捕捉改写泄答、等价表达式改写或无长连续重合的思路泄露。"
+            "候选定位仅写入机内 0600 文件供授权人工复核回填，绝不将原文写入汇总 JSON 或报告。"
         ),
-        "rule_hit_counts_all": dict(sorted(leak_rule_counts.items())),
+        "has_manual_reviews": bool(review_map),
+        "rule_hit_counts_all": dict(sorted(rule_counts.items())),
         "AB_combined": _build_item5_scope("AB_combined", ab_recs),
         "prefilter": _build_item5_scope("prefilter", pre_recs),
         "all": _build_item5_scope("all", old_he),
@@ -1672,15 +2049,11 @@ def analyze_j013_group(
         item5["missing_label"] = _build_item5_scope("missing_label", miss_recs)
 
     result = {
-        "schema": "j013_near_analysis_v1",
-        "group_name": group_name,
-        "status": "ok",
-        "run_dir_name": bundle["dir_name"],
-        "is_paper_group": bool(is_paper_group),
-        "bootstrap_samples": int(bootstrap_samples),
-        "seed": int(seed),
-        "calls": 0,
-        "failures": 0,
+        "schema": "j013_near_analysis_v4",
+        "group_name": group_name, "status": "ok",
+        "run_dir_name": bundle["dir_name"], "is_paper_group": bool(is_paper_group),
+        "bootstrap_samples": int(bootstrap_samples), "seed": int(seed),
+        "calls": 0, "failures": 0,
         "item1_by_label": item1,
         "item2_by_ex16_tier": item2,
         "item3_same_problem_near_vs_other": item3,
@@ -1688,7 +2061,6 @@ def analyze_j013_group(
         "item5_leak_screen": item5,
     }
 
-    # Anti-leak check against any raw text present in inputs
     forbidden_samples: List[str] = []
     for r in old_he:
         for k in ("homework_problem", "homework_answer"):
@@ -1709,13 +2081,15 @@ def analyze_j013_group(
 def analyze_j013_suite(
     groups_cfg: Sequence[Mapping[str, Any]],
     *,
+    dev_far_dir: Optional[Path] = None,
+    leak_reviews_jsonl: Optional[Path] = None,
+    out_leak_candidates_collector: Optional[List[Dict[str, Any]]] = None,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     seed: int = DEFAULT_SEED,
 ) -> Dict[str, Any]:
-    """Run analyze_j013_group across multiple named groups without conflating missing with zero."""
+    """Run analyze_j013_group across named groups + item 217 same-explanation DiD table."""
     out_groups: Dict[str, Any] = {}
-    ok_n = 0
-    miss_n = 0
+    ok_n = miss_n = inc_n = 0
     for cfg in groups_cfg:
         name = str(cfg["group_name"])
         res = analyze_j013_group(
@@ -1723,9 +2097,12 @@ def analyze_j013_suite(
             run_dir=Path(cfg["run_dir"]),
             manifest_jsonl=Path(cfg["manifest_jsonl"]) if cfg.get("manifest_jsonl") else None,
             judge_ledger_jsonl=Path(cfg["judge_ledger_jsonl"]) if cfg.get("judge_ledger_jsonl") else None,
+            spotcheck_jsonl=Path(cfg["spotcheck_jsonl"]) if cfg.get("spotcheck_jsonl") else None,
             calib_summary_json=Path(cfg["calib_summary_json"]) if cfg.get("calib_summary_json") else None,
             far_run_dir=Path(cfg["far_run_dir"]) if cfg.get("far_run_dir") else None,
             cross_hw_dirs=[Path(p) for p in (cfg.get("cross_hw_dirs") or ())],
+            leak_reviews_jsonl=leak_reviews_jsonl,
+            out_leak_candidates_collector=out_leak_candidates_collector,
             is_paper_group=bool(cfg.get("is_paper_group", False)),
             bootstrap_samples=bootstrap_samples,
             seed=seed,
@@ -1733,17 +2110,71 @@ def analyze_j013_suite(
         out_groups[name] = res
         if res["status"] == "ok":
             ok_n += 1
+            all_ref = ((res.get("item1_by_label") or {}).get("all_total_reference") or {})
+            if int(all_ref.get("incomplete_homeworks", 0) or 0) > 0 or int(all_ref.get("missing_eval_homeworks", 0) or 0) > 0:
+                inc_n += 1
         else:
             miss_n += 1
+
+    # Item 217: same-example, same-explanation homework-swap Diff-in-Differences table
+    did_table: Dict[str, Any] = {"schema": "same_expl_diff_in_diffs_v1", "rows": {}}
+    dn_cfg = next((c for c in groups_cfg if str(c["group_name"]) == "dev_near51"), None)
+    da_cfg = next((c for c in groups_cfg if str(c["group_name"]) == "dev_author89"), None)
+    far_p = Path(dev_far_dir) if dev_far_dir is not None else (
+        Path(dn_cfg["far_run_dir"]) if (dn_cfg and dn_cfg.get("far_run_dir")) else (
+            Path(da_cfg["far_run_dir"]) if (da_cfg and da_cfg.get("far_run_dir")) else None
+        )
+    )
+    if da_cfg is not None:
+        da_b = _load_run_bundle(Path(da_cfg["run_dir"]))
+        if dn_cfg is not None:
+            dn_b = _load_run_bundle(Path(dn_cfg["run_dir"]))
+            if dn_b.get("exists") and dn_b["kind"] == "old_hw":
+                m_rows = _read_jsonl(Path(dn_cfg["manifest_jsonl"])) if dn_cfg.get("manifest_jsonl") else []
+                l_rows = _read_jsonl(Path(dn_cfg["judge_ledger_jsonl"])) if dn_cfg.get("judge_ledger_jsonl") else []
+                m_map, _, l_map, _ = _index_manifest_and_ledger(m_rows, l_rows)
+                ab_recs: List[Dict[str, Any]] = []
+                pre_recs: List[Dict[str, Any]] = []
+                for r in dn_b["old_hw_eval"]:
+                    k = (str(r.get("source_id") or "").strip(), str(r.get("homework_id") or "").strip())
+                    bkt, _, _ = _classify_label_from_sources(
+                        manifest_row=m_map.get(k), ledger_row=l_map.get(k), spotcheck_row=None, is_paper_group=False,
+                    )
+                    if bkt in ("A", "B"):
+                        ab_recs.append(r)
+                    elif bkt == "prefilter":
+                        pre_recs.append(r)
+                did_table["rows"]["dev_near51_vs_dev_author89"] = _compute_diff_in_diffs_row(
+                    row_name="dev_near51_vs_dev_author89", self_bundle=dn_b, self_recs=dn_b["old_hw_eval"],
+                    paper_bundle=da_b, bootstrap_samples=bootstrap_samples, seed=seed,
+                )
+                did_table["rows"]["dev_near51_AB_vs_dev_author89"] = _compute_diff_in_diffs_row(
+                    row_name="dev_near51_AB_vs_dev_author89", self_bundle=dn_b, self_recs=ab_recs,
+                    paper_bundle=da_b, bootstrap_samples=bootstrap_samples, seed=seed,
+                )
+                did_table["rows"]["dev_near51_prefilter_vs_dev_author89"] = _compute_diff_in_diffs_row(
+                    row_name="dev_near51_prefilter_vs_dev_author89", self_bundle=dn_b, self_recs=pre_recs,
+                    paper_bundle=da_b, bootstrap_samples=bootstrap_samples, seed=seed,
+                )
+        if far_p is not None:
+            df_b = _load_run_bundle(far_p)
+            df_recs = list(df_b["old_hw_eval"]) if (df_b.get("exists") and df_b["kind"] == "old_hw") else []
+            did_table["rows"]["dev_far24_vs_dev_author89"] = _compute_diff_in_diffs_row(
+                row_name="dev_far24_vs_dev_author89", self_bundle=df_b, self_recs=df_recs,
+                paper_bundle=da_b, bootstrap_samples=bootstrap_samples, seed=seed,
+            )
+
+    status = "ok" if (miss_n == 0 and inc_n == 0) else ("partial_missing_groups" if miss_n > 0 else "incomplete_groups")
     return {
-        "schema": "j013_near_analysis_suite_v1",
-        "status": "ok" if miss_n == 0 else "partial_missing_groups",
+        "schema": "j013_near_analysis_suite_v4",
+        "status": status,
         "groups_total": len(groups_cfg),
         "groups_ok": ok_n,
         "groups_missing": miss_n,
-        "calls": 0,
-        "failures": 0,
+        "groups_incomplete": inc_n,
+        "calls": 0, "failures": 0,
         "bootstrap_samples": int(bootstrap_samples),
         "seed": int(seed),
         "groups": out_groups,
+        "item3b_same_expl_diff_in_diffs": did_table,
     }
