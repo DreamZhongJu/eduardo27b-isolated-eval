@@ -185,6 +185,7 @@ class HybridMathGrader:
                 "truncated": truncated,
                 "extracted_answer": "",
                 "reason": "student_generation_failed",
+                "judge_calls": 0,
             }
         pred = str(self._boxed_extract(response_text) or "").strip()
         rule_exc_name: Optional[str] = None
@@ -198,6 +199,7 @@ class HybridMathGrader:
                         "truncated": truncated,
                         "extracted_answer": pred,
                         "reason": "rule_match",
+                        "judge_calls": 0,
                     }
             except Exception as exc:
                 rule_exc_name = type(exc).__name__
@@ -211,6 +213,7 @@ class HybridMathGrader:
                     "truncated": truncated,
                     "extracted_answer": "",
                     "reason": "no_boxed_answer",
+                    "judge_calls": 0,
                 }
             if rule_exc_name is not None:
                 return {
@@ -220,6 +223,7 @@ class HybridMathGrader:
                     "truncated": truncated,
                     "extracted_answer": pred,
                     "reason": f"rule_exception:{rule_exc_name}",
+                    "judge_calls": 0,
                 }
             return {
                 "status": "ok",
@@ -228,13 +232,16 @@ class HybridMathGrader:
                 "truncated": truncated,
                 "extracted_answer": pred,
                 "reason": "rule_mismatch",
+                "judge_calls": 0,
             }
 
         messages = build_equiv_judge_messages(
             question=question, reference_answer=gold_answer, student_response=response_text
         )
         last_err = ""
+        judge_calls = 0
         for attempt in range(self._max_attempts):
+            judge_calls += 1
             try:
                 raw = await self._llm_judge(messages)
             except Exception as exc:
@@ -254,6 +261,7 @@ class HybridMathGrader:
                     "truncated": truncated,
                     "extracted_answer": pred,
                     "reason": "judge_unparseable_json",
+                    "judge_calls": judge_calls,
                 }
             if verdict is None:
                 return {
@@ -263,6 +271,7 @@ class HybridMathGrader:
                     "truncated": truncated,
                     "extracted_answer": pred,
                     "reason": "judge_returned_null",
+                    "judge_calls": judge_calls,
                 }
             return {
                 "status": "ok",
@@ -271,6 +280,7 @@ class HybridMathGrader:
                 "truncated": truncated,
                 "extracted_answer": pred,
                 "reason": "llm_equiv_match" if verdict else "llm_equiv_mismatch",
+                "judge_calls": judge_calls,
             }
         return {
             "status": "technical_failure",
@@ -279,4 +289,5 @@ class HybridMathGrader:
             "truncated": truncated,
             "extracted_answer": pred,
             "reason": last_err or "llm_judge_exhausted",
+            "judge_calls": judge_calls,
         }

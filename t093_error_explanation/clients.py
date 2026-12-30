@@ -100,6 +100,8 @@ class OpenAIChatBackend:
                         rc = getattr(msg, "reasoning", None)
                     out.append(
                         {
+                            "choice_index": getattr(ch, "index", None),
+                            "request_id": getattr(resp, "id", None),
                             "content": str(getattr(msg, "content", None) or ""),
                             "reasoning_content": str(rc) if rc is not None else "",
                             "finish_reason": str(getattr(ch, "finish_reason", None) or ""),

@@ -62,6 +62,43 @@ CELL_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 
+
+def _align_choices_by_index(
+    choices: Sequence[Mapping[str, Any]],
+    expected_n: int,
+) -> tuple[Optional[list[dict[str, Any]]], bool, str]:
+    """Verify & reorder OpenAI choice dicts strictly by API `choice_index`.
+
+    Returns (aligned_list_or_None, ok, index_source_or_error).
+    - If ALL choices omit `choice_index` (synthetic stubs): accepts positionally with
+      source='position_no_api_index' when len == expected_n.
+    - If SOME (not all) carry `choice_index`: fails closed ('mixed_choice_index_presence').
+    - If ALL carry `choice_index`: requires strict ints (no bool), unique, exact 0..expected_n-1,
+      and reorders strictly by `choice_index` (never trusting list order).
+    """
+    n = int(expected_n)
+    if len(choices) != n:
+        return None, False, f"choice_count_mismatch:{len(choices)}!={n}"
+    has_key = [("choice_index" in c) for c in choices]
+    if not any(has_key):
+        return [dict(c) for c in choices], True, "position_no_api_index"
+    if not all(has_key):
+        return None, False, "mixed_choice_index_presence"
+    by_idx: dict[int, dict[str, Any]] = {}
+    for c in choices:
+        ri = c.get("choice_index")
+        if not isinstance(ri, int) or isinstance(ri, bool):
+            return None, False, f"invalid_choice_index:{ri!r}"
+        if ri < 0 or ri >= n:
+            return None, False, f"out_of_range_choice_index:{ri}"
+        if ri in by_idx:
+            return None, False, f"duplicate_choice_index:{ri}"
+        by_idx[ri] = dict(c)
+    if len(by_idx) != n:
+        return None, False, "incomplete_choice_index_set"
+    return [by_idx[i] for i in range(n)], True, "api_choice_index"
+
+
 def classify_old_hw_cell(hw: Mapping[str, Any]) -> tuple[str, str]:
     lbl = str(hw.get("grade_label") or "").strip().upper()
     st = str(hw.get("source_type") or "").strip().lower()
@@ -403,9 +440,9 @@ async def run_old_hw_unpicked_eval(
                         ref_vis = v1.strip(); ref_src = f"generated_attempt_{att_i+1}"; break
             if ref_vis is None:
                 ref_failed_4x += 1; problem_status_by_sid[sid] = "ref_failed_4x"
-                ref_disk.append({"source_id": sid, "verified": False, "source": "failed_4x", "ref_solution_visible": None}); return
+                ref_disk.append({"source_id": sid, "example_problem": ex_prob, "verified": False, "source": "failed_4x", "ref_solution_visible": None}); return
             ref_tok = int(count_tokens_fn(ref_vis))
-            ref_disk.append({"source_id": sid, "verified": True, "source": ref_src, "ref_solution_visible": ref_vis, "ref_visible_tokens": ref_tok})
+            ref_disk.append({"source_id": sid, "example_problem": ex_prob, "verified": True, "source": ref_src, "ref_solution_visible": ref_vis, "ref_visible_tokens": ref_tok})
 
             # 2) Student 16 example attempts + teacher 8 candidates (reuse strictly from same-split cache if present)
             cached_ex = cache["examples"].get(sid) if cache else None
@@ -446,25 +483,43 @@ async def run_old_hw_unpicked_eval(
                     )
                 except Exception:
                     total_failures += int(example_attempts)
-                    ex_ch = [{"content": "", "_gen_failed": True} for _ in range(int(example_attempts))]
+                    ex_ch = [{"content": "", "_gen_failed": True, "_gen_reason": "student_request_exception"} for _ in range(int(example_attempts))]
+                _ex_aligned, _ex_idx_ok, _ex_idx_src = _align_choices_by_index(ex_ch, int(example_attempts))
+                if not _ex_idx_ok or _ex_aligned is None:
+                    total_failures += int(example_attempts)
+                    _ex_aligned = [{"content": "", "_gen_failed": True, "_gen_reason": f"choice_align_failed:{_ex_idx_src}", "request_id": (ex_ch[0].get("request_id") if ex_ch else None)} for _ in range(int(example_attempts))]
                 graded_ex = []
                 for ai in range(int(example_attempts)):
-                    c = ex_ch[ai] if ai < len(ex_ch) else {"content": "", "_gen_failed": True}
+                    c = _ex_aligned[ai]
                     gr = await grader.grade(question=ex_prob, gold_answer=ex_ans, response_text=str(c.get("content") or ""), finish_reason=c.get("finish_reason"), generation_failed=bool(c.get("_gen_failed", False)))
+                    if c.get("_gen_failed") and c.get("_gen_reason"):
+                        gr = {**gr, "reason": str(c["_gen_reason"])}
                     if gr["status"] == "technical_failure" and not c.get("_gen_failed"):
                         total_failures += 1
-                    graded_ex.append({"attempt_idx": ai, **gr, "text": str(c.get("content") or "")})
+                    graded_ex.append({
+                        "attempt_idx": ai,
+                        "choice_index": c.get("choice_index"),
+                        "request_id": c.get("request_id"),
+                        "index_source": _ex_idx_src,
+                        **gr,
+                        "text": str(c.get("content") or ""),
+                    })
                 sel = select_wrong_attempts(graded_ex, expected_total=int(example_attempts))
                 _sel_idx_set = set(sel.get("selected_indices") or ())
                 _attempts_16_meta = [
                     {
                         "attempt_idx": int(ga["attempt_idx"]),
+                        "choice_index": ga.get("choice_index"),
+                        "request_id": ga.get("request_id"),
+                        "index_source": ga.get("index_source"),
                         "status": ga.get("status"),
                         "is_correct": ga.get("is_correct"),
                         "reason": ga.get("reason"),
                         "method": ga.get("method"),
                         "truncated": bool(ga.get("truncated")),
                         "extracted_answer": ga.get("extracted_answer"),
+                        "judge_calls": int(ga.get("judge_calls", 0) or 0),
+                        "response_text": str(ga.get("text") or ""),
                         "selected": int(ga["attempt_idx"]) in _sel_idx_set,
                     }
                     for ga in graded_ex
@@ -476,6 +531,9 @@ async def run_old_hw_unpicked_eval(
                     # Item 60: keep in exam! Do NOT skip, do NOT generate teacher explanations.
                     all_correct_16 += 1; is_all16_exam = True
                 elif not sel["has_usable_wrong"]:
+                    # Item 74: genuine wrong attempts with empty text MUST stay incomplete (rc=4), NEVER dropped!
+                    if int(sel.get("wrong_count", 0)) > 0:
+                        example_incomplete += 1; problem_status_by_sid[sid] = "example_incomplete"; return
                     no_usable_wrong += 1; problem_status_by_sid[sid] = "no_usable_wrong"; return
                 else:
                     t_cap = explanation_token_cap_for_mode(ref_tok, cap_mode=cap_mode_norm)
@@ -492,6 +550,7 @@ async def run_old_hw_unpicked_eval(
                         length_hint_words=t_hint_w,
                     )
                     total_calls += int(teacher_slots)
+                    t_req_failed = False
                     try:
                         t_ch = await teacher_backend.chat_n(
                             messages=t_msgs, n=int(teacher_slots),
@@ -499,19 +558,27 @@ async def run_old_hw_unpicked_eval(
                             max_tokens=TEACHER_MAX_TOKENS, enable_thinking=TEACHER_ENABLE_THINKING, seed=seed,
                         )
                     except Exception:
+                        t_req_failed = True
                         total_failures += int(teacher_slots); t_ch = []
-                    for si in range(int(teacher_slots)):
-                        if si >= len(t_ch):
-                            rec = {"source_id": sid, "slot_idx": si, "valid": False, "technical_failure": True, "explanation": "", "diagnosis": "", "cap_mode": cap_mode_norm, "token_cap": t_cap, "word_hint": t_hint_w}
-                        else:
+                    _t_aligned, _t_idx_ok, _t_idx_src = _align_choices_by_index(t_ch, int(teacher_slots)) if (not t_req_failed and t_ch) else (None, False, "teacher_request_exception" if t_req_failed else "teacher_empty_choices")
+                    if not _t_idx_ok or _t_aligned is None:
+                        if not t_req_failed:
+                            total_failures += int(teacher_slots)
+                        _req_id_t = t_ch[0].get("request_id") if t_ch else None
+                        for si in range(int(teacher_slots)):
+                            rec = {"source_id": sid, "slot_idx": si, "choice_index": None, "request_id": _req_id_t, "index_source": _t_idx_src, "valid": False, "technical_failure": True, "reasons": [f"choice_align_failed:{_t_idx_src}"], "explanation": "", "diagnosis": "", "cap_mode": cap_mode_norm, "token_cap": t_cap, "word_hint": t_hint_w}
+                            cands.append(rec); t_disk.append(rec)
+                    else:
+                        for si in range(int(teacher_slots)):
+                            t_item = _t_aligned[si]
                             v = validate_teacher_candidate(
-                                raw_content=str(t_ch[si].get("content") or ""),
-                                reasoning_content=str(t_ch[si].get("reasoning_content") or ""),
+                                raw_content=str(t_item.get("content") or ""),
+                                reasoning_content=str(t_item.get("reasoning_content") or ""),
                                 ref_visible_tokens=ref_tok, count_tokens_fn=count_tokens_fn,
                                 technical_failure=False, token_cap_override=t_cap,
                             )
-                            rec = {"source_id": sid, "slot_idx": si, "cap_mode": cap_mode_norm, "word_hint": t_hint_w, **v}
-                        cands.append(rec); t_disk.append(rec)
+                            rec = {"source_id": sid, "slot_idx": si, "choice_index": t_item.get("choice_index"), "request_id": t_item.get("request_id"), "index_source": _t_idx_src, "cap_mode": cap_mode_norm, "word_hint": t_hint_w, **v}
+                            cands.append(rec); t_disk.append(rec)
 
             # 3) Homework evaluation (unpicked, all 8 slots; item 60 exam fallback rules)
             problem_status_by_sid[sid] = "evaluated_all_correct_16" if is_all16_exam else "evaluated"
@@ -531,13 +598,21 @@ async def run_old_hw_unpicked_eval(
                     try:
                         ch = await student_backend.chat_n(messages=msgs, n=int(hw_attempts), temperature=STUDENT_TEMPERATURE, top_p=STUDENT_TOP_P, max_tokens=STUDENT_MAX_TOKENS, enable_thinking=False, seed=seed)
                     except Exception:
-                        total_failures += int(hw_attempts); return None, 0, int(hw_attempts), False
-                    if len(ch) != int(hw_attempts):
-                        total_failures += max(0, int(hw_attempts) - len(ch)); return None, 0, int(hw_attempts), False
+                        total_failures += int(hw_attempts)
+                        for ai_hw in range(int(hw_attempts)):
+                            hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": None, "request_id": None, "index_source": "student_request_exception", "status": "technical_failure", "is_correct": None, "reason": "student_request_exception", "truncated": False, "grade_method": "none", "extracted_answer": "", "judge_calls": 0, "response_text": ""})
+                        return None, 0, int(hw_attempts), False
+                    _hw_aligned, _hw_idx_ok, _hw_idx_src = _align_choices_by_index(ch, int(hw_attempts))
+                    if not _hw_idx_ok or _hw_aligned is None:
+                        total_failures += int(hw_attempts)
+                        _req_id_h = ch[0].get("request_id") if ch else None
+                        for ai_hw in range(int(hw_attempts)):
+                            hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": None, "request_id": _req_id_h, "index_source": _hw_idx_src, "status": "technical_failure", "is_correct": None, "reason": f"choice_align_failed:{_hw_idx_src}", "truncated": False, "grade_method": "none", "extracted_answer": "", "judge_calls": 0, "response_text": ""})
+                        return None, 0, int(hw_attempts), False
                     corr = ok_n = tr_n = 0
-                    for ai_hw, ci in enumerate(ch):
+                    for ai_hw, ci in enumerate(_hw_aligned):
                         gr = await grader.grade(question=hp, gold_answer=ha, response_text=str(ci.get("content") or ""), finish_reason=ci.get("finish_reason"))
-                        hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "status": gr["status"], "is_correct": gr["is_correct"], "truncated": gr["truncated"], "grade_method": gr.get("method")})
+                        hw_att_disk.append({"source_id": sid, "homework_id": hid, "arm": arm_name, "attempt_idx": ai_hw, "choice_index": ci.get("choice_index"), "request_id": ci.get("request_id"), "index_source": _hw_idx_src, "status": gr["status"], "is_correct": gr["is_correct"], "reason": gr.get("reason"), "truncated": gr["truncated"], "grade_method": gr.get("method"), "extracted_answer": gr.get("extracted_answer"), "judge_calls": int(gr.get("judge_calls", 0) or 0), "response_text": str(ci.get("content") or "")})
                         if gr["truncated"]: tr_n += 1
                         if gr["status"] == "ok":
                             ok_n += 1
@@ -551,13 +626,13 @@ async def run_old_hw_unpicked_eval(
                     # Item 60: 16/16 all-correct -> only baseline 8x evaluated, delta = 0.0
                     complete_hw = bool(b_ok and base_acc is not None)
                     rec_out = {
-                        "source_id": sid, "homework_id": hid, "transfer_group": grp, "cell_key": cell,
+                        "source_id": sid, "homework_id": hid, "homework_problem": hp, "homework_answer": ha, "transfer_group": grp, "cell_key": cell,
                         "all_correct_16_fallback": True,
                         "complete": complete_hw, "base_acc": base_acc if complete_hw else None,
                         "mean8_acc": base_acc if complete_hw else None,
                         "slot_scores": [base_acc] * int(teacher_slots) if complete_hw else [],
                         "slot_modes": ["all16_baseline_fallback"] * int(teacher_slots),
-                        "invalid_fallback_slots": 0, "total_teacher_slots": 0,
+                        "invalid_fallback_slots": 0, "total_teacher_slots": 0, **({"judge_votes": hw["judge_votes"]} if "judge_votes" in hw else {}),
                         "truncated_attempts": b_tr, "planned_attempts": b_pl,
                     }
                     hw_summary_recs.append(rec_out); hw_eval_disk.append(rec_out)
@@ -596,12 +671,12 @@ async def run_old_hw_unpicked_eval(
                     slot_scores.append(sc)
                 mean8 = (sum(float(x) for x in slot_scores) / len(slot_scores)) if (slots_ok and len(slot_scores) == int(teacher_slots)) else None
                 rec_out = {
-                    "source_id": sid, "homework_id": hid, "transfer_group": grp, "cell_key": cell,
+                    "source_id": sid, "homework_id": hid, "homework_problem": hp, "homework_answer": ha, "transfer_group": grp, "cell_key": cell,
                     "all_correct_16_fallback": False,
                     "complete": bool(slots_ok and base_acc is not None and mean8 is not None),
                     "base_acc": base_acc, "mean8_acc": mean8,
                     "slot_scores": slot_scores, "slot_modes": slot_modes,
-                    "invalid_fallback_slots": inv_fb_cnt, "total_teacher_slots": int(teacher_slots), "over_length_slots": over_len_cnt, "returned_judgeable_slots": judgeable_cnt, "invalid_fallback_reason_counts": dict(fb_reason_cnt),
+                    "invalid_fallback_slots": inv_fb_cnt, "total_teacher_slots": int(teacher_slots), **({"judge_votes": hw["judge_votes"]} if "judge_votes" in hw else {}), "over_length_slots": over_len_cnt, "returned_judgeable_slots": judgeable_cnt, "invalid_fallback_reason_counts": dict(fb_reason_cnt),
                     "truncated_attempts": tr_sum, "planned_attempts": pl_sum,
                 }
                 hw_summary_recs.append(rec_out); hw_eval_disk.append(rec_out)

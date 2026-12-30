@@ -484,5 +484,135 @@ class TestOldHwUnpickedItems42And51(unittest.TestCase):
                     cap_mode="fallback_1x", enable_length_hint=True, bootstrap_samples=50,
                 ))
 
+
+    def test_v13_item74_choice_index_request_id_and_empty_wrong_guard(self) -> None:
+        from types import SimpleNamespace
+        from t093_error_explanation.clients import OpenAIChatBackend
+        from t093_error_explanation.old_hw_unpicked_eval import _align_choices_by_index
+
+        # 1) OpenAIChatBackend.chat_n preserves resp.id and ch.index
+        class _FakeChatCompletions:
+            async def create(self, **kwargs):
+                return SimpleNamespace(
+                    id="chatcmpl-test-123",
+                    choices=[
+                        SimpleNamespace(index=1, message=SimpleNamespace(content="b", reasoning_content=None), finish_reason="stop"),
+                        SimpleNamespace(index=0, message=SimpleNamespace(content="a", reasoning_content=None), finish_reason="stop"),
+                    ],
+                )
+        b = OpenAIChatBackend.__new__(OpenAIChatBackend)
+        b._model = "m"; b._max_retries = 1
+        b._client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeChatCompletions()))
+        chs = asyncio.run(b.chat_n(messages=[{"role": "user", "content": "hi"}], n=2))
+        self.assertEqual(chs[0]["choice_index"], 1)
+        self.assertEqual(chs[0]["request_id"], "chatcmpl-test-123")
+        aligned, ok, src = _align_choices_by_index(chs, 2)
+        self.assertTrue(ok)
+        self.assertEqual(src, "api_choice_index")
+        self.assertEqual([c["content"] for c in aligned], ["a", "b"])
+
+        # Duplicate / mixed / out-of-range / bool choice_index -> FAIL CLOSED
+        self.assertFalse(_align_choices_by_index([{"choice_index": 0}, {"choice_index": 0}], 2)[1])
+        self.assertFalse(_align_choices_by_index([{"choice_index": 0}, {"content": "x"}], 2)[1])
+        self.assertFalse(_align_choices_by_index([{"choice_index": 0}, {"choice_index": 5}], 2)[1])
+        self.assertFalse(_align_choices_by_index([{"choice_index": True}, {"choice_index": 0}], 2)[1])
+
+        # 2) Empty-text verified wrongs MUST be example_incomplete (rc=4), NEVER no_usable_wrong!
+        class _EmptyWrongStudent:
+            async def chat_n(self, *, messages, n=16, **kwargs):
+                return [{"choice_index": i, "request_id": "r_ex", "content": "", "finish_reason": "stop"} for i in range(int(n))]
+
+        async def _all_wrong_judge(msgs):
+            return '{"correct": false}'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            prob = [{"source_id": "ew1", "split": "dev", "source_problem": "Q?", "source_answer": "42", "ref_solution": "s \\boxed{42}", "ref_solution_verified": True, "homeworks": [{"homework_id": "h1", "problem": "hp", "answer": "99", "grade_label": "C", "source_type": "self_built"}]}]
+            res_ew = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=prob, split_name="dev", run_dir=td / "r_ew",
+                teacher_backend=_SyntheticTeacherBackend(), student_backend=_EmptyWrongStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_all_wrong_judge),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_ew["status"], "OLD_HW_UNPICKED_INCOMPLETE")
+            self.assertEqual(res_ew["rc"], 4)
+            self.assertEqual(res_ew["problems_example_incomplete"], 1)
+            self.assertEqual(res_ew["problems_no_usable_wrong"], 0)
+            ref_r = json.loads((td / "r_ew" / "ref_solutions.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(ref_r["example_problem"], "Q?")
+
+            # 3) Duplicate choice_index in student homework response -> rc=4, recorded in old_hw_attempts.jsonl
+            class _DupIdxHwStudent:
+                async def chat_n(self, *, messages, n=8, **kwargs):
+                    ut = str(messages[-1].get("content") or "")
+                    if "New Homework Problem:" not in ut:
+                        return [{"choice_index": i, "request_id": "r_ex", "content": f"\\boxed{{{10+i}}}", "finish_reason": "stop"} for i in range(int(n))]
+                    return [{"choice_index": 0, "request_id": "r_hw_dup", "content": "\\boxed{99}", "finish_reason": "stop"} for _ in range(int(n))]
+
+            res_dup = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=prob, split_name="dev", run_dir=td / "r_dup",
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=False),
+                student_backend=_DupIdxHwStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_dup["status"], "OLD_HW_UNPICKED_INCOMPLETE")
+            self.assertEqual(res_dup["rc"], 4)
+            att0 = json.loads((td / "r_dup" / "old_hw_attempts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(att0["request_id"], "r_hw_dup")
+            self.assertIn("duplicate_choice_index", att0["reason"])
+
+            # item 75: judge_calls == 0 on rule match, >= 1 on llm_equiv, response_text + homework_problem persisted
+            ex_ew = json.loads((td / "r_ew" / "example_attempts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(ex_ew["attempts"][0]["judge_calls"], 1)
+            self.assertIn("response_text", ex_ew["attempts"][0])
+            # Rule match direct check
+            g_rule = HybridMathGrader(rule_verify_fn=_synthetic_rule_verify, llm_judge_fn=_all_wrong_judge)
+            gr_ok = asyncio.run(g_rule.grade(question="1+1?", gold_answer="2", response_text="\\boxed{2}"))
+            self.assertEqual(gr_ok["judge_calls"], 0)
+            self.assertEqual(gr_ok["method"], "rule")
+            gr_llm = asyncio.run(g_rule.grade(question="1+1?", gold_answer="2", response_text="\\boxed{3}"))
+            self.assertEqual(gr_llm["judge_calls"], 1)
+            self.assertEqual(gr_llm["method"], "llm_equiv")
+
+            # Audit fix #1: homework request exception MUST write hw_attempts rows to old_hw_attempts.jsonl
+            class _HwExcStudent:
+                async def chat_n(self, *, messages, n=8, **kwargs):
+                    ut = str(messages[-1].get("content") or "")
+                    if "New Homework Problem:" not in ut:
+                        return [{"choice_index": i, "request_id": "r_ex", "content": f"\\boxed{{{10+i}}}", "finish_reason": "stop"} for i in range(int(n))]
+                    raise RuntimeError("hw_boom")
+            res_he = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=prob, split_name="dev", run_dir=td / "r_hwexc",
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=False),
+                student_backend=_HwExcStudent(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_he["rc"], 4)
+            he_rows = [json.loads(l) for l in (td / "r_hwexc" / "old_hw_attempts.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(he_rows), 72)
+            self.assertEqual(he_rows[0]["reason"], "student_request_exception")
+
+            # Audit fix #2: empty teacher return [] (no exception) MUST increment total_failures by 8
+            class _EmptyTeacher:
+                async def chat_n(self, **kwargs):
+                    return []
+            res_et = asyncio.run(run_old_hw_unpicked_eval(
+                problem_rows=prob, split_name="dev", run_dir=td / "r_empty_t",
+                teacher_backend=_EmptyTeacher(),
+                student_backend=_SyntheticStudentBackend(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                count_tokens_fn=simple_whitespace_token_counter,
+                cap_mode="default", enable_length_hint=True, bootstrap_samples=50,
+            ))
+            self.assertEqual(res_et["rc"], 4)
+            self.assertEqual(res_et["total_failures"], 8)
+
+
+
 if __name__ == "__main__":
     unittest.main()
