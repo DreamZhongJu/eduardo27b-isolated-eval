@@ -536,7 +536,7 @@ def attach_solved_solutions(
             continue
         latest_by_key[tk] = r
 
-    # Validate batch_id strictly on the FINAL (latest) row per in-queue key (Inbox #24!)
+    # Validate batch_id and status<->verified consistency strictly on FINAL (latest) row per key (Inbox #24 & #27!)
     if expected_batch_id:
         for tk, r in latest_by_key.items():
             row_bid = str(r.get("solve_batch_id") or "").strip()
@@ -544,6 +544,9 @@ def attach_solved_solutions(
                 raise RuntimeError(f"solved_row_missing_batch_id:{tk}")
             if row_bid and row_bid != expected_batch_id:
                 raise RuntimeError(f"solved_batch_id_mismatch:{row_bid}!={expected_batch_id}")
+    for tk, r in latest_by_key.items():
+        if (r.get("verified") is True) != (str(r.get("status") or "") == "verified"):
+            raise RuntimeError(f"solved_verified_status_mismatch:{tk}")
 
     missing_queue_keys = 0
     if q_keys is not None:
@@ -672,6 +675,8 @@ def render_table1_from_ledgers(
                     raise ValueError(f"ledger_row_missing_run_batch_id:{lp}")
                 b_ids.add(bid)
                 rows_out.append(dict(row))
+            if len(b_ids) > 1:
+                raise ValueError(f"mixed_batch_ids_in_single_ledger:{lp}:{sorted(b_ids)}")
             for other_p, other_bids in seen_batches_by_file.items():
                 if b_ids & other_bids:
                     raise ValueError(f"overlapping_ledger_run_batch_id:{lp}<->{other_p}")

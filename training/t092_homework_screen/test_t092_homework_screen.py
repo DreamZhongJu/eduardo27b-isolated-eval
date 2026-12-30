@@ -1250,6 +1250,34 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
                     queue_path=rec_file, solve_summary_path=no_bid_sum, require_complete_queue=True,
                 )
 
+            # 6) Inbox #27: mixed batch ids in single ledger refused; status<->verified mismatch refused; reverse kept ledger->manifest check!
+            mixed_led = root / "mixed_led.jsonl"
+            mixed_led.write_text(
+                json.dumps({"run_batch_id": "bx1", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n"
+                + json.dumps({"run_batch_id": "bx2", "source_id": "t1", "variant_id": "v2", "origin": "self_generated", "outcome": "D", "dedup_status": "kept"}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                render_table1_from_ledgers(calib_summary=calib, dev_ledger_path=dl, train_ledger_path=mixed_led)
+
+            bad_ver = root / "bad_ver.jsonl"
+            bad_ver.write_text(json.dumps({"solve_batch_id": "bv1", "task_key": "k1", "status": "unverified", "verified": True, "solution": GOOD_EX_SOL}) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                attach_solved_solutions(in_jsonl=rec_file, solved_jsonl=bad_ver, out_jsonl=root / "att_bv.jsonl")
+
+            rev_led = root / "rev_led.jsonl"
+            rev_led.write_text(
+                json.dumps({"run_batch_id": "b1", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n"
+                + json.dumps({"run_batch_id": "b1", "source_id": "t1", "variant_id": "v_missing_in_man", "origin": "self_generated", "outcome": "D", "dedup_status": "kept"}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(
+                    split="train", screen_manifest_path=man_ok, screen_summary_path=sum_ok, screen_ledger_path=rev_led,
+                    records=[{"source_id": "t1", "variant_id": "v1", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw1", "homework_answer": "4"}],
+                    out_jsonl_path=root / "o4.jsonl", enforce_min_threshold=False,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

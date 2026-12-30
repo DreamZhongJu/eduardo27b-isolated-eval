@@ -1057,7 +1057,9 @@ def export_j002_manifest(
             curr_norm = normalize_t023_text(str(rec.get("homework") or ""))
             prev_ans = "" if prev.get("homework_answer") is None else str(prev.get("homework_answer")).strip()
             curr_ans = "" if rec.get("homework_answer") is None else str(rec.get("homework_answer")).strip()
-            if prev_norm != curr_norm or prev_ans != curr_ans:
+            prev_orig = classify_origin(prev, sid=sid, origin_map=origin_map)
+            curr_orig = classify_origin(rec, sid=sid, origin_map=origin_map)
+            if prev_norm != curr_norm or prev_ans != curr_ans or prev_orig != curr_orig:
                 raise SecurityBoundaryError(f"j002_conflicting_duplicate_key_record:{sid}|{vid}")
 
     ref_map = t065_ref_map or {}
@@ -1068,6 +1070,8 @@ def export_j002_manifest(
     skipped_unverified_origin = 0
     skipped_excluded_sid = 0
     seen_export_sids: Set[str] = set()
+    seen_manifest_kept_keys: Set[Tuple[str, str]] = set()
+    excluded_ledger_sids: Set[str] = set()
     export_audit_rows: List[Dict[str, Any]] = []
 
     for entry in read_jsonl(screen_manifest_path):
@@ -1082,6 +1086,7 @@ def export_j002_manifest(
         seen_export_sids.add(sid)
         if sid in excl:
             skipped_excluded_sid += 1
+            excluded_ledger_sids.add(sid)
             export_audit_rows.append({"split": split_norm, "source_id": sid, "variant_id": "", "action": "skipped_excluded_sid"})
             continue
         entry_split = str(entry.get("split") or "").strip().lower()
@@ -1110,6 +1115,7 @@ def export_j002_manifest(
                     raise SecurityBoundaryError(f"j002_manifest_key_not_kept_in_ledger:{sid}|{vid}")
                 if l_info[0] != label or l_info[1] != rec_orig:
                     raise SecurityBoundaryError(f"j002_manifest_ledger_mismatch:{sid}|{vid}")
+                seen_manifest_kept_keys.add((sid, vid))
             if rec_orig not in allowed_orig:
                 skipped_unverified_origin += 1
                 export_audit_rows.append({"split": split_norm, "source_id": sid, "variant_id": vid, "action": "skipped_unverified_origin"})
@@ -1169,6 +1175,13 @@ def export_j002_manifest(
             row["ref_solution_verified"] = True
             row["ref_solution_source"] = "t065_reused"
         exported.append(row)
+
+    # Inbox #27: Reverse-check ALL kept ledger keys (excluding explicitly excluded sids) appeared in manifest before cap!
+    if ledger_kept_origin is not None:
+        expected_kept = {k for k in ledger_kept_origin if k[0] not in excl}
+        missing_in_manifest = expected_kept - seen_manifest_kept_keys
+        if missing_in_manifest:
+            raise SecurityBoundaryError(f"j002_ledger_kept_missing_in_manifest:{len(missing_in_manifest)}")
 
     total_qualified_before_cap = len(exported)
     capped_out = 0
