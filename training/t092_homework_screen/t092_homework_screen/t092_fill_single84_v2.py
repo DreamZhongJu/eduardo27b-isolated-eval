@@ -222,7 +222,7 @@ def _parse_prior_round_proof(
     if prior_log_path is None or not prior_log_path.exists():
         raise SecurityBoundaryError(f"indeterminate_prior_round:missing_prior_log:{prior_log_path}")
     log_text = prior_log_path.read_text(encoding="utf-8", errors="replace")
-    if f"status: {st}" not in log_text and f"PARTIAL_BUDGET" not in log_text:
+    if f"status: {st}" not in log_text:
         raise SecurityBoundaryError(f"indeterminate_prior_round:log_missing_clean_exit_marker:{st}")
 
     stage_last_done: Dict[str, Tuple[int, int]] = {}
@@ -664,12 +664,12 @@ def _check_prefix_closure(proof: Mapping[str, Any], draft_jobs: Sequence[Mapping
         k_d, tot_d = sld["draft"]
         if tot_d != len(draft_jobs):
             raise SecurityBoundaryError(f"indeterminate_prior_round:draft_total_mismatch:{tot_d}!={len(draft_jobs)}")
-        # Prefix closure over draft_jobs[0..k_d-1] ONLY guarantees contiguous wave logs have no missing keys
         if len(done_drafts) < k_d:
             raise SecurityBoundaryError(f"indeterminate_prior_round:draft_count_lt_logged:{len(done_drafts)}<{k_d}")
-        if pk == "legacy_clean_budget" and "verify_http" not in sld and len(done_drafts) != k_d:
-            # Wave log stops on clean wave boundary (or partial wave logged): verify every draft in batch is accounted
-            pass
+        for i in range(k_d):
+            dk = str(draft_jobs[i]["draft_key"])
+            if dk not in done_drafts:
+                raise SecurityBoundaryError(f"indeterminate_prior_round:draft_prefix_gap:{dk}")
     # If legacy budget stopped DURING verify_http, we cannot prove in-flight/unflushed keys were never issued!
     if pk == "legacy_clean_budget" and ("verify_http" in sld or "verify" in sld):
         if "verify_http" in sld and "verify" not in sld:
@@ -935,7 +935,7 @@ def _run_one_fill_round_v2(
     ordered_ver: List[Dict[str, Any]] = []
     verifier_tech_failures = 0
     for c in candidates:
-        if _stop_if_budget() and c["cand_key"] not in prior_ver_ledger and c["cand_key"] in clean_raw_solves:
+        if _stop_if_budget():
             ordered_ver.append({**c, "status": "solver_pending_budget", "answer_verified": False, "homework_solution": "", "solve_calls": 0, "tech_failures": 0})
             continue
         ck = c["cand_key"]
