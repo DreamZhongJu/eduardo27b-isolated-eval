@@ -972,6 +972,7 @@ def export_j002_manifest(
     split: str,
     screen_manifest_path: Path,
     screen_summary_path: Optional[Path] = None,
+    screen_ledger_path: Optional[Path] = None,
     records: Sequence[Mapping[str, Any]],
     out_jsonl_path: Path,
     t065_ref_map: Optional[Mapping[str, str]] = None,
@@ -983,10 +984,13 @@ def export_j002_manifest(
 ) -> Dict[str, Any]:
     """Export server-local 0600 JSONL matching J-002 (t093_error_explanation) exact contract.
 
-    Strictly validates:
+    Strictly validates (Inbox #18 & #23):
     - Full reconciled screen summary (`partial is False`, `reconcile_ok is True`,
-      `processed_records == total_records`, `failures == 0`).
-    - Explicit verified `self_generated` origin & zero overlap with `exclude_sids`.
+      `processed_records == total_records`, `failures == 0`, non-empty `run_batch_id`).
+    - Non-empty matching `run_batch_id` on EVERY manifest row (and ledger row if provided).
+    - First-row canonical indexing on `(source_id, variant_id)` matching `run_screening`,
+      raising `SecurityBoundaryError` on conflicting text/answer/origin for the same key.
+    - Explicit verified origin & zero overlap with `exclude_sids`.
     - Non-empty homework `answer` (matching J-002 `manifest.py:45-56`).
     - Distinct homework IDs AND distinct normalized homework texts before counting >=2 / >=1.
     - Train >= 100 / Dev >= 50 minimum problem gate when `enforce_min_threshold=True`.
@@ -1014,14 +1018,46 @@ def export_j002_manifest(
     if int(scr_sum.get("failures", 1)) != 0:
         raise SecurityBoundaryError("j002_export_refuses_failed_screening")
 
+    expected_batch_id = str(scr_sum.get("run_batch_id") or "").strip()
+    if not expected_batch_id:
+        raise SecurityBoundaryError("j002_missing_summary_run_batch_id")
+
+    ledger_kept_origin: Optional[Dict[Tuple[str, str], Tuple[str, str]]] = None
+    if screen_ledger_path is not None:
+        assert_not_test_path(screen_ledger_path)
+        if not screen_ledger_path.exists():
+            raise FileNotFoundError(f"screen_ledger_missing:{screen_ledger_path}")
+        ledger_kept_origin = {}
+        for lrow in read_jsonl(screen_ledger_path):
+            lbid = str(lrow.get("run_batch_id") or "").strip()
+            if not lbid or lbid != expected_batch_id:
+                raise SecurityBoundaryError(f"j002_ledger_batch_id_mismatch:{lbid}!={expected_batch_id}")
+            if str(lrow.get("outcome") or "") in KEEP_LABELS and str(lrow.get("dedup_status") or "") == "kept":
+                lsid = str(lrow.get("source_id") or "").strip()
+                lvid = str(lrow.get("variant_id") or "").strip()
+                if (lsid, lvid) in ledger_kept_origin:
+                    raise SecurityBoundaryError(f"j002_ledger_duplicate_kept_key:{lsid}|{lvid}")
+                ledger_kept_origin[(lsid, lvid)] = (str(lrow.get("outcome") or ""), str(lrow.get("origin") or ""))
+
     excl = set(exclude_sids or ())
     min_hw = 2 if split_norm == "train" else 1
     by_key: Dict[Tuple[str, str], Mapping[str, Any]] = {}
     for rec in records:
         sid = str(rec.get("source_id") or "").strip()
         vid = str(rec.get("variant_id") or "").strip()
-        if sid and vid:
-            by_key[(sid, vid)] = rec
+        if not sid or not vid:
+            continue
+        key = (sid, vid)
+        if key not in by_key:
+            by_key[key] = rec
+        else:
+            prev = by_key[key]
+            prev_norm = normalize_t023_text(str(prev.get("homework") or ""))
+            curr_norm = normalize_t023_text(str(rec.get("homework") or ""))
+            prev_ans = "" if prev.get("homework_answer") is None else str(prev.get("homework_answer")).strip()
+            curr_ans = "" if rec.get("homework_answer") is None else str(rec.get("homework_answer")).strip()
+            if prev_norm != curr_norm or prev_ans != curr_ans:
+                raise SecurityBoundaryError(f"j002_conflicting_duplicate_key_record:{sid}|{vid}")
 
     ref_map = t065_ref_map or {}
     exported: List[Dict[str, Any]] = []
@@ -1030,7 +1066,6 @@ def export_j002_manifest(
     skipped_empty_hw_answer = 0
     skipped_unverified_origin = 0
     skipped_excluded_sid = 0
-    expected_batch_id = str(scr_sum.get("run_batch_id") or "")
     seen_export_sids: Set[str] = set()
     export_audit_rows: List[Dict[str, Any]] = []
 
@@ -1038,8 +1073,9 @@ def export_j002_manifest(
         sid = str(entry.get("source_id") or "").strip()
         if not sid:
             continue
-        if expected_batch_id and entry.get("run_batch_id") and str(entry.get("run_batch_id")) != expected_batch_id:
-            raise SecurityBoundaryError(f"j002_batch_id_mismatch:{entry.get('run_batch_id')}!={expected_batch_id}")
+        entry_bid = str(entry.get("run_batch_id") or "").strip()
+        if not entry_bid or entry_bid != expected_batch_id:
+            raise SecurityBoundaryError(f"j002_batch_id_mismatch:{entry_bid}!={expected_batch_id}")
         if sid in seen_export_sids:
             raise SecurityBoundaryError(f"j002_duplicate_source_id_row:{sid}")
         seen_export_sids.add(sid)
@@ -1067,6 +1103,12 @@ def export_j002_manifest(
                 continue
             allowed_orig = ("self_generated", "supplement_self_generated") if allow_supplement_origin else ("self_generated",)
             rec_orig = classify_origin(rec, sid=sid, origin_map=origin_map)
+            if ledger_kept_origin is not None:
+                l_info = ledger_kept_origin.get((sid, vid))
+                if l_info is None:
+                    raise SecurityBoundaryError(f"j002_manifest_key_not_kept_in_ledger:{sid}|{vid}")
+                if l_info[0] != label or l_info[1] != rec_orig:
+                    raise SecurityBoundaryError(f"j002_manifest_ledger_mismatch:{sid}|{vid}")
             if rec_orig not in allowed_orig:
                 skipped_unverified_origin += 1
                 export_audit_rows.append({"split": split_norm, "source_id": sid, "variant_id": vid, "action": "skipped_unverified_origin"})

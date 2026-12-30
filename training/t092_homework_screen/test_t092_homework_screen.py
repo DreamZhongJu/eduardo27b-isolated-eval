@@ -794,6 +794,7 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             man_in = root / "screen_train_manifest.jsonl"
             man_in.write_text(
                 json.dumps({
+                    "run_batch_id": "batch_test_01",
                     "split": "train",
                     "source_id": "t1",
                     "qualified": [
@@ -810,9 +811,9 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
                 {"source_id": "t1", "variant_id": "v_d", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw D", "homework_answer": "3"},
             ]
             sum_ok = root / "summary_ok.json"
-            sum_ok.write_text(json.dumps({"split": "train", "partial": False, "reconcile_ok": True, "processed_records": 3, "total_records": 3, "failures": 0}), encoding="utf-8")
+            sum_ok.write_text(json.dumps({"run_batch_id": "batch_test_01", "split": "train", "partial": False, "reconcile_ok": True, "processed_records": 3, "total_records": 3, "failures": 0}), encoding="utf-8")
             sum_part = root / "summary_part.json"
-            sum_part.write_text(json.dumps({"split": "train", "partial": True, "reconcile_ok": True, "processed_records": 2, "total_records": 3, "failures": 0}), encoding="utf-8")
+            sum_part.write_text(json.dumps({"run_batch_id": "batch_test_01", "split": "train", "partial": True, "reconcile_ok": True, "processed_records": 2, "total_records": 3, "failures": 0}), encoding="utf-8")
 
             # Partial summary refused!
             with self.assertRaises(SecurityBoundaryError):
@@ -1113,17 +1114,17 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             supp_row = json.loads((root / "supp_hw.jsonl").read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(supp_row["origin"], "supplement_self_generated")
 
-            # Table 1 from per-item ledgers (Inbox #18 + #19)
+            # Table 1 from per-item ledgers (Inbox #18 + #19 + #23)
             dl = root / "dev_l.jsonl"
             tl = root / "tr_l.jsonl"
             sl = root / "supp_l.jsonl"
-            dl.write_text(json.dumps({"source_id": "d1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            dl.write_text(json.dumps({"run_batch_id": "b_dev", "source_id": "d1", "variant_id": "dv1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n", encoding="utf-8")
             tl.write_text(
-                json.dumps({"source_id": "t1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n"
-                + json.dumps({"source_id": "t1", "origin": "self_generated", "outcome": "C", "dedup_status": "duplicate_dropped"}) + "\n",
+                json.dumps({"run_batch_id": "b_tr1", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n"
+                + json.dumps({"run_batch_id": "b_tr1", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "C", "dedup_status": "duplicate_dropped"}) + "\n",
                 encoding="utf-8",
             )
-            sl.write_text(json.dumps({"source_id": "t1", "origin": "supplement_self_generated", "outcome": "D", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            sl.write_text(json.dumps({"run_batch_id": "b_tr2", "source_id": "t1", "variant_id": "v2", "origin": "supplement_self_generated", "outcome": "D", "dedup_status": "kept"}) + "\n", encoding="utf-8")
             md = render_table1_from_ledgers(
                 calib_summary={"calib_passed": True, "calib_denom": 94, "author_ab": 90, "mismatch_e": 91},
                 dev_ledger_path=dl, train_ledger_path=tl, supp_train_ledger_path=sl, t065_ref_sids={"t1"},
@@ -1159,6 +1160,93 @@ class TestT092CalibrationAndScreening(unittest.TestCase):
             pr = build_priority_slice_288(prep_dir=pdir, t065_ref_path=t65, out_dir=root / "p288")
             self.assertEqual(pr["prio_queue_total"], 3)  # excludes k_tex & k_to!
             self.assertEqual(pr["supp_hw_targets_288"], 1)
+
+    def test_v7_inbox23_table1_and_export_strictness(self) -> None:
+        from t092_homework_screen.t092_supplement import render_table1_from_ledgers
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calib = {"calib_passed": True, "calib_denom": 94, "author_ab": 90, "mismatch_e": 90}
+            dl = root / "dev.jsonl"
+            dl.write_text(json.dumps({"run_batch_id": "bdev", "source_id": "d1", "variant_id": "dv1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            tl1 = root / "tr1.jsonl"
+            tl2_overlap = root / "tr2_ov.jsonl"
+            tl1.write_text(json.dumps({"run_batch_id": "btr1", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            tl2_overlap.write_text(json.dumps({"run_batch_id": "btr1", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "C", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+
+            # 1) Overlapping run_batch_id refused!
+            with self.assertRaises(ValueError):
+                render_table1_from_ledgers(calib_summary=calib, dev_ledger_path=dl, train_ledger_path=tl1, supp_train_ledger_path=tl2_overlap)
+
+            # 2) Empty/na dedup_status on C/D refused!
+            tl_na = root / "tr_na.jsonl"
+            tl_na.write_text(json.dumps({"run_batch_id": "bna", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "C", "dedup_status": "na"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                render_table1_from_ledgers(calib_summary=calib, dev_ledger_path=dl, train_ledger_path=tl_na)
+
+            # 3) Same normalized text under DIFFERENT variant_ids across ledgers deduped to 1 (NOT 2!)
+            tl_s = root / "tr_s.jsonl"
+            tl_s.write_text(json.dumps({"run_batch_id": "btr2", "source_id": "t1", "variant_id": "v2_diff_id", "origin": "supplement_self_generated", "outcome": "D", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            rec_file = root / "recs.jsonl"
+            rec_file.write_text(
+                json.dumps({"source_id": "t1", "variant_id": "v1", "homework": "Same  Homework  Text!"}) + "\n"
+                + json.dumps({"source_id": "t1", "variant_id": "v2_diff_id", "homework": "same homework text!"}) + "\n",
+                encoding="utf-8",
+            )
+            md = render_table1_from_ledgers(
+                calib_summary=calib, dev_ledger_path=dl, train_ledger_path=tl1,
+                supp_train_ledger_path=tl_s, train_records_paths=[rec_file],
+            )
+            self.assertIn("训练集去重后合计", md)
+            self.assertIn("够两道：0 题", md)  # same text -> NOT counted as 2!
+
+            # 4) export_j002_manifest rejects missing run_batch_id, conflicting duplicate keys, and manifest-ledger mismatch!
+            man = root / "man.jsonl"
+            man.write_text(json.dumps({"split": "train", "source_id": "t1", "qualified": [{"variant_id": "v1", "label": "C"}]}) + "\n", encoding="utf-8")
+            sum_ok = root / "sum.json"
+            sum_ok.write_text(json.dumps({"run_batch_id": "b1", "split": "train", "partial": False, "reconcile_ok": True, "processed_records": 1, "total_records": 1, "failures": 0}), encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(split="train", screen_manifest_path=man, screen_summary_path=sum_ok, records=[{"source_id": "t1", "variant_id": "v1", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw1", "homework_answer": "4"}], out_jsonl_path=root / "o1.jsonl", enforce_min_threshold=False)
+
+            man_ok = root / "man_ok.jsonl"
+            man_ok.write_text(json.dumps({"run_batch_id": "b1", "split": "train", "source_id": "t1", "qualified": [{"variant_id": "v1", "label": "C"}]}) + "\n", encoding="utf-8")
+            conflict_recs = [
+                {"source_id": "t1", "variant_id": "v1", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw version A", "homework_answer": "4"},
+                {"source_id": "t1", "variant_id": "v1", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw version B", "homework_answer": "4"},
+            ]
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(split="train", screen_manifest_path=man_ok, screen_summary_path=sum_ok, records=conflict_recs, out_jsonl_path=root / "o2.jsonl", enforce_min_threshold=False)
+
+            bad_led = root / "bad_led.jsonl"
+            bad_led.write_text(json.dumps({"run_batch_id": "b1", "source_id": "t1", "variant_id": "v1", "origin": "self_generated", "outcome": "D", "dedup_status": "kept"}) + "\n", encoding="utf-8")
+            with self.assertRaises(SecurityBoundaryError):
+                export_j002_manifest(
+                    split="train", screen_manifest_path=man_ok, screen_summary_path=sum_ok, screen_ledger_path=bad_led,
+                    records=[{"source_id": "t1", "variant_id": "v1", "origin": "self_generated", "example": GOOD_EX, "example_answer": "5", "homework": "hw1", "homework_answer": "4"}],
+                    out_jsonl_path=root / "o3.jsonl", enforce_min_threshold=False,
+                )
+
+            # 5) Inbox #24: parse_empty separated from unverified_math_mismatch; attach requires both queue+summary & non-empty batch id!
+            from t092_homework_screen.t092_client import verify_solution_on_main_thread
+            from t092_homework_screen.t092_supplement import attach_solved_solutions
+            pe = verify_solution_on_main_thread(
+                solution="Step 1: Solve carefully. Step 2: Conclude. Final answer: \\boxed{foo}.",
+                known_answer="bar",
+                verify_fn=lambda _s, _g: "parse_empty",
+            )
+            self.assertEqual(pe["status"], "parse_empty")
+            self.assertEqual(pe["tech_failures"], 0)
+            with self.assertRaises(RuntimeError):
+                attach_solved_solutions(
+                    in_jsonl=rec_file, solved_jsonl=rec_file, out_jsonl=root / "att_miss_args.jsonl",
+                    require_complete_queue=True,
+                )
+            no_bid_sum = root / "nobid_sum.json"
+            no_bid_sum.write_text(json.dumps({"complete_reconciled": True}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                attach_solved_solutions(
+                    in_jsonl=rec_file, solved_jsonl=rec_file, out_jsonl=root / "att_nobid.jsonl",
+                    queue_path=rec_file, solve_summary_path=no_bid_sum, require_complete_queue=True,
+                )
 
 
 if __name__ == "__main__":

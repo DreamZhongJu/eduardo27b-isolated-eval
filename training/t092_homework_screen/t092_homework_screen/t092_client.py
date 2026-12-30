@@ -291,13 +291,15 @@ def verify_solution_on_main_thread(
     solution: str,
     known_answer: Optional[str],
     verify_fn: Optional[Callable[[str, str], bool]] = None,
+    require_math_verify: bool = False,
 ) -> Dict[str, Any]:
     """Verify an already-generated solution strictly on the main thread.
 
-    Distinguishes:
+    Distinguishes (Inbox #20 & #24):
       - 'verified': mathematically equivalent and not answer-only
       - 'answer_only': empty or answer-only string without derivation steps
-      - 'unverified': parsed cleanly and NOT equivalent (tech_failures=0)
+      - 'parse_empty': math-verify could not parse pred/gold (NOT labeled math mismatch!)
+      - 'unverified': parsed cleanly and mathematically NOT equivalent (tech_failures=0)
       - 'verifier_error': library/thread/timeout exception (tech_failures=1)
       - 'missing_known_answer': no known answer provided
     """
@@ -306,9 +308,17 @@ def verify_solution_on_main_thread(
     sol = str(solution or "").strip()
     if is_answer_only_solution(sol, known_answer):
         return {"status": "answer_only", "solution": "", "tech_failures": 0, "error_detail": ""}
-    checker = verify_fn or default_answer_equiv
+    if verify_fn is None:
+        st, detail = verify_answer_detailed(sol, str(known_answer), require_math_verify=require_math_verify)
+        if st == "match":
+            return {"status": "verified", "solution": sol, "tech_failures": 0, "error_detail": ""}
+        if st == "parse_empty":
+            return {"status": "parse_empty", "solution": "", "tech_failures": 0, "error_detail": detail}
+        if st == "verifier_error":
+            return {"status": "verifier_error", "solution": "", "tech_failures": 1, "error_detail": detail}
+        return {"status": "unverified", "solution": "", "tech_failures": 0, "error_detail": ""}
     try:
-        ok = bool(checker(sol, str(known_answer)))
+        res = verify_fn(sol, str(known_answer))
     except Exception as exc:
         return {
             "status": "verifier_error",
@@ -316,7 +326,15 @@ def verify_solution_on_main_thread(
             "tech_failures": 1,
             "error_detail": f"{type(exc).__name__}:{str(exc)[:80]}",
         }
-    if not ok:
+    if isinstance(res, str):
+        if res == "match":
+            return {"status": "verified", "solution": sol, "tech_failures": 0, "error_detail": ""}
+        if res == "parse_empty":
+            return {"status": "parse_empty", "solution": "", "tech_failures": 0, "error_detail": "mv_parse_empty"}
+        if res == "verifier_error":
+            return {"status": "verifier_error", "solution": "", "tech_failures": 1, "error_detail": "verifier_error"}
+        return {"status": "unverified", "solution": "", "tech_failures": 0, "error_detail": ""}
+    if not bool(res):
         return {"status": "unverified", "solution": "", "tech_failures": 0, "error_detail": ""}
     return {"status": "verified", "solution": sol, "tech_failures": 0, "error_detail": ""}
 
@@ -327,6 +345,7 @@ def supplement_solve_one(
     known_answer: Optional[str],
     solver_fn: Callable[[str], str],
     verify_fn: Optional[Callable[[str, str], bool]] = None,
+    require_math_verify: bool = False,
 ) -> Dict[str, Any]:
     """Generate a step-by-step solution locally and verify against known answer.
 
@@ -350,7 +369,7 @@ def supplement_solve_one(
             "tech_failures": 1,
             "error_detail": f"{type(exc).__name__}:{str(exc)[:80]}",
         }
-    v = verify_solution_on_main_thread(solution=sol, known_answer=known_answer, verify_fn=verify_fn)
+    v = verify_solution_on_main_thread(solution=sol, known_answer=known_answer, verify_fn=verify_fn, require_math_verify=require_math_verify)
     return {**v, "calls": 1}
 
 

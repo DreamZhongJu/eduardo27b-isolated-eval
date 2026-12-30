@@ -79,6 +79,7 @@ def run_supplement_hw_generation(
     out_jsonl_path: Path,
     summary_path: Path,
     verify_fn: Optional[Callable[[str, str], bool]] = None,
+    require_math_verify: bool = True,
     candidates_per_problem: int = 2,
     exclude_sids: Optional[Set[str]] = None,
     concurrency: int = 16,
@@ -88,7 +89,7 @@ def run_supplement_hw_generation(
     """Draft new C/D homework + independent second solve & answer verification."""
     assert_not_test_path(out_jsonl_path)
     assert_not_test_path(summary_path)
-    checker = verify_fn or (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
+    checker = verify_fn
     excl = set(exclude_sids or ())
 
     done_keys: Set[str] = set()
@@ -225,6 +226,7 @@ def run_supplement_hw_generation(
                 solution=str(sr["sol"]),
                 known_answer=draft_ans,
                 verify_fn=checker,
+                require_math_verify=require_math_verify,
             )
             total_fails += int(vr["tech_failures"])
             if vr["status"] != "verified":

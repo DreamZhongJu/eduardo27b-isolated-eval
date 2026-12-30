@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from t092_homework_screen.t092_client import JudgeRunner, MockJudgeClient, VLLMChatClient, default_answer_equiv
+from t092_homework_screen.t092_client import JudgeRunner, MockJudgeClient, VLLMChatClient, default_answer_equiv, verify_answer_detailed
 from t092_homework_screen.t092_core import (
     CALIB_DENOM,
     CALIB_MIN_PASS,
@@ -407,6 +407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_exp.add_argument("--split", required=True)
     p_exp.add_argument("--screen-manifest", required=True)
     p_exp.add_argument("--screen-summary", required=True)
+    p_exp.add_argument("--screen-ledger", default=None)
     p_exp.add_argument("--records", required=True)
     p_exp.add_argument("--out-jsonl", required=True)
     p_exp.add_argument("--t065-ref-solutions", default=None)
@@ -498,6 +499,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_t1.add_argument("--dev-ledger", default=None)
     p_t1.add_argument("--train-ledger", default=None)
     p_t1.add_argument("--supp-train-ledger", default=None)
+    p_t1.add_argument("--dev-records", default=None)
+    p_t1.add_argument("--train-records", default=None)
     p_t1.add_argument("--t065-ref-sids", default=None)
     p_t1.add_argument("--out-md", required=True)
 
@@ -531,13 +534,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             solver_fn = _make_solver(args)
             if solver_fn is None:
                 raise ValueError("solver_vllm_urls_or_mock_solver_required")
-            verify_fn = None if (args.mock_solver or args.allow_fallback_equiv) else (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
+            req_mv = not (bool(args.mock_solver) or bool(args.allow_fallback_equiv))
             res = run_batch_solve(
                 queue_path=Path(args.queue),
                 out_path=Path(args.out_jsonl),
                 summary_path=Path(args.summary_json),
                 solver_fn=solver_fn,
-                verify_fn=verify_fn,
+                verify_fn=None,
+                require_math_verify=req_mv,
                 concurrency=max(1, int(args.concurrency)),
                 max_wall_seconds=int(args.max_wall_seconds),
                 resume=bool(args.resume),
@@ -587,14 +591,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 enable_thinking=bool(args.solver_enable_thinking),
             )
             excl_sids = _load_id_set(Path(args.exclude_sids), required=True) if args.exclude_sids else set()
-            verify_fn = None if args.allow_fallback_equiv else (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
             res = run_supplement_hw_generation(
                 targets=_load_records(Path(args.targets)),
                 drafter_fn=lambda p: drafter_client.complete(p),
                 solver_fn=lambda p: solver_client.complete(p),
                 out_jsonl_path=Path(args.out_jsonl),
                 summary_path=Path(args.summary_json),
-                verify_fn=verify_fn,
+                verify_fn=None,
+                require_math_verify=not bool(args.allow_fallback_equiv),
                 candidates_per_problem=int(args.candidates_per_problem),
                 exclude_sids=excl_sids,
                 concurrency=max(1, int(args.concurrency)),
@@ -631,10 +635,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if "ANS_ONLY" in p:
                     return "\\boxed{5}"
                 return "Step 1: Compute expression carefully. Step 2: Finish result. Final answer: \\boxed{FORCE_ERR_TOKEN}."
-            def _sc_verify(s: str, g: str) -> bool:
+            def _sc_verify(s: str, g: str) -> Any:
                 if "FORCE_ERR_TOKEN" in s:
                     raise RuntimeError("injected_verifier_exception")
-                return default_answer_equiv(s, g, require_math_verify=True)
+                st, _d = verify_answer_detailed(s, g, require_math_verify=True)
+                return st
             bs = run_batch_solve(
                 queue_path=q_p,
                 out_path=s_p,
@@ -671,12 +676,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cs = json.loads(Path(args.calib_summary).read_text(encoding="utf-8"))
             if args.dev_ledger and args.train_ledger:
                 t65_sids = _load_id_set(Path(args.t065_ref_sids), required=False) if args.t065_ref_sids else None
+                dev_recs_p = [Path(x.strip()) for x in str(args.dev_records or "").split(",") if x.strip()] or None
+                tr_recs_p = [Path(x.strip()) for x in str(args.train_records or "").split(",") if x.strip()] or None
                 md = render_table1_from_ledgers(
                     calib_summary=cs,
                     dev_ledger_path=Path(args.dev_ledger),
                     train_ledger_path=Path(args.train_ledger),
                     supp_train_ledger_path=Path(args.supp_train_ledger) if args.supp_train_ledger else None,
                     t065_ref_sids=t65_sids,
+                    dev_records_paths=dev_recs_p,
+                    train_records_paths=tr_recs_p,
                 )
             else:
                 if not args.dev_summary or not args.train_summary:
@@ -718,6 +727,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 split=args.split,
                 screen_manifest_path=Path(args.screen_manifest),
                 screen_summary_path=Path(args.screen_summary),
+                screen_ledger_path=Path(args.screen_ledger) if args.screen_ledger else None,
                 records=_load_records(Path(args.records)),
                 out_jsonl_path=Path(args.out_jsonl),
                 t065_ref_map=ref_map,

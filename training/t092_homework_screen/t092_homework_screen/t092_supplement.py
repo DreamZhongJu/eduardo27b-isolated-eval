@@ -285,7 +285,7 @@ def build_solve_queue_and_base_records(
     return summary
 
 
-_TERMINAL_SOLVE_STATUSES = frozenset({"verified", "unverified", "answer_only", "missing_known_answer"})
+_TERMINAL_SOLVE_STATUSES = frozenset({"verified", "unverified", "parse_empty", "answer_only", "missing_known_answer"})
 
 
 def run_batch_solve(
@@ -295,6 +295,7 @@ def run_batch_solve(
     summary_path: Path,
     solver_fn: Callable[[str], str],
     verify_fn: Optional[Callable[[str, str], bool]] = None,
+    require_math_verify: bool = True,
     concurrency: int = 32,
     max_wall_seconds: int = 10800,
     resume: bool = False,
@@ -310,7 +311,7 @@ def run_batch_solve(
     assert_not_test_path(queue_path)
     assert_not_test_path(out_path)
     assert_not_test_path(summary_path)
-    checker = verify_fn or (lambda s, g: default_answer_equiv(s, g, require_math_verify=True))
+    checker = verify_fn
 
     queue = read_jsonl(queue_path)
     queue_keys: Set[str] = {str(t.get("task_key") or "").strip() for t in queue if str(t.get("task_key") or "").strip()}
@@ -417,6 +418,7 @@ def run_batch_solve(
                         solution=str(res["sol"]),
                         known_answer=task.get("answer"),
                         verify_fn=checker,
+                        require_math_verify=require_math_verify,
                     )
                     row = {
                         "solve_batch_id": batch_id,
@@ -471,6 +473,7 @@ def run_batch_solve(
         "retried_error_keys_count": len(retried_error_keys),
         "verified_total": int(by_status.get("verified", 0)),
         "unverified_math_mismatch": int(by_status.get("unverified", 0)),
+        "parse_empty_count": int(by_status.get("parse_empty", 0)),
         "answer_only_count": int(by_status.get("answer_only", 0)),
         "solver_failed_count": solver_failed_n,
         "verifier_error_count": verifier_error_n,
@@ -505,29 +508,51 @@ def attach_solved_solutions(
     assert_not_test_path(out_jsonl)
 
     expected_batch_id = ""
+    if require_complete_queue:
+        if queue_path is None or solve_summary_path is None:
+            raise RuntimeError("require_complete_queue_needs_both_queue_and_summary")
     if solve_summary_path is not None:
         assert_not_test_path(solve_summary_path)
         s_obj = json.loads(solve_summary_path.read_text(encoding="utf-8"))
-        expected_batch_id = str(s_obj.get("solve_batch_id") or "")
+        expected_batch_id = str(s_obj.get("solve_batch_id") or "").strip()
+        if require_complete_queue and not expected_batch_id:
+            raise RuntimeError("solve_summary_missing_solve_batch_id")
         if require_complete_queue and s_obj.get("complete_reconciled") is not True:
             raise RuntimeError("solve_summary_not_complete_reconciled")
 
+    q_keys: Optional[Set[str]] = None
+    if queue_path is not None:
+        assert_not_test_path(queue_path)
+        q_keys = {str(t.get("task_key") or "").strip() for t in read_jsonl(queue_path) if str(t.get("task_key") or "").strip()}
+
     latest_by_key: Dict[str, Dict[str, Any]] = {}
+    ignored_out_of_queue_rows = 0
     for r in read_jsonl(solved_jsonl):
         tk = str(r.get("task_key") or "").strip()
         if not tk:
             continue
-        if expected_batch_id and r.get("solve_batch_id") and str(r.get("solve_batch_id")) != expected_batch_id:
-            raise RuntimeError(f"solved_batch_id_mismatch:{r.get('solve_batch_id')}!={expected_batch_id}")
+        if q_keys is not None and tk not in q_keys:
+            ignored_out_of_queue_rows += 1
+            continue
         latest_by_key[tk] = r
 
+    # Validate batch_id strictly on the FINAL (latest) row per in-queue key (Inbox #24!)
+    if expected_batch_id:
+        for tk, r in latest_by_key.items():
+            row_bid = str(r.get("solve_batch_id") or "").strip()
+            if require_complete_queue and not row_bid:
+                raise RuntimeError(f"solved_row_missing_batch_id:{tk}")
+            if row_bid and row_bid != expected_batch_id:
+                raise RuntimeError(f"solved_batch_id_mismatch:{row_bid}!={expected_batch_id}")
+
     missing_queue_keys = 0
-    if queue_path is not None:
-        assert_not_test_path(queue_path)
-        q_keys = {str(t.get("task_key") or "").strip() for t in read_jsonl(queue_path) if str(t.get("task_key") or "").strip()}
+    if q_keys is not None:
         missing_queue_keys = len(q_keys - set(latest_by_key))
         if require_complete_queue and missing_queue_keys > 0:
             raise RuntimeError(f"solved_missing_queue_keys:{missing_queue_keys}")
+
+    tech_err_in_latest = sum(1 for r in latest_by_key.values() if str(r.get("status") or "") in ("solver_failed", "verifier_error"))
+    parse_empty_in_latest = sum(1 for r in latest_by_key.values() if str(r.get("status") or "") == "parse_empty")
 
     sol_map: Dict[str, str] = {}
     for tk, r in latest_by_key.items():
@@ -575,6 +600,9 @@ def attach_solved_solutions(
         "attached_homework_sol_rows": attached_hw_rows,
         "attached_homework_sol_unique_keys": len(unique_hw_keys_attached),
         "missing_queue_keys": missing_queue_keys,
+        "ignored_out_of_queue_rows": ignored_out_of_queue_rows,
+        "tech_errors_in_latest": tech_err_in_latest,
+        "parse_empty_in_latest": parse_empty_in_latest,
         "missing_ex_keys_unseen": len(missing_ex_keys_in_base),
         "missing_hw_keys_unseen": len(missing_hw_keys_in_base),
         "ready_both_sol": sum(1 for r in rows if str(r.get("example_solution") or "").strip() and str(r.get("homework_solution") or "").strip()),
@@ -590,36 +618,115 @@ def render_table1_from_ledgers(
     train_ledger_path: Path,
     supp_train_ledger_path: Optional[Path] = None,
     t065_ref_sids: Optional[Set[str]] = None,
+    train_records_paths: Optional[Sequence[Path]] = None,
+    dev_records_paths: Optional[Sequence[Path]] = None,
 ) -> str:
-    """Recompute Section 6 Table 1 directly from per-item deduplicated ledgers (Inbox #15, #18, #19).
+    """Recompute Section 6 Table 1 directly from per-item deduplicated ledgers (Inbox #15, #18, #19, #23).
 
     Plain Chinese only: no old experiment codenames, no problem IDs, no raw text.
-    Separates original pool vs supplemented homework counts and notes dev 96 = 94 + 2.
+    - Rejects C/D rows with missing/'na' dedup_status (ONLY 'kept' counts toward qualified!).
+    - Refuses double-counting if two ledger files share the same run_batch_id (or overlapping (sid, vid)).
+    - Optionally accepts `train_records_paths` / `dev_records_paths` to cross-dedup identical
+      normalized homework text under different variant_ids.
+    - If a single combined train ledger already contains both `self_generated` and
+      `supplement_self_generated`, slices by origin without summing twice.
     """
+    from t092_homework_screen.t092_core import normalize_t023_text
+
     def _fmt_cell(n: int) -> str:
         return f"{n}（题少，只看方向）" if 0 < n < 20 else str(n)
 
-    def _agg_ledger(paths: Sequence[Path], *, is_train: bool, origin_filter: Optional[str] = None) -> Dict[str, Any]:
+    def _load_norm_text_map(rec_paths: Optional[Sequence[Path]]) -> Dict[Tuple[str, str], str]:
+        out: Dict[Tuple[str, str], str] = {}
+        if not rec_paths:
+            return out
+        for rp in rec_paths:
+            assert_not_test_path(rp)
+            for rec in _read_extra_info_only(rp):
+                if "variants" in rec and "homework" not in rec:
+                    sid = str(rec.get("source_id") or "").strip()
+                    for v in parse_variants_field(rec.get("variants")):
+                        vid = str(v.get("variant_id") or "").strip()
+                        if sid and vid and (sid, vid) not in out:
+                            out[(sid, vid)] = normalize_t023_text(str(v.get("problem") or ""))
+                else:
+                    sid = str(rec.get("source_id") or "").strip()
+                    vid = str(rec.get("variant_id") or "").strip()
+                    if sid and vid and (sid, vid) not in out:
+                        out[(sid, vid)] = normalize_t023_text(str(rec.get("homework") or ""))
+        return out
+
+    def _load_unique_ledger_rows(paths: Sequence[Path]) -> Tuple[List[Dict[str, Any]], int]:
+        """Load ledger rows, refusing duplicate run_batch_id across distinct files and deduping (sid, vid)."""
+        rows_out: List[Dict[str, Any]] = []
+        seen_batches_by_file: Dict[str, Set[str]] = {}
+        for lp in paths:
+            assert_not_test_path(lp)
+            resolved = str(lp.resolve())
+            if resolved in seen_batches_by_file:
+                raise ValueError(f"duplicate_ledger_path_passed:{lp}")
+            b_ids: Set[str] = set()
+            for row in read_jsonl(lp):
+                bid = str(row.get("run_batch_id") or "").strip()
+                if not bid:
+                    raise ValueError(f"ledger_row_missing_run_batch_id:{lp}")
+                b_ids.add(bid)
+                rows_out.append(dict(row))
+            for other_p, other_bids in seen_batches_by_file.items():
+                if b_ids & other_bids:
+                    raise ValueError(f"overlapping_ledger_run_batch_id:{lp}<->{other_p}")
+            seen_batches_by_file[resolved] = b_ids
+        return rows_out, len(paths)
+
+    def _agg_rows(
+        rows_in: Sequence[Mapping[str, Any]],
+        *,
+        is_train: bool,
+        origin_filter: Optional[str] = None,
+        norm_text_map: Optional[Mapping[Tuple[str, str], str]] = None,
+    ) -> Dict[str, Any]:
         c: Counter = Counter()
         dup_dropped = 0
         kept_by_sid: Dict[str, int] = {}
-        for lp in paths:
-            assert_not_test_path(lp)
-            for row in read_jsonl(lp):
-                if origin_filter is not None and str(row.get("origin") or "") != origin_filter:
-                    continue
-                out = str(row.get("outcome") or "")
-                ds = str(row.get("dedup_status") or "")
-                if ds == "duplicate_dropped":
+        seen_cd_vid: Set[Tuple[str, str]] = set()
+        seen_cd_norm: Dict[str, Set[str]] = {}
+        seen_non_cd_vid: Set[Tuple[str, str]] = set()
+        nt_map = norm_text_map or {}
+        for row in rows_in:
+            if origin_filter is not None and str(row.get("origin") or "") != origin_filter:
+                continue
+            sid = str(row.get("source_id") or "").strip()
+            vid = str(row.get("variant_id") or "").strip()
+            out = str(row.get("outcome") or "")
+            ds = str(row.get("dedup_status") or "").strip()
+            if ds == "duplicate_dropped":
+                dup_dropped += 1
+                continue
+            if out in ("C", "D"):
+                if ds != "kept":
+                    raise ValueError(f"table1_cd_row_requires_kept_dedup_status:{sid}|{vid}|{ds}")
+                if not sid or not vid:
+                    raise ValueError("table1_cd_row_missing_id")
+                if (sid, vid) in seen_cd_vid:
                     dup_dropped += 1
                     continue
-                if out in ("C", "D") and ds not in ("", "na", "kept"):
-                    continue
+                norm_hw = nt_map.get((sid, vid), "")
+                if norm_hw:
+                    bucket = seen_cd_norm.setdefault(sid, set())
+                    if norm_hw in bucket:
+                        dup_dropped += 1
+                        continue
+                    bucket.add(norm_hw)
+                seen_cd_vid.add((sid, vid))
                 c[out] += 1
-                if out in ("C", "D"):
-                    sid = str(row.get("source_id") or "")
-                    if sid:
-                        kept_by_sid[sid] = kept_by_sid.get(sid, 0) + 1
+                kept_by_sid[sid] = kept_by_sid.get(sid, 0) + 1
+            else:
+                if sid and vid and (sid, vid) in seen_non_cd_vid:
+                    dup_dropped += 1
+                    continue
+                if sid and vid:
+                    seen_non_cd_vid.add((sid, vid))
+                c[out] += 1
         min_k = 2 if is_train else 1
         qual = [sid for sid, cnt in kept_by_sid.items() if cnt >= min_k]
         t065_inter = sum(1 for sid in qual if sid in t065_ref_sids) if (is_train and t065_ref_sids is not None) else None
@@ -658,15 +765,24 @@ def render_table1_from_ledgers(
             f"| {other} | {excl} | {int(agg['dup_dropped'])} | {rem_label} |"
         )
 
-    dev_agg = _agg_ledger([dev_ledger_path], is_train=False)
-    tr_orig_agg = _agg_ledger([train_ledger_path], is_train=True, origin_filter="self_generated")
+    dev_nt = _load_norm_text_map(dev_records_paths)
+    tr_nt = _load_norm_text_map(train_records_paths)
+    dev_rows, _ = _load_unique_ledger_rows([dev_ledger_path])
+    train_paths = [train_ledger_path]
+    if supp_train_ledger_path is not None and supp_train_ledger_path.exists():
+        train_paths.append(supp_train_ledger_path)
+    all_tr_rows, _ = _load_unique_ledger_rows(train_paths)
+
+    dev_agg = _agg_rows(dev_rows, is_train=False, norm_text_map=dev_nt)
+    tr_orig_agg = _agg_rows(all_tr_rows, is_train=True, origin_filter="self_generated", norm_text_map=tr_nt)
     rows = [
         _fmt_row("开发集自建作业（原池，进入筛查 94 道）", dev_agg, is_train=False),
         _fmt_row("训练集自建作业（原池）", tr_orig_agg, is_train=True),
     ]
-    if supp_train_ledger_path is not None and supp_train_ledger_path.exists():
-        tr_supp_agg = _agg_ledger([supp_train_ledger_path], is_train=True, origin_filter="supplement_self_generated")
-        tr_comb_agg = _agg_ledger([train_ledger_path, supp_train_ledger_path], is_train=True)
+    has_supp = any(str(r.get("origin") or "") == "supplement_self_generated" for r in all_tr_rows)
+    if has_supp:
+        tr_supp_agg = _agg_rows(all_tr_rows, is_train=True, origin_filter="supplement_self_generated", norm_text_map=tr_nt)
+        tr_comb_agg = _agg_rows(all_tr_rows, is_train=True, norm_text_map=tr_nt)
         rows.append(_fmt_row("训练集补出新作业", tr_supp_agg, is_train=True))
         rows.append(_fmt_row("训练集去重后合计", tr_comb_agg, is_train=True))
 
@@ -684,7 +800,7 @@ def render_table1_from_ledgers(
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
         *rows,
         "",
-        "> 说明：每格均由逐条去重台账直接重算；数量小于 20 的标“题少，只看方向”。开发集此前粗口径剩余 96 道含 94 道自建作业与 2 道原论文作业，本表严格按 94 道自建作业入筛。明细与台账仅留服务器本机。",
+        "> 说明：每格均由逐条去重台账直接重算（跨表按题号、作业号与规范化正文去重，拒绝空或 na 去重状态及重复批号）；数量小于 20 的标“题少，只看方向”。开发集此前粗口径剩余 96 道含 94 道自建作业与 2 道原论文作业，本表严格按 94 道自建作业入筛。明细与台账仅留服务器本机。",
     ]
     return "\n".join(lines) + "\n"
 
