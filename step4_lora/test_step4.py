@@ -82,7 +82,7 @@ class TestStep4Items16_18_19(unittest.TestCase):
                 "source_id": "d_3slot", "source_problem": "e", "ref_solution_visible": "s", "ref_visible_tokens": 100,
                 "homework_problem": "h", "example_all_correct": False,
                 "baseline_correct": 4, "baseline_graded_ok": 8, "baseline_incomplete": 0,
-                "slots": [_valid_slot(0), {"raw_content": "bad no tags", "correct": 0, "graded_ok": 8, "incomplete": 0}, _valid_slot(2)],
+                "slots": [dict(_valid_slot(0), slot_idx=0), {"slot_idx": 1, "raw_content": "bad no tags", "correct": 0, "graded_ok": 8, "incomplete": 0}, dict(_valid_slot(2), slot_idx=2)],
             },
             # d_dup appears TWICE
             {"source_id": "d_dup", "source_problem": "e", "ref_solution_visible": "s", "ref_visible_tokens": 100, "homework_problem": "h", "example_all_correct": True, "baseline_correct": 4, "baseline_graded_ok": 8, "baseline_incomplete": 0, "slots": []},
@@ -183,12 +183,13 @@ class TestStep4Items16_18_19(unittest.TestCase):
             ], capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
             self.assertEqual(r.returncode, 0, msg=r.stderr)
             self.assertIn("status: STEP4_DEV_EVAL_DONE", r.stdout)
-            self.assertNotIn("calls: unknown", r.stdout)
+            self.assertIn("calls: unknown", r.stdout)
             res = json.loads(out_p.read_text(encoding="utf-8"))
             self.assertTrue(res["comparison_complete"])
             self.assertIsNotNone(res["w_t_l"])
             self.assertIsNotNone(res["mean_explanation_tokens"])
-            self.assertGreater(res["actual_calls"], 0)
+            self.assertIsNone(res["actual_calls"])
+            self.assertGreater(res["requested_samples_total"], 0)
 
     def test_items21_22_23_gates_strict_bool_and_dup_slot(self) -> None:
         rows = self._sft_rows()

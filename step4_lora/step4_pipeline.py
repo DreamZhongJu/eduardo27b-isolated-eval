@@ -369,7 +369,8 @@ def evaluate_dev_unpicked(
                 else:
                     seen_slot_idxs.add(sidx)
             else:
-                seen_slot_idxs.add(s_pos)
+                # Item 30: NEVER invent positional slot_idx when missing!
+                out_of_range_slot_cnt += 1
         valid_unique_cnt = len(seen_slot_idxs) if (len(seen_slot_idxs) <= int(expected_slots)) else int(expected_slots)
         prob_missing = max(0, int(expected_slots) - valid_unique_cnt)
         prob_extra = max(0, len(slots) - int(expected_slots)) + out_of_range_slot_cnt

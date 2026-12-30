@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from .constants import DISALLOWED_HOMEWORK_SOURCES, QUALIFIED_HOMEWORK_LABELS
+from .constants import DISALLOWED_HOMEWORK_SOURCES, QUALIFIED_HOMEWORK_LABELS, parse_allowed_grade_labels
 from .isolation import (
     IsolationViolationError,
     assert_not_test_set_path,
@@ -42,7 +42,7 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _validate_homework(hw: Mapping[str, Any], *, source_id: str, hw_idx: int) -> dict[str, Any]:
+def _validate_homework(hw: Mapping[str, Any], *, source_id: str, hw_idx: int, allowed_grade_labels: frozenset[str] = QUALIFIED_HOMEWORK_LABELS) -> dict[str, Any]:
     hw_id = str(hw.get("homework_id") or "").strip()
     if not hw_id:
         raise ValueError(f"{source_id}: homework[{hw_idx}] missing homework_id")
@@ -56,9 +56,9 @@ def _validate_homework(hw: Mapping[str, Any], *, source_id: str, hw_idx: int) ->
         raise ValueError(f"{source_id}: homework[{hw_idx}] missing answer")
 
     label = str(hw.get("grade_label") or "").strip().upper()
-    if label not in QUALIFIED_HOMEWORK_LABELS:
+    if label not in allowed_grade_labels:
         raise ValueError(
-            f"{source_id}: homework[{hw_idx}] grade_label={label!r} not in {sorted(QUALIFIED_HOMEWORK_LABELS)}"
+            f"{source_id}: homework[{hw_idx}] grade_label={label!r} not in {sorted(allowed_grade_labels)}"
         )
 
     raw_st = hw.get("source_type")
@@ -107,6 +107,7 @@ def load_manifest(
     expected_split: str = "train",
     min_homeworks: Optional[int] = None,
     forbidden_source_ids: Optional[Iterable[str]] = None,
+    allowed_grade_labels: Optional[Iterable[str] | str] = None,
 ) -> list[dict[str, Any]]:
     """Load and validate a T-092 JSONL manifest for T-093."""
     exp_split = str(expected_split).strip().lower()
@@ -114,6 +115,7 @@ def load_manifest(
         raise IsolationViolationError(f"unsupported split {exp_split!r}; test split is forbidden")
     req_hw = min_homeworks if min_homeworks is not None else (2 if exp_split == "train" else 1)
     forbidden_ids = frozenset(str(x) for x in (forbidden_source_ids or ()))
+    allowed_lbls = parse_allowed_grade_labels(allowed_grade_labels)
 
     assert_paths_safe([path])
     raw_rows = read_jsonl(Path(path))
@@ -152,7 +154,7 @@ def load_manifest(
         if len(hws_raw) < req_hw:
             raise ValueError(f"{sid}: expected >= {req_hw} qualified homeworks, got {len(hws_raw)}")
 
-        hws = [_validate_homework(hw, source_id=sid, hw_idx=j) for j, hw in enumerate(hws_raw)]
+        hws = [_validate_homework(hw, source_id=sid, hw_idx=j, allowed_grade_labels=allowed_lbls) for j, hw in enumerate(hws_raw)]
         seen_hw_ids: set[str] = set()
         seen_hw_norms: set[str] = set()
         for hw in hws:

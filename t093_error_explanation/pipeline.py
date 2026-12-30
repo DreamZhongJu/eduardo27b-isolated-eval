@@ -486,14 +486,16 @@ async def run_step2_3_pipeline(
                     count_tokens_fn=count_tokens_fn,
                     technical_failure=False,
                 )
+            is_tf_slot = bool(gen_failed_all or slot_idx >= len(choices))
             if v["valid"]:
                 teacher_valid_slots += 1
-            else:
+            elif not is_tf_slot:
                 teacher_invalid_slots += 1
             cand = {
                 "source_id": sid,
                 "slot_idx": slot_idx,
                 "valid": v["valid"],
+                "technical_failure": is_tf_slot,
                 "reasons": v["reasons"],
                 "diagnosis": v["diagnosis"],
                 "explanation": v["explanation"],
@@ -546,13 +548,28 @@ async def run_step2_3_pipeline(
             ]
             for c in cands:
                 si = int(c["slot_idx"])
-                if not c["valid"]:
+                if c.get("technical_failure") is True:
+                    # Item 30: teacher request failure / short return MUST stay missing (None), NEVER score 0.0!
+                    scores_by_hw[hw_key][si] = None
+                    hw_detail[hw_key][str(si)] = {
+                        "homework_id": hw_meta[hw_key]["homework_id"],
+                        "grade_label": hw_meta[hw_key]["grade_label"],
+                        "difficulty": hw_meta[hw_key]["difficulty"],
+                        "skipped_invalid_slot": False,
+                        "skipped_tech_fail": True,
+                        "score": None,
+                        "score_is_complete": False,
+                        "reasons": c["reasons"],
+                        "attempts": [],
+                    }
+                elif not c["valid"]:
                     scores_by_hw[hw_key][si] = 0.0
                     hw_detail[hw_key][str(si)] = {
                         "homework_id": hw_meta[hw_key]["homework_id"],
                         "grade_label": hw_meta[hw_key]["grade_label"],
                         "difficulty": hw_meta[hw_key]["difficulty"],
                         "skipped_invalid_slot": True,
+                        "skipped_tech_fail": False,
                         "score": 0.0,
                         "reasons": c["reasons"],
                         "attempts": [],

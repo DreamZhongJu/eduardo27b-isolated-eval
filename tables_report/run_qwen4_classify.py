@@ -149,13 +149,21 @@ async def run_live_classification(
         except Exception:
             failures += 1
             obj = None
-        if obj is None:
+        valid_cats = {"CALC_ERROR", "MISSED_CONDITION", "CONCEPT_ERROR", "METHOD_ERROR", "OTHER", "算错", "漏条件", "概念错", "方法错", "其他"}
+        raw_cat = obj.get("error_category") if isinstance(obj, dict) else None
+        raw_addr = obj.get("addressed_error") if isinstance(obj, dict) else None
+        if (
+            obj is None
+            or not isinstance(raw_cat, str)
+            or (raw_cat.strip() not in valid_cats and raw_cat.strip().upper() not in valid_cats)
+            or not isinstance(raw_addr, bool)
+        ):
             t7_out.append({"source_id": sid, "error_category": None, "addressed_error": None, "parse_ok": False})
         else:
             t7_out.append({
                 "source_id": sid,
-                "error_category": normalize_error_category(obj.get("error_category")),
-                "addressed_error": bool(obj.get("addressed_error", False)),
+                "error_category": normalize_error_category(raw_cat),
+                "addressed_error": raw_addr,
                 "parse_ok": True,
             })
 
@@ -183,10 +191,16 @@ async def run_live_classification(
         except Exception:
             failures += 1
             obj = None
-        if obj is None:
+        valid_rs = {"MISSED_ERROR", "WRONG_EXPLANATION", "TOO_VERBOSE", "STUDENT_IGNORED", "OTHER", "没讲到错点", "讲解本身有错", "讲太多", "学生没理会", "其他"}
+        raw_rs = obj.get("reason") if isinstance(obj, dict) else None
+        if (
+            obj is None
+            or not isinstance(raw_rs, str)
+            or (raw_rs.strip() not in valid_rs and raw_rs.strip().upper() not in valid_rs)
+        ):
             t8_out.append({"source_id": sid, "reason": None, "parse_ok": False})
         else:
-            t8_out.append({"source_id": sid, "reason": normalize_backfire_reason(obj.get("reason")), "parse_ok": True})
+            t8_out.append({"source_id": sid, "reason": normalize_backfire_reason(raw_rs), "parse_ok": True})
 
     t7_path = out_dir / "qwen4_table7.jsonl"
     t8_path = out_dir / "qwen4_table8.jsonl"

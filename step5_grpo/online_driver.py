@@ -24,6 +24,7 @@ from t093_error_explanation.isolation import (
     build_student_homework_messages,
     validate_teacher_candidate,
 )
+from t093_error_explanation.constants import parse_allowed_grade_labels
 from .grpo_reward import (
     compute_grpo_group_rewards_and_advantages,
     has_all_grpo_tiers,
@@ -31,12 +32,13 @@ from .grpo_reward import (
 )
 
 
-def _pick_tier_homeworks(homeworks: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
-    if not has_all_grpo_tiers(homeworks):
-        raise ValueError("MISSING_GRPO_TIERS: need >=1 easy, >=2 medium, >=1 hard C/D homeworks")
-    easy = next(h for h in homeworks if str(h.get("grade_label") or "").upper() in ("C", "D") and str(h.get("difficulty") or "").lower() == "easy")
-    meds = [h for h in homeworks if str(h.get("grade_label") or "").upper() in ("C", "D") and str(h.get("difficulty") or "").lower() == "medium"]
-    hard = next(h for h in homeworks if str(h.get("grade_label") or "").upper() in ("C", "D") and str(h.get("difficulty") or "").lower() == "hard")
+def _pick_tier_homeworks(homeworks: Sequence[Mapping[str, Any]], *, allowed_grade_labels: Any = None) -> dict[str, Mapping[str, Any]]:
+    allowed_lbls = parse_allowed_grade_labels(allowed_grade_labels)
+    if not has_all_grpo_tiers(homeworks, allowed_grade_labels=allowed_lbls):
+        raise ValueError(f"MISSING_GRPO_TIERS: need >=1 easy, >=2 medium, >=1 hard homeworks in {sorted(allowed_lbls)}")
+    easy = next(h for h in homeworks if str(h.get("grade_label") or "").strip().upper() in allowed_lbls and str(h.get("difficulty") or "").lower() == "easy")
+    meds = [h for h in homeworks if str(h.get("grade_label") or "").strip().upper() in allowed_lbls and str(h.get("difficulty") or "").lower() == "medium"]
+    hard = next(h for h in homeworks if str(h.get("grade_label") or "").strip().upper() in allowed_lbls and str(h.get("difficulty") or "").lower() == "hard")
     return {"medium": meds[0], "medium2": meds[1], "easy": easy, "hard": hard}
 
 
@@ -108,22 +110,32 @@ async def run_adaptive_group_online(
     count_tokens_fn: Callable[[str], int],
     hw_attempts: int = 8,
     seed: int = 42,
+    allowed_grade_labels: Any = None,
 ) -> dict[str, Any]:
     """Execute real online 2-round adaptive student grading for an 8-explanation GRPO group."""
     if len(teacher_outputs) != TEACHER_SLOTS_TRAIN:
         raise ValueError(f"expected {TEACHER_SLOTS_TRAIN} teacher outputs, got {len(teacher_outputs)}")
-    tiers = _pick_tier_homeworks(homeworks)
+    tiers = _pick_tier_homeworks(homeworks, allowed_grade_labels=allowed_grade_labels)
     hw1 = tiers["medium"]
 
     slot_valid: list[bool] = []
     parsed: list[dict[str, Any]] = []
     for out in teacher_outputs:
+        if bool(out.get("technical_failure", False)):
+            return {
+                "complete": False,
+                "reason": "TEACHER_TECH_FAIL_IN_GROUP",
+                "calls": 0,
+                "failures": 1,
+                "rewards": None,
+                "advantages": None,
+            }
         v = validate_teacher_candidate(
             raw_content=str(out.get("content") or ""),
             reasoning_content=str(out.get("reasoning_content") or ""),
             ref_visible_tokens=int(ref_visible_tokens),
             count_tokens_fn=count_tokens_fn,
-            technical_failure=bool(out.get("technical_failure", False)),
+            technical_failure=False,
         )
         slot_valid.append(bool(v["valid"]))
         parsed.append(v)
@@ -192,6 +204,7 @@ def make_verl_online_reward_fn(
     count_tokens_fn: Callable[[str], int],
     hw_attempts: int = 8,
     seed: int = 42,
+    allowed_grade_labels: Any = None,
 ) -> Callable[..., dict[str, Any]]:
     """Return a synchronous group-reward callback wired directly to live student + grader."""
     def _callback(
@@ -214,6 +227,7 @@ def make_verl_online_reward_fn(
                 count_tokens_fn=count_tokens_fn,
                 hw_attempts=hw_attempts,
                 seed=seed,
+                allowed_grade_labels=allowed_grade_labels,
             )
         )
     return _callback

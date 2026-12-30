@@ -27,6 +27,7 @@ from t093_error_explanation.constants import (  # noqa: E402
     EXAMPLE_ATTEMPTS_PER_PROBLEM,
     HOMEWORK_ATTEMPTS_PER_CANDIDATE,
     TEACHER_SLOTS_TRAIN,
+    resolve_upstream_grade_policy,
 )
 from t093_error_explanation.isolation import IsolationViolationError, assert_paths_safe  # noqa: E402
 from t093_error_explanation.manifest import assert_train_dev_disjoint, load_manifest, read_jsonl  # noqa: E402
@@ -129,6 +130,8 @@ def validate_handoff(
     reserve_manifest: Path | None = None,
     deadline_epoch: int | None = None,
     check_model_dirs: bool = False,
+    allowed_grade_labels: Any = None,
+    screen_summary_json: Path | None = None,
 ) -> dict[str, Any]:
     if mode not in ("smoke", "full"):
         raise ValueError(f"unsupported mode={mode!r}")
@@ -144,6 +147,8 @@ def validate_handoff(
         all_paths.append(smoke_timing_json)
     if reserve_manifest is not None:
         all_paths.append(reserve_manifest)
+    if screen_summary_json is not None:
+        all_paths.append(screen_summary_json)
     assert_paths_safe(all_paths)
     for p in all_paths:
         assert_not_deleted_path(p)
@@ -151,8 +156,8 @@ def validate_handoff(
     rd_str = str(run_dir)
     if not rd_str.startswith(SHM_ROOT + "/"):
         raise IsolationViolationError(f"run_dir must be a fresh subdir under {SHM_ROOT}/")
-    if run_dir.exists() and any(run_dir.iterdir()):
-        raise FileExistsError(f"run_dir must be empty/fresh: {run_dir}")
+    if run_dir.exists():
+        raise FileExistsError(f"run_dir must not already exist (exclusive new dir required): {run_dir}")
 
     if mode == "full":
         if smoke_timing_json is None:
@@ -160,8 +165,10 @@ def validate_handoff(
         if deadline_epoch is None:
             raise ValueError("mode=full requires shared --deadline-epoch (or deadline_epoch inside smoke timing.json)")
 
-    train_rows = load_manifest(train_manifest, expected_split="train")
-    dev_rows = load_manifest(dev_manifest, expected_split="dev")
+    screen_summary_obj = json.loads(screen_summary_json.read_text(encoding="utf-8")) if screen_summary_json is not None else None
+    locked_grades = resolve_upstream_grade_policy(screen_summary_obj, explicit_allowed=allowed_grade_labels)
+    train_rows = load_manifest(train_manifest, expected_split="train", allowed_grade_labels=locked_grades)
+    dev_rows = load_manifest(dev_manifest, expected_split="dev", allowed_grade_labels=locked_grades)
     assert_train_dev_disjoint(train_rows, dev_rows)
 
     train_audit = _audit_split_manifest(read_jsonl(train_manifest), train_rows, split_name="train")
@@ -169,7 +176,7 @@ def validate_handoff(
 
     reserve_count = 0
     if reserve_manifest is not None:
-        reserve_rows = load_manifest(reserve_manifest, expected_split="train")
+        reserve_rows = load_manifest(reserve_manifest, expected_split="train", allowed_grade_labels=locked_grades)
         assert_train_dev_disjoint(reserve_rows, dev_rows)
         _audit_split_manifest(read_jsonl(reserve_manifest), reserve_rows, split_name="reserve")
         train_ids = {str(r["source_id"]) for r in train_rows}
@@ -198,6 +205,7 @@ def validate_handoff(
         "reserve_problems_above_150": reserve_above_150,
         "external_reserve_problems": reserve_count,
         "deadline_epoch": int(deadline_epoch) if deadline_epoch is not None else None,
+        "allowed_grade_labels": sorted(locked_grades),
         "locked_budget": {"example": 16, "teacher_slots": 8, "hw_attempts": 8},
         "gpu_layout": "4(Qwen3.6-27B TP=4) + 2(Qwen4-35B-A3B TP=2) + 2(Llama-3.1-8B-Instruct TP=2) = 8",
         "phase_order": "A(ref) -> B(example_16) -> C(teacher_8_think_off) -> D(hw_eval_2x8)",
@@ -221,6 +229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--example-attempts", type=int, default=16)
     ap.add_argument("--teacher-slots", type=int, default=8)
     ap.add_argument("--hw-attempts", type=int, default=8)
+    ap.add_argument("--allowed-grades", type=str, default=None)
+    ap.add_argument("--screen-summary", type=Path, default=None)
     args = ap.parse_args(argv)
 
     res = validate_handoff(
@@ -236,6 +246,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         teacher_slots=args.teacher_slots,
         hw_attempts=args.hw_attempts,
         check_model_dirs=args.check_model_dirs,
+        allowed_grade_labels=args.allowed_grades,
+        screen_summary_json=args.screen_summary,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

@@ -119,7 +119,15 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         if cand_v.is_file():
             verdict_obj = _read_json(cand_v)
             break
-    if verdict_obj is not None and (verdict_obj.get("launcher_rc") != 0 or verdict_obj.get("gpu_release_ok") is not True or int(verdict_obj.get("residual_pid", 0) or 0) != 0):
+    if verdict_obj is None and not args.allow_missing_outcome_test:
+        print("status: STEP4_MISSING_FINAL_RUN_VERDICT\nrc: 2\ncalls: 0\nfailures: 0")
+        return 2
+    if verdict_obj is not None and (
+        verdict_obj.get("launcher_rc") != 0
+        or verdict_obj.get("gpu_release_ok") is not True
+        or verdict_obj.get("on_time_release") is not True
+        or int(verdict_obj.get("residual_pid", 0) or 0) != 0
+    ):
         print("status: STEP4_BLOCKED_BY_FINAL_RUN_VERDICT\nrc: 2\ncalls: 0\nfailures: 0")
         return 2
     t2_obj = None
@@ -127,6 +135,9 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         if cand_t.is_file():
             t2_obj = _read_json(cand_t).get("table2")
             break
+    if t2_obj is None and not args.allow_missing_outcome_test:
+        print("status: STEP4_MISSING_TABLE2_RECONCILIATION\nrc: 2\ncalls: 0\nfailures: 0")
+        return 2
     if t2_obj is not None and t2_obj.get("comparison_complete") is not True:
         print("status: STEP4_BLOCKED_BY_TABLE2_RECONCILIATION\nrc: 2\ncalls: 0\nfailures: 0")
         return 2

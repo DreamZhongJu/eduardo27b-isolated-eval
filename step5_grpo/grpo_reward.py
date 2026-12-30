@@ -14,16 +14,17 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional, Sequence
 
-from t093_error_explanation.constants import TEACHER_SLOTS_TRAIN
+from t093_error_explanation.constants import TEACHER_SLOTS_TRAIN, parse_allowed_grade_labels
 
 
-def has_all_grpo_tiers(homeworks: Sequence[Mapping[str, Any]]) -> bool:
+def has_all_grpo_tiers(homeworks: Sequence[Mapping[str, Any]], *, allowed_grade_labels: Any = None) -> bool:
     """Require >=1 easy, >=2 medium (for mixed branch!), and >=1 hard qualified homework."""
+    allowed_lbls = parse_allowed_grade_labels(allowed_grade_labels)
     tiers: dict[str, int] = {"easy": 0, "medium": 0, "hard": 0}
     for hw in homeworks:
         lbl = str(hw.get("grade_label") or "").strip().upper()
         diff = str(hw.get("difficulty") or "").strip().lower()
-        if lbl in ("C", "D") and diff in tiers:
+        if lbl in allowed_lbls and diff in tiers:
             tiers[diff] += 1
     return tiers["easy"] >= 1 and tiers["medium"] >= 2 and tiers["hard"] >= 1
 
@@ -114,11 +115,17 @@ def j002_adaptive_grpo_reward(
         return 0.5 * (float(s1) + float(s2))
     online_fn = kwargs.get("online_driver_fn")
     if callable(online_fn):
-        return online_fn(
+        grp = online_fn(
             example_problem=str(info["example_problem"]),
             ref_solution_visible=str(info["ref_solution_visible"]),
             ref_visible_tokens=ref_tok,
             homeworks=info["homeworks"],
             teacher_outputs=info["teacher_outputs"],
         )
+        if not grp.get("complete"):
+            raise RuntimeError(f"GRPO_GROUP_INCOMPLETE:{grp.get('reason')}")
+        slot_i = info.get("slot_idx")
+        if slot_i is not None:
+            return float(grp["rewards"][int(slot_i)])
+        return float(grp["mean_reward"])
     raise RuntimeError("LIVE_ADAPTIVE_GRPO_REWARD_REQUIRES_ONLINE_DRIVER_FN")

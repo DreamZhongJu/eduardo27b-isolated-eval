@@ -158,6 +158,28 @@ class TestItem24CrossCardAndLiveDrivers(unittest.TestCase):
                 count_tokens_fn=simple_whitespace_token_counter,
                 mode="full", bootstrap_samples=100,
             ))
+            # Without outcome_check.json / final_run_verdict.json, Table 10 must refuse.
+            t10_miss = asyncio.run(run_table10_ablation(
+                step3_run_dir=pos_dir, train_manifest=tr_out, out_dir=td / "t10_miss",
+                teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=True),
+                student_backend=_SyntheticStudentBackend(),
+                grader=HybridMathGrader(rule_verify_fn=_synthetic_rule_verify),
+                count_tokens_fn=simple_whitespace_token_counter,
+            ))
+            self.assertFalse(t10_miss["enabled"])
+            self.assertEqual(t10_miss["status"], "TABLE10_MISSING_FINAL_VERDICT")
+            self.assertEqual(t10_miss["rc"], 2)
+            # With matching passing outcome_check.json + final_run_verdict.json, Table 10 runs.
+            (pos_dir / "outcome_check.json").write_text(json.dumps({
+                "status": "OUTCOME_OK", "rc": 0, "summary_rc": 0, "summary_mode": "full",
+                "comparison_complete": True, "effect_valid": True,
+                "formal_admission_ok": True, "proceed_to_step4": True,
+                "problems_ref_failed_4x": 0,
+            }), encoding="utf-8")
+            (pos_dir / "final_run_verdict.json").write_text(json.dumps({
+                "launcher_rc": 0, "cli_rc": 0, "outcome_rc": 0,
+                "gpu_release_ok": True, "on_time_release": True, "residual_pid": 0,
+            }), encoding="utf-8")
             t10_ok = asyncio.run(run_table10_ablation(
                 step3_run_dir=pos_dir, train_manifest=tr_out, out_dir=td / "t10_yes",
                 teacher_backend=_SyntheticTeacherBackend(make_first_slot_invalid=True),

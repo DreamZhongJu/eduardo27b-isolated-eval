@@ -1,7 +1,6 @@
-# J-002 (orig. T-093) v4 Pure-Code Whitelist Branch
+# J-002 Pure-Code Branch (`feature/j002-error-explanation-20261230`)
 
-- Branch: `feature/j002-error-explanation-20261230`
-- Latest bundle: `j002-bundle-v4.zip` (`38` members, items 16–28) & `t093-step4-kit-v4.zip` (`15` members).
-- Previous v2/v3 archives retained untouched.
-- Exclusions: ZERO data, ZERO real samples, ZERO logs, ZERO inventory files, ZERO secrets.
-- Audit: independent read-only self-check PASS on cu04 (`44/44` unit tests `rc=0`, 3x `bash -n` `rc=0`).
+- Latest bundle: `j002-bundle-v5.zip` (`43` members; items 16–39; item 33 overrides 32 bar to 85/70; items 35–36 supersede item 34 with read-only J-001 `t092_skill_v2` 3-round tiering & no 50-problem floor; items 37–39 add read-only J-001 `t092_skill_chain_v2` 30-problem A/B pilot & 16-try example bucket `{length}` rule).
+- Latest Step 4 kit: `t093-step4-kit-v5.zip` (`15` members).
+- Prior releases (`v1`–`v4`) remain untouched on earlier commits/cu04.
+- Pure-code whitelist only: zero datasets, zero logs, zero disk inventory scripts, zero secrets, zero file hashing.

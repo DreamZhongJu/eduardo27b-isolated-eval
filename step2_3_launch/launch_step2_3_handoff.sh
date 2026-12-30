@@ -123,6 +123,7 @@ if [[ "$DEADLINE_EPOCH" -le "$((NOW_EPOCH + TEARDOWN_MARGIN_SECONDS))" ]]; then
 fi
 
 ACTIVE_PIDS=()
+RUN_DIR_OWNED=0
 
 remaining_seconds() {
   local now
@@ -194,10 +195,13 @@ cleanup() {
       echo "status: GPU_RELEASE_FAILED_OR_BUSY" >&2
       if [[ "$rc" -eq 0 ]]; then rc=4; fi
     fi
-    if [[ -d "$RUN_DIR" ]]; then
+    if [[ "$RUN_DIR_OWNED" -eq 1 && -d "$RUN_DIR" ]]; then
       local rel_bool="false"; [[ "$gpu_release_ok" -eq 1 && "$residual_pid" -eq 0 ]] && rel_bool="true"
       local fin_ts; fin_ts="$(date +%s)"
-      (umask 077; echo "{\"launcher_rc\": $rc, \"cli_rc\": ${CLI_RC:-null}, \"outcome_rc\": ${OC_RC:-null}, \"gpu_release_ok\": $rel_bool, \"residual_pid\": $residual_pid, \"deadline_epoch\": ${DEADLINE_EPOCH:-null}, \"finished_epoch\": $fin_ts}" > "$RUN_DIR/final_run_verdict.json")
+      local ot_bool="false"
+      if [[ -n "${DEADLINE_EPOCH:-}" && "$fin_ts" -le "$DEADLINE_EPOCH" ]]; then ot_bool="true"; fi
+      if [[ "$ot_bool" != "true" && "$rc" -eq 0 ]]; then rc=124; fi
+      (set -C; umask 077; echo "{\"launcher_rc\": $rc, \"cli_rc\": ${CLI_RC:-null}, \"outcome_rc\": ${OC_RC:-null}, \"gpu_release_ok\": $rel_bool, \"on_time_release\": $ot_bool, \"residual_pid\": $residual_pid, \"deadline_epoch\": ${DEADLINE_EPOCH:-null}, \"finished_epoch\": $fin_ts}" > "$RUN_DIR/final_run_verdict.json") || true
     fi
   fi
   exit "$rc"
@@ -301,8 +305,10 @@ SHM_FREE_KB="$(df -Pk "$SHM_ROOT" | awk 'NR==2{print $4}')"
 SHM_FREE_GIB="$(awk -v k="$SHM_FREE_KB" 'BEGIN{printf "%.2f", k/1048576}')"
 echo "shm_free_gib: $SHM_FREE_GIB"
 awk -v g="$SHM_FREE_GIB" 'BEGIN{exit (g+0 >= 15.0 ? 0 : 1)}' || { echo "status: SHM_BELOW_15G" >&2; exit 2; }
-mkdir -p "$RUN_DIR"
+mkdir -p "$(dirname "$RUN_DIR")"
+mkdir "$RUN_DIR"
 chmod 700 "$RUN_DIR"
+RUN_DIR_OWNED=1
 (umask 077; echo "{\"deadline_epoch\": $DEADLINE_EPOCH, \"max_wall_seconds\": $MAX_WALL_SECONDS}" > "$RUN_DIR/deadline.json")
 if command -v quota >/dev/null 2>&1; then quota -s 2>/dev/null | head -n 6 || echo "quota_unavailable"; else echo "quota_unavailable"; fi
 

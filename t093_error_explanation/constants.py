@@ -41,6 +41,8 @@ MIN_EXPLANATION_TOKEN_CAP = 250
 BASELINE_ARM = "standard_solution"
 TEACHER_NOTE_HEADER = "Teacher's note on your mistakes"
 QUALIFIED_HOMEWORK_LABELS = frozenset({"C", "D"})
+UPSTREAM_ORIG_PASS_BAR = 85
+UPSTREAM_MISMATCH_CD_BAR = 70
 DISALLOWED_HOMEWORK_SOURCES = frozenset({"author", "author_transfer", "original_paper"})
 
 # Budget & scale (never use deprecated 32,000 budget)
@@ -168,3 +170,81 @@ SUMMARY_FIELDS: tuple[str, ...] = (
     "dir_2to1_pp",
     "truncation_rate",
 )
+
+
+def parse_allowed_grade_labels(raw: Any = None) -> frozenset[str]:
+    """Normalize allowed qualified homework labels strictly to {'C', 'D'} or {'C'} (item 32)."""
+    if raw is None:
+        return QUALIFIED_HOMEWORK_LABELS
+    if isinstance(raw, str):
+        s = raw.strip().upper().replace(" ", "").replace("-", "_")
+        if s in ("C", "C_ONLY", "ONLY_C"):
+            return frozenset({"C"})
+        if s in ("CD", "C,D", "C_AND_D", "C+D", "C/D", "BOTH", "DUAL"):
+            return frozenset({"C", "D"})
+        toks = [t for t in s.split(",") if t]
+    else:
+        toks = [str(x).strip().upper() for x in raw if str(x).strip()]
+    out = frozenset(toks)
+    if out in (frozenset({"C"}), frozenset({"C", "D"})):
+        return out
+    raise ValueError(f"unsupported allowed_grade_labels={raw!r}; must be C or C,D")
+
+
+def resolve_upstream_grade_policy(
+    screen_summary: Any = None,
+    *,
+    explicit_allowed: Any = None,
+) -> frozenset[str]:
+    """Resolve locked allowed grade labels from J-001 screen_summary.json (item 32).
+
+    - Upstream stop -> raises RuntimeError('UPSTREAM_J001_STOPPED_NO_HANDOFF').
+    - C-only upstream -> locks frozenset({'C'}) and rejects explicit C,D mismatch.
+    - Dual-line pass -> frozenset({'C', 'D'}).
+    """
+    upstream_allowed: frozenset[str] | None = None
+    if screen_summary is not None:
+        if not isinstance(screen_summary, dict):
+            raise ValueError("screen_summary must be a JSON object")
+        st_up = str(screen_summary.get("status") or "").strip().upper()
+        stop_r = screen_summary.get("stop_reason")
+        rc_up = screen_summary.get("rc")
+        if (
+            screen_summary.get("handoff_allowed") is False
+            or screen_summary.get("j002_handoff_allowed") is False
+            or (rc_up is not None and int(rc_up) != 0)
+            or (stop_r is not None and str(stop_r).strip() != "")
+            or any(tok in st_up for tok in ("STOP", "ABORT", "REJECT", "FAIL"))
+        ):
+            raise RuntimeError(f"UPSTREAM_J001_STOPPED_NO_HANDOFF: status={st_up!r} rc={rc_up!r} stop_reason={stop_r!r}")
+        for key in ("allowed_grade_labels", "accepted_labels", "qualified_labels", "grade_policy", "handoff_branch", "branch"):
+            val = screen_summary.get(key)
+            if val is not None and str(val).strip() != "":
+                upstream_allowed = parse_allowed_grade_labels(val)
+                break
+        if upstream_allowed is None and screen_summary.get("c_only") is True:
+            upstream_allowed = frozenset({"C"})
+        # Item 33 (overrides item 32 bar): orig paper >= 85/94; mismatch >= 70 -> C/D, < 70 -> C only.
+        orig_ok = screen_summary.get("original_paper_correct")
+        if orig_ok is None:
+            orig_ok = screen_summary.get("orig_correct")
+        mis_ok = screen_summary.get("mismatch_correct")
+        if orig_ok is not None and int(orig_ok) < 85:
+            raise RuntimeError(f"UPSTREAM_J001_STOPPED_ORIG_BELOW_85: orig_correct={orig_ok}")
+        if mis_ok is not None:
+            bar_allowed = frozenset({"C", "D"}) if int(mis_ok) >= 70 else frozenset({"C"})
+            if upstream_allowed is not None and upstream_allowed != bar_allowed:
+                raise ValueError(
+                    f"UPSTREAM_85_70_MISMATCH: mismatch_correct={mis_ok} implies {sorted(bar_allowed)}, got {sorted(upstream_allowed)}"
+                )
+            upstream_allowed = bar_allowed
+        if upstream_allowed is None:
+            upstream_allowed = QUALIFIED_HOMEWORK_LABELS
+    if explicit_allowed is not None:
+        exp = parse_allowed_grade_labels(explicit_allowed)
+        if upstream_allowed is not None and exp != upstream_allowed:
+            raise ValueError(
+                f"GRADE_POLICY_MISMATCH: explicit={sorted(exp)} != upstream={sorted(upstream_allowed)}"
+            )
+        return exp
+    return upstream_allowed if upstream_allowed is not None else QUALIFIED_HOMEWORK_LABELS

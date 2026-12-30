@@ -20,7 +20,7 @@ from .qwen4_classify_hook import (
 
 LOW_N_TAG = "题少，只看方向"
 GRADE_LABEL_ZH = {"C": "步骤变", "D": "换方法"}
-DIFF_ZH = {"easy": "简单", "medium": "中等", "hard": "困难", "": "未标难度", "none": "未标难度"}
+DIFF_ZH = {"easy": "简单", "medium": "中等", "hard": "困难", "": "未标难度", "none": "未标难度", "unmeasured": "未标难度"}
 
 
 def _note(n: int) -> str:
@@ -65,6 +65,12 @@ def _write_json_excl_0600(path: Path, obj: Any) -> None:
 
 
 def _rebuild_arm_score_from_attempts(arm_rec: Mapping[str, Any], expected_attempts: int = 8) -> dict[str, Any]:
+    if arm_rec.get("skipped_tech_fail") is True:
+        return {
+            "valid": False, "complete": False, "score": None, "correct": 0,
+            "truncated": 0, "planned": int(expected_attempts), "missing": int(expected_attempts), "unknown": 0, "tech_fail": 1,
+            "rebuilt_from_attempts": True, "contradiction": False,
+        }
     if arm_rec.get("skipped_invalid_slot") is True:
         return {
             "valid": False, "complete": True, "score": 0.0, "correct": 0,
@@ -103,7 +109,7 @@ def _rebuild_arm_score_from_attempts(arm_rec: Mapping[str, Any], expected_attemp
             tf += 1
     miss += max(0, int(expected_attempts) - len(atts))
     exp_idx_set = set(range(int(expected_attempts)))
-    bad_idx = (seen_att_idxs != exp_idx_set) if seen_att_idxs else False
+    bad_idx = (seen_att_idxs != exp_idx_set)
     complete = (not dup_att and not bad_idx and unk == 0 and tf == 0 and miss == 0 and corr + wrong == int(expected_attempts))
     score = (corr / int(expected_attempts)) if complete else None
     contradiction = dup_att
@@ -138,6 +144,7 @@ def _build_table2_to_6(
     expected_attempts: int = 8,
     bootstrap_samples: int = 10000,
     seed: int = 42,
+    allowed_grade_labels: Any = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[tuple[str, int], dict[str, Any]]]:
     summary = _read_json(run_dir / "summary.json")
     cross_eval = _read_json(run_dir / "cross_homework_eval.json")
@@ -180,6 +187,10 @@ def _build_table2_to_6(
 
     if int(summary.get("problems_ref_failed_4x", 0) or 0) > 0:
         recon_errors.append("ref_failed_4x_nonzero")
+    sft_p = run_dir / "sft_selected.jsonl"
+    if sft_p.is_file() and isinstance(summary.get("sft_selected_count"), int) and not isinstance(summary.get("sft_selected_count"), bool):
+        if len(_read_jsonl(sft_p)) != int(summary["sft_selected_count"]):
+            recon_errors.append("sft_selected_count_mismatch")
 
     per_prob_eval = {str(p["source_id"]): p for p in (cross_eval.get("per_problem") or ())}
     slot_order = list(range(int(expected_slots)))
@@ -226,6 +237,8 @@ def _build_table2_to_6(
             r2 = _rebuild_arm_score_from_attempts(hw2_d[str(si)], expected_attempts)
             tr_chk = t_by_key.get((sid, si))
             if tr_chk is not None:
+                if tr_chk.get("technical_failure") is True:
+                    recon_errors.append("teacher_slot_tech_fail_incomplete")
                 if tr_chk.get("valid") is True and (not r1["valid"] or not r2["valid"]):
                     recon_errors.append("valid_teacher_skipped_in_hw_eval")
                 if tr_chk.get("valid") is False and (r1["valid"] or r2["valid"] or not (tr_chk.get("reasons") or ())):
@@ -349,6 +362,11 @@ def _build_table2_to_6(
         t3_rows.append({"bin": label, "n": len(grp), "base_acc": (sum(gb) / len(gb)) if (comp_ok and gb) else None, "expl_acc": (sum(ge) / len(ge)) if (comp_ok and ge) else None, "delta_pp": (sum(gd) / len(gd)) if (comp_ok and gd) else None, "note": _note(len(grp))})
     t3 = {"rows": t3_rows, "example_incomplete_count": sum(1 for r in example_rows if ((r.get("selection") or {}).get("incomplete_or_failed") is True))}
 
+    from t093_error_explanation.constants import parse_allowed_grade_labels
+    eff_grades = parse_allowed_grade_labels(
+        allowed_grade_labels if allowed_grade_labels is not None else summary.get("allowed_grade_labels")
+    )
+    grade_probs: dict[str, dict[str, list[tuple[float, float]]]] = defaultdict(lambda: defaultdict(list))
     cell_probs: dict[tuple[str, str], dict[str, list[tuple[float, float]]]] = defaultdict(lambda: defaultdict(list))
     for p in prob_stats:
         for hw_key in ("hw1", "hw2"):
@@ -358,13 +376,27 @@ def _build_table2_to_6(
             bv = p["base_hw1"] if hw_key == "hw1" else p["base_hw2"]
             ev = p["mean8_hw1"] if hw_key == "hw1" else p["mean8_hw2"]
             if bv is not None and ev is not None:
+                grade_probs[gl][p["source_id"]].append((bv, ev))
                 cell_probs[(gl, df)][p["source_id"]].append((bv, ev))
+    t4_grade_summary = []
+    for code in ("C", "D"):
+        gl_zh = GRADE_LABEL_ZH[code]
+        if code not in eff_grades:
+            t4_grade_summary.append({"grade_code": code, "grade_label": gl_zh, "difficulty": "全部", "n": 0, "base_acc": None, "expl_acc": None, "delta_pp": None, "note": "本轮未纳入（仅收 C）"})
+            continue
+        by_sid = grade_probs.get(gl_zh) or {}
+        pb = [sum(x[0] for x in vs) / len(vs) for vs in by_sid.values()]
+        pe = [sum(x[1] for x in vs) / len(vs) for vs in by_sid.values()]
+        pd = [(e - b) * 100.0 for b, e in zip(pb, pe)]
+        t4_grade_summary.append({"grade_code": code, "grade_label": gl_zh, "difficulty": "全部", "n": len(by_sid), "base_acc": (sum(pb) / len(pb)) if (comp_ok and pb) else None, "expl_acc": (sum(pe) / len(pe)) if (comp_ok and pe) else None, "delta_pp": (sum(pd) / len(pd)) if (comp_ok and pd) else None, "note": _note(len(by_sid))})
     t4_rows = []
     for (gl, df), by_sid in sorted(cell_probs.items()):
         pb = [sum(x[0] for x in vs) / len(vs) for vs in by_sid.values()]
         pe = [sum(x[1] for x in vs) / len(vs) for vs in by_sid.values()]
         pd = [(e - b) * 100.0 for b, e in zip(pb, pe)]
         t4_rows.append({"grade_label": gl, "difficulty": df, "n": len(by_sid), "base_acc": (sum(pb) / len(pb)) if (comp_ok and pb) else None, "expl_acc": (sum(pe) / len(pe)) if (comp_ok and pe) else None, "delta_pp": (sum(pd) / len(pd)) if (comp_ok and pd) else None, "note": _note(len(by_sid))})
+    if "D" not in eff_grades:
+        t4_rows.append({"grade_label": "换方法", "difficulty": "全部", "n": 0, "base_acc": None, "expl_acc": None, "delta_pp": None, "note": "本轮未纳入（仅收 C）"})
 
     spreads = [p["spread_pp"] for p in prob_stats if p["spread_pp"] is not None]
     same_flags = [p["all_same"] for p in prob_stats if p["all_same"] is not None]
@@ -421,7 +453,7 @@ def _build_table2_to_6(
         pd = [sum(xs) / len(xs) for xs in by_s.values()]
         t6_rows.append({"group": gn, "token_range": rng_s, "n_problems": len(by_s), "n_slots": sum(len(xs) for xs in by_s.values()), "delta_pp": (sum(pd) / len(pd)) if (comp_ok and pd) else None, "note": _note(len(by_s))})
     t6 = {"tertiles": t6_rows, "invalid_counts": {"空白": inv_blank, "超长": inv_long, "标签不齐": inv_tags, "技术失败": inv_tech, "其他无效": inv_other, "有效总数": len(valid_lens)}}
-    return {"table2": t2, "table3": t3, "table4": {"rows": t4_rows}, "table5": t5, "table6": t6}, prob_stats, t_by_key
+    return {"table2": t2, "table3": t3, "table4": {"grade_summary": t4_grade_summary, "rows": t4_rows, "allowed_grade_labels": sorted(eff_grades)}, "table5": t5, "table6": t6}, prob_stats, t_by_key
 
 
 def build_table7_8(
@@ -441,10 +473,16 @@ def build_table7_8(
             sid = str(r.get("source_id") or "")
             if sid not in delta_by_sid:
                 continue
-            if r.get("parse_ok") is False or r.get("error_category") is None:
+            if (
+                r.get("parse_ok") is False
+                or r.get("error_category") is None
+                or not isinstance(r.get("error_category"), str)
+                or not str(r.get("error_category") or "").strip()
+                or not isinstance(r.get("addressed_error"), bool)
+            ):
                 t7_unclassified += 1
                 continue
-            by_cat[normalize_error_category(r.get("error_category"))][sid].append((bool(r.get("addressed_error", False)), float(delta_by_sid[sid])))
+            by_cat[normalize_error_category(r.get("error_category"))][sid].append((r["addressed_error"], float(delta_by_sid[sid])))
         t7_rows = []
         for cat in ERROR_CATEGORIES:
             b = by_cat.get(cat, {})
@@ -477,7 +515,7 @@ def build_table7_8(
             sid = str(r.get("source_id") or "")
             if sid not in worst20_ids or sid in seen:
                 continue
-            if r.get("parse_ok") is False or r.get("reason") is None:
+            if r.get("parse_ok") is False or not isinstance(r.get("reason"), str) or not str(r.get("reason") or "").strip():
                 continue
             seen.add(sid)
             cnt[normalize_backfire_reason(r.get("reason"))] += 1
@@ -516,6 +554,7 @@ def build_table10_gate(
     table2: Mapping[str, Any],
     ablation_results: Optional[Mapping[str, Mapping[str, Any]]] = None,
     outcome_check: Optional[Mapping[str, Any]] = None,
+    final_run_verdict: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     s_mode = str(step3_summary.get("mode") or "").strip().lower()
     s_status = str(step3_summary.get("status") or "").upper()
@@ -530,6 +569,14 @@ def build_table10_gate(
             return {"enabled": False, "reason": "STOPPED_OUTCOME_CHECK_INVALID", "rows": []}
         if outcome_check.get("effect_valid") is not True or outcome_check.get("formal_admission_ok") is not True:
             return {"enabled": False, "reason": "STOPPED_OUTCOME_CHECK_NOT_ADMITTED", "rows": []}
+    if final_run_verdict is not None:
+        if (
+            final_run_verdict.get("launcher_rc") != 0
+            or final_run_verdict.get("gpu_release_ok") is not True
+            or final_run_verdict.get("on_time_release") is not True
+            or int(final_run_verdict.get("residual_pid", 0) or 0) != 0
+        ):
+            return {"enabled": False, "reason": "STOPPED_FINAL_RUN_VERDICT_INVALID", "rows": []}
     if step3_summary.get("proceed_to_step4") is not True:
         return {"enabled": False, "reason": "STOPPED_NOT_ADMITTED", "rows": []}
     if table2.get("comparison_complete") is not True:
@@ -573,6 +620,8 @@ def render_markdown_tables(bundle: Mapping[str, Any]) -> str:
     for r in bundle["table3"]["rows"]:
         lines.append(f"| {r['bin']} | {r['n']} | {_fmt_pct(r['base_acc'])} | {_fmt_pct(r['expl_acc'])} | {_fmt_pp(r['delta_pp'])} | {r['note']} |")
     lines.extend(["", "## 表 4　对哪种作业有用（按题等权）", "", "| 作业变化 | 难度 | 题数 | 只看解答正确率 | 加讲解 8 份平均正确率 | 差(百分点) | 备注 |", "|---|---|---:|---:|---:|---:|---|"])
+    for r in (bundle["table4"].get("grade_summary") or ()):
+        lines.append(f"| {r['grade_label']}（{r['grade_code']}） | {r['difficulty']} | {r['n']} | {_fmt_pct(r['base_acc'])} | {_fmt_pct(r['expl_acc'])} | {_fmt_pp(r['delta_pp'])} | {r['note']} |")
     for r in bundle["table4"]["rows"]:
         lines.append(f"| {r['grade_label']} | {r['difficulty']} | {r['n']} | {_fmt_pct(r['base_acc'])} | {_fmt_pct(r['expl_acc'])} | {_fmt_pp(r['delta_pp'])} | {r['note']} |")
     t5 = bundle["table5"]
@@ -630,9 +679,10 @@ def build_all_tables(
     ablation_json: Optional[Path] = None,
     bootstrap_samples: int = 10000,
     seed: int = 42,
+    allowed_grade_labels: Any = None,
 ) -> tuple[dict[str, Any], str]:
     summary = _read_json(run_dir / "summary.json")
-    tables, prob_stats, _ = _build_table2_to_6(run_dir, bootstrap_samples=bootstrap_samples, seed=seed)
+    tables, prob_stats, _ = _build_table2_to_6(run_dir, bootstrap_samples=bootstrap_samples, seed=seed, allowed_grade_labels=allowed_grade_labels)
     t7_raw = _read_jsonl(qwen4_table7_jsonl) if qwen4_table7_jsonl else None
     t8_raw = _read_jsonl(qwen4_table8_jsonl) if qwen4_table8_jsonl else None
     t7, t8 = build_table7_8(prob_stats, qwen4_table7_rows=t7_raw, qwen4_table8_rows=t8_raw, comparison_complete=bool(tables["table2"]["comparison_complete"]))
@@ -647,7 +697,12 @@ def build_all_tables(
         if cand_oc.is_file():
             oc_obj = _read_json(cand_oc)
             break
-    bundle["table10"] = build_table10_gate(summary, tables["table2"], _read_json(ablation_json) if ablation_json else None, outcome_check=oc_obj)
+    fv_obj = None
+    for cand_v in (run_dir / "final_run_verdict.json", run_dir.parent / "final_run_verdict.json"):
+        if cand_v.is_file():
+            fv_obj = _read_json(cand_v)
+            break
+    bundle["table10"] = build_table10_gate(summary, tables["table2"], _read_json(ablation_json) if ablation_json else None, outcome_check=oc_obj, final_run_verdict=fv_obj)
     return bundle, render_markdown_tables(bundle)
 
 

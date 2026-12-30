@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from t093_error_explanation.constants import QUALIFIED_HOMEWORK_LABELS
+from t093_error_explanation.constants import QUALIFIED_HOMEWORK_LABELS, parse_allowed_grade_labels
 from t093_error_explanation.isolation import (
     IsolationViolationError,
     assert_not_test_set_path,
@@ -55,6 +55,7 @@ def join_j001_to_j002(
     ref_solutions_by_source_id: Mapping[str, Mapping[str, Any]],
     expected_split: str,
     other_split_source_ids: Iterable[str],
+    allowed_grade_labels: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     exp = str(expected_split).strip().lower()
     if exp not in ("train", "dev"):
@@ -62,6 +63,7 @@ def join_j001_to_j002(
     if other_split_source_ids is None:
         raise ValueError("other_split_source_ids is mandatory (pass explicit opposite-split IDs)")
     forbid = frozenset(str(x) for x in other_split_source_ids)
+    allowed_lbls = parse_allowed_grade_labels(allowed_grade_labels)
     req_hw = 2 if exp == "train" else 1
 
     out_rows: list[dict[str, Any]] = []
@@ -79,6 +81,8 @@ def join_j001_to_j002(
         "other_source_ref_verified": 0,
         "need_ref_generation": 0,
         "other_split_checked_count": len(forbid),
+        "allowed_grade_labels": sorted(allowed_lbls),
+        "dropped_disallowed_grade": 0,
     }
     seen: set[str] = set()
     for row in j001_manifest_rows:
@@ -109,7 +113,9 @@ def join_j001_to_j002(
         seen_vids: set[str] = set()
         for q in (row.get("qualified") or ()):
             lbl = str(q.get("label") or "").strip().upper()
-            if lbl not in QUALIFIED_HOMEWORK_LABELS:
+            if lbl not in allowed_lbls:
+                if lbl in ("C", "D"):
+                    stats["dropped_disallowed_grade"] += 1
                 continue
             vid = str(q.get("variant_id") or "").strip()
             if not vid:

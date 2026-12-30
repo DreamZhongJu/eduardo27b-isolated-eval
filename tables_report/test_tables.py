@@ -174,5 +174,42 @@ class TestTablesReportItem17(unittest.TestCase):
         self.assertEqual(t8["unclassified"], 20)
         self.assertEqual(t8["status"], "PARTIAL_CLASSIFIED")
 
+    def test_item31_qwen4_missing_required_fields_and_unmeasured(self) -> None:
+        from tables_report.run_qwen4_classify import run_live_classification
+        from step5_grpo.grpo_reward import has_all_grpo_tiers
+        self.assertFalse(has_all_grpo_tiers([
+            {"grade_label": "C", "difficulty": "unmeasured"},
+            {"grade_label": "C", "difficulty": "medium"},
+            {"grade_label": "D", "difficulty": "medium"},
+            {"grade_label": "D", "difficulty": "hard"},
+        ]))
+        class _BadFieldQwen4:
+            async def chat_n(self, *, messages, **kwargs):
+                # Returns valid JSON object, but MISSING required keys!
+                return [{"content": "{\"foo\": \"bar\"}", "finish_reason": "stop"}]
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            m = td / "tr.jsonl"
+            m.write_text(json.dumps({
+                "source_id": "U1", "split": "train", "source_problem": "ex", "source_answer": "42",
+                "ref_solution": "Step 1. \\boxed{42}", "ref_solution_verified": True, "ref_solution_source": "t065_reused",
+                "homeworks": [
+                    {"homework_id": "uh1", "problem": "h1", "answer": "99", "grade_label": "C", "source_type": "self_built", "origin": "supplement_self_generated", "difficulty": "unmeasured"},
+                    {"homework_id": "uh2", "problem": "h2", "answer": "99", "grade_label": "D", "source_type": "self_built", "origin": "self_generated", "difficulty": "unmeasured"},
+                ],
+            }) + "\n", encoding="utf-8")
+            run_dir = td / "s23"
+            out_dir = td / "t_out"
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+            subprocess.run([sys.executable, "-B", "-m", "t093_error_explanation.cli", "--mode", "full", "--manifest", str(m), "--run-dir", str(run_dir), "--bootstrap-samples", "100", "--synthetic-backend", "--skip-pkg-check"], check=True, capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
+            import asyncio
+            asyncio.run(run_live_classification(run_dir=run_dir, out_dir=out_dir, backend=_BadFieldQwen4(), bootstrap_samples=100))
+            b = json.loads((out_dir / "tables_2_to_10.json").read_text(encoding="utf-8"))
+            self.assertEqual(b["table4"]["rows"][0]["difficulty"], "未标难度")
+            self.assertEqual(b["table7"]["status"], "PARTIAL_CLASSIFIED")
+            self.assertEqual(b["table7"]["unclassified"], 1)
+            self.assertEqual(b["table8"]["classified"], 0)
+            self.assertEqual(b["table8"]["unclassified"], 1)
+
 if __name__ == "__main__":
     unittest.main()

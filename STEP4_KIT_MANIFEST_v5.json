@@ -1,0 +1,70 @@
+{
+  "card": "J-002",
+  "step": "step4_lora_v5",
+  "inbox_covered": "items 16-39 (item 33 overrides 32; items 35-36 override 34)",
+  "zip_name": "t093-step4-kit-v5.zip",
+  "zip_bytes": 49100,
+  "member_count": 15,
+  "members": [
+    {
+      "path": "step4_lora/__init__.py",
+      "bytes": 173
+    },
+    {
+      "path": "step4_lora/j001_join.py",
+      "bytes": 7928
+    },
+    {
+      "path": "step4_lora/step4_pipeline.py",
+      "bytes": 25490
+    },
+    {
+      "path": "step4_lora/dev_runner.py",
+      "bytes": 12468
+    },
+    {
+      "path": "step4_lora/step4_cli.py",
+      "bytes": 19412
+    },
+    {
+      "path": "step4_lora/run_t093_step4.sh",
+      "bytes": 4147
+    },
+    {
+      "path": "step4_lora/test_step4.py",
+      "bytes": 17706
+    },
+    {
+      "path": "t093_error_explanation/__init__.py",
+      "bytes": 107
+    },
+    {
+      "path": "t093_error_explanation/constants.py",
+      "bytes": 9921
+    },
+    {
+      "path": "t093_error_explanation/isolation.py",
+      "bytes": 22454
+    },
+    {
+      "path": "t093_error_explanation/clients.py",
+      "bytes": 3954
+    },
+    {
+      "path": "t093_error_explanation/grading.py",
+      "bytes": 9592
+    },
+    {
+      "path": "t093_error_explanation/manifest.py",
+      "bytes": 7821
+    },
+    {
+      "path": "t093_error_explanation/selection.py",
+      "bytes": 19711
+    },
+    {
+      "path": "t093_error_explanation/cli.py",
+      "bytes": 10135
+    }
+  ]
+}

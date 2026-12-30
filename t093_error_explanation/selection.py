@@ -286,6 +286,18 @@ def cross_homework_evaluate(
             incomplete_arms_hw2[BASELINE_ARM] = st_b2
 
         for i in slot_order:
+            d1_i = hw1_details.get(str(i)) or {}
+            d2_i = hw2_details.get(str(i)) or {}
+            if (
+                d1_i.get("skipped_tech_fail") is True
+                or d2_i.get("skipped_tech_fail") is True
+                or (not valid_map[i] and (pr["hw1_scores"].get(i) is None or pr["hw2_scores"].get(i) is None) and (i in pr["hw1_scores"] or i in pr["hw2_scores"]))
+            ):
+                hw1_slot_scores[i] = None
+                hw2_slot_scores[i] = None
+                incomplete_arms_hw1[str(i)] = "teacher_tech_fail"
+                incomplete_arms_hw2[str(i)] = "teacher_tech_fail"
+                continue
             if not valid_map[i]:
                 hw1_slot_scores[i] = 0.0
                 hw2_slot_scores[i] = 0.0

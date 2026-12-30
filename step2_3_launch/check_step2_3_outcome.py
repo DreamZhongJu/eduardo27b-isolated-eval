@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from t093_error_explanation.isolation import IsolationViolationError, assert_paths_safe  # noqa: E402
+from t093_error_explanation.constants import parse_allowed_grade_labels
 from t093_error_explanation.manifest import assert_train_dev_disjoint, load_manifest, read_jsonl  # noqa: E402
 from step2_3_launch.preflight_handoff_check import _check_homework_provenance  # noqa: E402
 
@@ -67,6 +68,7 @@ def check_outcome(
     reserve_manifest: Path | None = None,
     deadline_epoch: int | None = None,
     cli_rc: int | None = None,
+    allowed_grade_labels: Any = None,
 ) -> dict[str, Any]:
     paths = [cli_run_dir, train_manifest, dev_manifest, out_dir]
     if reserve_manifest is not None:
@@ -128,10 +130,11 @@ def check_outcome(
         result["proceed_to_step4"] = False
 
         if reserve_manifest is not None:
-            train_rows = load_manifest(train_manifest, expected_split="train")
-            dev_rows = load_manifest(dev_manifest, expected_split="dev")
+            locked_grades = parse_allowed_grade_labels(allowed_grade_labels)
+            train_rows = load_manifest(train_manifest, expected_split="train", allowed_grade_labels=locked_grades)
+            dev_rows = load_manifest(dev_manifest, expected_split="dev", allowed_grade_labels=locked_grades)
             assert_train_dev_disjoint(train_rows, dev_rows)
-            reserve_rows = load_manifest(reserve_manifest, expected_split="train")
+            reserve_rows = load_manifest(reserve_manifest, expected_split="train", allowed_grade_labels=locked_grades)
             assert_train_dev_disjoint(reserve_rows, dev_rows)
             raw_reserve = read_jsonl(reserve_manifest)
             for j, rr in enumerate(raw_reserve):
@@ -192,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--reserve-manifest", type=Path, default=None)
     ap.add_argument("--deadline-epoch", type=int, default=None)
     ap.add_argument("--cli-rc", type=int, default=None)
+    ap.add_argument("--allowed-grades", type=str, default=None)
     args = ap.parse_args(argv)
 
     res = check_outcome(
@@ -202,6 +206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reserve_manifest=args.reserve_manifest,
         deadline_epoch=args.deadline_epoch,
         cli_rc=args.cli_rc,
+        allowed_grade_labels=args.allowed_grades,
     )
     print(
         "\n".join(

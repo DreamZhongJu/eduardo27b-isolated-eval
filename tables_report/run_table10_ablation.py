@@ -123,6 +123,7 @@ async def run_table10_ablation(
     n_slots: int = TEACHER_SLOTS_TRAIN,
     hw_attempts: int = 8,
     seed: int = 42,
+    allow_missing_verdict_test: bool = False,
 ) -> dict[str, Any]:
     assert_not_test_set_path(step3_run_dir)
     assert_not_test_set_path(train_manifest)
@@ -137,7 +138,14 @@ async def run_table10_ablation(
         if cand_oc.is_file():
             oc = _read_json(cand_oc)
             break
-    gate = build_table10_gate(summary, tables["table2"], outcome_check=oc)
+    fv = None
+    for cand_v in (step3_run_dir / "final_run_verdict.json", step3_run_dir.parent / "final_run_verdict.json"):
+        if cand_v.is_file():
+            fv = _read_json(cand_v)
+            break
+    if not allow_missing_verdict_test and (oc is None or fv is None):
+        return {"status": "TABLE10_MISSING_FINAL_VERDICT", "rc": 2, "enabled": False, "calls": 0, "failures": 0}
+    gate = build_table10_gate(summary, tables["table2"], outcome_check=oc, final_run_verdict=fv)
     if not gate["enabled"]:
         return {"status": f"TABLE10_REFUSED_{gate['reason']}", "rc": 2, "enabled": False, "calls": 0, "failures": 0}
 
@@ -148,7 +156,10 @@ async def run_table10_ablation(
     for tr in t_rows:
         t_by_sid.setdefault(str(tr["source_id"]), []).append(tr)
 
-    manifest_rows = [r for r in load_manifest(train_manifest, expected_split="train") if str(r["source_id"]) in t_by_sid and str(r["source_id"]) in ref_by_sid]
+    expected_eval_sids = set(t_by_sid.keys()) & set(ref_by_sid.keys())
+    manifest_rows = [r for r in load_manifest(train_manifest, expected_split="train") if str(r["source_id"]) in expected_eval_sids]
+    if {str(r["source_id"]) for r in manifest_rows} != expected_eval_sids:
+        return {"status": "TABLE10_MANIFEST_COVERAGE_MISMATCH", "rc": 2, "enabled": False, "calls": 0, "failures": 0}
     if len(manifest_rows) < 2:
         raise ValueError("Table 10 wrong_problem_explanation requires >= 2 problems for deterministic derangement")
 
@@ -261,6 +272,8 @@ async def run_table10_ablation(
         orig_slots = sorted(t_by_sid[sid], key=lambda x: int(x["slot_idx"]))[:n_slots]
         eo_slot_avgs = []
         for tr in orig_slots:
+            if tr.get("technical_failure") is True or tr.get("skipped_tech_fail") is True:
+                eo_slot_avgs.append(None); continue
             if tr.get("valid") is not True:
                 eo_slot_avgs.append(0.0); continue
             expl = str(tr.get("explanation") or "")

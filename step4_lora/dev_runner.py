@@ -98,7 +98,7 @@ async def generate_dev_eval_records(
                 "ref_visible_tokens": 0, "homework_problem": hw_prob,
                 "example_all_correct": False, "baseline_correct": 0, "baseline_graded_ok": 0,
                 "baseline_incomplete": hw_attempts, "slots": [],
-                "requested_samples": calls, "actual_calls": calls, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None, "ref_failed": True,
+                "requested_samples": calls, "actual_calls": None, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None, "ref_failed": True,
             })
             continue
 
@@ -173,7 +173,7 @@ async def generate_dev_eval_records(
                 "ref_visible_tokens": ref_tok, "homework_problem": hw_prob,
                 "example_all_correct": True, "baseline_correct": b_corr, "baseline_graded_ok": b_ok,
                 "baseline_incomplete": b_inc, "slots": [],
-                "requested_samples": calls, "actual_calls": calls, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None,
+                "requested_samples": calls, "actual_calls": None, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None,
             })
             continue
 
@@ -252,6 +252,6 @@ async def generate_dev_eval_records(
             "ref_visible_tokens": ref_tok, "homework_problem": hw_prob,
             "example_all_correct": False, "baseline_correct": b_corr, "baseline_graded_ok": b_ok,
             "baseline_incomplete": b_inc, "slots": slots_out,
-            "requested_samples": calls, "actual_calls": calls, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None,
+            "requested_samples": calls, "actual_calls": None, "actual_failures": fails, "actual_http_requests": None, "actual_http_retries": None,
         })
     return records
